@@ -618,6 +618,9 @@ export default defineConfig(({ mode }) => {
               if (id.includes('pdfjs-dist')) {
                 return 'vendor-pdf';
               }
+              if (id.includes('tesseract')) {
+                return 'vendor-ocr';
+              }
               if (id.includes('jszip')) {
                 return 'vendor-jszip';
               }

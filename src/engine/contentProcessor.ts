@@ -10,7 +10,32 @@ import { LocalVectorStore } from './vectorStore';
 import { resolveQuestionRagEvidences } from './ragExcerptExtractor';
 import { analyzeCanvasContent, IMAGE_FILTER_CONFIG } from '../utils/imageClassifier';
 import { filterCompliantQuestions } from '../utils/questionValidator';
+import { recognizeImageWithOcr } from '../services/ocrService';
 import JSZip from 'jszip';
+
+export interface FileExtractionProgress {
+  fileName: string;
+  stage: 'reading' | 'ocr_init' | 'ocr_page' | 'done';
+  percent: number;
+  currentPage?: number;
+  totalPages?: number;
+  ocrPagesCount?: number;
+  message: string;
+}
+
+export interface ExtractFileOptions {
+  enableOcr?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (progress: FileExtractionProgress) => void;
+}
+
+export interface ExtractedFileResult {
+  text: string;
+  title: string;
+  assets?: DocumentAsset[];
+  ocrUsed?: boolean;
+  ocrPagesCount?: number;
+}
 
 /**
  * ContentProcessor: Motor de generación inteligente de materiales de estudio.
@@ -1074,6 +1099,14 @@ function attachQuestionRagMetadata(
   }
 }
 
+function hasReadableStructuredLines(cleanText: string): boolean {
+  if (!cleanText || cleanText.trim().length < 40) return false;
+  return cleanText
+    .split(/\n+/)
+    .map(l => l.trim())
+    .some(l => l.length >= 16 && l.split(/\s+/).length >= 3 && /[a-záéíóúñ]{3,}/i.test(l));
+}
+
 export function processContent(
   rawText: string,
   title: string,
@@ -1084,7 +1117,7 @@ export function processContent(
   const cleanText = sanitizeExtractedText(rawText);
   const detectedSents = sentences(cleanText);
 
-  if (cleanText.length < 60 || detectedSents.length === 0) {
+  if (cleanText.length < 45 || (detectedSents.length === 0 && !hasReadableStructuredLines(cleanText))) {
     throw new Error(
       'El texto proporcionado no contiene suficientes oraciones comprensibles para generar materiales de estudio. ' +
       'Asegúrate de proporcionar contenido educativo legible (notas, párrafos o resúmenes).'
@@ -1148,7 +1181,7 @@ export async function processContentAsync(
   const cleanText = sanitizeExtractedText(rawText);
   const detectedSents = sentences(cleanText);
 
-  if (cleanText.length < 60 || detectedSents.length === 0) {
+  if (cleanText.length < 45 || (detectedSents.length === 0 && !hasReadableStructuredLines(cleanText))) {
     throw new Error(
       'El texto proporcionado no contiene suficientes oraciones comprensibles para generar materiales de estudio. ' +
       'Asegúrate de proporcionar contenido educativo legible (notas, párrafos o resúmenes).'
@@ -1579,9 +1612,50 @@ function getPdfImageObject(page: any, pdf: any, imgKey: string, timeoutMs = 1200
 }
 
 /**
- * Extractor avanzado de texto e imagenes reales para archivos PDF usando PDF.js
+ * Renderiza una página PDF a un Canvas con fondo blanco opaco y escala óptima para lectura OCR.
  */
-async function extractContentFromPDF(file: File): Promise<{ text: string; assets: DocumentAsset[] }> {
+async function renderPdfPageForOcr(page: any, maxDim = 2000): Promise<HTMLCanvasElement | null> {
+  if (typeof document === 'undefined' || !page?.getViewport || !page?.render) return null;
+  const baseViewport = page.getViewport({ scale: 1 });
+  const baseMax = Math.max(baseViewport.width || 1, baseViewport.height || 1);
+  let scale = Math.min(2.2, Math.max(1.5, 1650 / Math.max(baseViewport.width || 800, 1)));
+  if (baseMax * scale > maxDim) {
+    scale = maxDim / baseMax;
+  }
+
+  const viewport = page.getViewport({ scale: Math.max(1, scale) });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(viewport.width));
+  canvas.height = Math.max(1, Math.round(viewport.height));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    canvas.width = 0;
+    canvas.height = 0;
+    return null;
+  }
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  return canvas;
+}
+
+/**
+ * Extractor avanzado de texto, OCR automático en páginas escaneadas e imágenes reales para PDF usando PDF.js
+ */
+async function extractContentFromPDF(
+  file: File,
+  options?: ExtractFileOptions
+): Promise<{ text: string; assets: DocumentAsset[]; ocrUsed: boolean; ocrPagesCount: number }> {
+  const enableOcr = options?.enableOcr !== false;
+  const signal = options?.signal;
+  const onProgress = options?.onProgress;
+
+  if (signal?.aborted) {
+    throw new DOMException('Lectura cancelada por el usuario.', 'AbortError');
+  }
+
   const arrayBuffer = await file.arrayBuffer();
 
   // Obtener instancia de pdfjs (global o importada dinámicamente sin bloquear el renderizado inicial)
@@ -1626,9 +1700,24 @@ async function extractContentFromPDF(file: File): Promise<{ text: string; assets
       const seenSignatures = new Set<string>();
       const totalPages = pdf.numPages;
       const maxAssets = 300;
+      let ocrPagesCount = 0;
 
       try {
         for (let i = 1; i <= totalPages; i++) {
+          if (signal?.aborted) {
+            throw new DOMException('Lectura cancelada por el usuario.', 'AbortError');
+          }
+
+          onProgress?.({
+            fileName: file.name,
+            stage: 'reading',
+            percent: Math.round(((i - 1) / Math.max(1, totalPages)) * 100),
+            currentPage: i,
+            totalPages,
+            ocrPagesCount,
+            message: `Analizando página ${i} de ${totalPages} (${file.name})...`,
+          });
+
           let page: any = null;
           try {
             page = await pdf.getPage(i);
@@ -1646,6 +1735,57 @@ async function extractContentFromPDF(file: File): Promise<{ text: string; assets
               }
               pageStr += item.str;
               lastY = item.transform[5];
+            }
+
+            // Si la página es escaneada o tiene < 60 caracteres útiles, aplicar OCR local automático
+            const meaningfulCharCount = pageStr.replace(/\s+/g, '').length;
+            if (enableOcr && meaningfulCharCount < 60) {
+              let ocrCanvas: HTMLCanvasElement | null = null;
+              try {
+                ocrCanvas = await renderPdfPageForOcr(page);
+                if (ocrCanvas) {
+                  const ocrResult = await recognizeImageWithOcr(ocrCanvas, {
+                    fileName: file.name,
+                    pageNumber: i,
+                    totalPages,
+                    signal,
+                    onProgress: (ocrUpdate) => {
+                      const globalPct = Math.min(
+                        99,
+                        Math.round((((i - 1) + ocrUpdate.percent / 100) / Math.max(1, totalPages)) * 100)
+                      );
+                      onProgress?.({
+                        fileName: file.name,
+                        stage: ocrUpdate.phase === 'loading_engine' ? 'ocr_init' : 'ocr_page',
+                        percent: globalPct,
+                        currentPage: i,
+                        totalPages,
+                        ocrPagesCount,
+                        message: ocrUpdate.message,
+                      });
+                    },
+                  });
+
+                  const ocrCleanChars = ocrResult.text.replace(/\s+/g, '').length;
+                  if (ocrCleanChars >= 12) {
+                    ocrPagesCount++;
+                    const existingTrimmed = pageStr.trim();
+                    pageStr = existingTrimmed && !ocrResult.text.includes(existingTrimmed)
+                      ? `${existingTrimmed}\n${ocrResult.text}`
+                      : ocrResult.text;
+                  }
+                }
+              } catch (ocrErr) {
+                if (ocrErr instanceof DOMException && ocrErr.name === 'AbortError') {
+                  throw ocrErr;
+                }
+                console.warn(`[PDF OCR Pág. ${i}] No se pudo aplicar OCR en esta página:`, ocrErr);
+              } finally {
+                if (ocrCanvas) {
+                  ocrCanvas.width = 0;
+                  ocrCanvas.height = 0;
+                }
+              }
             }
 
             if (pageStr.trim()) {
@@ -1831,17 +1971,31 @@ async function extractContentFromPDF(file: File): Promise<{ text: string; assets
 
         const cleanText = sanitizeExtractedText(extracted);
         const validSents = sentences(cleanText);
+        const cleanBodyOnly = cleanText.replace(/\[Página\s+\d+\]/gi, '').trim();
 
-        // Si el texto extraido es corto pero tiene imagenes reales extraidas
+        onProgress?.({
+          fileName: file.name,
+          stage: 'done',
+          percent: 100,
+          currentPage: totalPages,
+          totalPages,
+          ocrPagesCount,
+          message: ocrPagesCount > 0
+            ? `${file.name} analizado (${ocrPagesCount} pág. leídas con OCR)`
+            : `${file.name} analizado`,
+        });
+
+        // Si se obtuvo texto legible (digital o vía OCR), devolverlo incluso si venía en viñetas sin punto
+        if (cleanBodyOnly.length >= 25 && (validSents.length > 0 || hasReadableStructuredLines(cleanBodyOnly) || ocrPagesCount > 0)) {
+          return { text: cleanText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount };
+        }
+
+        // Si el texto extraído es escaso pero tiene imágenes reales extraídas
         if (cleanText.length < 60 || validSents.length === 0) {
           if (assets.length > 0) {
             const fallbackText = `Documento PDF: ${file.name}. Contiene ${totalPages} pagina(s) y ${assets.length} figura(s) extraida(s) para estudio academico.`;
-            return { text: fallbackText, assets };
+            return { text: fallbackText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount };
           }
-        }
-
-        if (cleanText.length > 60 && validSents.length > 0) {
-          return { text: cleanText, assets };
         }
       } finally {
         if (pdf && typeof pdf.destroy === 'function') {
@@ -1856,6 +2010,9 @@ async function extractContentFromPDF(file: File): Promise<{ text: string; assets
         }
       }
     } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') {
+        throw e;
+      }
       console.warn('PDF.js falló al extraer contenido:', e);
     }
   }
@@ -2865,15 +3022,32 @@ export async function extractFromURL(url: string): Promise<{ text: string; title
 }
 
 /**
- * Extrae texto y activos multimodales (imágenes, diagramas, figuras) de cualquier tipo de archivo
+ * Extrae texto, aplica OCR automático sobre imágenes/PDFs escaneados y extrae activos multimodales
  */
-export async function extractFromFile(file: File): Promise<{ text: string; title: string; assets?: DocumentAsset[] }> {
+export async function extractFromFile(
+  file: File,
+  options?: ExtractFileOptions
+): Promise<ExtractedFileResult> {
   const fileName = file.name;
   const lowerName = fileName.toLowerCase();
   const title = fileName.replace(/\.[^.]+$/, '');
+  const enableOcr = options?.enableOcr !== false;
+  const signal = options?.signal;
+  const onProgress = options?.onProgress;
+
+  if (signal?.aborted) {
+    throw new DOMException('Lectura cancelada por el usuario.', 'AbortError');
+  }
 
   // 0. Imágenes directas (.png, .jpg, .jpeg, .webp, .svg, .gif, .bmp, .avif, .tiff)
   if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|svg|gif|bmp|avif|tiff?)$/i.test(lowerName)) {
+    onProgress?.({
+      fileName,
+      stage: 'reading',
+      percent: 10,
+      message: `Cargando imagen ${fileName}...`,
+    });
+
     const dataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result as string);
@@ -2881,23 +3055,97 @@ export async function extractFromFile(file: File): Promise<{ text: string; title
       reader.readAsDataURL(file);
     });
 
+    let extractedImgText = '';
+    let ocrUsed = false;
+
+    // Si es SVG vectorial, extraer primero etiquetas <text>/<tspan> nativas
+    if (file.type === 'image/svg+xml' || lowerName.endsWith('.svg')) {
+      try {
+        const svgRaw = await file.text();
+        const doc = new DOMParser().parseFromString(svgRaw, 'image/svg+xml');
+        const textNodes = Array.from(doc.querySelectorAll('text, tspan'))
+          .map(el => (el.textContent || '').trim())
+          .filter(Boolean);
+        const svgText = sanitizeExtractedText(textNodes.join('\n'));
+        if (svgText.replace(/\s+/g, '').length >= 12) {
+          extractedImgText = svgText;
+        }
+      } catch {}
+    }
+
+    if (enableOcr && extractedImgText.replace(/\s+/g, '').length < 12) {
+      try {
+        const ocrRes = await recognizeImageWithOcr(dataUrl, {
+          fileName,
+          pageNumber: 1,
+          totalPages: 1,
+          signal,
+          onProgress: (ocrUpdate) => {
+            onProgress?.({
+              fileName,
+              stage: ocrUpdate.phase === 'loading_engine' ? 'ocr_init' : 'ocr_page',
+              percent: Math.max(15, ocrUpdate.percent),
+              currentPage: 1,
+              totalPages: 1,
+              ocrPagesCount: ocrUpdate.phase === 'completed' ? 1 : 0,
+              message: ocrUpdate.message,
+            });
+          },
+        });
+        const cleanOcr = sanitizeExtractedText(ocrRes.text);
+        if (cleanOcr.replace(/\s+/g, '').length >= 12) {
+          extractedImgText = cleanOcr;
+          ocrUsed = true;
+        }
+      } catch (ocrErr) {
+        if (ocrErr instanceof DOMException && ocrErr.name === 'AbortError') {
+          throw ocrErr;
+        }
+        console.warn(`[Image OCR] No se pudo extraer texto de "${fileName}":`, ocrErr);
+      }
+    }
+
+    onProgress?.({
+      fileName,
+      stage: 'done',
+      percent: 100,
+      currentPage: 1,
+      totalPages: 1,
+      ocrPagesCount: ocrUsed ? 1 : 0,
+      message: ocrUsed ? `${fileName} leída con OCR` : `${fileName} procesada`,
+    });
+
     const asset: DocumentAsset = {
       id: `asset-img-${uid()}`,
       type: 'image',
       dataUrl,
       caption: `Imagen: ${title}`,
-      contextNearby: `Recurso visual adjunto: ${fileName}`,
+      contextNearby: extractedImgText ? extractedImgText.slice(0, 200) : `Recurso visual adjunto: ${fileName}`,
     };
 
-    const text = `Documento visual: ${title} (${fileName}). Ilustración y esquema conceptual de estudio sobre ${title}. Este recurso visual contiene diagramas, conceptos clave y elementos gráficos esenciales para el análisis y evaluación académica del tema.`;
+    const text = extractedImgText
+      ? `[Imagen: ${title}]\n${extractedImgText}`
+      : `Documento visual: ${title} (${fileName}). Ilustración y esquema conceptual de estudio sobre ${title}. Este recurso visual contiene diagramas, conceptos clave y elementos gráficos esenciales para el análisis y evaluación académica del tema.`;
 
-    return { text, title, assets: [asset] };
+    return {
+      text,
+      title,
+      assets: [asset],
+      ocrUsed,
+      ocrPagesCount: ocrUsed ? 1 : 0,
+    };
   }
 
   // 1. PDF (.pdf)
   if (file.type === 'application/pdf' || lowerName.endsWith('.pdf')) {
-    const pdfData = await extractContentFromPDF(file);
-    return { text: pdfData.text, title, assets: pdfData.assets };
+    const pdfData = await extractContentFromPDF(file, options);
+    return {
+      text: pdfData.text,
+      title,
+      assets: pdfData.assets,
+      ocrUsed: pdfData.ocrUsed,
+      ocrPagesCount: pdfData.ocrPagesCount,
+    };
   }
 
   // 2. Word (.docx)

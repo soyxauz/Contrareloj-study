@@ -26,6 +26,7 @@ import {
   Settings,
   Lock,
   Key,
+  ScanText,
 } from 'lucide-react';
 
 const YoutubeIcon: React.FC<{ className?: string }> = ({ className }) => (
@@ -40,7 +41,7 @@ import {
   extractFromFile,
   sanitizeExtractedText,
 } from '../engine/contentProcessor';
-import type { ProcessedContent } from '../engine/contentProcessor';
+import type { ProcessedContent, FileExtractionProgress } from '../engine/contentProcessor';
 import { researchTopicAndGenerateKit, isAIWorking } from '../services/aiService';
 
 export type InputTab = 'topic' | 'text' | 'file' | 'link' | 'youtube';
@@ -92,6 +93,12 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
     }
   }, [initialTab]);
 
+  React.useEffect(() => {
+    return () => {
+      extractionAbortRef.current?.abort();
+    };
+  }, []);
+
   const [phase, setPhase] = useState<CreationPhase>('input');
   const [title, setTitle] = useState('');
   const [isTitleManuallyEdited, setIsTitleManuallyEdited] = useState(false);
@@ -142,9 +149,13 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
     assets: DocumentAsset[];
     title: string;
     size: number;
+    ocrUsed?: boolean;
+    ocrPagesCount?: number;
   }[]>([]);
   const [isExtractingFile, setIsExtractingFile] = useState(false);
+  const [extractionProgress, setExtractionProgress] = useState<FileExtractionProgress | null>(null);
   const [fileExtractError, setFileExtractError] = useState('');
+  const extractionAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Results
@@ -321,21 +332,52 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       setFileExtractError('');
     }
 
+    const controller = new AbortController();
+    extractionAbortRef.current = controller;
     setIsExtractingFile(true);
+    setExtractionProgress({
+      fileName: filesToProcess[0]?.name || '',
+      stage: 'reading',
+      percent: 0,
+      message: `Preparando análisis de ${filesToProcess.length} archivo${filesToProcess.length !== 1 ? 's' : ''}...`,
+    });
+
     try {
-      const extractedItems = await Promise.all(
-        filesToProcess.map(async (file, idx) => {
-          const data = await extractFromFile(file);
-          return {
-            id: `mat-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-            file,
-            text: data.text,
-            assets: data.assets || [],
-            title: data.title || file.name.replace(/\.[^/.]+$/, ''),
-            size: file.size,
-          };
-        })
-      );
+      const extractedItems: {
+        id: string;
+        file: File;
+        text: string;
+        assets: DocumentAsset[];
+        title: string;
+        size: number;
+        ocrUsed?: boolean;
+        ocrPagesCount?: number;
+      }[] = [];
+
+      for (let idx = 0; idx < filesToProcess.length; idx++) {
+        const file = filesToProcess[idx];
+        const prefix = filesToProcess.length > 1 ? `[${idx + 1}/${filesToProcess.length}] ` : '';
+        const data = await extractFromFile(file, {
+          enableOcr: true,
+          signal: controller.signal,
+          onProgress: (prog) => {
+            setExtractionProgress({
+              ...prog,
+              message: `${prefix}${prog.message}`,
+            });
+          },
+        });
+        extractedItems.push({
+          id: `mat-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          text: data.text,
+          assets: data.assets || [],
+          title: data.title || file.name.replace(/\.[^/.]+$/, ''),
+          size: file.size,
+          ocrUsed: data.ocrUsed,
+          ocrPagesCount: data.ocrPagesCount,
+        });
+      }
 
       setUploadedMaterials(prev => {
         const next = [...prev, ...extractedItems].slice(0, 3);
@@ -345,14 +387,25 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         return next;
       });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al procesar el archivo.';
-      setFileExtractError(msg);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setFileExtractError('Lectura de archivos cancelada.');
+      } else {
+        const msg = err instanceof Error ? err.message : 'Error al procesar el archivo.';
+        setFileExtractError(msg);
+      }
     } finally {
+      extractionAbortRef.current = null;
       setIsExtractingFile(false);
+      setExtractionProgress(null);
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
     }
+  };
+
+  const handleCancelFileExtraction = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    extractionAbortRef.current?.abort();
   };
 
   const handleRemoveMaterial = (id: string) => {
@@ -779,13 +832,29 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
                       <div className="min-w-0">
                         <p className="text-sm font-bold text-white truncate">{mat.file.name}</p>
                         <div className="flex items-center gap-2 text-xs text-slate-400 mt-0.5 flex-wrap">
-                          <span>{(mat.size / 1024).toFixed(1)} KB</span>
+                          <span className="tabular-nums">{(mat.size / 1024).toFixed(1)} KB</span>
                           <span>•</span>
-                          <span className="text-emerald-400 font-medium">{mat.text.length.toLocaleString()} caracteres</span>
+                          <span className="text-emerald-400 font-medium tabular-nums">{mat.text.length.toLocaleString()} caracteres</span>
+                          {mat.ocrUsed && (
+                            <>
+                              <span>•</span>
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-400/30 text-violet-300 font-semibold text-[11px] tabular-nums"
+                                title="Texto extraído mediante lector OCR local en navegador"
+                              >
+                                <ScanText className="w-3 h-3 text-violet-300" />
+                                {mat.ocrPagesCount && mat.ocrPagesCount > 1
+                                  ? `OCR · ${mat.ocrPagesCount} págs.`
+                                  : mat.file.type.startsWith('image/')
+                                  ? 'OCR · Imagen leída'
+                                  : 'OCR · 1 pág.'}
+                              </span>
+                            </>
+                          )}
                           {mat.assets.length > 0 && (
                             <>
                               <span>•</span>
-                              <span className="text-violet-300 flex items-center gap-1">
+                              <span className="text-violet-300 flex items-center gap-1 tabular-nums">
                                 <ImageIcon className="w-3 h-3 text-violet-400" />
                                 {mat.assets.length} visual{mat.assets.length !== 1 ? 'es' : ''}
                               </span>
@@ -822,15 +891,52 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
               </div>
             ) : (
               <div
-                onClick={() => fileInputRef.current?.click()}
-                className="border-2 border-dashed border-thea-border rounded-xl p-8 flex flex-col items-center justify-center cursor-pointer hover:border-violet-500 hover:bg-violet-950/10 transition-all group"
+                onClick={() => !isExtractingFile && fileInputRef.current?.click()}
+                className={`border-2 border-dashed border-thea-border rounded-xl p-8 flex flex-col items-center justify-center transition-[border-color,background-color] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] group ${
+                  isExtractingFile
+                    ? 'cursor-default border-violet-500/50 bg-violet-950/15'
+                    : 'cursor-pointer hover:border-violet-500 hover:bg-violet-950/10'
+                }`}
               >
                 {isExtractingFile ? (
-                  <div className="text-center space-y-2">
-                    <Loader2 className="w-8 h-8 text-violet-400 animate-spin mx-auto" />
-                    <p className="text-sm font-semibold text-violet-300 animate-pulse">
-                      Extrayendo y separando texto e imágenes de los archivos...
-                    </p>
+                  <div className="w-full max-w-md text-center space-y-3">
+                    <div className="w-10 h-10 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center mx-auto">
+                      {extractionProgress?.stage === 'ocr_init' || extractionProgress?.stage === 'ocr_page' ? (
+                        <ScanText className="w-5 h-5 text-violet-300 animate-pulse" />
+                      ) : (
+                        <Loader2 className="w-5 h-5 text-violet-400 animate-spin" />
+                      )}
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-violet-200 truncate">
+                          {extractionProgress?.message || 'Extrayendo texto e imágenes de los archivos...'}
+                        </span>
+                        <span className="font-bold text-violet-300 tabular-nums shrink-0">
+                          {extractionProgress ? `${extractionProgress.percent}%` : '...'}
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                        <div
+                          className="h-full w-full rounded-full bg-gradient-to-r from-violet-500 to-indigo-400 origin-left transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]"
+                          style={{
+                            transform: `scaleX(${Math.max(0.05, Math.min(1, (extractionProgress?.percent ?? 12) / 100))})`,
+                          }}
+                        />
+                      </div>
+                      {extractionProgress?.stage === 'ocr_init' && (
+                        <p className="text-[11px] text-slate-400">
+                          La primera lectura descarga los diccionarios ES + EN y los guarda en caché local del navegador.
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCancelFileExtraction}
+                      className="px-3 py-1 rounded-lg border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-[11px] font-semibold text-slate-300 hover:text-white transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer"
+                    >
+                      Cancelar lectura
+                    </button>
                   </div>
                 ) : (
                   <div className="text-center space-y-2">
@@ -842,7 +948,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
                           : `+ Añadir otro archivo (${uploadedMaterials.length} de 3 cargados)`}
                       </p>
                       <p className="text-xs text-slate-500 mt-1">
-                        PDF, Word (.docx, .doc), PowerPoint (.pptx, .ppt), Excel (.xlsx), OpenDocument (.odt, .odp), EPUB, HTML, Imágenes, TXT, Markdown, CSV
+                        PDF (digital o escaneado con OCR), Word, PowerPoint, Excel, OpenDocument, EPUB, HTML, Imágenes (OCR ES+EN), TXT, Markdown, CSV
                       </p>
                     </div>
                   </div>
