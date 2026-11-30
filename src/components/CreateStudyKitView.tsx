@@ -67,6 +67,8 @@ const SUGGESTED_TOPICS = [
 import { getStoredCustomMaterias } from '../services/materiaService';
 import { saveAssetsToIndexedDB } from '../services/storageService';
 
+const MAX_UPLOADED_FILES = 15;
+
 const DEFAULT_FOCUS_AREAS = [
   'General',
 ];
@@ -74,7 +76,7 @@ const DEFAULT_FOCUS_AREAS = [
 const TABS: { id: InputTab; label: string; icon: React.ReactNode; description: string }[] = [
   { id: 'topic', label: 'Crear por Tema', icon: <Compass className="w-5 h-5 text-amber-400" />, description: 'Investigación con evidencia científica generada desde cero con IA' },
   { id: 'text', label: 'Texto / Notas', icon: <FileText className="w-5 h-5" />, description: 'Pega tus apuntes, notas o cualquier texto' },
-  { id: 'file', label: 'Archivos (Hasta 3)', icon: <Upload className="w-5 h-5" />, description: 'Word, PowerPoint, Excel, OpenDocument, EPUB, PDF, HTML, Imágenes, TXT o CSV' },
+  { id: 'file', label: `Archivos (Hasta ${MAX_UPLOADED_FILES})`, icon: <Upload className="w-5 h-5" />, description: 'Word, PowerPoint, Excel, OpenDocument, EPUB, PDF, HTML, Imágenes, TXT o CSV' },
   { id: 'link', label: 'Enlace Web', icon: <Globe className="w-5 h-5" />, description: 'Lector web inteligente sin anuncios ni restricciones CORS' },
   { id: 'youtube', label: 'YouTube', icon: <YoutubeIcon className="w-5 h-5 text-red-500" />, description: 'Extrae contenido de un video de YouTube' },
 ];
@@ -319,15 +321,15 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
     if (filesArray.length === 0) return;
 
     const currentCount = uploadedMaterials.length;
-    if (currentCount >= 3) {
-      setFileExtractError('Ya has alcanzado el límite máximo de 3 archivos para este Study Kit. Elimina alguno si deseas reemplazarlo.');
+    if (currentCount >= MAX_UPLOADED_FILES) {
+      setFileExtractError(`Ya has alcanzado el límite máximo de ${MAX_UPLOADED_FILES} archivos para este Study Kit. Elimina alguno si deseas reemplazarlo.`);
       return;
     }
 
-    const availableSlots = 3 - currentCount;
+    const availableSlots = MAX_UPLOADED_FILES - currentCount;
     const filesToProcess = filesArray.slice(0, availableSlots);
     if (filesArray.length > availableSlots) {
-      setFileExtractError(`Solo se procesaron los primeros ${availableSlots} archivo(s) para no exceder el límite máximo de 3 archivos por kit.`);
+      setFileExtractError(`Solo se procesaron los primeros ${availableSlots} archivo(s) para no exceder el límite máximo de ${MAX_UPLOADED_FILES} archivos por kit.`);
     } else {
       setFileExtractError('');
     }
@@ -380,7 +382,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       }
 
       setUploadedMaterials(prev => {
-        const next = [...prev, ...extractedItems].slice(0, 3);
+        const next = [...prev, ...extractedItems].slice(0, MAX_UPLOADED_FILES);
         if (!isTitleManuallyEdited && next.length > 0) {
           setTitle(next[0].title);
         }
@@ -410,6 +412,11 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
 
   const handleRemoveMaterial = (id: string) => {
     setUploadedMaterials(prev => prev.filter(m => m.id !== id));
+  };
+
+  const handleClearAllMaterials = () => {
+    setUploadedMaterials([]);
+    setFileExtractError('');
   };
 
   const handleUseKit = () => {
@@ -804,29 +811,46 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
           </div>
         )}
 
-        {/* FILE TAB (MAXIMO 3 ARCHIVOS) */}
+        {/* FILE TAB */}
         {activeTab === 'file' && (
           <div className="space-y-4">
             <div className="flex items-center justify-between flex-wrap gap-2">
-              <span className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+              <span className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5 tabular-nums">
                 <Upload className="w-4 h-4 text-violet-400" />
-                Materiales de estudio ({uploadedMaterials.length} de 3 máx.)
+                Materiales de estudio ({uploadedMaterials.length} de {MAX_UPLOADED_FILES} máx.)
               </span>
-              <span className="text-[11px] text-slate-400">
-                Puedes combinar de 1 a 3 archivos (PDF, Imágenes, Word, PPTX, TXT)
-              </span>
+              <div className="flex items-center gap-3">
+                {uploadedMaterials.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={handleClearAllMaterials}
+                    className="px-2.5 py-1 rounded-lg border border-red-500/30 bg-red-950/20 text-red-300 hover:bg-red-950/50 hover:text-red-200 text-[11px] font-bold transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer"
+                  >
+                    Vaciar todo
+                  </button>
+                )}
+                <span className="text-[11px] text-slate-400">
+                  Combina hasta {MAX_UPLOADED_FILES} archivos (PDF, Imágenes OCR, Word, PPTX, TXT)
+                </span>
+              </div>
             </div>
 
-            {/* Lista de materiales cargados */}
+            {/* Lista de materiales cargados (scroll compacto cuando supera 3 archivos) */}
             {uploadedMaterials.length > 0 && (
-              <div className="space-y-3">
+              <div
+                className={
+                  uploadedMaterials.length > 3
+                    ? 'max-h-[340px] overflow-y-auto pr-1.5 space-y-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.015] p-2'
+                    : 'space-y-2.5'
+                }
+              >
                 {uploadedMaterials.map((mat, idx) => (
                   <div
                     key={mat.id}
-                    className="p-4 rounded-2xl bg-thea-bg/90 border border-thea-border/80 flex items-center justify-between gap-4 shadow-sm"
+                    className="p-3.5 rounded-2xl bg-thea-bg/90 border border-thea-border/80 flex items-center justify-between gap-4 shadow-sm"
                   >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-10 h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center shrink-0 text-violet-300 font-bold text-xs">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center shrink-0 text-violet-300 font-bold text-xs tabular-nums">
                         {idx + 1}
                       </div>
                       <div className="min-w-0">
@@ -876,17 +900,17 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
               </div>
             )}
 
-            {/* Zona para agregar archivos (maximo 3 archivos) */}
-            {uploadedMaterials.length >= 3 ? (
+            {/* Zona para agregar archivos */}
+            {uploadedMaterials.length >= MAX_UPLOADED_FILES ? (
               <div className="border border-violet-500/40 bg-violet-950/20 rounded-xl p-6 text-center space-y-2">
                 <div className="w-9 h-9 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center mx-auto text-violet-300">
                   <CheckCircle2 className="w-5 h-5 text-emerald-400" />
                 </div>
-                <p className="text-sm font-semibold text-white">
-                  Límite de 3 archivos alcanzado (3 de 3)
+                <p className="text-sm font-semibold text-white tabular-nums">
+                  Límite de {MAX_UPLOADED_FILES} archivos alcanzado ({MAX_UPLOADED_FILES} de {MAX_UPLOADED_FILES})
                 </p>
                 <p className="text-xs text-slate-400 max-w-md mx-auto">
-                  Cada archivo ha sido analizado separando texto e imágenes. Para añadir o reemplazar un archivo, elimina alguno de la lista superior.
+                  Cada archivo ha sido analizado separando texto e imágenes. Para añadir o reemplazar un archivo, elimina alguno de la lista superior o usa &quot;Vaciar todo&quot;.
                 </p>
               </div>
             ) : (
@@ -942,10 +966,10 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
                   <div className="text-center space-y-2">
                     <Upload className="w-10 h-10 text-slate-500 mx-auto group-hover:text-violet-400 transition-colors" />
                     <div>
-                      <p className="text-sm font-semibold text-slate-300 group-hover:text-white transition-colors">
+                      <p className="text-sm font-semibold text-slate-300 group-hover:text-white transition-colors tabular-nums">
                         {uploadedMaterials.length === 0
-                          ? 'Haz clic o arrastra tus archivos aquí (1 a 3 archivos)'
-                          : `+ Añadir otro archivo (${uploadedMaterials.length} de 3 cargados)`}
+                          ? `Haz clic o arrastra tus archivos aquí (1 a ${MAX_UPLOADED_FILES} archivos)`
+                          : `+ Añadir otro archivo (${uploadedMaterials.length} de ${MAX_UPLOADED_FILES} cargados)`}
                       </p>
                       <p className="text-xs text-slate-500 mt-1">
                         PDF (digital o escaneado con OCR), Word, PowerPoint, Excel, OpenDocument, EPUB, HTML, Imágenes (OCR ES+EN), TXT, Markdown, CSV
@@ -994,7 +1018,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
               multiple
               accept=".pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xlsm,.xls,.odt,.odp,.ods,.epub,.html,.htm,.txt,.xml,.csv,.json,.md,.rtf,.text,.png,.jpg,.jpeg,.webp,.svg,.gif,.bmp,.avif,.tiff,image/*"
               className="hidden"
-              disabled={uploadedMaterials.length >= 3}
+              disabled={uploadedMaterials.length >= MAX_UPLOADED_FILES}
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
                   handleProcessFileSelection(e.target.files);
