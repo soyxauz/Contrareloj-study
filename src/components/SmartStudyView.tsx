@@ -121,11 +121,11 @@ const LevelIndicator: React.FC<{ currentLevel: number; onResetClick?: () => void
         {[1, 2, 3].map(lvl => (
           <span
             key={lvl}
-            className={`w-2.5 sm:w-3.5 h-1.5 rounded-full transition-colors ${
+            className={`w-2.5 sm:w-3.5 h-1.5 rounded-full transition-colors duration-150 ${
               currentLevel >= lvl
                 ? theme === 'kitty'
-                  ? 'bg-pink-500 shadow-sm shadow-pink-500/40'
-                  : 'bg-rose-500 shadow-sm shadow-rose-950/40'
+                  ? 'bg-pink-500'
+                  : 'bg-rose-500'
                 : theme === 'light'
                 ? 'bg-rose-200'
                 : theme === 'kitty'
@@ -2841,15 +2841,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           };
           setLevelCorrectCounts(nextLevelCorrectCounts);
           setLevelCorrectCount(nextLevelCorrectCount);
-
-          // Si alcanzó la meta de 25 aciertos (100%) con este acierto
-          if (nextLevelCorrectCount >= levelTarget) {
-            confetti({
-              particleCount: 100,
-              spread: 70,
-              origin: { y: 0.6 }
-            });
-          }
         }
       } else {
         // Encolar pregunta fallada para la ronda de refuerzo obligatoria
@@ -3007,14 +2998,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       };
       setLevelCorrectCounts(nextCounts);
       setLevelCorrectCount(nextCount);
-
-      if (nextCount >= levelTarget) {
-        confetti({
-          particleCount: 100,
-          spread: 70,
-          origin: { y: 0.6 },
-        });
-      }
     } else if (isReinforcementMode) {
       nextTotalErrorsReinforced = totalErrorsReinforced + 1;
       setTotalErrorsReinforced(nextTotalErrorsReinforced);
@@ -3391,23 +3374,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           // NO borramos correctlyAnsweredIdsRef para preservar la memoria de preguntas dominadas
           // entre niveles y evitar que los conceptos ya superados vuelvan a repetirse.
 
-          confetti({
-            particleCount: 120,
-            spread: 80,
-            origin: { y: 0.6 }
-          });
-
           setLevelUpBanner(`¡Nivel ${level} Completado con Éxito! Iniciando ${levelLabels[nextLevel].title}`);
 
           nextQ = resolveNextQuestion(nextLevel, 0, false, []);
-          checkAndPrefetchQuestions(nextLevel, 0);
+          setTimeout(() => {
+            void checkAndPrefetchQuestions(nextLevel, 0);
+          }, 260);
         } else {
-          // Nivel 3 completado: Dominio total
-          confetti({
-            particleCount: 150,
-            spread: 90,
-            origin: { y: 0.5 }
-          });
+          // Nivel 3 completado: Dominio total (transición CSS superligera sin tormenta de confetti en canvas)
           setShowLevelCompleteModal(true);
           return;
         }
@@ -3566,6 +3540,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
       answeredQuestionIdsRef.current.clear();
       completedSocraticIdsRef.current.clear();
+      setLevelUpBanner(`¡Nivel ${level} Completado con Éxito! Iniciando ${levelLabels[nextLevel].title}`);
 
       const nextQ = resolveNextQuestion(nextLevel, 0, false, []);
       resetQuestionAnswerState(nextQ);
@@ -3580,7 +3555,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           answeredQuestionIds: [],
         });
       }
-      checkAndPrefetchQuestions(nextLevel, 0);
+      setTimeout(() => {
+        void checkAndPrefetchQuestions(nextLevel, 0);
+      }, 260);
     } else {
       setAllCompleted(true);
     }
@@ -3646,17 +3623,17 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   // ── Render Level Complete Celebration Modal ──────────────────────────────
   if (showLevelCompleteModal) {
     return (
-      <div className="max-w-3xl mx-auto px-4 py-12 text-center animate-fadeIn">
-        <div className="bg-thea-surface rounded-3xl border border-amber-500/40 p-8 sm:p-12 shadow-2xl relative overflow-hidden">
+      <div className="max-w-3xl mx-auto px-4 py-12 text-center animate-level-up">
+        <div className="bg-thea-surface rounded-3xl border border-amber-500/40 p-8 sm:p-12 shadow-lg relative overflow-hidden">
           <div className="w-20 h-20 rounded-3xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center mx-auto mb-6 text-amber-400">
-            <Trophy className="w-10 h-10 animate-bounce" />
+            <Trophy className="w-10 h-10" />
           </div>
 
           <span className="text-xs font-bold uppercase tracking-widest text-amber-400 px-3 py-1 rounded-full bg-amber-950/60 border border-amber-500/30">
             ¡Nivel {level} Superado!
           </span>
 
-          <h2 className="text-2xl sm:text-4xl font-extrabold text-white mt-4 mb-3">
+          <h2 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white mt-4 mb-3">
             {level === 3 ? '¡Felicidades! Has Dominado los 3 Niveles del Kit' : `¡Completaste ${levelLabels[level].title}!`}
           </h2>
 
@@ -3669,15 +3646,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           <div className="grid grid-cols-3 gap-4 max-w-md mx-auto mb-8 text-left">
             <div className="p-4 rounded-2xl bg-thea-surfaceLight border border-thea-border">
               <span className="text-xs text-slate-400 block mb-1">Aciertos Meta</span>
-              <span className="text-xl font-bold text-white">25 / 25</span>
+              <span className="text-xl font-bold text-white tabular-nums">25 / 25</span>
             </div>
             <div className="p-4 rounded-2xl bg-thea-surfaceLight border border-thea-border">
               <span className="text-xs text-slate-400 block mb-1">Reforzadas</span>
-              <span className="text-xl font-bold text-emerald-400">+{totalErrorsReinforced}</span>
+              <span className="text-xl font-bold text-emerald-400 tabular-nums">+{totalErrorsReinforced}</span>
             </div>
             <div className="p-4 rounded-2xl bg-thea-surfaceLight border border-thea-border">
               <span className="text-xs text-slate-400 block mb-1">Precisión Final</span>
-              <span className="text-xl font-bold text-amber-400">100%</span>
+              <span className="text-xl font-bold text-amber-400 tabular-nums">100%</span>
             </div>
           </div>
 
@@ -3690,9 +3667,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 <button
                   type="button"
                   onClick={() => onNavigate && onNavigate('flashcards')}
-                  className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-violet-900/30 border border-thea-border hover:border-violet-500/50 text-left transition-all cursor-pointer group shadow-md"
+                  className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-violet-900/30 border border-thea-border hover:border-violet-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.98] cursor-pointer group shadow-sm"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center text-violet-400 mb-3 group-hover:scale-110 transition-transform">
+                  <div className="w-10 h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center text-violet-400 mb-3 group-hover:scale-[1.03] transition-transform duration-150 ease-[var(--ease-out)]">
                     <BookOpen className="w-5 h-5" />
                   </div>
                   <span className="text-sm font-bold text-white block mb-1">Ir a Flashcards</span>
@@ -3702,9 +3679,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 <button
                   type="button"
                   onClick={() => onNavigate && onNavigate('tests')}
-                  className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-amber-900/30 border border-thea-border hover:border-amber-500/50 text-left transition-all cursor-pointer group shadow-md"
+                  className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-amber-900/30 border border-thea-border hover:border-amber-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.98] cursor-pointer group shadow-sm"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 mb-3 group-hover:scale-110 transition-transform">
+                  <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 mb-3 group-hover:scale-[1.03] transition-transform duration-150 ease-[var(--ease-out)]">
                     <FileCheck2 className="w-5 h-5" />
                   </div>
                   <span className="text-sm font-bold text-white block mb-1">Dar un Examen Final</span>
@@ -3714,9 +3691,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 <button
                   type="button"
                   onClick={() => onNavigate && onNavigate('home')}
-                  className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-emerald-900/30 border border-thea-border hover:border-emerald-500/50 text-left transition-all cursor-pointer group shadow-md"
+                  className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-emerald-900/30 border border-thea-border hover:border-emerald-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.98] cursor-pointer group shadow-sm"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-3 group-hover:scale-110 transition-transform">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-3 group-hover:scale-[1.03] transition-transform duration-150 ease-[var(--ease-out)]">
                     <Home className="w-5 h-5" />
                   </div>
                   <span className="text-sm font-bold text-white block mb-1">Cerrar el Kit</span>
@@ -3728,7 +3705,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 <button
                   type="button"
                   onClick={handleResetProgress}
-                  className="text-xs text-slate-400 hover:text-white underline underline-offset-4 transition-colors cursor-pointer"
+                  className="text-xs text-slate-400 hover:text-white underline underline-offset-4 transition-colors duration-150 cursor-pointer"
                 >
                   O reiniciar SmartStudy desde el Nivel 1 (0%)
                 </button>
@@ -3737,7 +3714,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           ) : (
             <button
               onClick={handleAdvanceToNextLevel}
-              className="inline-flex items-center gap-2 px-8 py-3.5 rounded-2xl bg-gradient-to-r from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600 text-white font-extrabold text-base shadow-xl shadow-rose-950/40 transition-transform duration-160 hover:-translate-y-0.5 cursor-pointer active:scale-95"
+              className="inline-flex items-center gap-2 px-8 py-3.5 rounded-2xl bg-gradient-to-r from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600 text-white font-extrabold text-base shadow-md transition-transform duration-150 ease-[var(--ease-out)] hover:-translate-y-0.5 cursor-pointer active:scale-[0.97]"
             >
               <span>Avanzar al Nivel {level + 1}</span>
               <ArrowRight className="w-5 h-5" />
@@ -3751,12 +3728,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   // ── Render All Levels Mastered ───────────────────────────────────────────
   if (allCompleted) {
     return (
-      <div className="max-w-3xl mx-auto px-4 py-12 text-center animate-fadeIn">
-        <div className="bg-thea-surface rounded-3xl border border-emerald-500/40 p-8 sm:p-12 shadow-2xl">
+      <div className="max-w-3xl mx-auto px-4 py-12 text-center animate-level-up">
+        <div className="bg-thea-surface rounded-3xl border border-emerald-500/40 p-8 sm:p-12 shadow-lg">
           <div className="w-20 h-20 rounded-3xl bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center mx-auto mb-6 text-emerald-400">
             <Award className="w-10 h-10" />
           </div>
-          <h2 className="text-3xl sm:text-4xl font-extrabold text-white mb-4">
+          <h2 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-4">
             ¡Maestría Total del Material!
           </h2>
           <p className="text-slate-300 text-base max-w-lg mx-auto mb-8">
@@ -3771,9 +3748,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
               <button
                 type="button"
                 onClick={() => onNavigate && onNavigate('flashcards')}
-                className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-violet-900/30 border border-thea-border hover:border-violet-500/50 text-left transition-all cursor-pointer group shadow-md"
+                className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-violet-900/30 border border-thea-border hover:border-violet-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.98] cursor-pointer group shadow-sm"
               >
-                <div className="w-10 h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center text-violet-400 mb-3 group-hover:scale-110 transition-transform">
+                <div className="w-10 h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center text-violet-400 mb-3 group-hover:scale-[1.03] transition-transform duration-150 ease-[var(--ease-out)]">
                   <BookOpen className="w-5 h-5" />
                 </div>
                 <span className="text-sm font-bold text-white block mb-1">Ir a Flashcards</span>
@@ -3783,9 +3760,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
               <button
                 type="button"
                 onClick={() => onNavigate && onNavigate('tests')}
-                className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-amber-900/30 border border-thea-border hover:border-amber-500/50 text-left transition-all cursor-pointer group shadow-md"
+                className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-amber-900/30 border border-thea-border hover:border-amber-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.98] cursor-pointer group shadow-sm"
               >
-                <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 mb-3 group-hover:scale-110 transition-transform">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 mb-3 group-hover:scale-[1.03] transition-transform duration-150 ease-[var(--ease-out)]">
                   <FileCheck2 className="w-5 h-5" />
                 </div>
                 <span className="text-sm font-bold text-white block mb-1">Dar un Examen Final</span>
@@ -3795,9 +3772,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
               <button
                 type="button"
                 onClick={() => onNavigate && onNavigate('home')}
-                className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-emerald-900/30 border border-thea-border hover:border-emerald-500/50 text-left transition-all cursor-pointer group shadow-md"
+                className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-emerald-900/30 border border-thea-border hover:border-emerald-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.98] cursor-pointer group shadow-sm"
               >
-                <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-3 group-hover:scale-110 transition-transform">
+                <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-3 group-hover:scale-[1.03] transition-transform duration-150 ease-[var(--ease-out)]">
                   <Home className="w-5 h-5" />
                 </div>
                 <span className="text-sm font-bold text-white block mb-1">Cerrar el Kit</span>
@@ -3807,7 +3784,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
             <button
               onClick={handleResetProgress}
-              className="px-8 py-3 rounded-xl bg-gradient-to-r from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600 text-white font-bold transition-all cursor-pointer shadow-md shadow-rose-950/30 active:scale-95"
+              className="px-8 py-3 rounded-xl bg-gradient-to-r from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600 text-white font-bold transition-transform duration-150 ease-[var(--ease-out)] cursor-pointer shadow-sm active:scale-[0.97]"
             >
               Reiniciar Progreso de SmartStudy a 0%
             </button>
@@ -4222,11 +4199,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-3">
               {/* Pill sincronizada con HomeView: Nivel X: N/25 (Y%) */}
               <div
-                className={`flex items-center gap-1 sm:gap-2 px-2 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold backdrop-blur-md shrink-0 tabular-nums select-none ${
+                className={`flex items-center gap-1 sm:gap-2 px-2 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold shrink-0 tabular-nums select-none ${
                   theme === 'light'
-                    ? 'bg-rose-50/95 border border-rose-200/90 text-rose-950 shadow-xs'
+                    ? 'bg-rose-50 border border-rose-200/90 text-rose-950 shadow-xs'
                     : theme === 'kitty'
-                    ? 'bg-pink-100/90 border border-pink-300/80 text-pink-950 shadow-xs'
+                    ? 'bg-pink-100 border border-pink-300/80 text-pink-950 shadow-xs'
                     : 'bg-white/[0.04] border border-white/[0.08] text-white shadow-sm'
                 }`}
                 style={{
@@ -4261,24 +4238,24 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 </span>
               </div>
 
-              {/* Pista de Barra de Progreso Elegante y Fluida (Sin colisión ni texto cortado) */}
+              {/* Pista de Barra de Progreso GPU-nativa (transform: scaleX sin reflow ni shadow repaint) */}
               <div
                 className={`flex-1 min-w-[24px] sm:min-w-[60px] h-2 sm:h-2.5 rounded-full relative overflow-hidden ${
                   theme === 'light'
-                    ? 'bg-slate-200/80 border border-slate-300/50 shadow-inner'
+                    ? 'bg-slate-200/80 border border-slate-300/50'
                     : theme === 'kitty'
-                    ? 'bg-pink-200/60 border border-pink-300/60 shadow-inner'
-                    : 'bg-white/[0.06] border border-white/[0.08] shadow-inner'
+                    ? 'bg-pink-200/60 border border-pink-300/60'
+                    : 'bg-white/[0.06] border border-white/[0.08]'
                 }`}
               >
                 <div
-                  className={`h-full rounded-full transition-[width] duration-300 ease-out ${
+                  className={`w-full h-full rounded-full origin-left transition-transform duration-180 ease-[var(--ease-out)] ${
                     theme === 'kitty'
-                      ? 'bg-gradient-to-r from-pink-500 via-rose-400 to-pink-400 shadow-[0_0_8px_rgba(236,72,153,0.35)]'
-                      : 'bg-gradient-to-r from-rose-700 via-rose-600 to-rose-400 shadow-[0_0_8px_rgba(244,63,94,0.35)]'
+                      ? 'bg-gradient-to-r from-pink-500 via-rose-400 to-pink-400'
+                      : 'bg-gradient-to-r from-rose-700 via-rose-600 to-rose-400'
                   }`}
                   style={{
-                    width: `${Math.min(100, Math.round((currentLevelCorrect / levelTarget) * 100))}%`
+                    transform: `scaleX(${Math.min(100, Math.round((currentLevelCorrect / levelTarget) * 100)) / 100})`
                   }}
                 />
               </div>
@@ -4339,17 +4316,17 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             }`}
           />
 
-          {/* Notificación de Nivel Completado / Subida de Nivel */}
+          {/* Notificación ligera de Nivel Completado / Subida de Nivel (120 FPS compositor-only) */}
           {levelUpBanner && (
-            <div className="mb-4 p-3.5 rounded-2xl bg-gradient-to-r from-violet-900/90 to-purple-900/90 border border-violet-500/50 text-xs sm:text-sm text-violet-100 flex items-center justify-between shadow-xl animate-fadeIn">
+            <div className="mb-4 px-3.5 py-2.5 rounded-2xl bg-violet-950/90 border border-violet-500/40 text-xs sm:text-sm text-violet-100 flex items-center justify-between shadow-sm animate-level-up">
               <div className="flex items-center gap-2.5">
                 <TrendingUp className="w-4 h-4 text-rose-300 shrink-0" />
-                <span className="font-extrabold">{levelUpBanner}</span>
+                <span className="font-bold">{levelUpBanner}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setLevelUpBanner('')}
-                className="text-violet-300 hover:text-white p-1 rounded-lg hover:bg-violet-800/40 cursor-pointer"
+                className="text-violet-300 hover:text-white p-1 rounded-lg hover:bg-violet-800/40 cursor-pointer transition-transform duration-150 ease-[var(--ease-out)] active:scale-[0.95]"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -4403,10 +4380,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             <div
               className={`w-full min-h-[380px] sm:min-h-[440px] flex flex-col items-center justify-center p-8 rounded-3xl border select-none my-4 animate-fadeIn ${
                 theme === 'light'
-                  ? 'bg-white/90 border-slate-200'
+                  ? 'bg-white/95 border-slate-200'
                   : theme === 'kitty'
-                  ? 'bg-pink-50/90 border-pink-200'
-                  : 'bg-white/[0.02] border-white/[0.08] backdrop-blur-md'
+                  ? 'bg-pink-50/95 border-pink-200'
+                  : 'bg-[#1a0a12] border-white/[0.08]'
               }`}
               style={{
                 boxShadow:
@@ -4594,14 +4571,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             </div>
           )}
 
-          {/* Píldora de Subtema Granular (Diseño Apple / Emil Kowalski / Linear con soporte multitema y sin punto parpadeante) */}
+          {/* Píldora de Subtema Granular (Diseño Apple / Emil Kowalski / Linear con soporte multitema y sin backdrop-blur) */}
           {currentSubtopic && (
             <div
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold tracking-wide backdrop-blur-md mb-2 sm:mb-2.5 select-none animate-fadeIn max-w-full min-w-0 overflow-hidden ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold tracking-wide mb-2 sm:mb-2.5 select-none animate-fadeIn max-w-full min-w-0 overflow-hidden ${
                 theme === 'light'
-                  ? 'bg-rose-50/90 border border-rose-200/90 text-rose-950 shadow-xs'
+                  ? 'bg-rose-50 border border-rose-200/90 text-rose-950 shadow-xs'
                   : theme === 'kitty'
-                  ? 'bg-pink-100/90 border border-pink-300/80 text-pink-950 shadow-xs'
+                  ? 'bg-pink-100 border border-pink-300/80 text-pink-950 shadow-xs'
                   : 'bg-white/[0.04] border border-white/[0.08] text-rose-200 shadow-sm'
               }`}
               style={{
@@ -4855,7 +4832,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 <button
                   type="button"
                   onClick={handleIWasRight}
-                  className={`px-4 py-2 rounded-full font-bold text-xs flex items-center gap-1.5 transition-all shadow-md cursor-pointer shrink-0 active:scale-95 whitespace-nowrap mt-0.5 ${
+                  className={`px-4 py-2 rounded-full font-bold text-xs flex items-center gap-1.5 transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] shadow-sm cursor-pointer shrink-0 active:scale-[0.97] whitespace-nowrap mt-0.5 ${
                     theme === 'dark'
                       ? 'bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-300'
                       : 'bg-amber-100 hover:bg-amber-200 border border-amber-400/80 text-amber-900 shadow-xs'
@@ -4883,7 +4860,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 ? 'Avanzar a la siguiente pregunta'
                 : 'Saltar esta pregunta y ver la justificación sin penalizar tu progreso'
             }
-            className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-2xl font-bold text-sm sm:text-base shadow-lg transition-all duration-150 flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
+            className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-2xl font-bold text-sm sm:text-base shadow-md transition-[background-color,border-color,transform,opacity] duration-150 ease-[var(--ease-out)] flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
               isAdvancing ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
             } ${
               isAnswered
