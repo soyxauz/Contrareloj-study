@@ -612,3 +612,454 @@ export function filterCompliantQuestions(questions: Question[] | null | undefine
       return isValid;
     });
 }
+
+// ── Validación Estricta Lógica y Matemática (Solo Preguntas Recién Generadas) ──────────────────
+
+const LOGIC_STOPWORDS = new Set([
+  'el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas', 'de', 'del', 'al', 'en', 'con', 'por',
+  'para', 'sobre', 'entre', 'hacia', 'desde', 'hasta', 'segun', 'sin', 'como', 'que', 'cual',
+  'cuales', 'se', 'su', 'sus', 'es', 'son', 'fue', 'eran', 'sera', 'este', 'esta', 'estos',
+  'estas', 'ese', 'esa', 'dicho', 'dicha', 'y', 'e', 'o', 'u', 'ni', 'no', 'si', 'mas', 'muy',
+  'alguno', 'alguna', 'todo', 'toda', 'cada', 'puede', 'pueden', 'presenta', 'observa',
+  'describe', 'caracteriza', 'define', 'denomina', 'llama', 'considera', 'clasifica',
+]);
+
+const TAUTOLOGY_FILLER_NOUNS = new Set([
+  'tipo', 'forma', 'clase', 'modo', 'manera', 'condicion', 'estado', 'cuadro', 'sindrome',
+  'trastorno', 'enfermedad', 'patologia', 'afeccion', 'proceso', 'fenomeno', 'concepto',
+  'termino', 'elemento', 'categoria', 'entidad',
+]);
+
+const GENERIC_FRAME_DESCRIPTORS = new Set([
+  'patron', 'hallazgo', 'signo', 'imagen', 'aspecto', 'manifestacion', 'caracteristica',
+  'definicion', 'descripcion', 'radiologico', 'radiologica', 'radiografico',
+  'radiografica', 'clinico', 'clinica', 'diagnostico', 'diagnostica', 'general', 'tipico',
+  'tipica', 'caracteristico', 'especifico', 'especifica', 'presentacion',
+]);
+
+function normalizeLogicText(text: string): string {
+  return (text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function extractLogicTokens(text: string, includeFiller = false, includeGenericFrames = true): string[] {
+  const norm = normalizeLogicText(text).replace(/[^a-z0-9\s]/g, ' ');
+  const tokens: string[] = [];
+  for (const raw of norm.split(/\s+/)) {
+    const w = raw.trim();
+    if (!w || w.length < 4) continue;
+    if (LOGIC_STOPWORDS.has(w)) continue;
+    if (!includeFiller && TAUTOLOGY_FILLER_NOUNS.has(w)) continue;
+    if (!includeGenericFrames && GENERIC_FRAME_DESCRIPTORS.has(w)) continue;
+    tokens.push(w);
+  }
+  return tokens;
+}
+
+function tokensStemMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  const trimPlural = (s: string) => s.replace(/(?:es|s)$/, '');
+  const sa = trimPlural(a);
+  const sb = trimPlural(b);
+  if (sa === sb) return true;
+  if (sa.length >= 6 && sb.length >= 6 && (sa.startsWith(sb.slice(0, 6)) || sb.startsWith(sa.slice(0, 6)))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detecta tautologías o definiciones circulares donde el predicado o la respuesta
+ * repite las mismas palabras clave del sujeto sin aportar atributo, causa o cifra nueva.
+ */
+export function detectCircularTautology(q: any): string | null {
+  if (!q || typeof q !== 'object') return null;
+  const type: QuestionType = q.type || 'multiple-choice';
+  const rawStem = String(q.question || '').replace(/^["'“«]+|["'”»]+$/g, '').trim();
+
+  if (type === 'true-false') {
+    const copulaMatch = rawStem.match(
+      /^(.+?)\s+(?:se\s+describe\s+como|se\s+caracteriza\s+por\s+(?:ser|presentar)|se\s+define\s+como|se\s+denomina|recibe\s+el\s+nombre\s+de|consiste\s+en|equivale\s+a|se\s+manifiesta\s+como|se\s+presenta\s+como|corresponde\s+a|se\s+identifica\s+como|constituye|representa|significa|presenta|muestra|exhibe|es|son)\s+(.+)$/i
+    );
+    if (!copulaMatch) return null;
+
+    const lhs = copulaMatch[1].trim();
+    const rhs = copulaMatch[2].trim();
+    if (/\d/.test(rhs)) return null;
+
+    const leftTokens = extractLogicTokens(lhs, true, true);
+    const rightTokens = extractLogicTokens(rhs, false, false);
+    const rightAllTokens = extractLogicTokens(rhs, false, true);
+    if (leftTokens.length === 0) return null;
+
+    if (rightTokens.length === 0 && extractLogicTokens(rhs, true, true).length > 0) {
+      return `Afirmación Verdadero/Falso vacía o circular ("${rhs}" no aporta criterio técnico específico)`;
+    }
+
+    const overlapAll = rightAllTokens.filter(rt => leftTokens.some(lt => tokensStemMatch(rt, lt))).length;
+    const novelConcrete = rightTokens.filter(rt => !leftTokens.some(lt => tokensStemMatch(rt, lt))).length;
+
+    if (overlapAll >= 1 && novelConcrete === 0) {
+      return `Tautología circular en Verdadero/Falso: el predicado ("${rhs}") repite el sujeto ("${lhs}") sin aportar nueva información clínica o conceptual`;
+    }
+    if (rightTokens.length >= 3 && novelConcrete <= 0) {
+      return `Tautología circular en Verdadero/Falso: alta redundancia sujeto-predicado ("${rhs}")`;
+    }
+    return null;
+  }
+
+  if (type === 'matching' && Array.isArray(q.matchingPairs)) {
+    for (let i = 0; i < q.matchingPairs.length; i++) {
+      const pair = q.matchingPairs[i];
+      const term = String(pair?.term || '').trim();
+      const def = String(pair?.definition || '').trim();
+      if (/\d/.test(def)) continue;
+
+      const termTokens = extractLogicTokens(term, true, true);
+      const defConcrete = extractLogicTokens(def, false, false);
+      const defAll = extractLogicTokens(def, false, true);
+      if (termTokens.length === 0) continue;
+
+      if (defConcrete.length === 0) {
+        return `Par de emparejamiento ${i + 1} tautológico o vacío ("${term}" -> "${def}")`;
+      }
+      const overlapCount = defAll.filter(dt => termTokens.some(tt => tokensStemMatch(dt, tt))).length;
+      const novelConcrete = defConcrete.filter(dt => !termTokens.some(tt => tokensStemMatch(dt, tt))).length;
+      if (overlapCount > 0 && (novelConcrete === 0 || (overlapCount >= 2 && novelConcrete <= 1))) {
+        return `Par de emparejamiento ${i + 1} circular ("${term}" repite "${def}" sin aportar explicación suficiente)`;
+      }
+    }
+    return null;
+  }
+
+  if (type === 'multiple-choice' && Array.isArray(q.options) && typeof q.correctIndex === 'number') {
+    const correctOpt = String(q.options[q.correctIndex] || '').trim();
+    if (!correctOpt || /\d/.test(correctOpt) || correctOpt.split(/\s+/).length > 12) return null;
+
+    const stemTokens = extractLogicTokens(rawStem, true, true);
+    const optConcrete = extractLogicTokens(correctOpt, false, false);
+    const optAll = extractLogicTokens(correctOpt, false, true);
+    if (stemTokens.length >= 2 && optAll.length >= 1) {
+      const overlapCount = optAll.filter(ot => stemTokens.some(st => tokensStemMatch(ot, st))).length;
+      const novelConcrete = optConcrete.filter(ot => !stemTokens.some(st => tokensStemMatch(ot, st))).length;
+      if (overlapCount >= 1 && novelConcrete === 0) {
+        return `Respuesta circular en opción múltiple: la alternativa correcta ("${correctOpt}") repite términos del enunciado sin añadir atributo nuevo`;
+      }
+    }
+  }
+
+  return null;
+}
+
+function parseNumericLiteral(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(',', '.').trim();
+  const n = Number.parseFloat(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isNegativeQuestionStem(stem: string): boolean {
+  const norm = normalizeLogicText(stem);
+  return (
+    /\b(?:fals[oa]s?|incorrect[oa]s?|equivocad[oa]s?|err[oó]ne[oa]s?|impostor|excepto)\b/.test(norm) ||
+    /\bcual\b[^?]{0,60}\bno\s+(?:es|corresponde|pertenece|cumple|se\s+asocia|forma\s+parte)\b/.test(norm)
+  );
+}
+
+function checkInequalityAgainstValue(
+  text: string,
+  subjectPattern: RegExp,
+  actualValue: number,
+  isPercentageScale = false
+): string | null {
+  const normText = normalizeLogicText(text);
+  const matcher = new RegExp(
+    `${subjectPattern.source}(?:(?![.;,\\n](?:\\s|$)|[;\\n]).){0,45}?\\b(menor|inferior|por\\s+debajo|bajo|<|<=|mayor|superior|por\\s+encima|supera|excede|sobrepasa|>|>=)\\s*(?:al?|del?|que)?\\s*(\\d+(?:[.,]\\d+)?)\\s*(%)?`,
+    'gi'
+  );
+  let match: RegExpExecArray | null;
+  while ((match = matcher.exec(normText)) !== null) {
+    const opPosInMatch = match[0].indexOf(match[1]);
+    const prefixBeforeOp = normText.slice(Math.max(0, match.index + opPosInMatch - 18), match.index + opPosInMatch);
+    const isNegated = /\b(?:no|tampoco|nunca|jamas|sin)\s+(?:es\s+|esta\s+|resulta\s+)?$/.test(prefixBeforeOp);
+
+    const op = match[1].trim();
+    let threshold = parseNumericLiteral(match[2]);
+    if (threshold === null) continue;
+    const hasPercent = Boolean(match[3]);
+    if (isPercentageScale && !hasPercent && threshold <= 1.5 && actualValue > 5) {
+      threshold *= 100;
+    } else if (isPercentageScale && hasPercent && actualValue <= 1.5 && threshold > 5) {
+      threshold /= 100;
+    }
+
+    const rawIsLess =
+      op === '<' || op === '<=' || op.startsWith('menor') || op.startsWith('inferior') || op.includes('debajo') || op === 'bajo';
+    const rawIsStrictLess =
+      op === '<' || op.startsWith('menor') || op.startsWith('inferior') || op.includes('debajo');
+    const rawIsGreater =
+      op === '>' || op === '>=' || op.startsWith('mayor') || op.startsWith('superior') || op.includes('encima') || op === 'supera' || op === 'excede' || op === 'sobrepasa';
+    const rawIsStrictGreater =
+      op === '>' || op.startsWith('mayor') || op.startsWith('superior') || op.includes('encima') || op === 'supera' || op === 'excede' || op === 'sobrepasa';
+
+    if (rawIsLess) {
+      if (!isNegated) {
+        if (rawIsStrictLess ? actualValue >= threshold - 1e-9 : actualValue > threshold + 1e-9) {
+          return `Contradicción matemática: se afirma "${op} ${match[2]}" cuando el valor real calculado es ${Number(actualValue.toFixed(3))}`;
+        }
+      } else {
+        // Negated "< T" implies ">= T" (or negated "<= T" implies "> T")
+        if (rawIsStrictLess ? actualValue < threshold - 1e-9 : actualValue <= threshold + 1e-9) {
+          return `Contradicción matemática: se niega "${op} ${match[2]}" cuando el valor real calculado es ${Number(actualValue.toFixed(3))}`;
+        }
+      }
+    } else if (rawIsGreater) {
+      if (!isNegated) {
+        if (rawIsStrictGreater ? actualValue <= threshold + 1e-9 : actualValue < threshold - 1e-9) {
+          return `Contradicción matemática: se afirma "${op} ${match[2]}" cuando el valor real calculado es ${Number(actualValue.toFixed(3))}`;
+        }
+      } else {
+        // Negated "> T" ("no supera 0.5") implies "<= T"
+        if (rawIsStrictGreater ? actualValue > threshold + 1e-9 : actualValue >= threshold - 1e-9) {
+          return `Contradicción matemática: se niega "${op} ${match[2]}" cuando el valor real calculado es ${Number(actualValue.toFixed(3))}`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Valida aritmética clínica, cocientes (Criterios de Light), márgenes estrictos fuera de la
+ * frontera del umbral y desigualdades numéricas entre el enunciado y la respuesta marcada correcta.
+ */
+export function detectClinicalMathDefect(q: any): string | null {
+  if (!q || typeof q !== 'object') return null;
+  const type: QuestionType = q.type || 'multiple-choice';
+  const stem = normalizeLogicText(String(q.question || ''));
+  if (!/\d/.test(stem)) return null;
+
+  const isNegativeStem = isNegativeQuestionStem(stem);
+
+  const answerTexts: string[] = [];
+  if (type === 'multiple-choice' && Array.isArray(q.options) && typeof q.correctIndex === 'number') {
+    answerTexts.push(normalizeLogicText(String(q.options[q.correctIndex] || '')));
+  } else if (type === 'multi-select' && Array.isArray(q.options) && Array.isArray(q.correctIndices)) {
+    for (const idx of q.correctIndices) {
+      if (typeof idx === 'number' && q.options[idx]) {
+        answerTexts.push(normalizeLogicText(String(q.options[idx])));
+      }
+    }
+  } else if (type === 'true-false') {
+    if (q.correctIndex === 0) {
+      answerTexts.push(stem);
+    }
+  } else if (type === 'short-answer') {
+    answerTexts.push(normalizeLogicText(String(q.idealAnswer || '')));
+  } else {
+    return null;
+  }
+
+  // 1. Auditoría de Criterios de Light (proteínas y LDH pleural vs suero, incluso con sustantivo compartido y decimales)
+  const sep = `(?:(?:es\\s+)?de|[:=(]|\\bes\\b|\\s)+`;
+  const clauseSeg = `(?:(?![.;\\n](?:\\s|$)|[;\\n]).)`;
+  const protPleuralMatch =
+    stem.match(new RegExp(`proteinas?\\s+(?:totales?\\s+)?(?:(?:del|en)\\s+)?(?:liquido\\s+)?pleural(?:es)?\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i')) ||
+    stem.match(new RegExp(`(?:liquido\\s+pleural|pleural)${clauseSeg}{0,25}?proteinas?\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i'));
+  const protSerumMatch =
+    stem.match(new RegExp(`proteinas?\\s+(?:totales?\\s+)?(?:(?:del|en)\\s+)?(?:suero|sericas?|plasma(?:ticas?)?)\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i')) ||
+    stem.match(new RegExp(`(?:suero|sericas?|plasma(?:ticas?)?)${clauseSeg}{0,25}?proteinas?\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i')) ||
+    stem.match(new RegExp(`proteinas?\\s+(?:totales?\\s+)?(?:(?:del|en)\\s+)?(?:liquido\\s+)?pleural(?:es)?${clauseSeg}{1,45}?\\b(?:y|\\/|vs\\.?)\\s*(?:las?\\s+)?(?:del?\\s+)?(?:suero|sericas?|plasma(?:ticas?)?)\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i')) ||
+    stem.match(new RegExp(`proteinas?\\s+(?:totales?\\s+)?(?:(?:del|en)\\s+)?(?:liquido\\s+)?pleural(?:es)?${clauseSeg}{1,45}?,\\s*(?:las?\\s+)?(?:del?\\s+)?(?:suero|sericas?|plasma(?:ticas?)?)\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i'));
+  const ldhPleuralMatch =
+    stem.match(new RegExp(`\\bldh\\s+(?:(?:del|en)\\s+)?(?:liquido\\s+)?pleural\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i')) ||
+    stem.match(new RegExp(`(?:liquido\\s+pleural|pleural)${clauseSeg}{0,25}?\\bldh\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i'));
+  const ldhSerumMatch =
+    stem.match(new RegExp(`\\bldh\\s+(?:(?:del|en)\\s+)?(?:suero|seric[ao]|plasma(?:tic[ao])?)\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i')) ||
+    stem.match(new RegExp(`(?:suero|seric[ao]|plasma(?:tic[ao])?)${clauseSeg}{0,25}?\\bldh\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i')) ||
+    stem.match(new RegExp(`\\bldh\\s+(?:(?:del|en)\\s+)?(?:liquido\\s+)?pleural${clauseSeg}{1,45}?\\b(?:y|\\/|vs\\.?)\\s*(?:la\\s+)?(?:del?\\s+)?(?:suero|seric[ao]|plasma(?:tic[ao])?)\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i')) ||
+    stem.match(new RegExp(`\\bldh\\s+(?:(?:del|en)\\s+)?(?:liquido\\s+)?pleural${clauseSeg}{1,45}?,\\s*(?:la\\s+)?(?:del?\\s+)?(?:suero|seric[ao]|plasma(?:tic[ao])?)\\s*${sep}(\\d+(?:[.,]\\d+)?)`, 'i'));
+
+  const pPleural = parseNumericLiteral(protPleuralMatch?.[1]);
+  const pSerum = parseNumericLiteral(protSerumMatch?.[1]);
+  const lPleural = parseNumericLiteral(ldhPleuralMatch?.[1]);
+  const lSerum = parseNumericLiteral(ldhSerumMatch?.[1]);
+
+  const protRatio = pPleural !== null && pSerum !== null && pSerum > 0 ? pPleural / pSerum : null;
+  const ldhRatio = lPleural !== null && lSerum !== null && lSerum > 0 ? lPleural / lSerum : null;
+
+  if (protRatio !== null || ldhRatio !== null) {
+    // Regla estricta A2: prohibir cifras en el umbral límite exacto (±0.025 de 0.50 o 0.60) en cualquier formato
+    if (protRatio !== null && Math.abs(protRatio - 0.5) <= 0.025) {
+      return `Valor límite ambiguo en Criterios de Light: proteínas ${pPleural}/${pSerum} = ${protRatio.toFixed(2)} cae justo en el umbral 0.50`;
+    }
+    if (ldhRatio !== null && Math.abs(ldhRatio - 0.6) <= 0.025) {
+      return `Valor límite ambiguo en Criterios de Light: LDH ${lPleural}/${lSerum} = ${ldhRatio.toFixed(2)} cae justo en el umbral 0.60`;
+    }
+  }
+
+  if (!isNegativeStem) {
+    for (const correctText of answerTexts) {
+      if (protRatio !== null || ldhRatio !== null) {
+        if (protRatio !== null) {
+          const protIneqErr = checkInequalityAgainstValue(
+            correctText,
+            /(?:(?:relaci[oó]n|cociente|raz[oó]n|indice)\s+(?:de\s+)?proteinas?|(?:relaci[oó]n|cociente)\s+proteic[oa]|proteinas?\s+pleural(?:es)?\s*\/\s*s(?:uero|eric[ao]s?))/,
+            protRatio
+          );
+          if (protIneqErr) return `Criterio proteico de Light inválido — ${protIneqErr}`;
+        }
+
+        if (ldhRatio !== null) {
+          const ldhIneqErr = checkInequalityAgainstValue(
+            correctText,
+            /(?:(?:relaci[oó]n|cociente|raz[oó]n|indice)\s+(?:de\s+)?ldh|ldh\s+pleural\s*\/\s*s(?:uero|eric[ao]))/,
+            ldhRatio
+          );
+          if (ldhIneqErr) return `Criterio de LDH de Light inválido — ${ldhIneqErr}`;
+        }
+
+        if (lPleural !== null) {
+          const absLdhErr = checkInequalityAgainstValue(
+            correctText,
+            /\bldh\s+(?:pleural|absolut[ao])/,
+            lPleural
+          );
+          if (absLdhErr) return `LDH absoluta inválida — ${absLdhErr}`;
+        }
+
+        // Coherencia diagnóstica exudado vs trasudado/transudado (con y sin 'n', y formas adjetivas)
+        const negClassPrefix = '(?:no\\s+(?:es|son|cumple|corresponde(?:\\s+a)?)|descarta(?:ndo)?|sin(?:\\s+criterios?\\s+de)?|excluye(?:ndo)?|diferencia\\s+de(?:l)?)\\s+(?:un[oa]?\\s+)?';
+        const transTerm = '(?:tran?sudad[oa]s?|tran?sudativ[oa]s?)';
+        const exTerm = '(?:exudad[oa]s?|exudativ[oa]s?)';
+        const hasPosClassification = (termPattern: string) => {
+          const allMatches = Array.from(correctText.matchAll(new RegExp(`\\b${termPattern}\\b`, 'gi')));
+          return allMatches.some(m => {
+            const idx = m.index ?? 0;
+            const before = correctText.slice(Math.max(0, idx - 32), idx);
+            return !new RegExp(`${negClassPrefix}$`, 'i').test(before);
+          });
+        };
+        const claimsTransudate = hasPosClassification(transTerm);
+        const claimsExudate = hasPosClassification(exTerm);
+
+        const clearlyExudateByRatio = (protRatio !== null && protRatio > 0.525) || (ldhRatio !== null && ldhRatio > 0.625);
+        const clearlyTransudateByRatios =
+          (protRatio === null || protRatio < 0.475) &&
+          (ldhRatio === null || ldhRatio < 0.575) &&
+          (lPleural === null || lPleural < 190);
+
+        if (claimsTransudate && clearlyExudateByRatio) {
+          return `Error clínico en Light: se clasifica como trasudado pese a cumplir criterio claro de exudado (prot=${protRatio?.toFixed(2) ?? 'n/a'}, ldh=${ldhRatio?.toFixed(2) ?? 'n/a'})`;
+        }
+        if (claimsExudate && protRatio !== null && ldhRatio !== null && clearlyTransudateByRatios) {
+          return `Error clínico en Light: se clasifica como exudado cuando los cocientes (${protRatio.toFixed(2)} y ${ldhRatio.toFixed(2)}) y LDH son trasudativos`;
+        }
+      }
+
+      // 2. Verificación aritmética genérica de comparaciones métricas (< / >) entre enunciado y respuesta
+      const metricPairs: Array<{ stemRegex: RegExp; optSubject: RegExp; isPct?: boolean; label: string }> = [
+        {
+          stemRegex: /(?:relaci[oó]n\s+)?(?:fev1\s*\/\s*fvc|indice\s+de\s+tiffeneau)\s*(?:es\s+de|de|:|=|es)?\s*(\d+(?:[.,]\d+)?)/i,
+          optSubject: /(?:relaci[oó]n\s+)?(?:fev1\s*\/\s*fvc|indice\s+de\s+tiffeneau)/,
+          isPct: true,
+          label: 'FEV1/FVC',
+        },
+        {
+          stemRegex: /\bph(?:\s+arterial)?\s*(?:es\s+de|de|:|=|es)?\s*(\d+(?:[.,]\d+)?)/i,
+          optSubject: /\bph(?:\s+arterial)?/,
+          label: 'pH arterial',
+        },
+        {
+          stemRegex: /\b(?:hba1c|hemoglobina\s+glucosilada)\s*(?:es\s+de|de|:|=|es)?\s*(\d+(?:[.,]\d+)?)/i,
+          optSubject: /\b(?:hba1c|hemoglobina\s+glucosilada)/,
+          label: 'HbA1c',
+        },
+        {
+          stemRegex: /\b(?:glucemia|glucosa(?:\s+en\s+ayunas)?)\s*(?:es\s+de|de|:|=|es)?\s*(\d+(?:[.,]\d+)?)/i,
+          optSubject: /\b(?:glucemia|glucosa)/,
+          label: 'Glucemia',
+        },
+      ];
+
+      for (const metric of metricPairs) {
+        const m = stem.match(metric.stemRegex);
+        const val = parseNumericLiteral(m?.[1]);
+        if (val === null) continue;
+        const err = checkInequalityAgainstValue(correctText, metric.optSubject, val, Boolean(metric.isPct));
+        if (err) return `${metric.label} — ${err}`;
+      }
+    }
+  }
+
+  // 3. Validar divisiones explícitas declaradas ("A / B = C") en pregunta, respuesta y explicación
+  const combinedMath = `${stem} ${isNegativeStem ? '' : answerTexts.join(' ')} ${normalizeLogicText(String(q.explanation || ''))}`;
+  const divEqRegex = /\b(\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)\s*=\s*(\d+(?:[.,]\d+)?)\b/g;
+  let eqMatch: RegExpExecArray | null;
+  while ((eqMatch = divEqRegex.exec(combinedMath)) !== null) {
+    const num = parseNumericLiteral(eqMatch[1]);
+    const den = parseNumericLiteral(eqMatch[2]);
+    const stated = parseNumericLiteral(eqMatch[3]);
+    if (num !== null && den !== null && den > 0 && stated !== null) {
+      const real = num / den;
+      const diff = Math.abs(real - stated);
+      if (diff > Math.max(0.03, Math.abs(real) * 0.05)) {
+        return `Error aritmético explícito (${eqMatch[1]}/${eqMatch[2]} = ${stated}, pero el resultado real es ${real.toFixed(2)})`;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Audita de forma estricta la calidad lógica, anti-tautología y coherencia matemática
+ * de una pregunta RECIÉN GENERADA (sin alterar bancos guardados previos).
+ */
+export function explainStrictGeneratedQuestionLogicalDefect(q: any): string | null {
+  const baseErr = explainQuestionNonCompliance(q);
+  if (baseErr) return baseErr;
+
+  const tautErr = detectCircularTautology(q);
+  if (tautErr) return tautErr;
+
+  const mathErr = detectClinicalMathDefect(q);
+  if (mathErr) return mathErr;
+
+  return null;
+}
+
+export interface AuditedGeneratedQuestionsResult {
+  valid: Question[];
+  rejected: Array<{ question: Question; reason: string }>;
+}
+
+/**
+ * Separa preguntas recién generadas válidas vs defectuosas (por estructura, tautología o matemática)
+ * para permitir una segunda pasada de autocorrección con IA o descarte seguro.
+ */
+export function auditAndFilterGeneratedQuestions(
+  questions: Question[] | null | undefined
+): AuditedGeneratedQuestionsResult {
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return { valid: [], rejected: [] };
+  }
+
+  const valid: Question[] = [];
+  const rejected: Array<{ question: Question; reason: string }> = [];
+
+  for (const rawQ of questions) {
+    const repaired = sanitizeGeneratedQuestionDirectness(repairQuestionStructure(rawQ));
+    const defect = explainStrictGeneratedQuestionLogicalDefect(repaired);
+    if (defect) {
+      console.warn(`[GeneratedQuestionAudit] Defectuosa (${repaired?.id || 'sin-id'}): ${defect}`);
+      rejected.push({ question: repaired, reason: defect });
+    } else {
+      valid.push(repaired);
+    }
+  }
+
+  return { valid, rejected };
+}

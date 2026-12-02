@@ -9,7 +9,7 @@ import { chunkDocument } from './chunker';
 import { LocalVectorStore } from './vectorStore';
 import { resolveQuestionRagEvidences } from './ragExcerptExtractor';
 import { analyzeCanvasContent, IMAGE_FILTER_CONFIG } from '../utils/imageClassifier';
-import { filterCompliantQuestions, sanitizeGeneratedQuestionDirectness } from '../utils/questionValidator';
+import { auditAndFilterGeneratedQuestions, sanitizeGeneratedQuestionDirectness } from '../utils/questionValidator';
 import { recognizeImageWithOcr } from '../services/ocrService';
 import JSZip from 'jszip';
 
@@ -839,7 +839,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
     ...shuffledHard
   ].map(sanitizeGeneratedQuestionDirectness);
 
-  return filterCompliantQuestions(finalQuestions);
+  return auditAndFilterGeneratedQuestions(finalQuestions).valid;
 }
 
 // ── Flashcard Generator ──────────────────────────────────────────────────
@@ -3480,11 +3480,9 @@ export function generateKitQuestions(kit: StudyKit, count: number = 20): Questio
     }
   }
 
-  const compliant = filterCompliantQuestions(
-    uniqueQuestions
-      .map(sanitizeGeneratedQuestionDirectness)
-      .sort(() => Math.random() - 0.5)
-  );
+  const compliant = auditAndFilterGeneratedQuestions(uniqueQuestions)
+    .valid
+    .sort(() => Math.random() - 0.5);
   const kitChunks = kit.chunks && kit.chunks.length > 0
     ? kit.chunks
     : (cleanText.length >= 60 ? chunkDocument(cleanText, kit.assets || []) : []);

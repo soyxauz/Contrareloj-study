@@ -3,7 +3,8 @@ import { detectDocumentLanguage, getSpanishTranslationDirective } from './langua
 import { safeLocalStorageSetItem } from './storageService';
 import { sanitizePodcastText } from '../utils/podcastTextSanitizer';
 import {
-  filterCompliantQuestions,
+  auditAndFilterGeneratedQuestions,
+  explainStrictGeneratedQuestionLogicalDefect,
   isPlaceholderMatchingValue,
   isQuestionCompliantWithStandard,
   repairQuestionStructure,
@@ -3545,6 +3546,241 @@ function bindQuestionRagMetadata(q: Question, chunks?: DocumentChunk[]): Questio
   };
 }
 
+const STRICT_LOGIC_AND_MATH_DIRECTIVE = `PROHIBICIÓN ABSOLUTA DE TAUTOLOGÍAS Y RIGOR MATEMÁTICO ESTRICTO:
+- CERO TAUTOLOGÍAS CIRCULARES: Jamás redactes afirmaciones de Verdadero/Falso, opciones ni pares donde el predicado repita las palabras del sujeto (PROHIBIDO: "El patrón radiológico de la tuberculosis miliar se describe como un patrón radiológico miliar"). Exige siempre atributos concretos verificables (ej. micronódulos difusos de 1 a 2 mm), mecanismos fisiopatológicos, dosis o criterios exactos.
+- CÁLCULOS CLÍNICOS VERIFICADOS Y SIN VALORES EN LA FRONTERA: Cuando formules un caso con valores de laboratorio, cocientes o fórmulas (p. ej. Criterios de Light, FEV1/FVC, anion gap, SAAG, TFG, dosis), calcula internamente el cociente o diferencia ANTES de redactar la pregunta y sus opciones. Queda TERMINANTEMENTE PROHIBIDO elegir valores límite ambiguos cerca de ±0.03 del umbral (NUNCA uses 3.5/7.0 = 0.50 exacto ni 150/250 = 0.60 exacto en Light; usa márgenes inequívocos como 2.1/7.0 = 0.30 para trasudado o 4.5/6.5 = 0.69 para exudado) y verifica que toda comparación ("menor a", "mayor a") concuerde exactamente con tus números.`;
+
+function extractRepairOptions(p: any): string[] {
+  if (Array.isArray(p?.opciones) && p.opciones.length >= 2) {
+    return p.opciones.map((o: any) => String(o).trim()).filter(Boolean);
+  }
+  if (Array.isArray(p?.opciones_multiples) && p.opciones_multiples.length >= 2) {
+    return p.opciones_multiples.map((o: any) => String(o).trim()).filter(Boolean);
+  }
+  const optsObj = p?.opciones;
+  if (optsObj && typeof optsObj === 'object') {
+    return [
+      String(optsObj.A || optsObj['a'] || '').trim(),
+      String(optsObj.B || optsObj['b'] || '').trim(),
+      String(optsObj.C || optsObj['c'] || '').trim(),
+      String(optsObj.D || optsObj['d'] || '').trim(),
+    ].filter(Boolean);
+  }
+  return [];
+}
+
+function normalizeAuditedRepairItem(
+  p: any,
+  orig: Question,
+  difficulty: 'easy' | 'medium' | 'hard',
+  chunks?: DocumentChunk[]
+): Question {
+  const rawType = String(p?.tipo || p?.type || orig.type || 'multiple-choice').toLowerCase();
+  const qType: Question['type'] = rawType.includes('true-false') || rawType.includes('verdadero')
+    ? 'true-false'
+    : rawType.includes('matching')
+    ? 'matching'
+    : rawType.includes('drag-drop')
+    ? 'drag-drop'
+    : rawType.includes('multi-select')
+    ? 'multi-select'
+    : rawType.includes('short-answer') || rawType.includes('abierta')
+    ? 'short-answer'
+    : 'multiple-choice';
+
+  const rawOptions = extractRepairOptions(p);
+  const optionsArray = qType === 'true-false'
+    ? ['Verdadero', 'Falso']
+    : rawOptions.length >= 2
+    ? rawOptions
+    : Array.isArray(orig.options)
+    ? orig.options
+    : [];
+
+  let finalOptions = optionsArray;
+  let finalCorrectIndex = parseCorrectIndex(p?.respuesta_correcta ?? p?.indice_correcto, optionsArray, qType);
+  if (qType === 'multiple-choice' && optionsArray.length >= 2) {
+    const balanced = shuffleOptionsWithEqualProbability(optionsArray, finalCorrectIndex);
+    finalOptions = balanced.options;
+    finalCorrectIndex = balanced.correctIndex;
+  }
+
+  const rawStem = stripMetaDocumentReferences(String(p?.pregunta || orig.question || '').trim());
+  const contexto = stripMetaDocumentReferences(String(p?.contexto_o_enunciado || '').trim());
+  const fullQuestion = qType === 'true-false'
+    ? `"${rawStem.replace(/^["'“«]+|["'”»]+$/g, '').trim()}"`
+    : combineCaseContextAndQuestion(contexto, rawStem, contexto.length > 40);
+
+  const matchingPairs = qType === 'matching'
+    ? sanitizeRawMatchingPairs(p?.pares_emparejamiento) || orig.matchingPairs
+    : undefined;
+  const correctIndices = qType === 'multi-select' && Array.isArray(p?.indices_correctos)
+    ? parseCorrectIndices(p.indices_correctos, optionsArray)
+    : orig.correctIndices;
+
+  const templateSentence = p?.oracion_plantilla || orig.templateSentence;
+  const blanksCorrect = Array.isArray(p?.huecos_correctos)
+    ? p.huecos_correctos.map((h: any) => String(h).trim())
+    : orig.blanksCorrect;
+  const wordBank = Array.isArray(p?.banco_palabras)
+    ? p.banco_palabras.map((w: any) => String(w).trim())
+    : orig.wordBank;
+  const idealAnswer = String(p?.respuesta_ideal || p?.idealAnswer || (qType === 'multiple-choice' ? finalOptions[finalCorrectIndex] : '') || orig.idealAnswer || '').trim();
+
+  const correctAnswerSummary = buildFormatAwareAnswerSummary({
+    qType,
+    options: finalOptions,
+    correctIndex: finalCorrectIndex,
+    correctIndices,
+    matchingPairs,
+    templateSentence,
+    blanksCorrect,
+    rawCorrectFlag: p?.respuesta_correcta,
+  });
+
+  const topic = String(p?.concepto_evaluado || p?.tema || orig.topic || 'Concepto Clínico').trim();
+  const hasExplicitQuote = typeof p?.cita_textual_exacta === 'string' && p.cita_textual_exacta.trim().length >= 10;
+  const sourceExcerpt = hasExplicitQuote ? p.cita_textual_exacta.trim() : undefined;
+
+  const { explanation, googleOverview } = formatTheaSearchOverview(p?.retroalimentacion, topic, {
+    question: fullQuestion,
+    correctAnswer: correctAnswerSummary,
+    topic,
+    concept: topic,
+    sourceExcerpt,
+    distractors: finalOptions.filter((_, idx) => idx !== finalCorrectIndex),
+    options: finalOptions,
+    type: qType,
+  });
+
+  return bindQuestionRagMetadata(
+    {
+      id: orig.id,
+      type: qType,
+      difficulty: orig.difficulty || difficulty,
+      topic,
+      question: fullQuestion,
+      options: qType === 'short-answer' ? undefined : finalOptions,
+      correctIndex: qType === 'short-answer' ? undefined : finalCorrectIndex,
+      correctIndices,
+      matchingPairs,
+      templateSentence,
+      blanksCorrect,
+      wordBank,
+      idealAnswer: qType === 'short-answer' ? idealAnswer : undefined,
+      keyPoints: Array.isArray(p?.puntos_clave) ? p.puntos_clave.map(String) : orig.keyPoints,
+      rubric: p?.rubrica ? String(p.rubrica) : orig.rubric,
+      acceptableAnswers: Array.isArray(p?.respuestas_aceptables) ? p.respuestas_aceptables.map(String) : orig.acceptableAnswers,
+      explanation: p?.explicacion ? stripMetaDocumentReferences(String(p.explicacion)) : explanation,
+      googleOverview,
+      sourceChunkId: orig.sourceChunkId,
+      sourceChunkText: orig.sourceChunkText,
+      sourcePageOrSlide: orig.sourcePageOrSlide,
+      sourceExcerpt,
+    },
+    chunks
+  );
+}
+
+/**
+ * Segunda pasada automática con la misma IA gratuita cuando la auditoría determinista detecta
+ * tautologías circulares, errores matemáticos/desigualdades o valores límite ambiguos.
+ */
+async function auditAndSelfCorrectQuestionsWithSameAI(
+  questions: Question[],
+  sourceText: string,
+  difficulty: 'easy' | 'medium' | 'hard',
+  chunks?: DocumentChunk[]
+): Promise<Question[]> {
+  const firstAudit = auditAndFilterGeneratedQuestions(questions);
+  if (firstAudit.rejected.length === 0) {
+    return firstAudit.valid;
+  }
+
+  const repairCandidates = firstAudit.rejected.slice(0, 5);
+  const defectPayload = repairCandidates.map((entry, idx) => ({
+    indice: idx,
+    tipo: entry.question.type,
+    concepto: entry.question.topic,
+    pregunta_defectuosa: entry.question.question,
+    opciones_actuales: entry.question.options,
+    indice_correcto_actual: entry.question.correctIndex,
+    pares_actuales: entry.question.matchingPairs,
+    respuesta_ideal_actual: entry.question.idealAnswer,
+    motivo_rechazo: explainStrictGeneratedQuestionLogicalDefect(entry.question) || entry.reason,
+  }));
+
+  const auditSystemPrompt = `Eres el Auditor Académico y Clínico de ContraReloj Study.
+Recibirás una lista de preguntas recién generadas que FALLARON la auditoría lógica o matemática, junto con el motivo exacto del fallo.
+Tu tarea es REESCRIBIR o REEMPLAZAR cada una usando la misma estructura JSON para eliminar por completo el defecto señalado.
+
+REGLAS ESTRICTAS DE CORRECCIÓN:
+${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+- PROHIBIDO incluir referencias meta-documentales ("según el texto", "descritas en el material", "citadas en el texto", etc.).
+- Todo el contenido debe estar 100% en español académico y sustentarse en el material de referencia.
+
+Responde ÚNICAMENTE con un JSON válido:
+{
+  "preguntas": [
+    {
+      "indice_original": 0,
+      "tipo": "multiple-choice | true-false | matching | multi-select | drag-drop | short-answer",
+      "concepto_evaluado": "Subtema específico",
+      "verificacion_calculo": "Si hay cifras: cálculo explícito paso a paso",
+      "pregunta": "Enunciado directo corregido sin tautologías ni errores",
+      "opciones": ["Alternativa A", "Alternativa B", "Alternativa C", "Alternativa D"],
+      "respuesta_correcta": "A",
+      "pares_emparejamiento": [],
+      "indices_correctos": [],
+      "oracion_plantilla": "",
+      "huecos_correctos": [],
+      "banco_palabras": [],
+      "respuesta_ideal": "",
+      "explicacion": "Justificación científica breve"
+    }
+  ]
+}`;
+
+  const auditUserPrompt = `MATERIAL DE REFERENCIA (resumen):
+${(sourceText || '').slice(0, 6000)}
+
+PREGUNTAS CON DEFECTOS A CORREGIR (${defectPayload.length}):
+${JSON.stringify(defectPayload, null, 2)}
+
+Devuelve exactamente ${defectPayload.length} preguntas corregidas en JSON:`;
+
+  try {
+    const rawAuditReply = await queryAICompletion(
+      [
+        { role: 'system', content: auditSystemPrompt },
+        { role: 'user', content: auditUserPrompt },
+      ],
+      true
+    );
+    const parsedAudit = safeParseAIJSON<any>(rawAuditReply);
+    if (parsedAudit && Array.isArray(parsedAudit.preguntas) && parsedAudit.preguntas.length > 0) {
+      const seenOrigIndices = new Set<number>();
+      const normalizedRepairs: Question[] = [];
+      parsedAudit.preguntas.forEach((rawItem: any, idx: number) => {
+        const parsedIdx = Number(rawItem?.indice_original);
+        const origIdx = Number.isInteger(parsedIdx) && parsedIdx >= 0 && parsedIdx < repairCandidates.length
+          ? parsedIdx
+          : Math.min(idx, repairCandidates.length - 1);
+        if (seenOrigIndices.has(origIdx)) return;
+        seenOrigIndices.add(origIdx);
+        const orig = repairCandidates[origIdx]?.question || repairCandidates[0].question;
+        normalizedRepairs.push(normalizeAuditedRepairItem(rawItem, orig, difficulty, chunks));
+      });
+      const secondAudit = auditAndFilterGeneratedQuestions(normalizedRepairs);
+      return [...firstAudit.valid, ...secondAudit.valid];
+    }
+  } catch (auditErr) {
+    console.warn('[auditAndSelfCorrectQuestionsWithSameAI] Segunda pasada omitida por error transitorio:', auditErr);
+  }
+
+  return firstAudit.valid;
+}
+
 /**
  * Motor de Inteligencia Pedagógica ContraReloj Study
  * FASE 1: Análisis profundo del texto (disciplina, naturaleza, anclaje y limpieza).
@@ -3606,6 +3842,7 @@ FASE 3: INTEGRIDAD Y AUTOSUFICIENCIA DE ENUNCIADOS (CASOS CLÍNICOS Y SUPUESTOS 
 - PROHIBICIÓN ABSOLUTA DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS):
   * Queda TERMINANTEMENTE PROHIBIDO incluir frases o muletillas meta-documentales en "pregunta", "contexto_o_enunciado" u "opciones", tales como: "descritas en el material", "descritas en el texto", "citadas en el texto", "expuesto en el documento", "mencionado en el material", "según el texto", "conforme al documento", "en la lectura", "en los apuntes" o "en las diapositivas".
   * Formula SIEMPRE preguntas directas sobre la disciplina (ej.: "¿Cuál es el esquema estandarizado de la OMS para tuberculosis sensible?", o "Según las recomendaciones de la OMS, el esquema...", NUNCA "Según las recomendaciones de la OMS citadas en el texto..." ni "¿Cuáles son las causas descritas en el material?"). Las autoridades, normas o guías reales (OMS, ADA, etc.) SÍ deben conservarse, pero eliminando cualquier mención "al texto/material".
+- ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
 
 FORMATO DE SALIDA (JSON ESTRICTO):
 Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:
@@ -4042,7 +4279,7 @@ Genera el JSON completo respetando la estructura exigida:`;
       [mappedQuestions[i], mappedQuestions[j]] = [mappedQuestions[j], mappedQuestions[i]];
     }
 
-    return filterCompliantQuestions(mappedQuestions);
+    return await auditAndSelfCorrectQuestionsWithSameAI(mappedQuestions, sourceRepresentation, difficulty, chunks);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[ContraReloj Study AI Engine] Error generando preguntas (${difficulty}):`, msg);
@@ -4622,6 +4859,7 @@ export async function generateFalseConceptQuestions(
 Tu especialidad es la técnica pedagógica de discriminación analítica: "Detección del Concepto Equivocado, Afirmación Falsa o Elemento Impostor".
 
 ${translationDirective}
+${STRICT_LOGIC_AND_MATH_DIRECTIVE}
 
 OBJETIVO CRÍTICO:
 Debes formular exactamente ${count} preguntas especializadas donde el estudiante deba identificar el ERROR conceptual, la afirmación FALSA o el concepto EQUIVOCADO.
@@ -4697,7 +4935,7 @@ Responde ÚNICAMENTE con un JSON con la estructura:
 
     const parsed = safeParseAIJSON<any>(rawRes);
     if (parsed && Array.isArray(parsed.preguntas) && parsed.preguntas.length > 0) {
-        return parsed.preguntas.map((p: any, idx: number): Question => {
+        const mapped = parsed.preguntas.map((p: any, idx: number): Question => {
           const isMulti = p.tipo === 'multi-select';
           let options: string[] = [];
           let correctIndex: number | undefined;
@@ -4733,19 +4971,23 @@ Responde ÚNICAMENTE con un JSON con la estructura:
             type: isMulti ? 'multi-select' : 'multiple-choice',
           });
 
-          return {
-            id: `q-false-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-            type: isMulti ? 'multi-select' : 'multiple-choice',
-            question: p.pregunta,
-            options,
-            correctIndex,
-            correctIndices,
-            difficulty,
-            topic: p.concepto_evaluado || title,
-            explanation,
-            googleOverview,
-          };
+          return bindQuestionRagMetadata(
+            {
+              id: `q-false-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+              type: isMulti ? 'multi-select' : 'multiple-choice',
+              question: p.pregunta,
+              options,
+              correctIndex,
+              correctIndices,
+              difficulty,
+              topic: p.concepto_evaluado || title,
+              explanation,
+              googleOverview,
+            },
+            chunks
+          );
         });
+        return auditAndFilterGeneratedQuestions(mapped).valid;
       }
   } catch (err) {
     console.warn('[False Concept Generator] Error generando preguntas de afirmación falsa:', err);
@@ -5885,7 +6127,7 @@ ${factualContext}
 
 ## 2. Puntos Clave de Dominio Académico
 * Dominio de la definición rigurosa y terminología técnica fundamental.
-* Comprensión de los mecanismos de causalidad e interacciones descritas en el material.
+* Comprensión de los mecanismos de causalidad e interacciones fundamentales del tema.
 * Capacidad de diferenciar los conceptos centrales frente a distractores comunes.`;
 
     return {
@@ -5945,6 +6187,7 @@ PRINCIPIOS SOCRÁTICOS DE REFORMULACIÓN OBLIGATORIOS:
 6. PREGUNTAS DIRECTAS (CERO REFERENCIAS AL TEXTO O MATERIAL):
    - Queda TERMINANTEMENTE PROHIBIDO incluir frases meta-documentales como "descritas en el material", "citadas en el texto", "expuesto en el documento", "según el texto", "en la lectura" o similares.
    - Si mencionas una institución, guía o norma real (OMS, ADA, etc.), consérvala directamente ("Según la OMS...") sin añadir "citadas en el texto".
+7. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
 
 FORMATO DE SALIDA (JSON ÚNICAMENTE):
 {
@@ -6054,11 +6297,21 @@ Genera la pregunta socrática reformulada en formato JSON:`;
     socraticAngle: parsed.angulo_socratico || 'Reformulación cognitiva de Active Recall',
   });
 
-  if (!isQuestionCompliantWithStandard(candidateQuestion)) {
-    throw new Error('La pregunta socrática generada no cumple con el estándar pedagógico de calidad.');
+  const directCheck = auditAndFilterGeneratedQuestions([candidateQuestion]);
+  if (directCheck.valid.length > 0) {
+    return directCheck.valid[0];
   }
 
-  return candidateQuestion;
+  const repairedBatch = await auditAndSelfCorrectQuestionsWithSameAI(
+    [candidateQuestion],
+    referenceText || '',
+    candidateQuestion.difficulty || 'medium'
+  );
+  if (repairedBatch.length > 0) {
+    return repairedBatch[0];
+  }
+
+  throw new Error('La pregunta socrática generada no cumple con el estándar lógico y pedagógico.');
 }
 
 /**
@@ -6190,6 +6443,7 @@ DIRECTRICES GENERALES DE GENERACIÓN:
    - En "pares_emparejamiento", el campo "termino" debe ser el concepto o término breve (1 a 4 palabras) y el campo "definicion" debe ser la explicación descriptiva (oración o frase completa de 5 a 20 palabras). NUNCA invertirlos.
 13. CERO PREFIJOS EN OPCIONES:
    - Queda PROHIBIDO incluir prefijos como "A)", "B)", "Literal C)" dentro del texto de las opciones. Cada opción debe contener únicamente el texto sustantivo.
+14. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
 
 FORMATO DE SALIDA (JSON ÚNICAMENTE):
 {
@@ -6564,7 +6818,12 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
     throw new Error('El modelo de IA no devolvió preguntas válidas en el formato esperado.');
   }
 
-  return filterCompliantQuestions(collectedQuestions);
+  return await auditAndSelfCorrectQuestionsWithSameAI(
+    collectedQuestions,
+    sourceRepresentation,
+    difficultyMap[level],
+    chunks
+  );
 }
 
 export interface DocumentClassification {
@@ -7329,7 +7588,8 @@ DIRECTRICES DE EXCELENCIA ACADÉMICA:
 5. TODA PREGUNTA debe incluir una explicación exhaustiva fundamentada en la evidencia científica o doctrinal del tema.
 6. INTEGRIDAD Y AUTOSUFICIENCIA DEL ENUNCIADO: Si la pregunta describe un caso clínico, paciente, litigio o escenario fáctico concreto, ES OBLIGATORIO redactar la descripción completa de los hechos y síntomas en el campo "pregunta" antes de la interrogación. Queda terminantemente prohibido preguntar por "este paciente" o "el caso citado" sin haber expuesto los antecedentes completos en ese mismo enunciado.
 7. PROHIBICIÓN ABSOLUTA DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS): Queda prohibido escribir "según el texto", "descritas en el material", "citadas en el texto", "expuesto en el documento", "en la lectura" o similares. Formula SIEMPRE preguntas directas sobre la materia (conserva instituciones reales como OMS o ADA sin añadir "citadas en el texto").
-8. TODO EL CONTENIDO DEBE ESTAR 100% EN ESPAÑOL ACADÉMICO.
+8. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+9. TODO EL CONTENIDO DEBE ESTAR 100% EN ESPAÑOL ACADÉMICO.
 
 FORMATO DE SALIDA (ESTRICTAMENTE JSON VÁLIDO):
 {
@@ -7404,7 +7664,7 @@ Redacta las ${count} preguntas en formato JSON estricto:`;
             acceptableAnswers: Array.isArray(p.respuestas_aceptables) ? p.respuestas_aceptables.map(String) : undefined,
           });
         });
-        return filterCompliantQuestions(mappedQuestions);
+        return await auditAndSelfCorrectQuestionsWithSameAI(mappedQuestions, sourceRepresentation, 'hard');
       }
   } catch (err) {
     console.warn('[generateSpecializedExamQuestions] Fallback a preguntas adaptadas:', err);
@@ -7453,7 +7713,7 @@ Redacta las ${count} preguntas en formato JSON estricto:`;
     }
   }
 
-  return filterCompliantQuestions(fallbackList);
+  return auditAndFilterGeneratedQuestions(fallbackList).valid;
 }
 
 
