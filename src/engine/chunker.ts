@@ -1,4 +1,5 @@
 import type { DocumentChunk, DocumentAsset } from '../types';
+import { coalesceBrokenBlocks } from './ragExcerptExtractor.ts';
 
 /**
  * Segmentador Semántico Jerárquico Contrareloj Study (Strategic Semantic Chunker)
@@ -46,10 +47,12 @@ export function chunkDocument(
   const normalizedRaw = rawText.replace(/\r\n/g, '\n');
 
   // Separar en bloques lógicos primarios respetando diapositivas, páginas numeradas, encabezados y párrafos (\n\n)
-  const logicalBlocks = normalizedRaw
+  // y reconstruir viñetas u oraciones partidas por saltos de línea del PDF.
+  const rawBlocks = normalizedRaw
     .split(/(?=(?:^|\n)(?:##\s+Diapositiva\s+\d+|\[Página\s+\d+\]|\[Diapositiva\s+\d+\]|=== MATERIAL DE ESTUDIO|#{1,3}\s+)|\[Página\s+\d+\]|\[Diapositiva\s+\d+\]|##\s+Diapositiva\s+\d+|\n\n+)/g)
     .map(b => b.trim())
     .filter(Boolean);
+  const logicalBlocks = coalesceBrokenBlocks(rawBlocks);
 
   const hasSlideOrPageStructure = /(?:^|\n)\s*(?:##\s*)?(?:Diapositiva\s+\d+|\[Página\s+\d+\]|\[Diapositiva\s+\d+\])/im.test(normalizedRaw);
   // En diapositivas usar tamaño de chunk más ágil (180 palabras) para que cada diapositiva conserve su identidad

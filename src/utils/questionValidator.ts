@@ -268,6 +268,149 @@ export function sanitizeOptionText(raw: string | null | undefined): string {
  * limpia opciones de distractores espurios, invierte pares de emparejamiento desbalanceados
  * y garantiza congruencia entre tipo y opciones.
  */
+/**
+ * Elimina cláusulas meta-documentales que aluden al texto, material, documento,
+ * lectura, diapositivas o apuntes (p. ej. "citadas en el texto", "descritas en el material",
+ * "según el documento"), preservando autoridades científicas o clínicas reales
+ * como "Según la OMS", "De acuerdo con la ADA", etc.
+ */
+export function stripMetaDocumentReferences(text: string): string {
+  if (!text || typeof text !== 'string') return '';
+  let out = text.trim();
+  if (!out) return '';
+
+  const hadInitialUpper = /^[¿¡"'\u00AB(\s]*[A-ZÁÉÍÓÚÜÑ]/.test(out);
+
+  const META_PARTICIPLE =
+    '(?:citad|descrit|expuest|mencionad|señalad|indicad|detallad|resumid|explicad|presentad|referid|recogid|establecid|definid|plantead|documentad|desarrollad|revisad|abordad|analizad|especificad|incluid|contemplad|tratad|enseñad|provist|proporcionad|suministrad)[oa]s?';
+  const META_VERB_ACTIVE =
+    '(?:cita(?:n)?|describe(?:n)?|expone(?:n)?|menciona(?:n)?|señala(?:n)?|indica(?:n)?|detalla(?:n)?|resume(?:n)?|explica(?:n)?|presenta(?:n)?|refiere(?:n)?|establece(?:n)?|define(?:n)?|plantea(?:n)?|documenta(?:n)?|desarrolla(?:n)?|revisa(?:n)?|aborda(?:n)?|analiza(?:n)?|incluye(?:n)?|observa(?:n)?|encuentra(?:n)?|muestra(?:n)?|figura(?:n)?|aparece(?:n)?|consta(?:n)?)';
+  const META_DET = '(?:el|la|los|las|este|esta|estos|estas|dicho|dicha|estos|tu|nuestro)\\s+';
+  const NON_CLINICAL_MATERIAL_GUARD =
+    '(?!\\s+(?:genétic[oa]|caseos[oa]|purulent[oa]|necrótic[oa]|fecal(?:oide)?|quirúrgic[oa]|biológic[oa]|protésic[oa]|dental|óse[oa]|radiopac[oa]|radioactiv[oa]|lipídic[oa]|celular|orgánic[oa]|inorgánic[oa]|particulad[oa]|hereditari[oa]|de\\s+(?:sutura|curación|contraste|osteosíntesis|desecho)))';
+
+  const META_DOC_STRICT =
+    `(?:texto(?:\\s+(?:base|fuente|adjunto|proporcionado|analizado|de\\s+estudio|anterior|revisado|original))?` +
+    `|documento(?:\\s+(?:base|fuente|adjunto|proporcionado|analizado|de\\s+estudio|anterior|revisado))?` +
+    `|material(?:\\s+(?:de\\s+(?:estudio|apoyo|referencia|lectura)|didáctico|docente|adjunto|proporcionado|analizado|teórico|base|bibliográfico))?${NON_CLINICAL_MATERIAL_GUARD}` +
+    `|apuntes?(?:\\s+(?:de\\s+clase|adjuntos|del\\s+curso))?` +
+    `|diapositivas?(?:\\s+(?:de\\s+clase|adjuntas|del\\s+tema))?` +
+    `|fragmento(?:\\s+(?:de\\s+origen|del\\s+texto|proporcionado|analizado))?` +
+    `|archivo(?:\\s+(?:adjunto|subido|cargado))?` +
+    `|contenido\\s+(?:analizado|estudiado|del\\s+(?:documento|texto|material|curso))` +
+    `|contexto\\s+(?:estudiado|analizado|del\\s+(?:documento|texto|material)))`;
+
+  const META_DOC_WITH_LECTURA =
+    `(?:${META_DOC_STRICT}` +
+    `|lectura(?:\\s+(?:base|asignada|proporcionada|de\\s+estudio))?` +
+    `|fuente(?:\\s+(?:documental|proporcionada|de\\s+estudio))?` +
+    `|presentación\\s+(?:adjunta|de\\s+clase|revisada|analizada))`;
+
+  // 1. Preámbulos completos al inicio o tras signo de apertura/puntuación (no borra "Según la OMS...")
+  const leadingIntroRegex = new RegExp(
+    `(^|[¿¡"'\\u00AB(.!?]\\s*|,\\s*)` +
+    `(?:según|de\\s+acuerdo\\s+(?:con|a)|conforme\\s+a(?:l)?|basad[oa]\\s+en|basándose\\s+en|a\\s+partir\\s+de|en\\s+base\\s+a|atendiendo\\s+a|siguiendo)\\s+` +
+    `(?:(?:(?:todo\\s+)?lo\\s+(?:(?:que\\s+(?:se\\s+)?${META_VERB_ACTIVE}|${META_PARTICIPLE})\\s+(?:en|dentro\\s+de|de)\\s+)?)|(?:la\\s+información|el\\s+contenido)\\s+(?:(?:${META_PARTICIPLE})\\s+(?:en|de)\\s+)?)?` +
+    `(?:${META_DET})?${META_DOC_WITH_LECTURA}\\b\\s*[,:]?\\s*`,
+    'gi'
+  );
+  out = out.replace(leadingIntroRegex, '$1');
+
+  // 1b. Construcciones impersonales iniciales ("En el material se indica que...", "En este texto se describe que...")
+  const leadingImpersonalRegex = new RegExp(
+    `(^|[¿¡"'\\u00AB(.!?]\\s*)` +
+    `(?:en|dentro\\s+de)\\s+${META_DET}${META_DOC_WITH_LECTURA}\\s+se\\s+${META_VERB_ACTIVE}\\s+que\\s+`,
+    'gi'
+  );
+  out = out.replace(leadingImpersonalRegex, '$1');
+
+  // 2. Cláusulas participiales o relativas ("citadas en el texto", "descritas en el material", "que se exponen en el documento")
+  const participialClauseRegex = new RegExp(
+    `,?\\s*(?:que\\s+(?:se\\s+)?${META_VERB_ACTIVE}|${META_PARTICIPLE})\\s+` +
+    `(?:en|dentro\\s+de|a\\s+lo\\s+largo\\s+de|por)\\s+${META_DET}${META_DOC_WITH_LECTURA}\\b`,
+    'gi'
+  );
+  out = out.replace(participialClauseRegex, '');
+
+  // 3. Menciones preposicionales embebidas ("según el texto", "conforme al documento", "en el material", "del material de estudio")
+  const embeddedPrepRegex = new RegExp(
+    `,?\\s*\\b(?:según|conforme\\s+a(?:l)?|de\\s+acuerdo\\s+(?:con|a)|en\\s+base\\s+a)\\s+(?:${META_DET})?${META_DOC_WITH_LECTURA}\\b`,
+    'gi'
+  );
+  out = out.replace(embeddedPrepRegex, '');
+
+  const embeddedInDocRegex = new RegExp(
+    `,?\\s*\\b(?:en|dentro\\s+de)\\s+${META_DET}${META_DOC_STRICT}\\b`,
+    'gi'
+  );
+  out = out.replace(embeddedInDocRegex, '');
+
+  const embeddedDelDocRegex = new RegExp(
+    `,?\\s*\\bdel\\s+${META_DOC_STRICT}\\b`,
+    'gi'
+  );
+  out = out.replace(embeddedDelDocRegex, '');
+
+  // 4. Muletillas residuales al final de cláusula ("sobre el tema expuesto", "expuesto aquí")
+  out = out
+    .replace(/\s+sobre\s+el\s+tema\s+(?:expuesto|tratado|analizado)\b(?=\s*[:.,;?)"'\u00BB]|$)/gi, '')
+    .replace(/\s+(?:citad|descrit|expuest|mencionad)[oa]s?\s+(?:anteriormente|aquí|en\s+clase)\b(?=\s*[,.;:?)"'\u00BB]|$)/gi, '');
+
+  // 5. Normalización de espacios, puntuación y mayúscula inicial
+  out = out
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s+([,.;:?!])/g, '$1')
+    .replace(/([¿¡"'(\u00AB])\s+/g, '$1')
+    .replace(/^([¿¡"'\u00AB(\s]*)[,;:]+\s*/g, '$1')
+    .replace(/,\s*,+/g, ',')
+    .replace(/,\s*([.?!:])/g, '$1')
+    .trim();
+
+  if (hadInitialUpper) {
+    out = out.replace(/^([¿¡"'\u00AB(\s]*)([a-záéíóúüñ])/, (_, prefix, ch) => `${prefix}${ch.toUpperCase()}`);
+  }
+
+  return out;
+}
+
+/**
+ * Limpia referencias meta-documentales en preguntas recién generadas antes de validarlas
+ * y resolver su evidencia RAG, dejando intactas las preguntas guardadas en kits previos.
+ */
+export function sanitizeGeneratedQuestionDirectness(q: Question): Question {
+  if (!q || typeof q !== 'object') return q;
+
+  const cleanQuestion = stripMetaDocumentReferences(String(q.question || '')) || String(q.question || '').trim();
+  const cleanOptions = Array.isArray(q.options)
+    ? q.options.map(opt => stripMetaDocumentReferences(String(opt || '')) || String(opt || '').trim())
+    : q.options;
+  const cleanPairs = Array.isArray(q.matchingPairs)
+    ? q.matchingPairs.map(pair => ({
+        term: stripMetaDocumentReferences(String(pair.term || '')) || String(pair.term || '').trim(),
+        definition: stripMetaDocumentReferences(String(pair.definition || '')) || String(pair.definition || '').trim(),
+      }))
+    : q.matchingPairs;
+  const cleanTemplate = typeof q.templateSentence === 'string'
+    ? (stripMetaDocumentReferences(q.templateSentence) || q.templateSentence)
+    : q.templateSentence;
+  const cleanIdealAnswer = typeof q.idealAnswer === 'string'
+    ? (stripMetaDocumentReferences(q.idealAnswer) || q.idealAnswer)
+    : q.idealAnswer;
+  const cleanAcceptable = Array.isArray(q.acceptableAnswers)
+    ? q.acceptableAnswers.map(a => stripMetaDocumentReferences(String(a || '')) || String(a || '').trim())
+    : q.acceptableAnswers;
+
+  return {
+    ...q,
+    question: cleanQuestion,
+    options: cleanOptions,
+    matchingPairs: cleanPairs,
+    templateSentence: cleanTemplate,
+    idealAnswer: cleanIdealAnswer,
+    acceptableAnswers: cleanAcceptable,
+  };
+}
+
 export function repairQuestionStructure(q: Question): Question {
   if (!q || typeof q !== 'object') return q;
 

@@ -118,12 +118,18 @@ const GENERIC_DOMAIN_WORDS = new Set([
   'pagina', 'seccion', 'articulo', 'apartado', 'adaptado', 'diferencia', 'ejemplo'
 ]);
 
+const INSTITUTIONAL_ACRONYMS = new Set([
+  'oms', 'who', 'ops', 'paho', 'cdc', 'nih', 'nice', 'fda', 'ema', 'ada', 'easd',
+  'minsa', 'msp', 'imss', 'issste', 'esc', 'aha', 'acc', 'gold', 'gina', 'kdigo',
+  'idsa', 'ats', 'ers', 'separ', 'esmo', 'asco', 'nccn', 'niddk', 'unesco', 'onu', 'oea',
+]);
+
 const KNOWN_DISCRIMINATING_ENTITY_REGEX =
-  /\b(?:lispro|aspart|glulisina|glargina|detemir|degludec|regular|cristalina|nph|protamina|metformina|glibenclamida|glipizida|glimepirida|gliclazida|repaglinida|nateglinida|pioglitazona|rosiglitazona|sitagliptina|vildagliptina|saxagliptina|linagliptina|exenatida|liraglutida|semaglutida|dulaglutida|empagliflozina|dapagliflozina|canagliflozina|acarbosa|miglitol|pramlintida|glucagon|somatostatina|amilina|incretina|tiazolidindiona|biguanida|sulfonilurea|glinida|foxo1|pepck|ampk|glut4|glut2|sglt2|dpp4|glp1)\b/gi;
+  /\b(?:lispro|aspart|glulisina|glargina|detemir|degludec|regular|cristalina|nph|protamina|metformina|glibenclamida|glipizida|glimepirida|gliclazida|repaglinida|nateglinida|pioglitazona|rosiglitazona|sitagliptina|vildagliptina|saxagliptina|linagliptina|exenatida|liraglutida|semaglutida|dulaglutida|empagliflozina|dapagliflozina|canagliflozina|acarbosa|miglitol|pramlintida|glucagon|somatostatina|amilina|incretina|tiazolidindiona|biguanida|sulfonilurea|glinida|foxo1|pepck|ampk|glut4|glut2|sglt2|dpp4|glp1|isoniazida|rifampicina|pirazinamida|etambutol|estreptomicina|2hrze|4hr)\b/gi;
 
 /**
- * Extrae las entidades discriminadoras nucleares (ej. "nph", "glargina", "lispro", "metformina", "foxo1", "akt")
- * evitando palabras genéricas del tema para impedir que fármacos hermanos se confundan entre sí.
+ * Extrae las entidades discriminadoras nucleares (ej. "nph", "glargina", "2hrze/4hr", "fev1/fvc")
+ * excluyendo siglas de organismos (OMS, WHO, ADA, CDC...) y palabras genéricas del tema.
  */
 function extractDiscriminatingEntities(questionText: string, concept: string = ''): Set<string> {
   const combined = `${concept || ''} ${questionText || ''}`.trim();
@@ -131,31 +137,57 @@ function extractDiscriminatingEntities(questionText: string, concept: string = '
 
   const entities = new Set<string>();
 
-  // 1. Siglas o identificadores en mayúsculas / alfanuméricos específicos (NPH, GLP-1, DPP-4, FOXO1, PEPCK, AMPK, SGLT2)
-  const acronymMatches = combined.match(/\b[A-ZÁÉÍÓÚÑ][A-Z0-9\-]{1,10}\b/g) || [];
-  for (const acr of acronymMatches) {
-    const norm = normalizeForMatch(acr);
-    if (norm.length >= 2 && !SPANISH_STOPWORDS.has(norm) && !GENERIC_DOMAIN_WORDS.has(norm)) {
-      entities.add(norm);
+  // 1. Códigos clínicos / fármacos alfanuméricos con barras o guiones (ej. 2HRZE/4HR, FEV1/FVC, FEF25-75, GLP-1, HbA1c)
+  const regimenMatches = combined.match(/\b(?=[A-Z0-9\/\-]*\d)(?=[A-Z0-9\/\-]*[A-ZÁÉÍÓÚÑ])[A-Z0-9][A-Z0-9\/\-]{2,18}\b/gi) || [];
+  for (const reg of regimenMatches) {
+    const normFull = normalizeForMatch(reg);
+    if (normFull.length >= 3 && !INSTITUTIONAL_ACRONYMS.has(normFull)) {
+      entities.add(normFull);
+      for (const sub of normFull.split(/[\/\-]+/)) {
+        if (sub.length >= 3 && !SPANISH_STOPWORDS.has(sub) && !INSTITUTIONAL_ACRONYMS.has(sub)) {
+          entities.add(sub);
+        }
+      }
     }
   }
 
-  // 2. Entidades farmacológicas/moleculares conocidas aunque aparezcan en minúsculas dentro de la pregunta
+  // 2. Siglas o identificadores en mayúsculas específicos (NPH, FOXO1, PEPCK, AMPK, SGLT2, FVC) sin instituciones ni romanos
+  const acronymMatches = combined.match(/\b[A-ZÁÉÍÓÚÑ][A-Z0-9\/\-]{1,12}\b/g) || [];
+  for (const acr of acronymMatches) {
+    const norm = normalizeForMatch(acr);
+    const isRomanNumeral = /^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii)$/i.test(norm);
+    if (
+      norm.length >= 2 &&
+      !isRomanNumeral &&
+      !INSTITUTIONAL_ACRONYMS.has(norm) &&
+      !SPANISH_STOPWORDS.has(norm) &&
+      !GENERIC_DOMAIN_WORDS.has(norm)
+    ) {
+      if (norm === 'tb') {
+        entities.add('tuberculosis');
+      } else {
+        entities.add(norm);
+      }
+    }
+  }
+
+  // 3. Entidades farmacológicas/moleculares conocidas aunque aparezcan en minúsculas dentro de la pregunta
   const normCombined = normalizeForMatch(combined);
   const specificMatches = normCombined.match(KNOWN_DISCRIMINATING_ENTITY_REGEX) || [];
   for (const sm of specificMatches) {
-    if (!GENERIC_DOMAIN_WORDS.has(sm)) {
+    if (!GENERIC_DOMAIN_WORDS.has(sm) && !INSTITUTIONAL_ACRONYMS.has(sm)) {
       entities.add(sm);
     }
   }
 
-  // 3. Sustantivos discriminadores del tema (concepto evaluado) que no son palabras genéricas ni de relleno
+  // 4. Sustantivos discriminadores del tema (concepto evaluado) que no son palabras genéricas ni instituciones
   if (concept && concept.trim().length >= 3) {
     const cTokens = normalizeForMatch(concept).split(/\s+/).filter(Boolean);
     for (const w of cTokens) {
       const clean = w.replace(/[^a-z0-9]/g, '');
       if (
         clean.length >= 3 &&
+        !INSTITUTIONAL_ACRONYMS.has(clean) &&
         !SPANISH_STOPWORDS.has(clean) &&
         !GENERIC_BOILERPLATE.test(clean) &&
         !GENERIC_DOMAIN_WORDS.has(clean) &&
@@ -787,6 +819,90 @@ export interface ExtractedParagraph {
   rawParagraph: string;
 }
 
+const STRUCTURAL_BLOCK_START_REGEX =
+  /^(?:\[?(?:Página|Diapositiva)\s+\d+\]?|##\s*Diapositiva\s+\d+|=== MATERIAL DE ESTUDIO|#{1,6}\s+)/i;
+const STRUCTURAL_ONLY_LINE_REGEX =
+  /^(?:\[?(?:Página|Diapositiva)\s+\d+\]?|##\s*Diapositiva\s+\d+|=== MATERIAL DE ESTUDIO[^\n]*|#{1,6}\s+[^\n]+)$/i;
+const BULLET_START_REGEX = /^(?:[•●▪▫◦‣⁃*]|\d{1,2}[.)]\s|[ivxIVX]{1,4}[.)]\s)/;
+const DANGLING_END_WORD_REGEX =
+  /\b(?:e|y|o|u|ni|de|del|al|en|con|por|para|sobre|entre|hacia|desde|hasta|según|sin|como|que|cuyo|cuya|cuyos|cuyas|el|la|los|las|un|una|unos|unas|su|sus|es|son|fue|eran|será|se|a)\s*$/i;
+const TERMINAL_PUNCT_REGEX = /[.!?:;)\]\u00BB"']$/;
+
+function isAllCapsHeadingLine(line: string): boolean {
+  const clean = line.trim();
+  if (clean.length < 3 || clean.length > 75 || BULLET_START_REGEX.test(clean)) return false;
+  const letters = clean.replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ]/g, '');
+  if (letters.length < 3) return false;
+  const upper = letters.replace(/[^A-ZÁÉÍÓÚÜÑ]/g, '').length;
+  return upper / letters.length >= 0.85;
+}
+
+function isFragmentaryParagraph(text: string): boolean {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return true;
+  if (DANGLING_END_WORD_REGEX.test(trimmed)) return true;
+  if (trimmed.length < 110 && !TERMINAL_PUNCT_REGEX.test(trimmed)) return true;
+  return false;
+}
+
+/**
+ * Une bloques consecutivos partidos artificialmente por saltos de línea del PDF en medio de
+ * una viñeta u oración (ej. "• La OMS recomienda estandarizar los esquemas e\n\n2HRZE/4HR...").
+ */
+export function coalesceBrokenBlocks(blocks: string[]): string[] {
+  const merged: string[] = [];
+
+  for (const rawBlock of blocks) {
+    const block = rawBlock.trim();
+    if (!block) continue;
+
+    if (merged.length === 0) {
+      merged.push(block);
+      continue;
+    }
+
+    const prevClean = merged[merged.length - 1].replace(/[ \t]+$/, '');
+    const nextTrim = block.trim();
+    const prevLastLine = prevClean.split('\n').pop()?.trim() || prevClean;
+    const prevFirstContentLine =
+      prevClean.split('\n').find(l => l.trim() && !STRUCTURAL_ONLY_LINE_REGEX.test(l.trim()))?.trim() || prevLastLine;
+
+    if (
+      STRUCTURAL_ONLY_LINE_REGEX.test(prevClean) ||
+      STRUCTURAL_BLOCK_START_REGEX.test(nextTrim) ||
+      BULLET_START_REGEX.test(nextTrim) ||
+      isAllCapsHeadingLine(prevLastLine)
+    ) {
+      merged.push(block);
+      continue;
+    }
+
+    const prevEndsWithHyphen = /[a-záéíóúüñ]{2,}-\s*$/i.test(prevLastLine) && /^[a-záéíóúüñ]{2,}/i.test(nextTrim);
+    const prevEndsDangling = DANGLING_END_WORD_REGEX.test(prevLastLine);
+    const prevIncomplete = !TERMINAL_PUNCT_REGEX.test(prevLastLine);
+    const nextStartsLower = /^[a-záéíóúüñ,;:%)]/.test(nextTrim);
+    const nextStartsNumericOrCode = /^(?:\d|\()/.test(nextTrim);
+    const prevIsBullet = BULLET_START_REGEX.test(prevFirstContentLine) || BULLET_START_REGEX.test(prevLastLine);
+    const nextFirstLineAllCaps = isAllCapsHeadingLine(nextTrim.split('\n')[0] || nextTrim);
+    const prevEndsNonHeaderColon = prevLastLine.endsWith(':') && prevLastLine.length >= 16;
+
+    if (prevEndsWithHyphen) {
+      merged[merged.length - 1] = `${prevClean.slice(0, -1)}${nextTrim}`;
+    } else if (
+      prevEndsDangling ||
+      (prevIncomplete && (nextStartsLower || nextStartsNumericOrCode)) ||
+      (prevIsBullet && prevIncomplete && !nextFirstLineAllCaps) ||
+      (prevEndsNonHeaderColon && !nextFirstLineAllCaps)
+    ) {
+      merged[merged.length - 1] = `${prevClean} ${nextTrim}`;
+    } else {
+      merged.push(block);
+    }
+  }
+
+  return merged;
+}
+
 /**
  * Segmenta un chunk o documento en párrafos reales coherentes manteniendo su jerarquía y sin fusionar diapositivas.
  */
@@ -794,10 +910,11 @@ export function splitTextIntoParagraphs(text: string): ExtractedParagraph[] {
   if (!text) return [];
   const normalized = text.replace(/\r\n/g, '\n');
 
-  const rawBlocks = normalized
+  const splitBlocks = normalized
     .split(/(?=(?:^|\n)(?:##\s+Diapositiva\s+\d+|\[Página\s+\d+\]|\[Diapositiva\s+\d+\]|=== MATERIAL DE ESTUDIO|#{1,3}\s+)|\[Página\s+\d+\]|\[Diapositiva\s+\d+\]|##\s+Diapositiva\s+\d+|\n\s*\n+)/g)
     .map(b => b.trim())
     .filter(Boolean);
+  const rawBlocks = coalesceBrokenBlocks(splitBlocks);
 
   const paragraphs: ExtractedParagraph[] = [];
   let pendingHeading: string | undefined = undefined;
@@ -944,8 +1061,14 @@ function selectBestParagraphFromChunk(
       if (discHits > 0) {
         paraScore += 120.0 * (discHits / globalDiscEntities.size);
       } else {
-        paraScore *= 0.25;
+        const hasCompetingDrug = /\b(?:regular|cristalina|lispro|aspart|glulisina|glargina|detemir|degludec|nph|metformina|glibenclamida|glipizida|sitagliptina|exenatida|liraglutida|empagliflozina|pioglitazona)\b/i.test(normPara);
+        paraScore *= hasCompetingDrug ? 0.15 : 0.6;
       }
+    }
+
+    // Penalizar fragmentos cortados sin puntuación terminal frente a párrafos resolutivos completos
+    if (isFragmentaryParagraph(paragraphs[i].body)) {
+      paraScore *= 0.55;
     }
 
     // Penalizar fuertemente bloques con ruido OCR de diagramas químicos / fórmulas rotas
@@ -959,6 +1082,54 @@ function selectBestParagraphFromChunk(
 
   const chosen = paragraphs[bestParaIdx];
   let paragraphBody = chosen.body;
+  let expandedAnchor = chosen.rawParagraph || chosen.body;
+
+  // Expansión automática de contexto en la misma página/sección cuando el párrafo ganador
+  // quedó truncado (ej. viñeta partida) o le faltan tokens clave presentes en el bloque siguiente.
+  const extractExplicitMarkerPage = (raw?: string): number | null => {
+    if (!raw) return null;
+    const m = [...raw.matchAll(STRICT_PAGE_MARKER_REGEX)];
+    return m.length > 0 ? extractPageNumberFromMatch(m[m.length - 1]) : null;
+  };
+  const basePage = extractExplicitMarkerPage(chosen.rawParagraph);
+  const targetAnswerTokens = new Set<string>();
+  for (const item of compiled) {
+    for (const t of item.answerTokens) targetAnswerTokens.add(t);
+    for (const de of extractDiscriminatingEntities(item.target.questionText || '', item.target.concept || '')) {
+      targetAnswerTokens.add(de);
+    }
+  }
+  const countMissingTokens = (candidateText: string): number => {
+    if (targetAnswerTokens.size === 0) return 0;
+    const cTokens = extractMeaningfulTokens(candidateText);
+    const cNorm = normalizeForMatch(candidateText);
+    let missing = 0;
+    for (const t of targetAnswerTokens) {
+      if (!cTokens.has(t) && !cNorm.includes(t)) missing++;
+    }
+    return missing;
+  };
+
+  for (let offset = 1; offset <= 2 && bestParaIdx + offset < paragraphs.length; offset++) {
+    const nextPara = paragraphs[bestParaIdx + offset];
+    const nextPage = extractExplicitMarkerPage(nextPara.rawParagraph);
+    if (nextPage !== null && (basePage === null || nextPage !== basePage)) break;
+    if (nextPara.heading && chosen.heading && nextPara.heading !== chosen.heading) break;
+
+    const currentMissing = countMissingTokens(paragraphBody);
+    const stillFragmentary = isFragmentaryParagraph(paragraphBody);
+    const joinedPreview = `${paragraphBody}\n${nextPara.body}`;
+    if (joinedPreview.length > 680) break;
+
+    const joinedMissing = countMissingTokens(joinedPreview);
+    const improvesResolution = joinedMissing < currentMissing;
+    if (!stillFragmentary && !improvesResolution) break;
+
+    paragraphBody = DANGLING_END_WORD_REGEX.test(paragraphBody.trim())
+      ? `${paragraphBody.trim()} ${nextPara.body.trim()}`
+      : joinedPreview;
+    expandedAnchor = `${expandedAnchor}\n${nextPara.rawParagraph || nextPara.body}`;
+  }
 
   // Si un bloque proviene de texto sin formato o PDF antiguo aplastado (> 780 chars o > 6 oraciones),
   // acotarlo a un párrafo específico natural (ventana de 3 a 5 oraciones alrededor de la evidencia)
@@ -997,7 +1168,7 @@ function selectBestParagraphFromChunk(
   return {
     heading: chosen.heading,
     paragraphBody: hl.cleanParagraph || paragraphBody,
-    rawAnchorForPage: chosen.rawParagraph || hl.bestSpanText || paragraphBody,
+    rawAnchorForPage: expandedAnchor || hl.bestSpanText || paragraphBody,
     highlightedParagraph: hl.highlightedParagraph || paragraphBody,
     bestSpanText: hl.bestSpanText,
     score: effectiveScore,
@@ -1545,22 +1716,72 @@ export function resolveQuestionRagEvidences(params: {
     });
 
     const targetChunk = bestChunk || effectiveChunks[0];
-    const para = selectBestParagraphFromChunk(
-      targetChunk.text,
-      [
-        {
-          answerText: args.answerText,
-          questionText: args.queryText,
-          concept: args.concept,
-          exactCitation: args.exactCitation,
-          requiredTokens: args.requiredTokens,
-        },
-      ],
-      args.preferredTerm
-    );
+    const targetSpec = [
+      {
+        answerText: args.answerText,
+        questionText: args.queryText,
+        concept: args.concept,
+        exactCitation: args.exactCitation,
+        requiredTokens: args.requiredTokens,
+      },
+    ];
+    let effectiveChunkText = targetChunk.text;
+    let para = selectBestParagraphFromChunk(effectiveChunkText, targetSpec, args.preferredTerm);
+
+    // Si el párrafo elegido quedó truncado (viñeta partida) o faltan tokens clave presentes en el
+    // chunk consecutivo de la misma página/diapositiva, reconstruir contexto completo en esa página.
+    const targetIdx = effectiveChunks.findIndex(c => c.id === targetChunk.id);
+    if (targetIdx !== -1 && typeof targetChunk.pageOrSlide === 'number' && targetChunk.pageOrSlide > 0) {
+      const targetPage = targetChunk.pageOrSlide;
+      const nextChunk = effectiveChunks[targetIdx + 1];
+      const prevChunk = effectiveChunks[targetIdx - 1];
+      const samePageNext = nextChunk && nextChunk.pageOrSlide === targetPage ? nextChunk : undefined;
+      const samePagePrev = prevChunk && prevChunk.pageOrSlide === targetPage ? prevChunk : undefined;
+
+      if (samePageNext || samePagePrev) {
+        const expectedTokens = new Set<string>([
+          ...extractMeaningfulTokens(args.answerText),
+          ...extractDiscriminatingEntities(args.queryText, args.concept || ''),
+        ]);
+        if (args.requiredTokens) {
+          for (const rt of args.requiredTokens) expectedTokens.add(rt);
+        }
+        const paraNorm = normalizeForMatch(para.paragraphBody);
+        const paraTokens = extractMeaningfulTokens(para.paragraphBody);
+        const missingInPara = [...expectedTokens].some(t => !paraTokens.has(t) && !paraNorm.includes(t));
+
+        if (isFragmentaryParagraph(para.paragraphBody) || isFragmentaryParagraph(targetChunk.text) || missingInPara) {
+          const appendDeduped = (base: string, addition: string): string => {
+            const baseParas = base.split(/\n\s*\n+/).map(s => s.trim()).filter(Boolean);
+            const addParas = addition.split(/\n\s*\n+/).map(s => s.trim()).filter(Boolean);
+            if (baseParas.length > 0 && addParas.length > 0 && baseParas[baseParas.length - 1] === addParas[0]) {
+              return [...baseParas, ...addParas.slice(1)].join('\n\n');
+            }
+            return `${base.trim()}\n\n${addition.trim()}`;
+          };
+
+          let stitchedText = targetChunk.text.trim();
+          if (samePagePrev && missingInPara) {
+            stitchedText = appendDeduped(samePagePrev.text, stitchedText);
+          }
+          if (samePageNext) {
+            stitchedText = appendDeduped(stitchedText, samePageNext.text);
+          }
+          const stitchedPara = selectBestParagraphFromChunk(stitchedText, targetSpec, args.preferredTerm);
+          if (
+            stitchedPara.score >= para.score ||
+            (!isFragmentaryParagraph(stitchedPara.paragraphBody) && isFragmentaryParagraph(para.paragraphBody)) ||
+            stitchedPara.paragraphBody.length > para.paragraphBody.length
+          ) {
+            para = stitchedPara;
+            effectiveChunkText = stitchedText;
+          }
+        }
+      }
+    }
 
     const resolvedPage = resolveRealPageNumber(
-      targetChunk.text,
+      effectiveChunkText,
       para.rawAnchorForPage || para.paragraphBody || args.exactCitation,
       args.term ? targetChunk.pageOrSlide : (targetChunk.pageOrSlide || args.fallbackPage),
       effectiveChunks

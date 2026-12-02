@@ -2,7 +2,14 @@ import type { StudyKit, Question, Flashcard, PodcastEpisode, DocumentChunk, Shor
 import { detectDocumentLanguage, getSpanishTranslationDirective } from './languageService';
 import { safeLocalStorageSetItem } from './storageService';
 import { sanitizePodcastText } from '../utils/podcastTextSanitizer';
-import { filterCompliantQuestions, isPlaceholderMatchingValue, isQuestionCompliantWithStandard, repairQuestionStructure } from '../utils/questionValidator';
+import {
+  filterCompliantQuestions,
+  isPlaceholderMatchingValue,
+  isQuestionCompliantWithStandard,
+  repairQuestionStructure,
+  sanitizeGeneratedQuestionDirectness,
+  stripMetaDocumentReferences,
+} from '../utils/questionValidator';
 import { extractCleanTokens } from '../engine/topicInterleaving';
 import { resolveQuestionRagEvidences } from '../engine/ragExcerptExtractor';
 import {
@@ -273,9 +280,9 @@ export function formatTheaSearchOverview(
     if (context?.sourceExcerpt && context.sourceExcerpt.trim().length >= 15) {
       const excerpt = context.sourceExcerpt.trim();
       const truncated = excerpt.length > 140 ? excerpt.slice(0, 135) + '…' : excerpt;
-      rawBullets.push(`Fundamento en el texto de estudio: «${truncated}».`);
+      rawBullets.push(`Fundamento conceptual: "${truncated}".`);
     } else {
-      rawBullets.push(`Mecanismo y vía explicativa: Los procesos fisiológicos y conceptuales descritos en ${topicName} respaldan directamente esta conclusión.`);
+      rawBullets.push(`Mecanismo y vía explicativa: Los procesos y principios propios de ${topicName} respaldan directamente esta conclusión.`);
     }
   }
 
@@ -3518,7 +3525,7 @@ function sanitizeRawMatchingPairs(rawPairs: any): { term: string; definition: st
 }
 
 function bindQuestionRagMetadata(q: Question, chunks?: DocumentChunk[]): Question {
-  const repaired = repairQuestionStructure(q);
+  const repaired = sanitizeGeneratedQuestionDirectness(repairQuestionStructure(q));
   if (!chunks || chunks.length === 0) return repaired;
 
   const evidences = resolveQuestionRagEvidences({
@@ -3596,6 +3603,9 @@ FASE 3: INTEGRIDAD Y AUTOSUFICIENCIA DE ENUNCIADOS (CASOS CLÍNICOS Y SUPUESTOS 
 - AUTOSUFICIENCIA ABSOLUTA DEL CONTEXTO: Si formulas una pregunta que hace referencia a un paciente, caso clínico, supuesto de hecho jurídico o escenario específico (ej. '¿Cuál es el diagnóstico de este paciente?', '¿Qué indemnización corresponde a dicho trabajador?'), ES TERMINANTEMENTE OBLIGATORIO que el campo "pregunta" contenga el caso completo y autosuficiente (edad, antecedentes, síntomas clave, analítica de laboratorio o hechos fácticos) ANTES del signo de interrogación. Queda TERMINANTEMENTE PROHIBIDO formular preguntas referidas a "este paciente" o "el caso descrito" sin haber expuesto previamente todos sus datos y síntomas en ese mismo enunciado.
 - CONSERVACIÓN ÍNTEGRA: No amputes ni resumas datos clínicos o fácticos cruciales; el estudiante debe contar con toda la información necesaria para responder con rigor.
 - PREGUNTAS CONCEPTUALES DIRECTAS: Para preguntas de conceptos puros, definiciones o mecanismos generales, formula el enunciado de manera directa y concisa sin preámbulos inflados.
+- PROHIBICIÓN ABSOLUTA DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS):
+  * Queda TERMINANTEMENTE PROHIBIDO incluir frases o muletillas meta-documentales en "pregunta", "contexto_o_enunciado" u "opciones", tales como: "descritas en el material", "descritas en el texto", "citadas en el texto", "expuesto en el documento", "mencionado en el material", "según el texto", "conforme al documento", "en la lectura", "en los apuntes" o "en las diapositivas".
+  * Formula SIEMPRE preguntas directas sobre la disciplina (ej.: "¿Cuál es el esquema estandarizado de la OMS para tuberculosis sensible?", o "Según las recomendaciones de la OMS, el esquema...", NUNCA "Según las recomendaciones de la OMS citadas en el texto..." ni "¿Cuáles son las causas descritas en el material?"). Las autoridades, normas o guías reales (OMS, ADA, etc.) SÍ deben conservarse, pero eliminando cualquier mención "al texto/material".
 
 FORMATO DE SALIDA (JSON ESTRICTO):
 Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:
@@ -3733,6 +3743,7 @@ ${sourceRepresentation}
 - AUTOSUFICIENCIA Y CONTEXTO COMPLETO: Todo caso clínico, supuesto de hecho o viñeta analítica DEBE incluir la descripción completa y autosuficiente con todos sus datos y síntomas en el campo "pregunta" ANTES del signo de interrogación. Queda TERMINANTEMENTE PROHIBIDO formular preguntas sobre "este paciente", "dicha paciente" o "el caso anterior" sin haber descrito al paciente o los hechos completos en el propio enunciado.
 - REGLA ESTRICTA PARA "drag-drop": La propiedad "pregunta" DEBE ser una instrucción ("Completa los espacios en blanco del siguiente enunciado:" o "Completa los espacios en blanco sobre **[concepto]**:"). NUNCA pongas {0} o {1} en "pregunta". La oración con los huecos {0}, {1} DEBE ir en "oracion_plantilla", las palabras correctas en orden en "huecos_correctos" y todas las palabras con 2-3 distractores en "banco_palabras". OBLIGATORIO: Cada espacio en blanco {0}, {1} DEBE estar separado por al menos 2 o 3 palabras descriptivas del texto; NUNCA coloques dos o tres espacios consecutivos ({0} {1} {2}) juntos.
 - TRADUCCIÓN OBLIGATORIA A ESPAÑOL: Si el texto fuente está en inglés u otro idioma, formula y responde TODAS las preguntas, opciones, alternativas y justificaciones 100% EN ESPAÑOL académico.
+- PREGUNTAS DIRECTAS (CERO REFERENCIAS AL TEXTO/MATERIAL): Prohibido escribir "descritas en el material", "citadas en el texto", "expuesto en el documento", "según el texto", "en la lectura" o similares. Pregunta directamente sobre los conceptos, patologías o guías científicas reales (ej. "Según la OMS..." sin añadir "citadas en el texto").
 
 Genera el JSON completo respetando la estructura exigida:`;
 
@@ -3853,17 +3864,16 @@ Genera el JSON completo respetando la estructura exigida:`;
         finalCorrectIndex = balanced.correctIndex;
       }
 
-      let rawPregunta = String(p.pregunta || '').trim()
-        .replace(/[•●▪]/g, '')
-        .replace(/«/g, '"')
-        .replace(/»/g, '"')
-        .replace(/^Análisis Crítico:\s*Evalúa la rigurosidad conceptual de la siguiente proposición:\s*/i, '')
-        .replace(/^Análisis Crítico:\s*Evalúa si la siguiente proposición es fidedigna o incurre en error conceptual:\s*/i, '')
-        .replace(/^Evalúa la veracidad de la siguiente afirmación fundamental según el texto:\s*/i, '')
-        .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
-        .replace(/\s*según el (?:texto|documento|material)\??/gi, '')
-        .replace(/\s*conforme al (?:texto|documento)\??/gi, '')
-        .trim();
+      let rawPregunta = stripMetaDocumentReferences(
+        String(p.pregunta || '').trim()
+          .replace(/[•●▪]/g, '')
+          .replace(/«/g, '"')
+          .replace(/»/g, '"')
+          .replace(/^Análisis Crítico:\s*Evalúa la rigurosidad conceptual de la siguiente proposición:\s*/i, '')
+          .replace(/^Análisis Crítico:\s*Evalúa si la siguiente proposición es fidedigna o incurre en error conceptual:\s*/i, '')
+          .replace(/^Evalúa la veracidad de la siguiente afirmación fundamental(?:\s+según el texto)?:\s*/i, '')
+          .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
+      );
 
       if (qType === 'true-false' || detectedType.includes('true-false') || detectedType.includes('verdadero')) {
         qType = 'true-false';
@@ -3877,13 +3887,12 @@ Genera el JSON completo respetando la estructura exigida:`;
         rawPregunta = `¿Cuál de las siguientes opciones describe con mayor precisión a ${rawPregunta}?`;
       }
 
-      const contexto = String(p.contexto_o_enunciado || '').trim()
-        .replace(/[•●▪]/g, '')
-        .replace(/«/g, '"')
-        .replace(/»/g, '"')
-        .replace(/\s*según el (?:texto|documento|material)\??/gi, '')
-        .replace(/\s*conforme al (?:texto|documento)\??/gi, '')
-        .trim();
+      const contexto = stripMetaDocumentReferences(
+        String(p.contexto_o_enunciado || '').trim()
+          .replace(/[•●▪]/g, '')
+          .replace(/«/g, '"')
+          .replace(/»/g, '"')
+      );
       const isCase = Boolean(
         p.longitud_enunciado === 'extenso_caso' ||
         p.longitud_enunciado === 'medio_largo' ||
@@ -5933,6 +5942,9 @@ PRINCIPIOS SOCRÁTICOS DE REFORMULACIÓN OBLIGATORIOS:
 5. EXTENSIÓN Y CONCISIÓN:
    - Prioriza una pregunta corta, directa y clara (entre 8 y 22 palabras, máximo 28 palabras).
    - Únicamente si planteas un caso clínico o supuesto práctico aplicado, el enunciado puede ser más extenso (máximo 55 palabras).
+6. PREGUNTAS DIRECTAS (CERO REFERENCIAS AL TEXTO O MATERIAL):
+   - Queda TERMINANTEMENTE PROHIBIDO incluir frases meta-documentales como "descritas en el material", "citadas en el texto", "expuesto en el documento", "según el texto", "en la lectura" o similares.
+   - Si mencionas una institución, guía o norma real (OMS, ADA, etc.), consérvala directamente ("Según la OMS...") sin añadir "citadas en el texto".
 
 FORMATO DE SALIDA (JSON ÚNICAMENTE):
 {
@@ -6000,8 +6012,8 @@ Genera la pregunta socrática reformulada en formato JSON:`;
   const optionsArrayFinal = balanced.options;
   const correctIndex = balanced.correctIndex;
 
-  const rawPregunta = String(parsed.pregunta || '').trim();
-  const contexto = String(parsed.contexto_o_enunciado || '').trim();
+  const rawPregunta = stripMetaDocumentReferences(String(parsed.pregunta || '').trim());
+  const contexto = stripMetaDocumentReferences(String(parsed.contexto_o_enunciado || '').trim());
   const isCase = /\b(caso|supuesto|paciente|clínic|escenario)\b/i.test(`${contexto} ${rawPregunta}`);
   let fullQuestion = combineCaseContextAndQuestion(contexto, rawPregunta, isCase);
   fullQuestion = enforceQuestionLengthLimit(fullQuestion, isCase);
@@ -6011,24 +6023,25 @@ Genera la pregunta socrática reformulada en formato JSON:`;
     (concept ? `${concept}` : parsed.pregunta || 'Refuerzo socrático')
   ).trim();
 
-  const correctOptText = optionsArrayFinal[correctIndex] || '';
-  const distList = optionsArrayFinal.filter((_, idx) => idx !== correctIndex);
+  const sanitizedOptions = optionsArrayFinal.map(o => stripMetaDocumentReferences(o) || o);
+  const correctOptText = sanitizedOptions[correctIndex] || '';
+  const distList = sanitizedOptions.filter((_, idx) => idx !== correctIndex);
   const { explanation, googleOverview } = formatTheaSearchOverview(parsed.retroalimentacion, query, {
     question: fullQuestion,
     correctAnswer: correctOptText,
     topic: originalQuestion.topic || concept,
     concept,
     distractors: distList,
-    options: optionsArrayFinal,
+    options: sanitizedOptions,
   });
 
-  const candidateQuestion: Question = {
+  const candidateQuestion: Question = sanitizeGeneratedQuestionDirectness({
     id: `q-socratic-recall-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     type: 'multiple-choice',
     difficulty: originalQuestion.difficulty || 'medium',
     topic: concept,
     question: fullQuestion || 'Pregunta de refuerzo socrático.',
-    options: optionsArrayFinal,
+    options: sanitizedOptions,
     correctIndex,
     explanation,
     googleOverview,
@@ -6039,7 +6052,7 @@ Genera la pregunta socrática reformulada en formato JSON:`;
     reformedConcept: concept,
     originalFailedQuestionId: originalQuestion.id,
     socraticAngle: parsed.angulo_socratico || 'Reformulación cognitiva de Active Recall',
-  };
+  });
 
   if (!isQuestionCompliantWithStandard(candidateQuestion)) {
     throw new Error('La pregunta socrática generada no cumple con el estándar pedagógico de calidad.');
@@ -6153,8 +6166,9 @@ DIRECTRICES GENERALES DE GENERACIÓN:
 3. PROHIBICIÓN TOTAL DE PREÁMBULOS VACÍOS O METATEXTO:
    - Queda TERMINANTEMENTE PROHIBIDO anteponer preámbulos tipo "Análisis Crítico:", "Evalúa la rigurosidad conceptual de la siguiente proposición:", "A continuación se presenta...", etc.
    - El enunciado debe formular el escenario o la interrogante directamente, nombrando la patología, fármaco, precepto o concepto involucrado.
-4. PROHIBICIÓN DE "SEGÚN EL TEXTO":
-   - NUNCA uses "según el texto", "conforme al documento" o frases similares. Las preguntas evalúan la materia de estudio directamente.
+4. PROHIBICIÓN DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS):
+   - NUNCA uses "según el texto", "conforme al documento", "descritas en el material", "descritas en el texto", "citadas en el texto", "expuesto en el documento", "en la lectura", "en los apuntes" ni frases similares (ni en pregunta, ni en opciones). Las preguntas evalúan directamente la materia.
+   - Si citas una organización, guía o institución real ("Según las recomendaciones de la OMS..."), conserva la institución pero elimina cualquier muletilla ("citadas en el texto", "descritas en el material").
 5. PROHIBICIÓN DE COMILLAS ANGULARES «»:
    - Queda prohibido usar « y ». Usa comillas dobles estándar " o negritas **...**.
 6. OPCIONES EQUILIBRADAS Y PARALELAS:
@@ -6276,7 +6290,7 @@ ${currentBatchTypes.map((t, idx) => `  * Pregunta ${idx + 1}: DEBE ser tipo '${t
 - CERO TÍTULOS SUELTOS: El enunciado de la pregunta DEBE ser una interrogación gramaticalmente completa con signos de interrogación ¿?, NUNCA un título copiado de diapositiva o frase nominal huérfana.
 - CERO PREFIJOS EN OPCIONES: Prohibido incluir 'A)', 'B)', 'Literal C)' dentro del texto de las opciones. Cada opción debe contener únicamente el texto sustantivo.
 - EMPAREJAMIENTO PRECISO: En 'pares_emparejamiento', 'termino' es el concepto o nombre breve (1 a 4 palabras) y 'definicion' es la explicación descriptiva (5 a 20 palabras).
-- CERO REFERENCIAS AL TEXTO: PROHIBIDO usar "según el texto", "conforme al documento" o frases similares.
+- CERO REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS): Queda PROHIBIDO usar "descritas en el material", "descritas en el texto", "citadas en el texto", "expuesto en el documento", "según el texto", "conforme al documento", "en la lectura" o similares. Pregunta directamente sobre la materia y conserva autoridades reales (ej. OMS) sin decir "citadas en el texto".
 - CERO COMILLAS «»: Prohibido usar « y ». Usar comillas simples o dobles normales.
 - OPCIONES EQUILIBRADAS Y COMPLETAS: Las 4 opciones deben ser frases completas, con extensión similar (±20%), misma categoría gramatical y alta plausibilidad. PROHIBIDO opciones como "las siguientes:", palabras sueltas o mezclar largos dispares.
 - VERDADERO/FALSO DECLARATIVO: Si tipo es 'true-false', el campo 'pregunta' DEBE ser una aseveración declarativa directa completa. NUNCA redactar como "¿Cuál de las siguientes...".
@@ -6372,16 +6386,15 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
             finalCorrectIndex = balanced.correctIndex;
           }
 
-          let rawPregunta = String(p.pregunta || '').trim()
-            .replace(/«/g, '"')
-            .replace(/»/g, '"')
-            .replace(/^Análisis Crítico:\s*Evalúa la rigurosidad conceptual de la siguiente proposición:\s*/i, '')
-            .replace(/^Análisis Crítico:\s*Evalúa si la siguiente proposición es fidedigna o incurre en error conceptual:\s*/i, '')
-            .replace(/^Evalúa la veracidad de la siguiente afirmación fundamental según el texto:\s*/i, '')
-            .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
-            .replace(/\s*según el (?:texto|documento|material)\??/gi, '')
-            .replace(/\s*conforme al (?:texto|documento)\??/gi, '')
-            .trim();
+          let rawPregunta = stripMetaDocumentReferences(
+            String(p.pregunta || '').trim()
+              .replace(/«/g, '"')
+              .replace(/»/g, '"')
+              .replace(/^Análisis Crítico:\s*Evalúa la rigurosidad conceptual de la siguiente proposición:\s*/i, '')
+              .replace(/^Análisis Crítico:\s*Evalúa si la siguiente proposición es fidedigna o incurre en error conceptual:\s*/i, '')
+              .replace(/^Evalúa la veracidad de la siguiente afirmación fundamental(?:\s+según el texto)?:\s*/i, '')
+              .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
+          );
 
           if (qType === 'true-false' || detectedType.includes('true-false') || detectedType.includes('verdadero')) {
             qType = 'true-false';
@@ -6391,11 +6404,11 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
             }
           }
 
-          const contexto = String(p.contexto_o_enunciado || '').trim()
-            .replace(/«/g, '"')
-            .replace(/»/g, '"')
-            .replace(/\s*según el (?:texto|documento|material)\??/gi, '')
-            .trim();
+          const contexto = stripMetaDocumentReferences(
+            String(p.contexto_o_enunciado || '').trim()
+              .replace(/«/g, '"')
+              .replace(/»/g, '"')
+          );
 
           const isCase = Boolean(
             p.longitud_enunciado === 'extenso_caso' ||
@@ -7301,21 +7314,22 @@ DIRECTRICES DE EXCELENCIA ACADÉMICA:
 1. DISCIPLINA "${effectiveDiscipline.toUpperCase()}":
    - Las preguntas deben reflejar el estilo de exámenes de grado, certificaciones profesionales o tribunales académicos de esta rama.
    - Prohibido hacer preguntas triviales, de simple memorización de fechas secundarias o de descarte obvio.
-   - Plantea problemas analíticos, diagnósticos diferenciales, deducción de causas y consecuencias, o interpretación rigurosa de preceptos y principios descritos en el material.
+   - Plantea problemas analíticos, diagnósticos diferenciales, deducción de causas y consecuencias, o interpretación rigurosa de preceptos y principios de la disciplina.
 2. FORMATOS PERMITIDOS:
    ${formatInstruction}
 3. REGLAS PARA PREGUNTAS DE OPCIÓN MÚLTIPLE ("multiple-choice"):
    - 4 alternativas plausibles (A, B, C, D) con longitud similar y lenguaje técnico idéntico.
-   - Distractores fundados en confusiones conceptuales típicas de la disciplina en este texto.
+   - Distractores fundados en confusiones conceptuales típicas de la disciplina.
 4. REGLAS PARA PREGUNTAS ABIERTAS CORTAS ("short-answer"):
    - Enunciados precisos que pidan definir, contrastar, justificar un mecanismo o dictaminar un supuesto en 2 a 4 líneas.
    - "idealAnswer": La respuesta modelo concisa, exacta y completa redactada en español formal universitario.
    - "keyPoints": Array con 2 a 4 conceptos o términos clave indispensables que el estudiante debe incluir.
    - "rubric": Criterio breve de evaluación pedagógica.
    - "acceptableAnswers": 2 a 3 variantes sinónimas o redacciones alternativas igualmente válidas.
-5. TODA PREGUNTA debe incluir una explicación exhaustiva fundamentada en la información del documento.
+5. TODA PREGUNTA debe incluir una explicación exhaustiva fundamentada en la evidencia científica o doctrinal del tema.
 6. INTEGRIDAD Y AUTOSUFICIENCIA DEL ENUNCIADO: Si la pregunta describe un caso clínico, paciente, litigio o escenario fáctico concreto, ES OBLIGATORIO redactar la descripción completa de los hechos y síntomas en el campo "pregunta" antes de la interrogación. Queda terminantemente prohibido preguntar por "este paciente" o "el caso citado" sin haber expuesto los antecedentes completos en ese mismo enunciado.
-7. TODO EL CONTENIDO DEBE ESTAR 100% EN ESPAÑOL ACADÉMICO.
+7. PROHIBICIÓN ABSOLUTA DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS): Queda prohibido escribir "según el texto", "descritas en el material", "citadas en el texto", "expuesto en el documento", "en la lectura" o similares. Formula SIEMPRE preguntas directas sobre la materia (conserva instituciones reales como OMS o ADA sin añadir "citadas en el texto").
+8. TODO EL CONTENIDO DEBE ESTAR 100% EN ESPAÑOL ACADÉMICO.
 
 FORMATO DE SALIDA (ESTRICTAMENTE JSON VÁLIDO):
 {
@@ -7375,25 +7389,25 @@ Redacta las ${count} preguntas en formato JSON estricto:`;
 
           const idealAnswer = String(p.respuesta_ideal || p.idealAnswer || opts[correctIdx] || '').trim();
 
-          return {
+          return sanitizeGeneratedQuestionDirectness({
             id: `spec-exam-${Date.now()}-${idx + 1}`,
             type,
             question: String(p.pregunta || `Pregunta de examen ${idx + 1}`).trim(),
             difficulty: (p.dificultad === 'easy' ? 'easy' : p.dificultad === 'medium' ? 'medium' : 'hard') as 'easy' | 'medium' | 'hard',
             topic: String(p.tema || effectiveDiscipline).trim(),
-            explanation: String(p.explicacion || 'Fundamentado en el marco teórico del documento.').trim(),
+            explanation: stripMetaDocumentReferences(String(p.explicacion || 'Fundamentado en la evidencia disciplinar del tema.').trim()),
             options: isShort ? undefined : opts,
             correctIndex: isShort ? undefined : correctIdx,
             idealAnswer: idealAnswer || undefined,
             keyPoints: Array.isArray(p.puntos_clave) ? p.puntos_clave.map(String) : undefined,
             rubric: p.rubrica ? String(p.rubrica) : undefined,
             acceptableAnswers: Array.isArray(p.respuestas_aceptables) ? p.respuestas_aceptables.map(String) : undefined,
-          };
+          });
         });
         return filterCompliantQuestions(mappedQuestions);
       }
   } catch (err) {
-    console.warn('[generateSpecializedExamQuestions] Fallback a preguntas adaptadas del material:', err);
+    console.warn('[generateSpecializedExamQuestions] Fallback a preguntas adaptadas:', err);
   }
 
   // Fallback disciplinar inteligente si falla el endpoint de IA
@@ -7408,34 +7422,34 @@ Redacta las ${count} preguntas en formato JSON estricto:`;
     const sentence = sampleSentences[i % Math.max(1, sampleSentences.length)] || `Principio fundamental de ${effectiveDiscipline}`;
 
     if (isShort) {
-      fallbackList.push({
+      fallbackList.push(sanitizeGeneratedQuestionDirectness({
         id: `spec-exam-fallback-${i + 1}`,
         type: 'short-answer',
-        question: `Explica y fundamenta según el texto el siguiente postulado de ${effectiveDiscipline}: "${sentence.slice(0, 100)}..."`,
+        question: `Explica y fundamenta el siguiente postulado de ${effectiveDiscipline}: "${sentence.slice(0, 100)}..."`,
         difficulty: 'hard',
         topic: effectiveDiscipline,
-        explanation: `La resolución académica se basa en el principio expuesto: "${sentence}".`,
+        explanation: `La resolución académica se basa en el principio: "${sentence}".`,
         idealAnswer: sentence,
         keyPoints: sentence.split(' ').filter(w => w.length > 5).slice(0, 3),
         rubric: 'El estudiante debe resumir el núcleo del concepto y su aplicación analítica.',
         acceptableAnswers: [sentence.toLowerCase()],
-      });
+      }));
     } else {
-      fallbackList.push({
+      fallbackList.push(sanitizeGeneratedQuestionDirectness({
         id: `spec-exam-fallback-${i + 1}`,
         type: 'multiple-choice',
-        question: `Respecto a los contenidos de ${effectiveDiscipline}, ¿cuál de los siguientes enunciados se deduce rigurosamente del texto?`,
+        question: `Respecto a ${effectiveDiscipline}, ¿cuál de los siguientes enunciados es conceptualmente correcto?`,
         difficulty: 'hard',
         topic: effectiveDiscipline,
-        explanation: `El documento establece textualmente: "${sentence}".`,
+        explanation: `Principio verificado: "${sentence}".`,
         options: [
           sentence,
           `Inversión conceptual contradictoria sobre ${effectiveDiscipline}.`,
-          `Interpretación tangencial no sostenida por la bibliografía base.`,
-          `Afirmación genérica que altera el orden de causalidad descrito.`
+          `Interpretación tangencial sin respaldo científico o doctrinal.`,
+          `Afirmación genérica que altera el orden de causalidad.`
         ],
         correctIndex: 0,
-      });
+      }));
     }
   }
 

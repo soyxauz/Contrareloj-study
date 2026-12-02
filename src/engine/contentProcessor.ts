@@ -9,7 +9,7 @@ import { chunkDocument } from './chunker';
 import { LocalVectorStore } from './vectorStore';
 import { resolveQuestionRagEvidences } from './ragExcerptExtractor';
 import { analyzeCanvasContent, IMAGE_FILTER_CONFIG } from '../utils/imageClassifier';
-import { filterCompliantQuestions } from '../utils/questionValidator';
+import { filterCompliantQuestions, sanitizeGeneratedQuestionDirectness } from '../utils/questionValidator';
 import { recognizeImageWithOcr } from '../services/ocrService';
 import JSZip from 'jszip';
 
@@ -466,7 +466,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
   if (facts.length >= 4) {
     const slice = facts.slice(0, 4);
     const bullets = [
-      `Correspondencias fundamentales: Se empareja cada concepto básico con su función directa documentada en el texto.`,
+      `Correspondencias fundamentales: Se empareja cada concepto básico con su función característica.`,
       `Fundamento de anclaje: ` + slice.map(s => `${s.subject} ➔ ${s.predicate}`).slice(0, 2).join('; ') + `.`,
       `Diferenciación conceptual: Cualquier cruce alternativo confunde la estructura o propiedad evaluada.`
     ];
@@ -490,7 +490,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
     const f = facts[i];
     const bullets = [
       `Aseveración verídica: Es correcto que ${f.subject} ${f.predicate}.`,
-      `Fundamento textual: Esta proposición concuerda con exactitud con el marco conceptual expuesto en el texto.`,
+      `Fundamento conceptual: Esta proposición concuerda con el mecanismo o definición científica validada.`,
       `Diferenciación analítica: La opción "Falso" se descarta porque la aseveración no contiene alteraciones ni errores conceptuales.`
     ];
     easyQuestions.push({
@@ -598,22 +598,22 @@ function generateQuestions(text: string, _count: number, category: string): Ques
       ];
       const falseStatements = [
         `${f1.subject} actúa exclusivamente inhibiendo o destruyendo todos los procesos del sistema.`,
-        `Este principio carece de relevancia biológica o conceptual según lo expuesto en el documento.`
+        `Este principio carece de relevancia biológica o conceptual en el funcionamiento de ${f1.subject}.`
       ];
 
       const allOpts = [...correctStatements, ...falseStatements].map((txt, idx) => ({ txt, isCorrect: idx < 2 })).sort(() => Math.random() - 0.5);
       const correctIndices = allOpts.map((o, idx) => o.isCorrect ? idx : -1).filter(idx => idx !== -1);
       const bullets = [
-        `Selección validada: Las afirmaciones correctas sobre ${f1.subject} y ${f2.subject} reflejan fielmente el contenido analizado.`,
-        `Fundamento temático: Ambas proposiciones describen relaciones funcionales comprobadas en el material.`,
-        `Diferenciación analítica: Las alternativas no seleccionadas introducen generalizaciones absolutas o negaciones contrarias al texto.`
+        `Selección validada: Las afirmaciones correctas sobre ${f1.subject} y ${f2.subject} reflejan principios verificados de ${category || 'la disciplina'}.`,
+        `Fundamento temático: Ambas proposiciones describen relaciones funcionales comprobadas.`,
+        `Diferenciación analítica: Las alternativas no seleccionadas introducen generalizaciones absolutas o negaciones conceptualmente erróneas.`
       ];
 
       mediumQuestions.push({
         id: `q-m-ms-${uid()}`,
         type: 'multi-select',
         difficulty: 'medium',
-        question: `Selecciona todas las afirmaciones correctas sobre el tema expuesto en el texto:`,
+        question: `Selecciona todas las afirmaciones correctas sobre ${f1.subject} y ${f2.subject}:`,
         options: allOpts.map(o => o.txt),
         correctIndices,
         topic: f1.subject,
@@ -627,15 +627,15 @@ function generateQuestions(text: string, _count: number, category: string): Ques
   if (facts.length >= 8) {
     const slice = facts.slice(4, 8);
     const bullets = [
-      `Mecanismos y relaciones: Conexión documentada de estructuras y mecanismos con su comportamiento funcional.`,
+      `Mecanismos y relaciones: Conexión funcional entre estructuras, mecanismos y propiedades características.`,
       `Fundamento de anclaje: ` + slice.map(s => `${s.subject} ➔ ${s.predicate}`).slice(0, 2).join('; ') + `.`,
-      `Diferenciación técnica: Cada par obedece a una interacción biológica o conceptual documentada en el texto.`
+      `Diferenciación técnica: Cada par obedece a una interacción funcional o conceptual específica.`
     ];
     mediumQuestions.push({
       id: `q-m-match-${uid()}`,
       type: 'matching',
       difficulty: 'medium',
-      question: `Empareja las siguientes estructuras y mecanismos con su comportamiento documentado:`,
+      question: `Empareja las siguientes estructuras o mecanismos con su comportamiento funcional:`,
       matchingPairs: slice.map(s => ({
         term: s.subject,
         definition: s.predicate.length > 85 ? s.predicate.slice(0, 80) + '…' : s.predicate
@@ -654,7 +654,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
     const options = [f.predicate, ...distPreds].sort(() => Math.random() - 0.5);
     const bullets = [
       `Función clave demostrada: "${f.subject}" desempeña activamente el rol de: ${f.predicate}.`,
-      `Vía causal: Este mecanismo es determinante para el funcionamiento documentado en ${category || 'la temática'}.`,
+      `Vía causal: Este mecanismo es determinante dentro de ${category || 'la disciplina'}.`,
       `Diferenciación conceptual: Las opciones alternativas confunden el propósito o atribuyen funciones de componentes externos.`
     ];
 
@@ -662,7 +662,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
       id: `q-m-caus-${uid()}`,
       type: 'multiple-choice',
       difficulty: 'medium',
-      question: `¿Qué función o rol activo desempeña "${f.subject}" en el contexto estudiado?`,
+      question: `¿Qué función o rol activo desempeña "${f.subject}" dentro de ${category || 'su sistema'}?`,
       options,
       correctIndex: Math.max(0, options.indexOf(f.predicate)),
       topic: f.subject,
@@ -760,7 +760,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
       const correctIndices = opts.map((o, idx) => o.correct ? idx : -1).filter(idx => idx !== -1);
       const bullets = [
         `Discriminación técnica: Únicamente las proposiciones vinculadas a ${f1.subject} y ${f2.subject} conservan rigor científico.`,
-        `Análisis crítico: Los mecanismos y relaciones descritos concuerdan con la bibliografía del documento.`,
+        `Análisis crítico: Los mecanismos y relaciones evaluados responden a principios válidos de ${category || 'la disciplina'}.`,
         `Exclusión de errores: Las opciones descartadas incurren en falacias operativas y premisas inválidas.`
       ];
 
@@ -768,7 +768,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
         id: `q-h-ms-${uid()}`,
         type: 'multi-select',
         difficulty: 'hard',
-        question: `Selecciona todas las proposiciones válidas según los principios descritos:`,
+        question: `Selecciona todas las proposiciones válidas respecto a ${f1.subject} y ${f2.subject}:`,
         options: opts.map(o => o.text),
         correctIndices,
         topic: f1.subject,
@@ -837,7 +837,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
     ...shuffledEasy,
     ...shuffledMedium,
     ...shuffledHard
-  ];
+  ].map(sanitizeGeneratedQuestionDirectness);
 
   return filterCompliantQuestions(finalQuestions);
 }
@@ -1723,18 +1723,37 @@ async function extractContentFromPDF(
             page = await pdf.getPage(i);
             const textContent = await page.getTextContent();
             let lastY: number | null = null;
+            let lastFontSize = 12;
             let pageStr = '';
 
             for (const item of textContent.items as any[]) {
               if (!item.str) continue;
-              if (lastY !== null && Math.abs(item.transform[5] - lastY) > 8) {
-                const dy = Math.abs(item.transform[5] - lastY);
-                pageStr += dy > 21 ? '\n\n' : '\n';
+              const t = item.transform || [12, 0, 0, 12, 0, 0];
+              const curFontSize = Math.max(8, Math.min(48, Math.hypot(t[0] || 0, t[1] || 0) || Math.abs(t[3] || 0) || item.height || lastFontSize));
+              const avgFontSize = (lastFontSize + curFontSize) / 2;
+              const lineBreakThreshold = Math.max(5, Math.min(10, avgFontSize * 0.45));
+              const paraBreakThreshold = Math.max(22, avgFontSize * 1.95);
+              const curY = t[5] ?? 0;
+
+              if (lastY !== null && Math.abs(curY - lastY) > lineBreakThreshold) {
+                const dy = Math.abs(curY - lastY);
+                const trimmedTail = pageStr.replace(/[ \t]+$/, '');
+                const nextTrimmed = item.str.trim();
+                const startsAsNewItem = /^(?:[•●▪▫◦‣⁃*]|\d{1,2}[.)]\s|[ivxIVX]{1,4}[.)]\s)/.test(nextTrimmed);
+                const endsWithDanglingConnector = /\b(?:e|y|o|u|ni|de|del|al|en|con|por|para|sobre|entre|hacia|desde|hasta|según|sin|como|que|cuyo|cuya|cuyos|cuyas|el|la|los|las|un|una|unos|unas|su|sus|es|son|fue|eran|será|se|a)$/i.test(trimmedTail);
+                const startsLowerOrContinuation = /^[a-záéíóúüñ,;:%)]/.test(nextTrimmed);
+
+                if (!startsAsNewItem && (endsWithDanglingConnector || startsLowerOrContinuation)) {
+                  pageStr = trimmedTail + ' ';
+                } else {
+                  pageStr = trimmedTail + (dy > paraBreakThreshold || startsAsNewItem ? '\n\n' : '\n');
+                }
               } else if (pageStr.length > 0 && !pageStr.endsWith(' ') && !pageStr.endsWith('\n') && !item.str.startsWith(' ')) {
                 pageStr += ' ';
               }
               pageStr += item.str;
-              lastY = item.transform[5];
+              lastY = curY;
+              lastFontSize = curFontSize;
             }
 
             // Si la página es escaneada o tiene < 60 caracteres útiles, aplicar OCR local automático
@@ -3355,7 +3374,7 @@ export function generateKitQuestions(kit: StudyKit, count: number = 20): Questio
       const optsA = [card.term, ...distTerms].sort(() => Math.random() - 0.5);
       const bulletsA = [
         `Identificación unívoca: "${card.term}" se define con exactitud como ${card.definition.charAt(0).toLowerCase() + card.definition.slice(1)}.`,
-        `Fundamento conceptual: En ${kit.title || kit.category || 'este material'}, este concepto desempeña una función central de diferenciación temática.`,
+        `Fundamento conceptual: En ${kit.title || kit.category || 'esta área'}, este concepto desempeña una función central de diferenciación temática.`,
         `Diferenciación conceptual: Se distingue netamente de los demás distractores por su función y propiedades específicas.`
       ];
       questions.push({
@@ -3461,7 +3480,11 @@ export function generateKitQuestions(kit: StudyKit, count: number = 20): Questio
     }
   }
 
-  const compliant = filterCompliantQuestions(uniqueQuestions.sort(() => Math.random() - 0.5));
+  const compliant = filterCompliantQuestions(
+    uniqueQuestions
+      .map(sanitizeGeneratedQuestionDirectness)
+      .sort(() => Math.random() - 0.5)
+  );
   const kitChunks = kit.chunks && kit.chunks.length > 0
     ? kit.chunks
     : (cleanText.length >= 60 ? chunkDocument(cleanText, kit.assets || []) : []);
