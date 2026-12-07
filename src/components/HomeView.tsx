@@ -199,6 +199,39 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [showMateriaManagerModal, setShowMateriaManagerModal] = React.useState<boolean>(false);
   const [reassignKitModal, setReassignKitModal] = React.useState<StudyKit | null>(null);
   const [kitMenuOpenId, setKitMenuOpenId] = React.useState<string | null>(null);
+  const [kitMenuAnchor, setKitMenuAnchor] = React.useState<{
+    top: number;
+    right: number;
+    openUp: boolean;
+  } | null>(null);
+  const kitMenuRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    if (!kitMenuOpenId) return;
+    const closeMenu = () => {
+      setKitMenuOpenId(null);
+      setKitMenuAnchor(null);
+    };
+    const handlePointerDown = (ev: PointerEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (kitMenuRef.current && target && kitMenuRef.current.contains(target)) return;
+      if (target?.closest('[data-kit-menu-trigger="true"]')) return;
+      closeMenu();
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') closeMenu();
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('scroll', closeMenu, true);
+    window.addEventListener('resize', closeMenu);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', closeMenu, true);
+      window.removeEventListener('resize', closeMenu);
+    };
+  }, [kitMenuOpenId]);
 
   // Sincronizacion de temas de materias en tiempo real desde IndexedDB y Google Drive
   React.useEffect(() => {
@@ -982,9 +1015,26 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                         <div className="relative">
                           <button
                             type="button"
+                            data-kit-menu-trigger="true"
+                            aria-haspopup="menu"
+                            aria-expanded={isMenuOpen}
                             onClick={(e) => {
                               e.stopPropagation();
-                              setKitMenuOpenId(isMenuOpen ? null : kit.id);
+                              if (isMenuOpen) {
+                                setKitMenuOpenId(null);
+                                setKitMenuAnchor(null);
+                              } else {
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                const estMenuHeight = 148;
+                                const spaceBelow = window.innerHeight - rect.bottom;
+                                const openUp = spaceBelow < estMenuHeight + 16 && rect.top > estMenuHeight + 16;
+                                setKitMenuAnchor({
+                                  top: openUp ? rect.top - 6 : rect.bottom + 6,
+                                  right: Math.max(12, window.innerWidth - rect.right),
+                                  openUp,
+                                });
+                                setKitMenuOpenId(kit.id);
+                              }
                             }}
                             title="Opciones de este Study Kit"
                             className={`active-press p-2 sm:p-1.5 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg transition-[transform,background-color] cursor-pointer ${
@@ -1003,72 +1053,6 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                           >
                             <MoreVertical className="w-4 h-4" />
                           </button>
-
-                          {/* Dropdown contextual */}
-                          {isMenuOpen && (
-                            <div
-                              className={`absolute right-0 top-full mt-1.5 w-44 rounded-2xl border shadow-2xl py-1.5 z-30 animate-fadeIn ${
-                                theme === 'dark'
-                                  ? 'bg-thea-surface border-thea-border text-slate-200'
-                                  : 'thea-glass-modal text-zinc-950'
-                              }`}
-                              onClick={e => e.stopPropagation()}
-                            >
-                              {onShareKit && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setKitMenuOpenId(null);
-                                    onShareKit(kit);
-                                  }}
-                                  className={`w-full px-3.5 py-2 text-left text-xs flex items-center gap-2 transition-colors cursor-pointer ${
-                                    theme === 'dark'
-                                      ? 'text-slate-200 hover:bg-thea-surfaceLight hover:text-white'
-                                      : 'text-slate-700 hover:bg-slate-100 hover:text-zinc-950 font-medium'
-                                  }`}
-                                >
-                                  <Share2 className="w-3.5 h-3.5 text-sky-400" />
-                                  <span>Compartir Kit</span>
-                                </button>
-                              )}
-
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setKitMenuOpenId(null);
-                                  setReassignKitModal(kit);
-                                }}
-                                className={`w-full px-3.5 py-2 text-left text-xs flex items-center gap-2 transition-colors cursor-pointer ${
-                                  theme === 'dark'
-                                    ? 'text-slate-200 hover:bg-thea-surfaceLight hover:text-white'
-                                    : 'text-slate-700 hover:bg-slate-100 hover:text-zinc-950 font-medium'
-                                }`}
-                              >
-                                <FolderInput className="w-3.5 h-3.5 text-amber-500" />
-                                <span>Cambiar Materia</span>
-                              </button>
-
-                              {onDeleteKit && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setKitMenuOpenId(null);
-                                    if (window.confirm(`¿Seguro que deseas eliminar el Study Kit "${kit.title}"?`)) {
-                                      onDeleteKit(kit.id);
-                                    }
-                                  }}
-                                  className={`w-full px-3.5 py-2 text-left text-xs flex items-center gap-2 transition-colors cursor-pointer border-t ${
-                                    theme === 'dark'
-                                      ? 'text-rose-400 hover:bg-rose-950/40 hover:text-rose-300 border-thea-border/80'
-                                      : 'text-rose-600 hover:bg-rose-50 hover:text-rose-700 border-slate-100 font-medium'
-                                  }`}
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  <span>Eliminar Kit</span>
-                                </button>
-                              )}
-                            </div>
-                          )}
                         </div>
                     )}
                     </div>
@@ -1748,6 +1732,97 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
         </div>,
         document.body
       )}
+
+      {/* Menú contextual del Study Kit renderizado mediante Portal por encima de cualquier tarjeta */}
+      {kitMenuOpenId && kitMenuAnchor && typeof document !== 'undefined' && (() => {
+        const activeMenuKit = kits.find(k => k.id === kitMenuOpenId);
+        if (!activeMenuKit) return null;
+        return createPortal(
+          <div
+            ref={kitMenuRef}
+            role="menu"
+            style={{
+              top: `${kitMenuAnchor.top}px`,
+              right: `${kitMenuAnchor.right}px`,
+              transform: kitMenuAnchor.openUp ? 'translateY(-100%)' : 'none',
+              transformOrigin: kitMenuAnchor.openUp ? 'bottom right' : 'top right',
+            }}
+            className={`fixed z-[9999] w-48 rounded-2xl border py-1.5 backdrop-blur-xl animate-fadeIn ${
+              theme === 'dark'
+                ? 'bg-[#120d1e]/[0.98] border-white/[0.15] text-slate-200 shadow-[0_16px_42px_rgba(0,0,0,0.88),inset_0_1px_0_rgba(255,255,255,0.14)]'
+                : theme === 'kitty'
+                ? 'bg-[#fff7fb]/[0.98] border-pink-200 text-pink-950 shadow-[0_14px_34px_rgba(236,72,153,0.18)]'
+                : 'bg-white/[0.98] border-slate-200 text-zinc-950 shadow-[0_14px_34px_rgba(15,23,42,0.16)]'
+            }`}
+            onClick={e => e.stopPropagation()}
+          >
+            {onShareKit && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setKitMenuOpenId(null);
+                  setKitMenuAnchor(null);
+                  onShareKit(activeMenuKit);
+                }}
+                className={`w-full px-3.5 py-2 text-left text-xs flex items-center gap-2 transition-[background-color,color,transform] duration-150 cursor-pointer active:scale-[0.98] ${
+                  theme === 'dark'
+                    ? 'text-slate-200 hover:bg-white/[0.08] hover:text-white'
+                    : theme === 'kitty'
+                    ? 'text-pink-900 hover:bg-pink-100/70 font-medium'
+                    : 'text-slate-700 hover:bg-slate-100 hover:text-zinc-950 font-medium'
+                }`}
+              >
+                <Share2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span>Compartir Kit</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setKitMenuOpenId(null);
+                setKitMenuAnchor(null);
+                setReassignKitModal(activeMenuKit);
+              }}
+              className={`w-full px-3.5 py-2 text-left text-xs flex items-center gap-2 transition-[background-color,color,transform] duration-150 cursor-pointer active:scale-[0.98] ${
+                theme === 'dark'
+                  ? 'text-slate-200 hover:bg-white/[0.08] hover:text-white'
+                  : theme === 'kitty'
+                  ? 'text-pink-900 hover:bg-pink-100/70 font-medium'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-zinc-950 font-medium'
+              }`}
+            >
+              <FolderInput className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span>Cambiar Materia</span>
+            </button>
+
+            {onDeleteKit && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setKitMenuOpenId(null);
+                  setKitMenuAnchor(null);
+                  if (window.confirm(`¿Seguro que deseas eliminar el Study Kit "${activeMenuKit.title}"?`)) {
+                    onDeleteKit(activeMenuKit.id);
+                  }
+                }}
+                className={`w-full px-3.5 py-2 mt-0.5 text-left text-xs flex items-center gap-2 transition-[background-color,color,transform] duration-150 cursor-pointer active:scale-[0.98] border-t ${
+                  theme === 'dark'
+                    ? 'text-rose-400 hover:bg-rose-950/50 hover:text-rose-300 border-white/[0.08]'
+                    : 'text-rose-600 hover:bg-rose-50 hover:text-rose-700 border-slate-100 font-medium'
+                }`}
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Eliminar Kit</span>
+              </button>
+            )}
+          </div>,
+          document.body
+        );
+      })()}
 
     </div>
   );
