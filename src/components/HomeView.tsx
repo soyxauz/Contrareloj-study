@@ -15,8 +15,6 @@ import {
   BarChart3,
   ArrowRight,
   ChevronRight,
-  Flame,
-  Trophy,
   Zap,
   Globe,
   Trash2,
@@ -533,8 +531,8 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
     <div className="w-full max-w-6xl mx-auto px-2.5 sm:px-5 lg:px-6 py-3 sm:py-6 min-w-0 overflow-x-hidden">
 
       {/* ── Header de Espacio de Estudio (Estilo Linear / Raycast Studio) ── */}
-      <section className="mb-5 sm:mb-6 w-full max-w-full min-w-0">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 sm:mb-5 w-full max-w-full min-w-0">
+      <section className="mb-4 sm:mb-5 w-full max-w-full min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 w-full max-w-full min-w-0">
           <div className="flex items-center gap-3 min-w-0">
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white truncate">
               Tus Study Kits
@@ -618,201 +616,6 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               <BarChart3 className="w-3.5 h-3.5 text-slate-400" />
               <span>Analíticas</span>
             </button>
-          </div>
-        </div>
-
-        {/* ── Micro-Tarjetas de Telemetría Studio (Estilo Apple / Linear Studio) ── */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-4 mb-6 w-full max-w-full min-w-0">
-          {/* Card 1: Racha */}
-          <div
-            className={`p-2.5 sm:p-4 rounded-xl sm:rounded-2xl flex flex-col justify-between cursor-default select-none border transition-colors min-w-0 overflow-hidden ${
-              theme === 'dark'
-                ? 'bg-white/[0.02] border-white/[0.07] shadow-sm shadow-black/20 text-white'
-                : 'thea-glass-card text-zinc-950'
-            }`}
-            style={{
-              boxShadow: theme === 'dark' ? 'inset 0 1px 0 rgba(255, 255, 255, 0.06)' : undefined,
-            }}
-          >
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <span className={`text-[11px] font-semibold tracking-wider uppercase truncate ${
-                theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-600' : 'text-slate-400'
-              }`}>
-                Racha Activa
-              </span>
-              <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 border ${
-                theme === 'light'
-                  ? 'bg-slate-100 border-slate-200 text-slate-700'
-                  : theme === 'kitty'
-                  ? 'bg-pink-50 border-pink-200 text-pink-600'
-                  : 'bg-white/[0.04] border-white/[0.08] text-slate-300'
-              }`}>
-                <Flame className="w-3.5 h-3.5" />
-              </div>
-            </div>
-            <div>
-              <div className="flex items-baseline">
-                <span className={`text-xl sm:text-2xl font-bold tracking-tight tabular-nums ${
-                  theme === 'dark' ? 'text-white' : 'text-zinc-950'
-                }`}>
-                  {globalStats.realStreakDays}
-                </span>
-                <span className={`text-xs font-medium ml-1.5 ${
-                  theme === 'dark' ? 'text-slate-400' : 'text-slate-500'
-                }`}>
-                  {globalStats.realStreakDays === 1 ? 'día' : 'días'}
-                </span>
-              </div>
-              <p className={`text-[11px] mt-1 font-normal truncate ${
-                theme === 'kitty' ? 'text-pink-700/80' : 'text-slate-500'
-              }`}>
-                {globalStats.realStreakDays > 0 ? 'Constancia activa' : 'Comienza hoy'}
-              </p>
-            </div>
-          </div>
-
-          {/* Card 2: Preguntas */}
-          <div
-            className={`p-2.5 sm:p-4 rounded-xl sm:rounded-2xl flex flex-col justify-between cursor-default select-none border transition-colors min-w-0 overflow-hidden ${
-              theme === 'dark'
-                ? 'bg-white/[0.02] border-white/[0.07] shadow-sm shadow-black/20 text-white'
-                : 'thea-glass-card text-zinc-950'
-            }`}
-            style={{
-              boxShadow: theme === 'dark' ? 'inset 0 1px 0 rgba(255, 255, 255, 0.06)' : undefined,
-            }}
-          >
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <span className={`text-[11px] font-semibold tracking-wider uppercase truncate ${
-                theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-600' : 'text-slate-400'
-              }`}>
-                Preguntas
-              </span>
-              <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 border ${
-                theme === 'light'
-                  ? 'bg-slate-100 border-slate-200 text-slate-700'
-                  : theme === 'kitty'
-                  ? 'bg-pink-50 border-pink-200 text-pink-600'
-                  : 'bg-white/[0.04] border-white/[0.08] text-slate-300'
-              }`}>
-                <Brain className="w-3.5 h-3.5" />
-              </div>
-            </div>
-            <div>
-              <div className="flex items-baseline">
-                <span className={`text-xl sm:text-2xl font-bold tracking-tight tabular-nums ${
-                  theme === 'dark' ? 'text-white' : 'text-zinc-950'
-                }`}>
-                  {globalStats.totalQuestions}
-                </span>
-                <span className={`text-xs font-medium ml-1.5 ${
-                  theme === 'dark' ? 'text-slate-400' : 'text-slate-500'
-                }`}>
-                  reactivos
-                </span>
-              </div>
-              <p className={`text-[11px] mt-1 font-normal truncate ${
-                theme === 'kitty' ? 'text-pink-700/80' : 'text-slate-500'
-              }`}>
-                En tu biblioteca
-              </p>
-            </div>
-          </div>
-
-          {/* Card 3: Flashcards */}
-          <div
-            className={`p-2.5 sm:p-4 rounded-xl sm:rounded-2xl flex flex-col justify-between cursor-default select-none border transition-colors min-w-0 overflow-hidden ${
-              theme === 'dark'
-                ? 'bg-white/[0.02] border-white/[0.07] shadow-sm shadow-black/20 text-white'
-                : 'thea-glass-card text-zinc-950'
-            }`}
-            style={{
-              boxShadow: theme === 'dark' ? 'inset 0 1px 0 rgba(255, 255, 255, 0.06)' : undefined,
-            }}
-          >
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <span className={`text-[11px] font-semibold tracking-wider uppercase truncate ${
-                theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-600' : 'text-slate-400'
-              }`}>
-                Flashcards
-              </span>
-              <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 border ${
-                theme === 'light'
-                  ? 'bg-slate-100 border-slate-200 text-slate-700'
-                  : theme === 'kitty'
-                  ? 'bg-pink-50 border-pink-200 text-pink-600'
-                  : 'bg-white/[0.04] border-white/[0.08] text-slate-300'
-              }`}>
-                <Layers className="w-3.5 h-3.5" />
-              </div>
-            </div>
-            <div>
-              <div className="flex items-baseline">
-                <span className={`text-xl sm:text-2xl font-bold tracking-tight tabular-nums ${
-                  theme === 'dark' ? 'text-white' : 'text-zinc-950'
-                }`}>
-                  {globalStats.totalFlashcardsMastered}/{globalStats.totalFlashcards}
-                </span>
-                <span className={`text-xs font-medium ml-1.5 ${
-                  theme === 'dark' ? 'text-slate-400' : 'text-slate-500'
-                }`}>
-                  fichas
-                </span>
-              </div>
-              <p className={`text-[11px] mt-1 font-normal truncate ${
-                theme === 'kitty' ? 'text-pink-700/80' : 'text-slate-500'
-              }`}>
-                Memorización activa
-              </p>
-            </div>
-          </div>
-
-          {/* Card 4: Study Kits */}
-          <div
-            className={`p-2.5 sm:p-4 rounded-xl sm:rounded-2xl flex flex-col justify-between cursor-default select-none border transition-colors min-w-0 overflow-hidden ${
-              theme === 'dark'
-                ? 'bg-white/[0.02] border-white/[0.07] shadow-sm shadow-black/20 text-white'
-                : 'thea-glass-card text-zinc-950'
-            }`}
-            style={{
-              boxShadow: theme === 'dark' ? 'inset 0 1px 0 rgba(255, 255, 255, 0.06)' : undefined,
-            }}
-          >
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <span className={`text-[11px] font-semibold tracking-wider uppercase truncate ${
-                theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-600' : 'text-slate-400'
-              }`}>
-                Study Kits
-              </span>
-              <div className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 border ${
-                theme === 'light'
-                  ? 'bg-slate-100 border-slate-200 text-slate-700'
-                  : theme === 'kitty'
-                  ? 'bg-pink-50 border-pink-200 text-pink-600'
-                  : 'bg-white/[0.04] border-white/[0.08] text-slate-300'
-              }`}>
-                <Trophy className="w-3.5 h-3.5" />
-              </div>
-            </div>
-            <div>
-              <div className="flex items-baseline">
-                <span className={`text-xl sm:text-2xl font-bold tracking-tight tabular-nums ${
-                  theme === 'dark' ? 'text-white' : 'text-zinc-950'
-                }`}>
-                  {kits.length}
-                </span>
-                <span className={`text-xs font-medium ml-1.5 ${
-                  theme === 'dark' ? 'text-slate-400' : 'text-slate-500'
-                }`}>
-                  {kits.length === 1 ? 'kit' : 'kits'}
-                </span>
-              </div>
-              <p className={`text-[11px] mt-1 font-normal truncate ${
-                theme === 'kitty' ? 'text-pink-700/80' : 'text-slate-500'
-              }`}>
-                Activos en tu espacio
-              </p>
-            </div>
           </div>
         </div>
       </section>
