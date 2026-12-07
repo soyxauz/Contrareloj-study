@@ -107,12 +107,19 @@ export const Navbar: React.FC<NavbarProps> = ({
       <div className="w-full max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-1.5 sm:gap-4 min-w-0">
         {/* Left Side: Logo & Minimal Wordmark + 3-Button Theme Switcher */}
         <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 sm:gap-2.5 cursor-pointer shrink-0" onClick={() => onSelectMode('home')}>
+          <button
+            type="button"
+            onClick={() => onSelectMode('home')}
+            aria-label="Ir al inicio de ContraReloj Study"
+            className="flex items-center gap-1.5 sm:gap-2.5 cursor-pointer shrink-0 text-left bg-transparent border-0 p-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 rounded-lg"
+          >
             {theme === 'kitty' ? (
               <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl flex items-center justify-center shrink-0 tracking-tight shadow-sm transition-transform active:scale-95 bg-gradient-to-br from-pink-500 to-rose-400 p-0.5 shadow-pink-500/30 overflow-hidden">
                 <img
                   src={HELLO_KITTY_PNG_DATA_URL}
                   alt="Hello Kitty Logo"
+                  width={28}
+                  height={28}
                   className="w-full h-full object-contain select-none pointer-events-none drop-shadow-xs"
                   draggable={false}
                 />
@@ -136,7 +143,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 theme === 'kitty' ? 'text-pink-600 font-medium' : theme === 'light' ? 'text-slate-500' : 'text-slate-400'
               }`}>Study</span>
             </div>
-          </div>
+          </button>
 
           {/* Interruptor de 3 botones (Luna, Sol, Kitty) al lado del nombre */}
           <ThemeSwitcher currentTheme={theme} onSelectTheme={setTheme} />
@@ -317,8 +324,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <span className="hidden md:inline max-w-[90px] truncate">{currentUser.displayName}</span>
                 </div>
                 <button
+                  type="button"
                   onClick={onLogout}
                   title="Cerrar Sesión"
+                  aria-label="Cerrar sesión"
                   className={`active-press p-1.5 rounded-lg transition-colors cursor-pointer ${
                     theme === 'dark'
                       ? 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
@@ -352,7 +361,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Navigation Tabs — only visible in study modes */}
       {showModeTabs && (
-        <div className="w-full max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 flex items-center gap-1.5 sm:gap-2 overflow-x-auto py-2 sm:py-2.5 scrollbar-none border-t border-thea-border/40 text-xs sm:text-sm font-medium touch-pan-x min-w-0">
+        <nav aria-label="Modos de estudio" className="w-full max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 flex items-center gap-1.5 sm:gap-2 overflow-x-auto py-2 sm:py-2.5 scrollbar-none border-t border-thea-border/40 text-xs sm:text-sm font-medium touch-pan-x min-w-0">
           {modes.map(mode => {
             const active = currentMode === mode.id;
             return (
@@ -393,7 +402,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             );
           })}
-        </div>
+        </nav>
       )}
     </header>
   );

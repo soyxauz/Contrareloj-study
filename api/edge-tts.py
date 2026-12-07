@@ -1,8 +1,40 @@
 from http.server import BaseHTTPRequestHandler
-import json
+from urllib.parse import urlparse
 import asyncio
+import json
 import re
+import sys
 import edge_tts
+
+MAX_BODY_BYTES = 65536
+MAX_RAW_TEXT_CHARS = 8000
+MAX_TTS_CHARS = 5000
+MAX_AUDIO_BYTES = 5 * 1024 * 1024
+VOICE_PATTERN = re.compile(r'^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9-]+Neural$')
+RATE_PATTERN = re.compile(r'^[+-]?\d{1,3}%$')
+PITCH_PATTERN = re.compile(r'^[+-]?\d{1,3}Hz$')
+
+
+def is_allowed_origin(origin: str, req_host: str) -> bool:
+    if not origin:
+        return True
+    try:
+        parsed = urlparse(origin)
+        host = (parsed.hostname or '').lower()
+        if req_host and parsed.netloc == req_host and (parsed.scheme == 'https' or host in ('localhost', '127.0.0.1')):
+            return True
+        if parsed.scheme == 'https':
+            if host == 'contrareloj-study-ynjt.vercel.app':
+                return True
+            if re.fullmatch(r'contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app', host):
+                return True
+            if host in ('contrareloj.study', 'www.contrareloj.study'):
+                return True
+        if parsed.scheme == 'http' and host in ('localhost', '127.0.0.1'):
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def sanitize_tts_text(raw_text: str) -> str:
@@ -53,36 +85,119 @@ def sanitize_tts_text(raw_text: str) -> str:
 
 
 class handler(BaseHTTPRequestHandler):
+    def _write_cors_headers(self, origin: str, req_host: str):
+        self.send_header('Vary', 'Origin')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        if origin and is_allowed_origin(origin, req_host):
+            self.send_header('Access-Control-Allow-Origin', origin)
+
     def do_OPTIONS(self):
+        origin = (self.headers.get('Origin') or '').strip()
+        req_host = (self.headers.get('X-Forwarded-Host') or self.headers.get('Host') or '').split(',')[0].strip()
+        if origin and not is_allowed_origin(origin, req_host):
+            self.send_response(403)
+            self._write_cors_headers(origin, req_host)
+            self.end_headers()
+            return
         self.send_response(200)
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With')
+        self._write_cors_headers(origin, req_host)
+        self.send_header('Access-Control-Allow-Methods', 'POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
         self.end_headers()
 
     def do_POST(self):
-        content_length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(content_length)
-        try:
-            data = json.loads(body.decode('utf-8'))
-            text = sanitize_tts_text(data.get('text') or '')
-            voice = data.get('voice') or 'es-ES-ElviraNeural'
-            rate = data.get('rate')
-            pitch = data.get('pitch')
+        origin = (self.headers.get('Origin') or '').strip()
+        req_host = (self.headers.get('X-Forwarded-Host') or self.headers.get('Host') or '').split(',')[0].strip()
+        if origin and not is_allowed_origin(origin, req_host):
+            self.send_response(403)
+            self.send_header('Content-Type', 'application/json')
+            self._write_cors_headers(origin, req_host)
+            self.end_headers()
+            self.wfile.write(json.dumps({'error': 'Origen no permitido'}).encode('utf-8'))
+            return
 
+        try:
+            raw_len = (self.headers.get('Content-Length') or '').strip()
+            try:
+                content_length = int(raw_len)
+            except (TypeError, ValueError):
+                content_length = -1
+
+            if content_length <= 0:
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self._write_cors_headers(origin, req_host)
+                self.end_headers()
+                self.wfile.write(json.dumps({'error': 'Content-Length requerido'}).encode('utf-8'))
+                return
+
+            if content_length > MAX_BODY_BYTES:
+                self.send_response(413)
+                self.send_header('Content-Type', 'application/json')
+                self._write_cors_headers(origin, req_host)
+                self.end_headers()
+                self.wfile.write(json.dumps({'error': 'Payload demasiado grande'}).encode('utf-8'))
+                return
+
+            body = self.rfile.read(content_length)
+            data = json.loads(body.decode('utf-8'))
+            if not isinstance(data, dict):
+                raise ValueError('Body JSON debe ser un objeto')
+
+            raw_text = str(data.get('text') or '')
+            if len(raw_text) > MAX_RAW_TEXT_CHARS:
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self._write_cors_headers(origin, req_host)
+                self.end_headers()
+                self.wfile.write(json.dumps({'error': 'Texto excede el límite permitido'}).encode('utf-8'))
+                return
+
+            text = sanitize_tts_text(raw_text)
             if not text:
                 self.send_response(400)
                 self.send_header('Content-Type', 'application/json')
-                self.send_header('Access-Control-Allow-Origin', '*')
+                self._write_cors_headers(origin, req_host)
                 self.end_headers()
                 self.wfile.write(json.dumps({'error': 'Texto vacio para sintesis'}).encode('utf-8'))
                 return
 
+            if len(text) > MAX_TTS_CHARS:
+                text = text[:MAX_TTS_CHARS]
+
+            voice = str(data.get('voice') or 'es-ES-ElviraNeural').strip()
+            if not VOICE_PATTERN.fullmatch(voice):
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self._write_cors_headers(origin, req_host)
+                self.end_headers()
+                self.wfile.write(json.dumps({'error': 'Voz no válida'}).encode('utf-8'))
+                return
+
+            rate = data.get('rate')
+            pitch = data.get('pitch')
             kwargs = {}
-            if rate:
-                kwargs['rate'] = rate
-            if pitch:
-                kwargs['pitch'] = pitch
+            if rate is not None and str(rate).strip() != '':
+                rate_str = str(rate).strip()
+                if not RATE_PATTERN.fullmatch(rate_str):
+                    self.send_response(400)
+                    self.send_header('Content-Type', 'application/json')
+                    self._write_cors_headers(origin, req_host)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'error': 'Parámetro rate inválido'}).encode('utf-8'))
+                    return
+                kwargs['rate'] = rate_str
+
+            if pitch is not None and str(pitch).strip() != '':
+                pitch_str = str(pitch).strip()
+                if not PITCH_PATTERN.fullmatch(pitch_str):
+                    self.send_response(400)
+                    self.send_header('Content-Type', 'application/json')
+                    self._write_cors_headers(origin, req_host)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'error': 'Parámetro pitch inválido'}).encode('utf-8'))
+                    return
+                kwargs['pitch'] = pitch_str
 
             async def synth():
                 communicate = edge_tts.Communicate(text, voice, **kwargs)
@@ -90,23 +205,27 @@ class handler(BaseHTTPRequestHandler):
                 async for chunk in communicate.stream():
                     if chunk["type"] == "audio":
                         audio.extend(chunk["data"])
+                        if len(audio) > MAX_AUDIO_BYTES:
+                            raise ValueError('Audio excede límite de tamaño')
                 return bytes(audio)
 
-            audio_data = asyncio.run(synth())
+            audio_data = asyncio.run(asyncio.wait_for(synth(), timeout=20.0))
 
             if not audio_data:
-                raise Exception('No se generaron datos de audio de Azure Neural')
+                raise RuntimeError('No se generaron datos de audio de Azure Neural')
 
             self.send_response(200)
             self.send_header('Content-Type', 'audio/mpeg')
             self.send_header('Content-Length', str(len(audio_data)))
-            self.send_header('Cache-Control', 'public, max-age=86400, s-maxage=86400')
-            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Cache-Control', 'no-store')
+            self._write_cors_headers(origin, req_host)
             self.end_headers()
             self.wfile.write(audio_data)
         except Exception as e:
+            print(f'[edge-tts] error: {repr(e)}', file=sys.stderr)
             self.send_response(500)
             self.send_header('Content-Type', 'application/json')
-            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Cache-Control', 'no-store')
+            self._write_cors_headers(origin, req_host)
             self.end_headers()
-            self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
+            self.wfile.write(json.dumps({'error': 'Error al sintetizar audio'}).encode('utf-8'))

@@ -1,0 +1,27 @@
+{
+  "name": "ContraReloj Study",
+  "short_name": "ContraReloj",
+  "description": "Plataforma web de estudio activo con IA, flashcards, guías KaTeX, podcasts educativos y cuestionarios RAG.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090314",
+  "theme_color": "#090314",
+  "lang": "es",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/favicon-32x32.png",
+      "sizes": "32x32",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    }
+  ]
+}

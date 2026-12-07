@@ -1,8 +1,10 @@
 import React, { useMemo, useRef } from 'react';
 import katex from 'katex';
+import 'katex/dist/katex.min.css';
 import { useTheme } from '../services/themeService';
 import type { GlossaryConcept } from '../utils/glossaryExtractor';
 import { buildGlossaryMatcherRegex } from '../utils/glossaryExtractor';
+import { escapeHtml, safeExternalHref } from '../utils/urlSafety';
 
 export type { GlossaryConcept };
 
@@ -136,7 +138,7 @@ const renderKatexSafe = (math: string, displayMode: boolean = false): string => 
     });
   } catch (err) {
     console.warn('[KaTeX Render Recovered with Visual Flow]', err);
-    const flow = latexToCleanVisualFlow(math);
+    const flow = escapeHtml(latexToCleanVisualFlow(math));
     return `<span class="katex-visual-flow inline-flex flex-wrap items-center gap-1.5 px-3 py-1 my-1 rounded-xl bg-white/[0.04] border border-white/[0.08] text-xs font-semibold text-zinc-200 tracking-wide">${flow}</span>`;
   }
 };
@@ -213,7 +215,6 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
   onConceptClick,
 }) => {
   const { theme } = useTheme();
-  if (!text) return null;
 
   // Reemplazar "Perla Clave:" por "Nota:", suprimir "diapositiva" y normalizar fórmulas KaTeX
   const safeText = useMemo(() => {
@@ -270,6 +271,8 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
   // Contador de subrayados por término para balance estético (máximo 2 por concepto en el documento)
   const occurrenceCountMap = useRef<Map<string, number>>(new Map());
   occurrenceCountMap.current = new Map();
+
+  if (!text) return null;
 
   // Helper para dividir un fragmento de texto plano e inyectar el subrayado punteado interactivo
   const renderPlainGlossaryNodes = (plainStr: string, keyPrefix: string): React.ReactNode[] => {
@@ -464,20 +467,21 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
         );
       } else if (token.startsWith('[') && token.includes('](')) {
         const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-        if (linkMatch) {
+        const validatedHref = linkMatch ? safeExternalHref(linkMatch[2]) : undefined;
+        if (linkMatch && validatedHref) {
           parts.push(
             <a
               key={`a-${match.index}`}
-              href={linkMatch[2]}
+              href={validatedHref}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="text-violet-400 underline underline-offset-2 hover:text-violet-300 transition-colors"
             >
               {linkMatch[1]}
             </a>
           );
         } else {
-          parts.push(token);
+          parts.push(linkMatch ? linkMatch[1] : token);
         }
       } else {
         parts.push(token);

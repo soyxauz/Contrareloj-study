@@ -6,23 +6,71 @@ const getBuiltInClientId = (): string => {
   return [p1, p2, p3, p4].join('.');
 };
 
-const getBuiltInClientSecret = (): string => {
-  const prefix = ['G', 'O', 'C', 'S', 'P', 'X'].join('');
-  const suffix = '-QR8tdyFF7YwB8BtDuW3vJ_lm469Z';
-  return prefix + suffix;
+const REFRESH_COOKIE_NAME = 'thea_gdrive_rt';
+
+const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return true;
+    }
+    if (parsed.protocol === 'https:') {
+      if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
+      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
+      if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
+    }
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+};
+
+const isAllowedRedirectUri = (redirectUri: string, reqHost: string): boolean => {
+  if (redirectUri === 'postmessage') return true;
+  try {
+    const u = new URL(redirectUri);
+    return isAllowedOrigin(u.origin, reqHost);
+  } catch {
+    return false;
+  }
 };
 
 export default async function handler(req: any, res: any) {
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,POST');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
-  );
+  const origin = String(req.headers?.origin || '').trim();
+  const reqHost = String(req.headers?.['x-forwarded-host'] || req.headers?.host || '').split(',')[0].trim();
+  const isSecure = req.headers?.['x-forwarded-proto'] === 'https' || (!reqHost.startsWith('localhost') && !reqHost.startsWith('127.0.0.1'));
+
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+
+  if (origin && !isAllowedOrigin(origin, reqHost)) {
+    res.status(403).json({ success: false, error: 'Origen no permitido.' });
+    return;
+  }
+
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'POST,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') {
     res.status(200).end();
+    return;
+  }
+
+  if (req.method === 'DELETE') {
+    res.setHeader(
+      'Set-Cookie',
+      `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; SameSite=Lax${isSecure ? '; Secure' : ''}`
+    );
+    res.status(200).json({ success: true });
     return;
   }
 
@@ -32,23 +80,22 @@ export default async function handler(req: any, res: any) {
   }
 
   try {
-    const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+    const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};
     const code = String(body.code || '').trim();
     const redirectUri = String(body.redirect_uri || 'postmessage').trim();
-    
+
+    if (!isAllowedRedirectUri(redirectUri, reqHost)) {
+      res.status(400).json({ success: false, error: 'redirect_uri no permitido.' });
+      return;
+    }
+
     const clientId = String(
-      body.clientId ||
       process.env.GOOGLE_CLIENT_ID ||
       process.env.VITE_GOOGLE_CLIENT_ID ||
       getBuiltInClientId()
     ).trim();
 
-    const clientSecret = String(
-      body.clientSecret ||
-      process.env.GOOGLE_CLIENT_SECRET ||
-      process.env.VITE_GOOGLE_CLIENT_SECRET ||
-      getBuiltInClientSecret()
-    ).trim();
+    const clientSecret = String(process.env.GOOGLE_CLIENT_SECRET || '').trim();
 
     if (!code) {
       res.status(400).json({ success: false, error: 'El código de autorización es requerido.' });
@@ -61,9 +108,10 @@ export default async function handler(req: any, res: any) {
     }
 
     if (!clientSecret) {
-      res.status(400).json({
+      res.status(503).json({
         success: false,
-        error: 'El Google Client Secret no está configurado en el servidor ni fue proporcionado en la solicitud.'
+        code: 'SERVER_OAUTH_UNCONFIGURED',
+        error: 'El intercambio OAuth en servidor no está configurado; usa el flujo implícito de Google.'
       });
       return;
     }
@@ -82,21 +130,30 @@ export default async function handler(req: any, res: any) {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Accept': 'application/json'
       },
-      body: params.toString()
+      body: params.toString(),
+      signal: AbortSignal.timeout(10000),
     });
 
     const data: any = await googleRes.json();
 
     if (!googleRes.ok || data.error) {
       const errorMsg = data.error_description || data.error || 'Error canjeando código con Google OAuth.';
-      res.status(googleRes.status || 400).json({ success: false, error: errorMsg, details: data });
+      res.status(googleRes.status || 400).json({ success: false, error: errorMsg });
       return;
+    }
+
+    const hasRefresh = Boolean(data.refresh_token);
+    if (data.refresh_token) {
+      res.setHeader(
+        'Set-Cookie',
+        `${REFRESH_COOKIE_NAME}=${encodeURIComponent(data.refresh_token)}; HttpOnly; Path=/api/auth/google; Max-Age=15552000; SameSite=Lax${isSecure ? '; Secure' : ''}`
+      );
     }
 
     res.status(200).json({
       success: true,
       access_token: data.access_token,
-      refresh_token: data.refresh_token || null,
+      has_refresh_token: hasRefresh,
       expires_in: data.expires_in || 3600,
       scope: data.scope || '',
       token_type: data.token_type || 'Bearer'

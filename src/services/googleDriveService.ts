@@ -36,8 +36,8 @@ import {
   type CustomMateria
 } from './materiaService';
 import { getStoredTheme, setStoredTheme } from './themeService';
-import { generateKitQuestions } from '../engine/contentProcessor';
 import { compressAssetsForSharing } from '../utils/imageCompressor';
+import { sanitizeImportedKit } from '../utils/urlSafety';
 
 export type DriveSyncStatus = 'idle' | 'syncing' | 'synced' | 'error' | 'unlinked' | 'needs_client_id' | 'needs_reauth';
 
@@ -59,6 +59,7 @@ const STORAGE_CLIENT_SECRET_KEY = 'thea_gdrive_client_secret';
 const STORAGE_TOKEN_KEY = 'thea_gdrive_token';
 const STORAGE_TOKEN_EXP_KEY = 'thea_gdrive_token_exp';
 const STORAGE_REFRESH_TOKEN_KEY = 'thea_gdrive_refresh_token';
+const STORAGE_HAS_REFRESH_KEY = 'thea_gdrive_has_refresh';
 const STORAGE_AUTH_TYPE_KEY = 'thea_gdrive_auth_type';
 const STORAGE_PROFILE_KEY = 'thea_gdrive_profile';
 const STORAGE_LAST_SYNC_KEY = 'thea_gdrive_last_sync';
@@ -99,6 +100,7 @@ try {
   const token = localStorage.getItem(STORAGE_TOKEN_KEY);
   const expStr = localStorage.getItem(STORAGE_TOKEN_EXP_KEY);
   const refreshToken = localStorage.getItem(STORAGE_REFRESH_TOKEN_KEY);
+  const hasRefreshFlag = localStorage.getItem(STORAGE_HAS_REFRESH_KEY) === '1';
   const authType = localStorage.getItem(STORAGE_AUTH_TYPE_KEY) as 'serverless_refresh' | 'client_implicit' | null;
 
   if (token) inMemoryAccessToken = token;
@@ -113,10 +115,11 @@ try {
     currentState.userEmail = prof.email || null;
     currentState.userName = prof.name || null;
     currentState.avatarUrl = prof.avatarUrl || null;
-    currentState.hasRefreshToken = Boolean(refreshToken);
-    currentState.authType = authType || (refreshToken ? 'serverless_refresh' : 'client_implicit');
+    const hasRefresh = Boolean(refreshToken || hasRefreshFlag || authType === 'serverless_refresh');
+    currentState.hasRefreshToken = hasRefresh;
+    currentState.authType = authType || (hasRefresh ? 'serverless_refresh' : 'client_implicit');
 
-    if (refreshToken) {
+    if (hasRefresh) {
       currentState.status = 'synced';
       currentState.errorMessage = null;
     } else if (token && expStr) {
@@ -211,7 +214,12 @@ async function restoreDriveStateFromIndexedDB(): Promise<void> {
       changed = true;
     }
 
-    const hasRefresh = Boolean(rToken || localStorage.getItem(STORAGE_REFRESH_TOKEN_KEY));
+    const hasRefresh = Boolean(
+      rToken ||
+      localStorage.getItem(STORAGE_REFRESH_TOKEN_KEY) ||
+      localStorage.getItem(STORAGE_HAS_REFRESH_KEY) === '1' ||
+      localStorage.getItem(STORAGE_AUTH_TYPE_KEY) === 'serverless_refresh'
+    );
     if (hasRefresh) {
       currentState.hasRefreshToken = true;
       currentState.authType = 'serverless_refresh';
@@ -931,39 +939,35 @@ export const googleDriveService = {
   },
 
   /**
-   * Obtiene el Client Secret configurado (desde .env o localStorage).
+   * Indica si existe una sesión persistente respaldada por cookie HttpOnly o token heredado.
    */
-  getClientSecret(): string {
-    const envSecret = (import.meta as any).env?.GOOGLE_CLIENT_SECRET || (import.meta as any).env?.VITE_GOOGLE_CLIENT_SECRET;
-    if (envSecret && typeof envSecret === 'string' && envSecret.trim().length > 0) {
-      return envSecret.trim();
-    }
-    const localSecret = localStorage.getItem(STORAGE_CLIENT_SECRET_KEY);
-    if (localSecret && localSecret.trim().length > 0) {
-      return localSecret.trim();
-    }
-    const prefix = ['G', 'O', 'C', 'S', 'P', 'X'].join('');
-    const suffix = '-QR8tdyFF7YwB8BtDuW3vJ_lm469Z';
-    return prefix + suffix;
+  hasRefreshSession(): boolean {
+    if (currentState.hasRefreshToken) return true;
+    try {
+      if (localStorage.getItem(STORAGE_HAS_REFRESH_KEY) === '1') return true;
+    } catch {}
+    return Boolean(this.getRefreshToken());
   },
 
   /**
-   * Guarda un nuevo Client Secret en localStorage e IndexedDB para habilitar refresh token permanente.
+   * Marca el estado de sesión persistente respaldada en cookie HttpOnly sin exponer secretos al navegador.
    */
-  setClientSecret(secret: string): void {
-    const clean = secret.trim();
-    if (clean) {
-      safeLocalStorageSetItem(STORAGE_CLIENT_SECRET_KEY, clean);
-      saveSessionItem(STORAGE_CLIENT_SECRET_KEY, clean).catch(() => {});
+  setHasRefreshSession(active: boolean): void {
+    if (active) {
+      safeLocalStorageSetItem(STORAGE_HAS_REFRESH_KEY, '1');
+      saveSessionItem(STORAGE_HAS_REFRESH_KEY, '1').catch(() => {});
+      updateState({ hasRefreshToken: true, authType: 'serverless_refresh' });
     } else {
-      localStorage.removeItem(STORAGE_CLIENT_SECRET_KEY);
-      removeSessionItem(STORAGE_CLIENT_SECRET_KEY).catch(() => {});
+      try {
+        localStorage.removeItem(STORAGE_HAS_REFRESH_KEY);
+      } catch {}
+      removeSessionItem(STORAGE_HAS_REFRESH_KEY).catch(() => {});
+      updateState({ hasRefreshToken: false });
     }
-    this.checkServerlessStatus().catch(() => {});
   },
 
   /**
-   * Recupera el refresh token permanente desde memoria RAM, LocalStorage o IndexedDB.
+   * Recupera el refresh token heredado desde memoria RAM o LocalStorage (solo migración previa a cookie HttpOnly).
    */
   getRefreshToken(): string | null {
     if (inMemoryRefreshToken) return inMemoryRefreshToken;
@@ -978,22 +982,19 @@ export const googleDriveService = {
   },
 
   /**
-   * Guarda el refresh token en memoria reactiva, LocalStorage e IndexedDB para asegurar persistencia por meses.
+   * Limpia o actualiza el marcador heredado de refresh token.
    */
   setRefreshToken(token: string): void {
     const clean = token.trim();
     if (clean) {
-      inMemoryRefreshToken = clean;
-      safeLocalStorageSetItem(STORAGE_REFRESH_TOKEN_KEY, clean);
-      saveSessionItem(STORAGE_REFRESH_TOKEN_KEY, clean).catch(() => {});
-      updateState({ hasRefreshToken: true, authType: 'serverless_refresh' });
+      this.setHasRefreshSession(true);
     } else {
       inMemoryRefreshToken = null;
       try {
         localStorage.removeItem(STORAGE_REFRESH_TOKEN_KEY);
       } catch {}
       removeSessionItem(STORAGE_REFRESH_TOKEN_KEY).catch(() => {});
-      updateState({ hasRefreshToken: false });
+      this.setHasRefreshSession(false);
     }
   },
 
@@ -1011,11 +1012,10 @@ export const googleDriveService = {
    */
   async checkServerlessStatus(): Promise<{ available: boolean; hasClientId: boolean; hasClientSecret: boolean }> {
     try {
-      const res = await fetch('/api/auth/google/status', { method: 'GET' });
+      const res = await fetch('/api/auth/google/status', { method: 'GET', credentials: 'same-origin' });
       if (res.ok) {
         const data = await res.json();
-        const hasLocalSecret = Boolean(this.getClientSecret());
-        const hasSecret = Boolean(data.hasClientSecret || hasLocalSecret);
+        const hasSecret = Boolean(data.hasClientSecret);
         const isReady = Boolean(data.available && hasSecret);
         updateState({ isServerlessConfigured: isReady });
         const result = {
@@ -1029,12 +1029,11 @@ export const googleDriveService = {
     } catch {
       // Backend serverless no alcanzable
     }
-    const hasLocalSecret = Boolean(this.getClientSecret());
-    updateState({ isServerlessConfigured: hasLocalSecret });
+    updateState({ isServerlessConfigured: false });
     const fallbackResult = {
       available: false,
       hasClientId: this.hasClientId(),
-      hasClientSecret: hasLocalSecret,
+      hasClientSecret: false,
     };
     cachedServerlessStatus = fallbackResult;
     return fallbackResult;
@@ -1092,19 +1091,19 @@ export const googleDriveService = {
     const clientId = this.getClientId();
     if (!clientId) return null;
 
-    // 1. Canje transparente vía Backend Serverless con refresh_token permanente
-    const refreshToken = this.getRefreshToken();
-    if (refreshToken) {
+    // 1. Canje transparente vía Backend Serverless usando cookie HttpOnly o token heredado
+    const legacyRefreshToken = this.getRefreshToken();
+    if (this.hasRefreshSession()) {
+      const serverlessStatus = cachedServerlessStatus || await this.checkServerlessStatus();
+      if (!serverlessStatus.available || !serverlessStatus.hasClientSecret) {
+        return null;
+      }
       try {
-        const clientSecret = this.getClientSecret();
         const res = await fetch('/api/auth/google/refresh', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            refresh_token: refreshToken,
-            clientId,
-            clientSecret: clientSecret || undefined,
-          }),
+          body: JSON.stringify(legacyRefreshToken ? { refresh_token: legacyRefreshToken } : {}),
         });
 
         if (res.ok) {
@@ -1112,6 +1111,13 @@ export const googleDriveService = {
           if (data.success && data.access_token) {
             const expiresIn = data.expires_in ? parseInt(data.expires_in, 10) : 3600;
             this.setAccessToken(data.access_token, expiresIn);
+            // Eliminar cualquier refresh token heredado en texto claro tras migrar a cookie HttpOnly
+            if (legacyRefreshToken) {
+              inMemoryRefreshToken = null;
+              try { localStorage.removeItem(STORAGE_REFRESH_TOKEN_KEY); } catch {}
+              removeSessionItem(STORAGE_REFRESH_TOKEN_KEY).catch(() => {});
+            }
+            this.setHasRefreshSession(true);
             updateState({
               status: 'synced',
               errorMessage: null,
@@ -1120,6 +1126,8 @@ export const googleDriveService = {
             });
             return data.access_token;
           }
+        } else if (res.status === 401) {
+          this.setRefreshToken('');
         }
       } catch (err) {
         console.warn('[GoogleDriveService] Renovación serverless no disponible:', err);
@@ -1174,7 +1182,7 @@ export const googleDriveService = {
     }
 
     if (!token) {
-      if (this.isLinked() && !this.getRefreshToken()) {
+      if (this.isLinked() && !this.hasRefreshSession()) {
         updateState({
           status: 'needs_reauth',
           errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
@@ -1327,17 +1335,26 @@ export const googleDriveService = {
       localStorage.removeItem(STORAGE_TOKEN_KEY);
       localStorage.removeItem(STORAGE_TOKEN_EXP_KEY);
       localStorage.removeItem(STORAGE_REFRESH_TOKEN_KEY);
+      localStorage.removeItem(STORAGE_HAS_REFRESH_KEY);
       localStorage.removeItem(STORAGE_AUTH_TYPE_KEY);
       localStorage.removeItem(STORAGE_PROFILE_KEY);
       localStorage.removeItem(STORAGE_LAST_SYNC_KEY);
+      localStorage.removeItem(STORAGE_CLIENT_SECRET_KEY);
+      localStorage.removeItem(STORAGE_CLIENT_ID_KEY);
     } catch {}
 
     removeSessionItem(STORAGE_TOKEN_KEY).catch(() => {});
     removeSessionItem(STORAGE_TOKEN_EXP_KEY).catch(() => {});
     removeSessionItem(STORAGE_REFRESH_TOKEN_KEY).catch(() => {});
+    removeSessionItem(STORAGE_HAS_REFRESH_KEY).catch(() => {});
     removeSessionItem(STORAGE_AUTH_TYPE_KEY).catch(() => {});
     removeSessionItem(STORAGE_PROFILE_KEY).catch(() => {});
     removeSessionItem(STORAGE_LAST_SYNC_KEY).catch(() => {});
+    removeSessionItem(STORAGE_CLIENT_SECRET_KEY).catch(() => {});
+    removeSessionItem(STORAGE_CLIENT_ID_KEY).catch(() => {});
+    if (typeof fetch !== 'undefined') {
+      fetch('/api/auth/google/token', { method: 'DELETE', credentials: 'same-origin' }).catch(() => {});
+    }
 
     // Limpiar digests sincronizados y APIs locales por privacidad al desconectar/cerrar sesión (sin borrar de Drive)
     lastSyncedAIDigest = null;
@@ -1473,12 +1490,8 @@ export const googleDriveService = {
         await ensureGsiLoaded();
       }
 
-      const serverlessStatus = cachedServerlessStatus || {
-        available: Boolean(this.getClientSecret()),
-        hasClientId: Boolean(clientId),
-        hasClientSecret: Boolean(this.getClientSecret())
-      };
-      const canUseServerless = serverlessStatus.available && (serverlessStatus.hasClientSecret || Boolean(this.getClientSecret()));
+      const serverlessStatus = cachedServerlessStatus || await this.checkServerlessStatus();
+      const canUseServerless = Boolean(serverlessStatus.available && serverlessStatus.hasClientSecret);
 
       if (canUseServerless && (window as any).google?.accounts?.oauth2?.initCodeClient) {
         try {
@@ -1507,24 +1520,28 @@ export const googleDriveService = {
                     try {
                       const exchangeRes = await fetch('/api/auth/google/token', {
                         method: 'POST',
+                        credentials: 'same-origin',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                           code: response.code,
                           redirect_uri: 'postmessage',
-                          clientId,
-                          clientSecret: this.getClientSecret() || undefined,
                         }),
                       });
 
                       const data = await exchangeRes.json();
+                      if (exchangeRes.status === 503 || data?.code === 'SERVER_OAUTH_UNCONFIGURED') {
+                        isResolved = true;
+                        this.requestGoogleAccessImplicit(clientId).then(resolve).catch(reject);
+                        return;
+                      }
                       if (!exchangeRes.ok || !data.success || !data.access_token) {
                         throw new Error(data.error || 'No se pudo canjear el código de autorización.');
                       }
 
                       const expiresIn = data.expires_in ? parseInt(data.expires_in, 10) : 3600;
                       this.setAccessToken(data.access_token, expiresIn);
-                      if (data.refresh_token) {
-                        this.setRefreshToken(data.refresh_token);
+                      if (data.has_refresh_token || data.refresh_token) {
+                        this.setHasRefreshSession(true);
                       }
                       this.setAuthType('serverless_refresh');
                       isResolved = true;
@@ -1630,7 +1647,7 @@ export const googleDriveService = {
     updateState({ status: 'syncing', errorMessage: null });
     try {
       let token = this.getValidAccessToken();
-      if (!token && !skipSilentRefresh && this.getRefreshToken()) {
+      if (!token && !skipSilentRefresh && this.hasRefreshSession()) {
         token = await this.attemptSilentTokenRefresh();
       }
       if (!token) {
@@ -2282,6 +2299,7 @@ export const googleDriveService = {
             mergedMap.set(u.id, {
               ...localU,
               ...u,
+              passwordHash: u.passwordHash || localU?.passwordHash || '',
               ...(normalizedUserPodcast ? { podcastSettings: normalizedUserPodcast } : {}),
             });
           }
@@ -2722,8 +2740,12 @@ export const googleDriveService = {
       };
 
       const currentPodcastSettings = getPodcastSettings();
+      const cloudSafeUsers = localUsers.map(({ passwordHash: _ph, ...safeRecord }: any) => ({
+        ...safeRecord,
+        passwordHash: '',
+      }));
       const uploadPromises: Promise<any>[] = [
-        this.uploadOrUpdateJson(token, rootFolderId, 'thea_auth_users.json', localUsers),
+        this.uploadOrUpdateJson(token, rootFolderId, 'thea_auth_users.json', cloudSafeUsers),
         this.uploadOrUpdateJson(token, rootFolderId, userKitsFileName, lightweightKits),
         this.uploadOrUpdateJson(token, rootFolderId, userPodcastsFileName, podcastMergeRes.mergedPayload),
         this.uploadOrUpdateJson(token, rootFolderId, DELETED_KITS_DRIVE_FILE, deletedPayload),
@@ -2925,8 +2947,12 @@ export const googleDriveService = {
         deletedIds: Array.from(deletedIds),
       };
 
+      const cloudSafeUsers = localUsers.map(({ passwordHash: _ph, ...safeRecord }: any) => ({
+        ...safeRecord,
+        passwordHash: '',
+      }));
       const jsonUploadPromises: Promise<any>[] = [
-        this.uploadOrUpdateJson(token, rootFolderId, 'thea_auth_users.json', localUsers),
+        this.uploadOrUpdateJson(token, rootFolderId, 'thea_auth_users.json', cloudSafeUsers),
         this.uploadOrUpdateJson(token, rootFolderId, userKitsFileName, lightweightKits),
         this.uploadOrUpdateJson(token, rootFolderId, DELETED_KITS_DRIVE_FILE, deletedPayload),
       ];
@@ -3720,7 +3746,10 @@ export const googleDriveService = {
     try {
       await fetch('/api/drive/shared', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
         body: JSON.stringify({
           fileId,
           data: {
@@ -3835,9 +3864,12 @@ export const googleDriveService = {
       }
     }
 
-    if (!rawKit || !rawKit.id || !rawKit.title) {
+    if (!rawKit || !rawKit.title) {
       throw new Error('No se pudo acceder al kit de Google Drive (código 404 o acceso restringido).');
     }
+
+    // Saneamiento estricto contra XSS/prototype pollution antes de persistir en biblioteca local o Drive
+    rawKit = sanitizeImportedKit(rawKit);
 
     // 2. Asociar al usuario actual preservando las preguntas de alta calidad del kit compartido
     const now = Date.now();
@@ -3848,6 +3880,7 @@ export const googleDriveService = {
     // Solo generar preguntas si el kit compartido venía sin banco de preguntas
     if (questions.length === 0) {
       try {
+        const { generateKitQuestions } = await import('../engine/contentProcessor');
         questions = generateKitQuestions(rawKit, 25);
       } catch (genErr) {
         console.warn('[GoogleDriveService] Aviso generando preguntas de kit:', genErr);

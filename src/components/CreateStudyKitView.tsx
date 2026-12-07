@@ -1045,7 +1045,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
               <Globe className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
               <p className="text-xs text-slate-500">
                 <strong className="text-slate-400">Lector Web Potenciado con Jina AI:</strong> Funciona con Wikipedia, artículos científicos,
-                blogs y páginas web públicas. Elimina menús, barras laterales y publicidad automáticamente.
+                blogs y páginas web públicas. Usa únicamente enlaces públicos: el contenido de la URL se extrae mediante Jina Reader / AllOrigins sin enviar tu sesión ni tus archivos privados.
               </p>
             </div>
           </div>

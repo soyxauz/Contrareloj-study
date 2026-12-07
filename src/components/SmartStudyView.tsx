@@ -3878,6 +3878,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
   return (
     <div className="w-full max-w-4xl mx-auto px-2.5 sm:px-6 py-2 sm:py-3.5 min-w-0 overflow-x-hidden">
+      <h1 className="sr-only">{kit.title} — Smart Study</h1>
       {activeTab === 'history' ? (
         <div className="space-y-6 animate-fadeIn">
           {/* Header de Historial con botón de retorno a la práctica */}

@@ -848,12 +848,26 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               return (
                 <div
                   key={kit.id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => {
                     if (isSelectionMode) {
                       toggleKitSelection(kit.id);
                     } else {
                       onSelectKit(kit);
                       onNavigate('smart-study');
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      if (isSelectionMode) {
+                        toggleKitSelection(kit.id);
+                      } else {
+                        onSelectKit(kit);
+                        onNavigate('smart-study');
+                      }
                     }
                   }}
                   style={{

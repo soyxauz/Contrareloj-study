@@ -18,7 +18,7 @@
     "katex": "^0.19.0",
     "lucide-react": "^1.57.0",
     "msedge-tts": "^2.1.0",
-    "pdfjs-dist": "^3.11.174",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "tesseract.js": "^7.0.0"

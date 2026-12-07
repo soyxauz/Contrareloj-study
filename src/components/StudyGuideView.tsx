@@ -21,6 +21,7 @@ import {
   AlertCircle,
   Share2,
 } from 'lucide-react';
+import { safeImageSrc } from '../utils/urlSafety';
 
 export const DEPTH_OPTIONS: Array<{
   id: StudyGuideDepth;
@@ -914,12 +915,13 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 {currentFigureSlice.map((asset, idx) => {
-                  const displayUrl = asset.dataUrl || hydratedFiguresMap.get(asset.id);
+                  const displayUrl = safeImageSrc(asset.dataUrl || hydratedFiguresMap.get(asset.id));
                   const figureIndex = (figurePage - 1) * FIGURES_PER_PAGE + idx + 1;
+                  const canDirectDownload = Boolean(displayUrl && (displayUrl.startsWith('data:') || displayUrl.startsWith('blob:')));
                   return (
                     <div
                       key={asset.id || idx}
-                      className="bg-thea-surface border border-thea-border hover:border-violet-500/60 rounded-2xl overflow-hidden transition-all shadow-md group flex flex-col justify-between"
+                      className="bg-thea-surface border border-thea-border hover:border-violet-500/60 rounded-2xl overflow-hidden transition-[border-color,box-shadow] duration-200 shadow-md group flex flex-col justify-between"
                     >
                       <div>
                         {/* Image Preview Container */}
@@ -931,6 +933,10 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                             <img
                               src={displayUrl}
                               alt={asset.caption || 'Figura extraída'}
+                              width={480}
+                              height={270}
+                              loading="lazy"
+                              decoding="async"
                               className="max-h-full max-w-full object-contain rounded-lg group-hover:scale-105 transition-transform duration-300"
                             />
                           ) : (
@@ -985,9 +991,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                         {displayUrl && (
                           <a
                             href={displayUrl}
-                            download={`figura-${asset.pageOrSlide || figureIndex}.png`}
-                            className="p-1.5 rounded-lg border border-thea-border text-slate-400 hover:text-white hover:bg-thea-border/40 transition-colors active:scale-[0.97] transition-transform duration-160"
-                            title="Descargar imagen"
+                            {...(canDirectDownload
+                              ? { download: `figura-${asset.pageOrSlide || figureIndex}.png` }
+                              : { target: '_blank', rel: 'noopener noreferrer' })}
+                            className="p-1.5 rounded-lg border border-thea-border text-slate-400 hover:text-white hover:bg-thea-border/40 transition-[background-color,color,transform] duration-160 active:scale-[0.97]"
+                            title={canDirectDownload ? 'Descargar imagen' : 'Abrir imagen en nueva pestaña'}
+                            aria-label={canDirectDownload ? 'Descargar imagen' : 'Abrir imagen en nueva pestaña'}
                           >
                             <Download className="w-3.5 h-3.5" />
                           </a>

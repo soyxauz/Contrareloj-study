@@ -1,18 +1,22 @@
-# Contrareloj Study
+# ContraReloj Study
 
-> Contrareloj Study es una plataforma de aprendizaje activo y adaptativo potenciada por inteligencia artificial, diseñada para dominar temas complejos mediante preguntas interactivas, tarjetas de memoria, resúmenes conceptuales, diagramas visuales y podcasts educativos.
+> Plataforma web de aprendizaje activo y estudio adaptativo con inteligencia artificial para transformar apuntes, PDF, DOCX, PPTX e imágenes OCR en cuestionarios, flashcards, guías de estudio y podcasts educativos.
 
-## Modos y Funcionalidades Principales
+## Páginas Públicas Principales
 
-- [Smart Study](https://contrareloj-study-ynjt.vercel.app/): Modo interactivo de estudio adaptativo con preguntas de opción múltiple, justificaciones clínicas/académicas inmediatas y progresión inteligente.
-- [Guía de Estudio Inteligente](https://contrareloj-study-ynjt.vercel.app/): Documentos teóricos generados y estructurados con núcleos conceptuales, mnemotecnias y síntesis en voz alta sin latencia.
-- [Podcasts Educativos](https://contrareloj-study-ynjt.vercel.app/): Conversaciones y lecciones auditivas profundas generadas entre Sofía y Mateo para repaso manos libres.
-- [Galería de Figuras y Esquemas](https://contrareloj-study-ynjt.vercel.app/): Extracción e inspección detallada de diagramas, tablas y figuras embebidas en documentos académicos.
-- [Tarjetas de Memoria / Flashcards](https://contrareloj-study-ynjt.vercel.app/): Repaso espaciado activo para consolidación mnemotécnica a largo plazo.
-- [Evaluaciones Prácticas](https://contrareloj-study-ynjt.vercel.app/): Simuladores de exámenes con temporizador y análisis métrico de rendimiento por materia.
+- **Inicio y Acceso Google Drive** (https://contrareloj-study-ynjt.vercel.app/): Acceso principal y resumen de arquitectura de estudio adaptativo con respaldo documental RAG.
+- **Catálogo de Funciones** (https://contrareloj-study-ynjt.vercel.app/funciones): Detalle de los 9 modos de estudio activo (Smart Study, Guías KaTeX, Flashcards, Juegos de repaso, Podcast con Edge-TTS, Lección Oral, Exámenes y Galería de Figuras).
+- **Política de Privacidad** (https://contrareloj-study-ynjt.vercel.app/privacidad): Tratamiento transparente del alcance `drive.file` en Google Drive, almacenamiento local IndexedDB y esquema BYOK sin intermediarios en servidor.
+- **Términos de Servicio** (https://contrareloj-study-ynjt.vercel.app/terminos): Condiciones de uso académico, claves API personales y derechos sobre apuntes cargados.
 
-## Capacidades Técnicas y de Inteligencia Artificial
+## Capacidades Verificadas
 
-- Motor multimodal compatible con Ollama local y modelos de lenguaje de última generación.
-- Sincronización en la nube bidireccional mediante Google Drive con persistencia local ultrarrápida en IndexedDB.
-- Extracción de documentos en múltiples formatos (PDF, DOCX, PPTX, TXT) directamente en el navegador.
+- **Smart Study (RAG Verificable)**: Cuestionarios adaptativos de 3 niveles con justificaciones detalladas y fragmentos textuales con número exacto de página o diapositiva.
+- **Guías de Estudio y Repaso Oral**: Síntesis conceptuales estructuradas, expresiones matemáticas KaTeX y lecciones socráticas interactivas.
+- **Podcasts Educativos**: Guiones conversacionales y síntesis neuronal mediante Microsoft Edge-TTS.
+- **Ingestión Local Segura**: Lectura en cliente de PDF (`pdfjs-dist`), DOCX, PPTX, HTML, TXT e imágenes con OCR (`tesseract.js`).
+
+## Requisitos Técnicos
+
+- Esquema gratuito BYOK (el estudiante configura sus propias claves de Groq, Gemini, OpenAI u Ollama en su navegador).
+- Sincronización en la carpeta `ContraReloj_CloudData` del Google Drive personal mediante OAuth 2.0 (`drive.file`).

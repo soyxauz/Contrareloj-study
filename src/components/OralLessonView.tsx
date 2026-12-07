@@ -1022,9 +1022,9 @@ Reglas obligatorias estrictas:
       )}
 
       {/* ── CUERPO PRINCIPAL: INTERFAZ CENTRADA Y MINIMALISTA CON SCROLL ADAPTATIVO ── */}
-      <main className="flex-1 min-h-0 flex flex-col items-center justify-center text-center px-3 sm:px-4 relative py-1 overflow-y-auto">
+      <div role="region" aria-label="Área de lección oral" className="flex-1 min-h-0 flex flex-col items-center justify-center text-center px-3 sm:px-4 relative py-1 overflow-y-auto">
         {/* Subtítulo dinámico / Pregunta actual de Thea */}
-        <div className="w-full max-w-xl mx-auto mb-2 sm:mb-3 transition-all duration-300 shrink-0">
+        <div className="w-full max-w-xl mx-auto mb-2 sm:mb-3 transition-[opacity,transform] duration-200 shrink-0">
           <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-bold uppercase tracking-widest mb-1.5 ${
             theme === 'dark'
               ? 'bg-white/[0.04] border-white/10 text-zinc-400'
@@ -1268,7 +1268,7 @@ Reglas obligatorias estrictas:
             </p>
           )}
         </div>
-      </main>
+      </div>
 
       {/* ── BARRA INFERIOR DISCRETA CON OPCIONES SECUNDARIAS ── */}
       <footer className={`flex flex-wrap items-center justify-between gap-3 px-3 py-1.5 border-t text-xs shrink-0 rounded-b-2xl ${

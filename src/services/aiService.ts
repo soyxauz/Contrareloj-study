@@ -1,6 +1,7 @@
 import type { StudyKit, Question, Flashcard, PodcastEpisode, DocumentChunk, ShortAnswerEvaluation, PodcastFormat, PodcastDuration, PodcastGenerationOptions, GuessWhoCase, StudyGuideDepth, GoogleOverview } from '../types';
 import { detectDocumentLanguage, getSpanishTranslationDirective } from './languageService';
 import { safeLocalStorageSetItem } from './storageService';
+import { isLocalHostUrl } from '../utils/urlSafety';
 import { sanitizePodcastText } from '../utils/podcastTextSanitizer';
 import {
   auditAndFilterGeneratedQuestions,
@@ -632,7 +633,7 @@ export function getAISettings(): AISettings {
     ? GROQ_PRIMARY_MODEL
     : generalModel;
 
-  const isLocal = Boolean(generalBaseUrl.includes('localhost') || generalBaseUrl.includes('127.0.0.1'));
+  const isLocal = isLocalHostUrl(generalBaseUrl);
   const hasKey = Boolean(effectiveGeneralKey.length > 0 || effectiveOralKey.length > 0);
   const effectiveOllamaBase = generalBaseUrl.includes('ollama.com') || isLocal
     ? generalBaseUrl
@@ -904,6 +905,9 @@ export function resetAISettingsToDefault(): void {
       'thea_ollama_model',
       'thea_general_env_applied',
       'contrareloj_gemini_api_key',
+      'thea_gemini_api_key',
+      'contrareloj_podcast_settings',
+      'thea_podcast_settings',
     ];
     for (const key of keysToClear) {
       try {
@@ -1097,7 +1101,11 @@ async function fetchWithProxyFallback(
 ): Promise<Response> {
   // Si la petición es hacia ollama.com, intentar primero por /api/ai-proxy
   // (funciona en Localhost vía Vite proxy, y en Vercel/Netlify vía Serverless Function)
-  if (url.includes('ollama.com')) {
+  let targetHost = '';
+  try {
+    targetHost = new URL(url).hostname.toLowerCase();
+  } catch {}
+  if (targetHost === 'ollama.com') {
     try {
       const proxyRes = await fetch('/api/ai-proxy', {
         method: 'POST',
@@ -2746,7 +2754,7 @@ export async function queryAICompletion(
   }
 
   const cleanBase = normalizeOpenAIBaseUrl(settings.baseUrl);
-  const isLocal = cleanBase.includes('localhost') || cleanBase.includes('127.0.0.1');
+  const isLocal = isLocalHostUrl(cleanBase);
   const isGitHubPages = typeof window !== 'undefined' && window.location.hostname.includes('github.io');
   if (isGitHubPages && cleanBase.includes('ollama.com')) {
     throw new Error(

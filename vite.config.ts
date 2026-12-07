@@ -1,3 +1,10 @@
+import { createRequire } from 'module'
+import type { IncomingMessage, ServerResponse } from 'http'
+import react from '@vitejs/plugin-react'
+import { defineConfig, loadEnv, type Plugin } from 'vite'
+
+const require = createRequire(import.meta.url)
+
 const getBuiltInClientId = (): string => {
   const p1 = '103271853273-fkfvub7h8glajislelbknreqendh0lmq';
   const p2 = 'apps';
@@ -6,27 +13,178 @@ const getBuiltInClientId = (): string => {
   return [p1, p2, p3, p4].join('.');
 };
 
-const getBuiltInClientSecret = (): string => {
-  const prefix = ['G', 'O', 'C', 'S', 'P', 'X'].join('');
-  const suffix = '-QR8tdyFF7YwB8BtDuW3vJ_lm469Z';
-  return prefix + suffix;
-};
+const REFRESH_COOKIE_NAME = 'thea_gdrive_rt';
+const MAX_PROXY_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 200;
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const FILE_ID_PATTERN = /^[-_a-zA-Z0-9]{15,70}$/;
+const ALLOWED_AI_HOSTS = new Set([
+  'ollama.com',
+  'api.groq.com',
+  'api.x.ai',
+  'grok.com',
+  'generativelanguage.googleapis.com',
+  'api.openai.com',
+  'api.anthropic.com',
+  'openrouter.ai',
+  'api.cerebras.ai',
+  'api.mistral.ai',
+  'api.deepseek.com',
+]);
+const ALLOWED_AI_REQUEST_HEADERS = new Set([
+  'authorization',
+  'content-type',
+  'accept',
+  'x-api-key',
+  'x-goog-api-key',
+  'anthropic-version',
+  'http-referer',
+  'x-title',
+]);
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-import react from '@vitejs/plugin-react'
-import { defineConfig, loadEnv, type Plugin } from 'vite'
+function isAllowedDevOrigin(origin: string, reqHost: string): boolean {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return true;
+    }
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return true;
+    }
+    if (parsed.protocol === 'https:') {
+      if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
+      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
+      if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function applyDevCors(
+  req: IncomingMessage,
+  res: ServerResponse,
+  methods: string,
+  allowCredentials = false
+): boolean {
+  const origin = String(req.headers.origin || '').trim();
+  const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  if (origin && !isAllowedDevOrigin(origin, reqHost)) {
+    res.statusCode = 403;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: 'Origen no permitido.' }));
+    return false;
+  }
+
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    if (allowCredentials) {
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    }
+  }
+  res.setHeader('Access-Control-Allow-Methods', methods);
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Goog-API-Key');
+  return true;
+}
+
+function parseCookieValue(cookieHeader: string, name: string): string {
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    if (part.slice(0, eqIdx).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      } catch {
+        return part.slice(eqIdx + 1).trim();
+      }
+    }
+  }
+  return '';
+}
+
+function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let totalBytes = 0;
+    const chunks: Buffer[] = [];
+    let settled = false;
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf-8') : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        settled = true;
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks).toString('utf-8'));
+      }
+    });
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
+}
+
+function hasForbiddenPrototypeKey(value: unknown, depth = 0): boolean {
+  if (depth > 8 || !value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some(item => hasForbiddenPrototypeKey(item, depth + 1));
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(key)) return true;
+    if (hasForbiddenPrototypeKey((value as Record<string, unknown>)[key], depth + 1)) return true;
+  }
+  return false;
+}
+
+function isValidSharedKitPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  if (hasForbiddenPrototypeKey(payload)) return false;
+  try {
+    if (JSON.stringify(payload).length > MAX_PROXY_BODY_BYTES) return false;
+  } catch {
+    return false;
+  }
+  const obj = payload as Record<string, any>;
+  const kit = obj.kit && typeof obj.kit === 'object' ? obj.kit : obj;
+  if (!kit || typeof kit.title !== 'string' || !kit.title.trim()) return false;
+  if (kit.questions !== undefined && !Array.isArray(kit.questions)) return false;
+  if (kit.flashcards !== undefined && !Array.isArray(kit.flashcards)) return false;
+  return true;
+}
+
+function safeResponseContentType(rawType: string | null): string {
+  const normalized = String(rawType || '').split(';')[0].trim().toLowerCase();
+  if (normalized === 'application/json' || normalized === 'text/event-stream' || normalized === 'text/plain') {
+    return rawType || normalized;
+  }
+  return 'application/json; charset=utf-8';
+}
 
 function googleAuthPlugin(env: Record<string, string>): Plugin {
   return {
     name: 'google-auth-proxy',
     configureServer(server) {
       server.middlewares.use('/api/auth/google', async (req, res, next) => {
+        if (!applyDevCors(req, res, 'GET,POST,DELETE,OPTIONS', true)) return;
+        res.setHeader('Cache-Control', 'no-store');
+
         const url = req.url || '';
         const parsedUrl = new URL(url, 'http://localhost');
         const pathname = parsedUrl.pathname;
-
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
 
         if (req.method === 'OPTIONS') {
           res.statusCode = 200;
@@ -45,203 +203,230 @@ function googleAuthPlugin(env: Record<string, string>): Plugin {
           );
           const hasClientSecret = Boolean(
             env.GOOGLE_CLIENT_SECRET ||
-            env.VITE_GOOGLE_CLIENT_SECRET ||
-            process.env.GOOGLE_CLIENT_SECRET ||
-            process.env.VITE_GOOGLE_CLIENT_SECRET
+            process.env.GOOGLE_CLIENT_SECRET
           );
           res.end(JSON.stringify({
             available: true,
             hasClientId,
             hasClientSecret,
-            flowSupported: 'authorization_code'
+            flowSupported: hasClientSecret ? 'authorization_code' : 'implicit'
           }));
           return;
         }
 
+        if (pathname === '/token' && req.method === 'DELETE') {
+          res.setHeader('Set-Cookie', `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; SameSite=Lax`);
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ success: true }));
+          return;
+        }
+
         if (pathname === '/token' && req.method === 'POST') {
-          let body = '';
-          req.on('data', chunk => { body += chunk; });
-          req.on('end', async () => {
-            try {
-              const data = body ? JSON.parse(body) : {};
-              const code = String(data.code || '').trim();
-              const redirectUri = String(data.redirect_uri || 'postmessage').trim();
-              const clientId = String(
-                data.clientId ||
-                env.GOOGLE_CLIENT_ID ||
-                env.VITE_GOOGLE_CLIENT_ID ||
-                process.env.GOOGLE_CLIENT_ID ||
-                process.env.VITE_GOOGLE_CLIENT_ID ||
-                getBuiltInClientId()
-              ).trim();
-              const clientSecret = String(
-                data.clientSecret ||
-                env.GOOGLE_CLIENT_SECRET ||
-                env.VITE_GOOGLE_CLIENT_SECRET ||
-                process.env.GOOGLE_CLIENT_SECRET ||
-                process.env.VITE_GOOGLE_CLIENT_SECRET ||
-                getBuiltInClientSecret()
-              ).trim();
-
-              if (!code) {
+          try {
+            const body = await readBoundedBody(req, 65536);
+            const data = body ? JSON.parse(body) : {};
+            const code = String(data.code || '').trim();
+            const redirectUri = String(data.redirect_uri || 'postmessage').trim();
+            const reqHost = String(req.headers.host || '').split(',')[0].trim();
+            if (redirectUri !== 'postmessage') {
+              let validRedirect = false;
+              try {
+                validRedirect = isAllowedDevOrigin(new URL(redirectUri).origin, reqHost);
+              } catch {}
+              if (!validRedirect) {
                 res.statusCode = 400;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: false, error: 'Código de autorización requerido.' }));
+                res.end(JSON.stringify({ success: false, error: 'redirect_uri no permitido.' }));
                 return;
               }
+            }
 
-              if (!clientId) {
-                res.statusCode = 400;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: false, error: 'Client ID no configurado.' }));
-                return;
-              }
+            const clientId = String(
+              env.GOOGLE_CLIENT_ID ||
+              env.VITE_GOOGLE_CLIENT_ID ||
+              process.env.GOOGLE_CLIENT_ID ||
+              process.env.VITE_GOOGLE_CLIENT_ID ||
+              getBuiltInClientId()
+            ).trim();
+            const clientSecret = String(
+              env.GOOGLE_CLIENT_SECRET ||
+              process.env.GOOGLE_CLIENT_SECRET ||
+              ''
+            ).trim();
 
-              if (!clientSecret) {
-                res.statusCode = 400;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: false, error: 'Client Secret no configurado.' }));
-                return;
-              }
+            if (!code) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ success: false, error: 'Código de autorización requerido.' }));
+              return;
+            }
 
-              const params = new URLSearchParams({
-                code,
-                client_id: clientId,
-                client_secret: clientSecret,
-                redirect_uri: redirectUri,
-                grant_type: 'authorization_code'
-              });
+            if (!clientId) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ success: false, error: 'Client ID no configurado.' }));
+              return;
+            }
 
-              const googleRes = await fetch('https://oauth2.googleapis.com/token', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/x-www-form-urlencoded',
-                  'Accept': 'application/json'
-                },
-                body: params.toString()
-              });
-
-              const resJson: any = await googleRes.json();
-              if (!googleRes.ok || resJson.error) {
-                res.statusCode = googleRes.status || 400;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({
-                  success: false,
-                  error: resJson.error_description || resJson.error || 'Error canjeando código con Google.',
-                  details: resJson
-                }));
-                return;
-              }
-
-              res.statusCode = 200;
+            if (!clientSecret) {
+              res.statusCode = 503;
               res.setHeader('Content-Type', 'application/json');
               res.end(JSON.stringify({
-                success: true,
-                access_token: resJson.access_token,
-                refresh_token: resJson.refresh_token || null,
-                expires_in: resJson.expires_in || 3600,
-                scope: resJson.scope || '',
-                token_type: resJson.token_type || 'Bearer'
+                success: false,
+                code: 'SERVER_OAUTH_UNCONFIGURED',
+                error: 'El intercambio OAuth en servidor no está configurado.'
               }));
-            } catch (err: unknown) {
-              const msg = err instanceof Error ? err.message : String(err);
-              res.statusCode = 500;
-              res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ success: false, error: msg }));
+              return;
             }
-          });
+
+            const params = new URLSearchParams({
+              code,
+              client_id: clientId,
+              client_secret: clientSecret,
+              redirect_uri: redirectUri,
+              grant_type: 'authorization_code'
+            });
+
+            const googleRes = await fetch('https://oauth2.googleapis.com/token', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Accept': 'application/json'
+              },
+              body: params.toString(),
+              signal: AbortSignal.timeout(10000),
+            });
+
+            const resJson: any = await googleRes.json();
+            if (!googleRes.ok || resJson.error) {
+              res.statusCode = googleRes.status || 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({
+                success: false,
+                error: resJson.error_description || resJson.error || 'Error canjeando código con Google.',
+              }));
+              return;
+            }
+
+            if (resJson.refresh_token) {
+              res.setHeader(
+                'Set-Cookie',
+                `${REFRESH_COOKIE_NAME}=${encodeURIComponent(resJson.refresh_token)}; HttpOnly; Path=/api/auth/google; Max-Age=15552000; SameSite=Lax`
+              );
+            }
+
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+              success: true,
+              access_token: resJson.access_token,
+              has_refresh_token: Boolean(resJson.refresh_token),
+              expires_in: resJson.expires_in || 3600,
+              scope: resJson.scope || '',
+              token_type: resJson.token_type || 'Bearer'
+            }));
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            res.statusCode = msg === 'PAYLOAD_TOO_LARGE' ? 413 : 500;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ success: false, error: msg }));
+          }
           return;
         }
 
         if (pathname === '/refresh' && req.method === 'POST') {
-          let body = '';
-          req.on('data', chunk => { body += chunk; });
-          req.on('end', async () => {
-            try {
-              const data = body ? JSON.parse(body) : {};
-              const refreshToken = String(data.refresh_token || '').trim();
-              const clientId = String(
-                data.clientId ||
-                env.GOOGLE_CLIENT_ID ||
-                env.VITE_GOOGLE_CLIENT_ID ||
-                process.env.GOOGLE_CLIENT_ID ||
-                process.env.VITE_GOOGLE_CLIENT_ID ||
-                getBuiltInClientId()
-              ).trim();
-              const clientSecret = String(
-                data.clientSecret ||
-                env.GOOGLE_CLIENT_SECRET ||
-                env.VITE_GOOGLE_CLIENT_SECRET ||
-                process.env.GOOGLE_CLIENT_SECRET ||
-                process.env.VITE_GOOGLE_CLIENT_SECRET ||
-                getBuiltInClientSecret()
-              ).trim();
+          try {
+            const body = await readBoundedBody(req, 65536);
+            const data = body ? JSON.parse(body) : {};
+            const cookieToken = parseCookieValue(String(req.headers.cookie || ''), REFRESH_COOKIE_NAME);
+            const refreshToken = String(cookieToken || data.refresh_token || '').trim();
+            const clientId = String(
+              env.GOOGLE_CLIENT_ID ||
+              env.VITE_GOOGLE_CLIENT_ID ||
+              process.env.GOOGLE_CLIENT_ID ||
+              process.env.VITE_GOOGLE_CLIENT_ID ||
+              getBuiltInClientId()
+            ).trim();
+            const clientSecret = String(
+              env.GOOGLE_CLIENT_SECRET ||
+              process.env.GOOGLE_CLIENT_SECRET ||
+              ''
+            ).trim();
 
-              if (!refreshToken) {
-                res.statusCode = 400;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: false, error: 'Refresh token requerido.' }));
-                return;
-              }
+            if (!refreshToken) {
+              res.statusCode = 401;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ success: false, code: 'MISSING_REFRESH_TOKEN', error: 'Refresh token requerido.' }));
+              return;
+            }
 
-              if (!clientId) {
-                res.statusCode = 400;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: false, error: 'Client ID no configurado.' }));
-                return;
-              }
+            if (!clientId) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ success: false, error: 'Client ID no configurado.' }));
+              return;
+            }
 
-              if (!clientSecret) {
-                res.statusCode = 400;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: false, error: 'Client Secret no configurado.' }));
-                return;
-              }
+            if (!clientSecret) {
+              res.statusCode = 503;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ success: false, code: 'SERVER_OAUTH_UNCONFIGURED', error: 'Client Secret no configurado.' }));
+              return;
+            }
 
-              const params = new URLSearchParams({
-                refresh_token: refreshToken,
-                client_id: clientId,
-                client_secret: clientSecret,
-                grant_type: 'refresh_token'
-              });
+            const params = new URLSearchParams({
+              refresh_token: refreshToken,
+              client_id: clientId,
+              client_secret: clientSecret,
+              grant_type: 'refresh_token'
+            });
 
-              const googleRes = await fetch('https://oauth2.googleapis.com/token', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/x-www-form-urlencoded',
-                  'Accept': 'application/json'
-                },
-                body: params.toString()
-              });
+            const googleRes = await fetch('https://oauth2.googleapis.com/token', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Accept': 'application/json'
+              },
+              body: params.toString(),
+              signal: AbortSignal.timeout(10000),
+            });
 
-              const resJson: any = await googleRes.json();
-              if (!googleRes.ok || resJson.error) {
-                res.statusCode = googleRes.status || 400;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({
-                  success: false,
-                  error: resJson.error_description || resJson.error || 'Error renovando access token con Google.',
-                  details: resJson
-                }));
-                return;
-              }
-
-              res.statusCode = 200;
+            const resJson: any = await googleRes.json();
+            if (!googleRes.ok || resJson.error) {
+              res.statusCode = googleRes.status || 400;
               res.setHeader('Content-Type', 'application/json');
               res.end(JSON.stringify({
-                success: true,
-                access_token: resJson.access_token,
-                expires_in: resJson.expires_in || 3600,
-                scope: resJson.scope || '',
-                token_type: resJson.token_type || 'Bearer'
+                success: false,
+                error: resJson.error_description || resJson.error || 'Error renovando access token con Google.',
               }));
-            } catch (err: unknown) {
-              const msg = err instanceof Error ? err.message : String(err);
-              res.statusCode = 500;
-              res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ success: false, error: msg }));
+              return;
             }
-          });
+
+            if (resJson.refresh_token || (!cookieToken && refreshToken)) {
+              const nextRt = String(resJson.refresh_token || refreshToken);
+              res.setHeader(
+                'Set-Cookie',
+                `${REFRESH_COOKIE_NAME}=${encodeURIComponent(nextRt)}; HttpOnly; Path=/api/auth/google; Max-Age=15552000; SameSite=Lax`
+              );
+            }
+
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+              success: true,
+              access_token: resJson.access_token,
+              has_refresh_token: true,
+              expires_in: resJson.expires_in || 3600,
+              scope: resJson.scope || '',
+              token_type: resJson.token_type || 'Bearer'
+            }));
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            res.statusCode = msg === 'PAYLOAD_TOO_LARGE' ? 413 : 500;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ success: false, error: msg }));
+          }
           return;
         }
 
@@ -256,123 +441,132 @@ function aiProxyPlugin(): Plugin {
     name: 'ai-proxy',
     configureServer(server) {
       server.middlewares.use('/api/ai-proxy', async (req, res) => {
-        if (req.method === 'POST') {
-          let body = ''
-          req.on('data', chunk => {
-            body += chunk
-          })
-          req.on('end', async () => {
-            try {
-              const { url, headers, method, data } = JSON.parse(body)
-              const ALLOWED_AI_HOSTS = [
-                'ollama.com',
-                'api.groq.com',
-                'api.x.ai',
-                'grok.com',
-                'generativelanguage.googleapis.com',
-                'api.openai.com',
-                'api.anthropic.com',
-                'openrouter.ai',
-                'api.cerebras.ai',
-                'api.mistral.ai',
-                'api.deepseek.com',
-              ]
-              let host = ''
-              try {
-                const parsed = new URL(url)
-                host = parsed.hostname
-                if (parsed.protocol !== 'https:') {
-                  res.statusCode = 400
-                  res.setHeader('Content-Type', 'application/json')
-                  res.end(JSON.stringify({ error: 'Protocolo no permitido (solo HTTPS)' }))
-                  return
-                }
-              } catch {
-                res.statusCode = 400
-                res.setHeader('Content-Type', 'application/json')
-                res.end(JSON.stringify({ error: 'URL inválida' }))
-                return
-              }
-              if (!ALLOWED_AI_HOSTS.some(h => host === h || host.endsWith('.' + h))) {
-                res.statusCode = 403
-                res.setHeader('Content-Type', 'application/json')
-                res.end(JSON.stringify({ error: 'Host no permitido por política de seguridad' }))
-                return
-              }
-              const cleanHeaders: Record<string, string> = { ...headers }
-              delete cleanHeaders['host']
-              delete cleanHeaders['origin']
-              delete cleanHeaders['referer']
+        if (!applyDevCors(req, res, 'POST,OPTIONS')) return;
+        res.setHeader('Cache-Control', 'no-store');
 
-              const targetRes = await fetch(url, {
-                method: method || 'POST',
-                headers: cleanHeaders,
-                body: data ? JSON.stringify(data) : undefined,
-              })
-
-              const resText = await targetRes.text()
-              res.statusCode = targetRes.status
-              res.setHeader('Content-Type', targetRes.headers.get('content-type') || 'application/json')
-              res.end(resText)
-            } catch (err: unknown) {
-              const msg = err instanceof Error ? err.message : String(err)
-              res.statusCode = 502
-              res.setHeader('Content-Type', 'application/json')
-              res.end(JSON.stringify({ error: msg }))
-            }
-          })
-        } else {
-          res.statusCode = 405
-          res.end('Method Not Allowed')
+        if (req.method === 'OPTIONS') {
+          res.statusCode = 200;
+          res.end();
+          return;
         }
-      })
-    },
-  }
-}
 
-import { createRequire } from 'module'
-const require = createRequire(import.meta.url)
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end('Method Not Allowed');
+          return;
+        }
+
+        try {
+          const body = await readBoundedBody(req, MAX_PROXY_BODY_BYTES);
+          const { url, headers, method, data } = JSON.parse(body || '{}');
+          const targetUrl = String(url || 'https://ollama.com/v1/chat/completions').trim();
+
+          let parsed: URL;
+          try {
+            parsed = new URL(targetUrl);
+          } catch {
+            res.statusCode = 400;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'URL inválida' }));
+            return;
+          }
+
+          if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+            res.statusCode = 400;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'URL o protocolo no permitido (solo HTTPS)' }));
+            return;
+          }
+
+          if (!ALLOWED_AI_HOSTS.has(parsed.hostname.toLowerCase())) {
+            res.statusCode = 403;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'Host no permitido por política de seguridad' }));
+            return;
+          }
+
+          const safeMethod = String(method || 'POST').toUpperCase() === 'GET' ? 'GET' : 'POST';
+          const cleanHeaders: Record<string, string> = {
+            'Content-Type': 'application/json',
+          };
+          if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+            for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+              const lower = k.toLowerCase().trim();
+              if (ALLOWED_AI_REQUEST_HEADERS.has(lower) && typeof v === 'string') {
+                cleanHeaders[lower] = v.replace(/[\r\n]+/g, ' ').trim();
+              }
+            }
+          }
+
+          const targetRes = await fetch(parsed.toString(), {
+            method: safeMethod,
+            headers: cleanHeaders,
+            body: safeMethod === 'GET' ? undefined : (data ? JSON.stringify(data) : undefined),
+            redirect: 'manual',
+            signal: AbortSignal.timeout(45000),
+          });
+
+          if (targetRes.status >= 300 && targetRes.status < 400) {
+            res.statusCode = 502;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'Redirección upstream no permitida' }));
+            return;
+          }
+
+          const resText = await targetRes.text();
+          res.statusCode = targetRes.status;
+          res.setHeader('Content-Type', safeResponseContentType(targetRes.headers.get('content-type')));
+          res.end(resText);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          res.statusCode = msg === 'PAYLOAD_TOO_LARGE' ? 413 : 502;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: msg }));
+        }
+      });
+    },
+  };
+}
 
 function edgeTtsPlugin(): Plugin {
   return {
     name: 'edge-tts',
     configureServer(server) {
       server.middlewares.use('/api/edge-tts', async (req, res) => {
-        if (req.method === 'POST') {
-          let body = ''
-          req.on('data', chunk => {
-            body += chunk
-          })
-          req.on('end', async () => {
-            try {
-              const { text, voice, rate, pitch } = JSON.parse(body)
-              const { synthesizeEdgeTts } = require('./server/edgeTtsBridge.cjs')
-              const audioBuffer = await synthesizeEdgeTts(text, voice, rate, pitch)
-              res.statusCode = 200
-              res.setHeader('Content-Type', 'audio/mpeg')
-              res.setHeader('Content-Length', audioBuffer.length)
-              res.setHeader('Access-Control-Allow-Origin', '*')
-              res.end(audioBuffer)
-            } catch (err: unknown) {
-              const msg = err instanceof Error ? err.message : String(err)
-              res.statusCode = 500
-              res.setHeader('Content-Type', 'application/json')
-              res.end(JSON.stringify({ error: msg }))
-            }
-          })
-        } else if (req.method === 'OPTIONS') {
-          res.statusCode = 200
-          res.setHeader('Access-Control-Allow-Origin', '*')
-          res.setHeader('Access-Control-Allow-Methods', 'POST,OPTIONS')
-          res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
-          res.end()
-        } else {
-          res.statusCode = 405
-          res.end('Method Not Allowed')
+        if (!applyDevCors(req, res, 'POST,OPTIONS')) return;
+        res.setHeader('Cache-Control', 'no-store');
+
+        if (req.method === 'OPTIONS') {
+          res.statusCode = 200;
+          res.end();
+          return;
         }
-      })
+
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end('Method Not Allowed');
+          return;
+        }
+
+        try {
+          const body = await readBoundedBody(req, 65536);
+          const { text, voice, rate, pitch } = JSON.parse(body || '{}');
+          const { synthesizeEdgeTts } = require('./server/edgeTtsBridge.cjs');
+          const audioBuffer = await synthesizeEdgeTts(text, voice, rate, pitch);
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'audio/mpeg');
+          res.setHeader('Content-Length', audioBuffer.length);
+          res.end(audioBuffer);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isBadInput = msg.includes('Texto') || msg.includes('Voz') || msg.includes('rate') || msg.includes('pitch') || err instanceof SyntaxError;
+          res.statusCode = msg === 'PAYLOAD_TOO_LARGE' ? 413 : (isBadInput ? 400 : 500);
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: isBadInput || msg === 'PAYLOAD_TOO_LARGE' ? msg : 'Error al sintetizar audio' }));
+        }
+      });
     },
-  }
+  };
 }
 
 function imageSearchPlugin(): Plugin {
@@ -380,9 +574,7 @@ function imageSearchPlugin(): Plugin {
     name: 'image-search',
     configureServer(server) {
       server.middlewares.use('/api/image-search', async (req, res) => {
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        if (!applyDevCors(req, res, 'GET,POST,OPTIONS')) return;
 
         if (req.method === 'OPTIONS') {
           res.statusCode = 200;
@@ -394,26 +586,25 @@ function imageSearchPlugin(): Plugin {
           const parsedUrl = new URL(req.url || '', 'http://localhost');
           let query = parsedUrl.searchParams.get('q') || '';
           if (!query && req.method === 'POST') {
-            let body = '';
-            for await (const chunk of req) {
-              body += chunk;
-            }
+            const body = await readBoundedBody(req, 16384);
             if (body) {
               const parsed = JSON.parse(body);
-              query = parsed.query || parsed.q || '';
+              query = String(parsed.query || parsed.q || '');
             }
           }
 
-          if (!query.trim()) {
+          const cleanQuery = query.trim();
+          if (!cleanQuery || cleanQuery.length > 200) {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'Query parameter required', results: [] }));
+            res.end(JSON.stringify({ error: 'Query parameter required (max 200 chars)', results: [] }));
             return;
           }
 
-          const searchParam = encodeURIComponent(query.trim());
+          const searchParam = encodeURIComponent(cleanQuery);
           const ddgHome = await fetch(`https://duckduckgo.com/?q=${searchParam}`, {
             headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+            signal: AbortSignal.timeout(8000),
           });
           const html = await ddgHome.text();
           const vqdMatch = html.match(/vqd=['"]?([0-9-]+)/);
@@ -421,9 +612,10 @@ function imageSearchPlugin(): Plugin {
           if (vqdMatch) {
             const vqd = vqdMatch[1];
             const imgRes = await fetch(
-              `https://duckduckgo.com/i.js?l=es-es&o=json&q=${searchParam}&vqd=${vqd}`,
+              `https://duckduckgo.com/i.js?l=es-es&o=json&q=${searchParam}&vqd=${encodeURIComponent(vqd)}`,
               {
                 headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+                signal: AbortSignal.timeout(8000),
               }
             );
 
@@ -441,17 +633,22 @@ function imageSearchPlugin(): Plugin {
 
                 if (valid.length > 0) {
                   const results = valid.slice(0, 6).map((r: any) => {
-                    let sourceHost = '';
+                    let safeSrcUrl = String(r.image);
                     try {
-                      sourceHost = new URL(r.url || r.image).hostname.replace(/^www\./, '');
-                    } catch {
-                      sourceHost = r.source || 'Web';
-                    }
+                      const candidate = new URL(String(r.url || r.image));
+                      if (candidate.protocol === 'https:' || candidate.protocol === 'http:') {
+                        safeSrcUrl = candidate.toString();
+                      }
+                    } catch {}
+                    let sourceHost = 'Web';
+                    try {
+                      sourceHost = new URL(safeSrcUrl).hostname.replace(/^www\./, '');
+                    } catch {}
                     return {
                       imageUrl: r.image,
-                      sourceUrl: r.url || r.image,
-                      title: r.title || query,
-                      caption: r.title || query,
+                      sourceUrl: safeSrcUrl,
+                      title: String(r.title || cleanQuery).slice(0, 200),
+                      caption: String(r.title || cleanQuery).slice(0, 200),
                       sourceName: sourceHost,
                     };
                   });
@@ -470,25 +667,61 @@ function imageSearchPlugin(): Plugin {
           res.end(JSON.stringify({ results: [] }));
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
-          res.statusCode = 200;
+          const isBadJson = err instanceof SyntaxError || msg === 'PAYLOAD_TOO_LARGE';
+          res.statusCode = msg === 'PAYLOAD_TOO_LARGE' ? 413 : (isBadJson ? 400 : 502);
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ error: msg, results: [] }));
+          res.end(JSON.stringify({ error: isBadJson ? 'Solicitud inválida' : msg, results: [] }));
         }
       });
     },
   };
 }
 
-const devDriveCache = new Map<string, any>();
+const devDriveCache = new Map<string, { data: any; cachedAt: number }>();
+
+function setDevDriveCache(fileId: string, data: any): void {
+  if (devDriveCache.has(fileId)) devDriveCache.delete(fileId);
+  while (devDriveCache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = devDriveCache.keys().next().value;
+    if (!oldest) break;
+    devDriveCache.delete(oldest);
+  }
+  devDriveCache.set(fileId, { data, cachedAt: Date.now() });
+}
+
+function getDevDriveCache(fileId: string): any | null {
+  const entry = devDriveCache.get(fileId);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > CACHE_TTL_MS) {
+    devDriveCache.delete(fileId);
+    return null;
+  }
+  return entry.data;
+}
+
+async function verifyDevDriveOwnership(fileId: string, bearerToken: string): Promise<boolean> {
+  try {
+    const r = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,ownedByMe,capabilities(canEdit)`,
+      {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+        signal: AbortSignal.timeout(4000),
+      }
+    );
+    if (!r.ok) return false;
+    const meta: any = await r.json();
+    return Boolean(meta && meta.id === fileId && (meta.ownedByMe === true || meta.capabilities?.canEdit === true));
+  } catch {
+    return false;
+  }
+}
 
 function driveSharedPlugin(env: Record<string, string>): Plugin {
   return {
     name: 'drive-shared',
     configureServer(server) {
       server.middlewares.use('/api/drive/shared', async (req, res) => {
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+        if (!applyDevCors(req, res, 'GET,POST,OPTIONS')) return;
 
         if (req.method === 'OPTIONS') {
           res.statusCode = 200;
@@ -497,58 +730,93 @@ function driveSharedPlugin(env: Record<string, string>): Plugin {
         }
 
         if (req.method === 'POST') {
-          let bodyStr = '';
-          req.on('data', (chunk: any) => { bodyStr += chunk; });
-          req.on('end', () => {
-            try {
-              const body = JSON.parse(bodyStr || '{}');
-              const fileId = body.fileId || body.id;
-              const data = body.data || body.kit;
-              if (fileId && data) {
-                devDriveCache.set(fileId, data);
-              }
-              res.statusCode = 200;
+          res.setHeader('Cache-Control', 'no-store');
+          try {
+            const authHeader = String(req.headers.authorization || '').trim();
+            const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+            if (!bearerToken) {
+              res.statusCode = 401;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ success: true, cached: true }));
-            } catch (err: any) {
+              res.end(JSON.stringify({ success: false, error: 'Se requiere token de autorización.' }));
+              return;
+            }
+
+            const bodyStr = await readBoundedBody(req, MAX_PROXY_BODY_BYTES);
+            const body = JSON.parse(bodyStr || '{}');
+            const fileId = String(body.fileId || body.id || '').trim();
+            const data = body.data || body.kit;
+
+            if (!FILE_ID_PATTERN.test(fileId) || !isValidSharedKitPayload(data)) {
               res.statusCode = 400;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ success: false, error: err?.message }));
+              res.end(JSON.stringify({ success: false, error: 'Identificador de archivo o esquema de kit inválido.' }));
+              return;
             }
-          });
+
+            const ownsFile = await verifyDevDriveOwnership(fileId, bearerToken);
+            if (!ownsFile) {
+              res.statusCode = 403;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ success: false, error: 'No autorizado para registrar este archivo.' }));
+              return;
+            }
+
+            setDevDriveCache(fileId, data);
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ success: true, cached: true }));
+          } catch (err: any) {
+            const msg = err?.message || 'Error procesando solicitud';
+            res.statusCode = msg === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ success: false, error: msg }));
+          }
           return;
         }
 
         try {
           const parsedUrl = new URL(req.url || '', 'http://localhost');
-          const fileId = parsedUrl.searchParams.get('fileId') || parsedUrl.searchParams.get('id') || '';
+          const fileId = String(parsedUrl.searchParams.get('fileId') || parsedUrl.searchParams.get('id') || '').trim();
 
-          if (!fileId) {
+          if (!fileId || !FILE_ID_PATTERN.test(fileId)) {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ success: false, error: 'Parámetro fileId requerido.' }));
+            res.end(JSON.stringify({ success: false, error: 'Identificador de archivo no válido.' }));
             return;
           }
 
-          if (devDriveCache.has(fileId)) {
+          const cached = getDevDriveCache(fileId);
+          if (cached) {
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ success: true, data: devDriveCache.get(fileId) }));
+            res.end(JSON.stringify({ success: true, data: cached }));
             return;
           }
 
           const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+          const tryParseValidJson = (raw: string) => {
+            const t = raw.replace(/^\uFEFF/, '').trim();
+            if (!t.startsWith('{') || t.length > MAX_PROXY_BODY_BYTES) return null;
+            if (!(t.includes('"kit"') || t.includes('"flashcards"') || t.includes('"title"'))) return null;
+            try {
+              const p = JSON.parse(t);
+              return isValidSharedKitPayload(p) ? p : null;
+            } catch {
+              return null;
+            }
+          };
 
           // 1. drive.usercontent.google.com
           try {
             const url1 = `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`;
-            const r1 = await fetch(url1, { headers: { 'User-Agent': userAgent }, redirect: 'follow' });
+            const r1 = await fetch(url1, { headers: { 'User-Agent': userAgent }, redirect: 'follow', signal: AbortSignal.timeout(4500) });
             if (r1.ok) {
-              const t1 = await r1.text();
-              if (t1.trim().startsWith('{') && (t1.includes('"kit"') || t1.includes('"flashcards"') || t1.includes('"title"'))) {
+              const parsed = tryParseValidJson(await r1.text());
+              if (parsed) {
+                setDevDriveCache(fileId, parsed);
                 res.statusCode = 200;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: true, data: JSON.parse(t1) }));
+                res.end(JSON.stringify({ success: true, data: parsed }));
                 return;
               }
             }
@@ -557,13 +825,14 @@ function driveSharedPlugin(env: Record<string, string>): Plugin {
           // 2. drive.google.com/uc
           try {
             const url2 = `https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`;
-            const r2 = await fetch(url2, { headers: { 'User-Agent': userAgent }, redirect: 'follow' });
+            const r2 = await fetch(url2, { headers: { 'User-Agent': userAgent }, redirect: 'follow', signal: AbortSignal.timeout(4500) });
             if (r2.ok) {
-              const t2 = await r2.text();
-              if (t2.trim().startsWith('{') && (t2.includes('"kit"') || t2.includes('"flashcards"') || t2.includes('"title"'))) {
+              const parsed = tryParseValidJson(await r2.text());
+              if (parsed) {
+                setDevDriveCache(fileId, parsed);
                 res.statusCode = 200;
                 res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: true, data: JSON.parse(t2) }));
+                res.end(JSON.stringify({ success: true, data: parsed }));
                 return;
               }
             }
@@ -574,13 +843,14 @@ function driveSharedPlugin(env: Record<string, string>): Plugin {
           if (apiKey) {
             try {
               const url3 = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&key=${apiKey}`;
-              const r3 = await fetch(url3, { headers: { 'User-Agent': userAgent } });
+              const r3 = await fetch(url3, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4500) });
               if (r3.ok) {
-                const t3 = await r3.text();
-                if (t3.trim().startsWith('{')) {
+                const parsed = tryParseValidJson(await r3.text());
+                if (parsed) {
+                  setDevDriveCache(fileId, parsed);
                   res.statusCode = 200;
                   res.setHeader('Content-Type', 'application/json');
-                  res.end(JSON.stringify({ success: true, data: JSON.parse(t3) }));
+                  res.end(JSON.stringify({ success: true, data: parsed }));
                   return;
                 }
               }

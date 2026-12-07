@@ -115,34 +115,63 @@ function sanitizeBackendTtsText(rawText) {
     .trim();
 }
 
+const VOICE_PATTERN = /^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9-]+Neural$/;
+const RATE_PATTERN = /^[+-]?\d{1,3}%$/;
+const PITCH_PATTERN = /^[+-]?\d{1,3}Hz$/;
+
 /**
  * Síntesis de voz usando msedge-tts nativo en Node.js con fallback a Python.
  */
 async function synthesizeEdgeTts(text, voice = 'es-ES-ElviraNeural', rate, pitch) {
-  const safeText = sanitizeBackendTtsText(text);
+  const rawText = String(text || '');
+  if (rawText.length > 8000) {
+    throw new Error('Texto excede el límite permitido');
+  }
+  const safeVoice = String(voice || 'es-ES-ElviraNeural').trim();
+  if (!VOICE_PATTERN.test(safeVoice)) {
+    throw new Error('Voz no válida');
+  }
+  let safeRate;
+  if (rate !== undefined && rate !== null && String(rate).trim() !== '') {
+    safeRate = String(rate).trim();
+    if (!RATE_PATTERN.test(safeRate)) throw new Error('Parámetro rate inválido');
+  }
+  let safePitch;
+  if (pitch !== undefined && pitch !== null && String(pitch).trim() !== '') {
+    safePitch = String(pitch).trim();
+    if (!PITCH_PATTERN.test(safePitch)) throw new Error('Parámetro pitch inválido');
+  }
+  const safeText = sanitizeBackendTtsText(rawText).slice(0, 5000);
   if (!safeText) {
     throw new Error('Texto vacío tras sanitización TTS');
   }
   try {
-    return await synthesizeEdgeTtsPython(safeText, voice, rate, pitch);
+    return await synthesizeEdgeTtsPython(safeText, safeVoice, safeRate, safePitch);
   } catch (err) {
     console.warn('[EdgeTtsBridge] Worker Python con error, intentando msedge-tts como respaldo:', err.message);
     try {
       const { MsEdgeTTS, OUTPUT_FORMAT } = require('msedge-tts');
       const tts = new MsEdgeTTS();
-      await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+      await tts.setMetadata(safeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
 
       const options = {};
-      if (rate) options.rate = rate;
-      if (pitch) options.pitch = pitch;
+      if (safeRate) options.rate = safeRate;
+      if (safePitch) options.pitch = safePitch;
 
       const { audioStream } = tts.toStream(safeText, options);
       const chunks = [];
-      audioStream.on('data', chunk => chunks.push(chunk));
+      let totalBytes = 0;
+      audioStream.on('data', chunk => {
+        totalBytes += chunk.length;
+        if (totalBytes <= 5 * 1024 * 1024) {
+          chunks.push(chunk);
+        }
+      });
 
       await new Promise((resolve, reject) => {
-        audioStream.on('end', resolve);
-        audioStream.on('error', reject);
+        const timer = setTimeout(() => reject(new Error('Edge TTS stream timeout')), 20000);
+        audioStream.on('end', () => { clearTimeout(timer); resolve(); });
+        audioStream.on('error', (e) => { clearTimeout(timer); reject(e); });
       });
 
       const buffer = Buffer.concat(chunks);

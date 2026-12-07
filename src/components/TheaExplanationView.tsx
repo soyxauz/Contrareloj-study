@@ -5,6 +5,7 @@ import { ZoomIn, ExternalLink, Search } from 'lucide-react';
 import { useTheme } from '../services/themeService';
 import { cleanImageBlackBackground } from '../utils/imageCleaner';
 import { isGenericBoilerplateBullet } from '../services/aiService';
+import { safeExternalHref, safeImageSrc } from '../utils/urlSafety';
 
 export function cleanExplanationBullet(text: string): string {
   if (!text || typeof text !== 'string') return '';
@@ -290,10 +291,13 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
             </div>
             <div className="flex items-center gap-2 shrink-0 w-full xs:w-auto justify-end">
               <a
-                href={question?.googleOverview?.searchUrl || `https://www.google.com/search?q=${encodeURIComponent(searchTerm)}`}
+                href={safeExternalHref(
+                  question?.googleOverview?.searchUrl,
+                  `https://www.google.com/search?q=${encodeURIComponent(searchTerm)}`
+                )}
                 target="_blank"
                 rel="noopener noreferrer"
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 cursor-pointer active-press border ${
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-[background-color,border-color,color,transform] duration-150 flex items-center gap-1 cursor-pointer active-press border ${
                   theme === 'dark'
                     ? 'bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.1] hover:border-white/20 text-slate-300 hover:text-white'
                     : theme === 'kitty'
@@ -306,14 +310,13 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
                 <ExternalLink className="w-3 h-3 opacity-60" />
               </a>
               <a
-                href={
-                  imageResult?.sourceUrl ||
-                  question?.googleOverview?.wikipediaUrl ||
+                href={safeExternalHref(
+                  imageResult?.sourceUrl || question?.googleOverview?.wikipediaUrl,
                   `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`
-                }
+                )}
                 target="_blank"
                 rel="noopener noreferrer"
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 cursor-pointer active-press border ${
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-[background-color,border-color,color,transform] duration-150 flex items-center gap-1 cursor-pointer active-press border ${
                   theme === 'dark'
                     ? 'bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.06] hover:border-white/15 text-slate-400 hover:text-white'
                     : theme === 'kitty'
@@ -346,20 +349,25 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
       </div>
 
       {/* ── COLUMNA DERECHA: IMAGEN / DIAGRAMA CON CRÉDITO Y ENLACE A LA FUENTE ── */}
-      {hasValidImage && imageResult ? (
+      {hasValidImage && imageResult && safeImageSrc(imageResult.imageUrl) ? (
         <figure
           className={`explanation-figure w-full md:w-[320px] lg:w-[360px] shrink-0 text-center flex flex-col items-center transition-opacity duration-500 ${
             isImgLoaded ? 'opacity-100' : 'opacity-80'
           }`}
         >
-          <div
+          <button
+            type="button"
             onClick={handleImageClick}
             className="explanation-img-box group relative w-full rounded-2xl overflow-hidden bg-white shadow-md cursor-pointer border border-slate-200 hover:border-slate-300 transition-[border-color,box-shadow,transform] duration-200 flex items-center justify-center min-h-[160px] max-h-[260px] p-2 active:scale-[0.985]"
             title="Clic para ampliar diagrama en alta definición"
           >
             <img
-              src={imageResult.imageUrl}
+              src={safeImageSrc(imageResult.imageUrl)}
               alt={imageResult.caption || 'Ilustración médica de referencia'}
+              width={360}
+              height={240}
+              loading="lazy"
+              decoding="async"
               onLoad={() => setIsImgLoaded(true)}
               className="w-full h-auto max-h-[244px] object-contain rounded-xl group-hover:scale-[1.02] transition-transform duration-300 bg-white"
             />
@@ -368,14 +376,17 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
                 <ZoomIn className="w-4 h-4 stroke-[2.2]" />
               </div>
             </div>
-          </div>
+          </button>
 
           <figcaption className={`mt-2 text-xs flex items-center justify-center gap-1.5 flex-wrap ${
             theme === 'dark' ? 'text-slate-400' : 'text-slate-500'
           }`}>
             <span>Fuente:</span>
             <a
-              href={imageResult.sourceUrl}
+              href={safeExternalHref(
+                imageResult.sourceUrl,
+                `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`
+              )}
               target="_blank"
               rel="noopener noreferrer"
               className={`underline transition-colors cursor-pointer flex items-center gap-1 max-w-[260px] truncate ${

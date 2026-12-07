@@ -53,8 +53,8 @@ export function isProtectedStorageKey(k: string): boolean {
     k === 'thea_gdrive_token' ||
     k === 'thea_gdrive_token_exp' ||
     k === 'thea_gdrive_refresh_token' ||
+    k === 'thea_gdrive_has_refresh' ||
     k === 'thea_gdrive_client_id' ||
-    k === 'thea_gdrive_client_secret' ||
     k === 'thea_gdrive_profile' ||
     k === 'thea_gdrive_auth_type' ||
     k === 'thea_gdrive_last_sync' ||

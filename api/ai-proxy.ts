@@ -1,14 +1,76 @@
-export default async function handler(req: any, res: any) {
-  // Configuración de cabeceras CORS permisivas para permitir llamadas desde el frontend
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
-  );
+const ALLOWED_HOSTS = new Set([
+  'ollama.com',
+  'api.groq.com',
+  'api.x.ai',
+  'grok.com',
+  'generativelanguage.googleapis.com',
+  'api.cerebras.ai',
+  'api.mistral.ai',
+  'openrouter.ai',
+  'api.openai.com',
+  'api.deepseek.com',
+  'api.anthropic.com',
+]);
 
-  // Manejo de petición preflight OPTIONS
+const ALLOWED_REQUEST_HEADERS = new Set([
+  'authorization',
+  'content-type',
+  'accept',
+  'x-api-key',
+  'x-goog-api-key',
+  'anthropic-version',
+  'http-referer',
+  'x-title',
+]);
+
+const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return true;
+    }
+    if (parsed.protocol === 'https:') {
+      if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
+      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
+      if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
+    }
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+};
+
+const safeResponseContentType = (rawType: string | null): string => {
+  const normalized = String(rawType || '').split(';')[0].trim().toLowerCase();
+  if (normalized === 'application/json' || normalized === 'text/event-stream' || normalized === 'text/plain') {
+    return rawType || normalized;
+  }
+  return 'application/json; charset=utf-8';
+};
+
+export default async function handler(req: any, res: any) {
+  const origin = String(req.headers?.origin || '').trim();
+  const reqHost = String(req.headers?.['x-forwarded-host'] || req.headers?.host || '').split(',')[0].trim();
+
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+
+  if (origin && !isAllowedOrigin(origin, reqHost)) {
+    res.status(403).json({ error: 'Origen no permitido' });
+    return;
+  }
+
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'OPTIONS,POST');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Goog-API-Key');
+
   if (req.method === 'OPTIONS') {
     res.status(200).end();
     return;
@@ -22,54 +84,57 @@ export default async function handler(req: any, res: any) {
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
     const { url, method, data, headers } = body || {};
-    const targetUrl = url || 'https://ollama.com/v1/chat/completions';
+    const targetUrl = String(url || 'https://ollama.com/v1/chat/completions').trim();
 
-    // Seguridad: solo se permite reenviar a proveedores de IA conocidos (evita usar el proxy como relay abierto)
-    const ALLOWED_HOSTS = [
-      'ollama.com',
-      'api.groq.com',
-      'api.x.ai',
-      'grok.com',
-      'generativelanguage.googleapis.com',
-      'api.cerebras.ai',
-      'api.mistral.ai',
-      'openrouter.ai',
-      'api.openai.com',
-      'api.deepseek.com',
-    ];
-    let host = '';
+    let parsed: URL;
     try {
-      const parsed = new URL(targetUrl);
-      host = parsed.hostname;
-      if (parsed.protocol !== 'https:') throw new Error('protocolo no permitido');
+      parsed = new URL(targetUrl);
     } catch {
       res.status(400).json({ error: 'URL inválida' });
       return;
     }
-    if (!ALLOWED_HOSTS.some(h => host === h || host.endsWith('.' + h))) {
+
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      res.status(400).json({ error: 'URL no permitida' });
+      return;
+    }
+
+    if (!ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) {
       res.status(403).json({ error: 'Host no permitido' });
       return;
     }
 
+    const safeMethod = String(method || 'POST').toUpperCase() === 'GET' ? 'GET' : 'POST';
     const cleanHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      ...(headers || {}),
     };
 
-    delete cleanHeaders['host'];
-    delete cleanHeaders['origin'];
-    delete cleanHeaders['referer'];
+    if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+      for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+        const lower = k.toLowerCase().trim();
+        if (ALLOWED_REQUEST_HEADERS.has(lower) && typeof v === 'string') {
+          cleanHeaders[lower] = v.replace(/[\r\n]+/g, ' ').trim();
+        }
+      }
+    }
 
-    const targetRes = await fetch(targetUrl, {
-      method: method || 'POST',
+    const targetRes = await fetch(parsed.toString(), {
+      method: safeMethod,
       headers: cleanHeaders,
-      body: data ? JSON.stringify(data) : undefined,
+      body: safeMethod === 'GET' ? undefined : (data ? JSON.stringify(data) : undefined),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(45000),
     });
+
+    if (targetRes.status >= 300 && targetRes.status < 400) {
+      res.status(502).json({ error: 'Redirección upstream no permitida' });
+      return;
+    }
 
     const resText = await targetRes.text();
     res.status(targetRes.status);
-    res.setHeader('Content-Type', targetRes.headers.get('content-type') || 'application/json');
+    res.setHeader('Content-Type', safeResponseContentType(targetRes.headers.get('content-type')));
     res.send(resText);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

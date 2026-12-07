@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import type { StudyKit, StudyMode, DeveloperSettings, User } from './types';
 import { BookOpen, AlertCircle, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { GoogleDriveAuthGate } from './components/GoogleDriveAuthGate';
-import { ShareKitModal } from './components/ShareKitModal';
 import { authService } from './services/authService';
 import {
   isCorruptedKit,
@@ -23,13 +22,30 @@ import { revokeAllAzureAudioUrls } from './services/azureEdgeTtsService';
 import { revokeAllPodcastAudioUrls, savePodcastSettings } from './services/geminiAudioService';
 import { googleDriveService } from './services/googleDriveService';
 import { resetAISettingsToDefault, saveAISettings } from './services/aiService';
-import { Navbar } from './components/Navbar';
-import { MobileBottomNav } from './components/MobileBottomNav';
-import { HomeView } from './components/HomeView';
 import type { InputTab } from './components/CreateStudyKitView';
 import { restoreCustomMateriasAsync } from './services/materiaService';
 import { initUltraLightSmoothScroll, resetUltraLightSmoothScroll } from './utils/smoothScroll';
 import { useTheme, initTheme } from './services/themeService';
+
+const resolveStudyModeFromPathname = (path: string): StudyMode => {
+  if (path.startsWith('/kit/') || path.startsWith('/s/') || path.startsWith('/smartStudy/')) return 'smart-study';
+  if (path.startsWith('/study/')) return 'study-guide';
+  if (path.startsWith('/flashcards')) return 'flashcards';
+  if (path.startsWith('/podcast')) return 'podcast';
+  if (path.startsWith('/tests')) return 'tests';
+  if (path.startsWith('/images')) return 'images';
+  if (path.startsWith('/ask-thea')) return 'ask-thea';
+  if (path.startsWith('/oral-lesson')) return 'oral-lesson';
+  if (path.startsWith('/analytics')) return 'analytics';
+  if (path.startsWith('/create')) return 'create';
+  return 'home';
+};
+
+// Carga diferida (Lazy Loading) de vistas y barra principal para arranque ultrarrápido
+const Navbar = React.lazy(() => import('./components/Navbar').then(m => ({ default: m.Navbar })));
+const MobileBottomNav = React.lazy(() => import('./components/MobileBottomNav').then(m => ({ default: m.MobileBottomNav })));
+const HomeView = React.lazy(() => import('./components/HomeView').then(m => ({ default: m.HomeView })));
+const ShareKitModal = React.lazy(() => import('./components/ShareKitModal').then(m => ({ default: m.ShareKitModal })));
 
 // Carga diferida (Lazy Loading) de vistas secundarias para arranque ultrarrápido
 const SmartStudyView = React.lazy(() => import('./components/SmartStudyView').then(m => ({ default: m.SmartStudyView })));
@@ -552,13 +568,7 @@ export const App: React.FC = () => {
 
   const [currentMode, setCurrentMode] = useState<StudyMode>(() => {
     if (typeof window !== 'undefined') {
-      const path = window.location.pathname;
-      if (path.startsWith('/kit/') || path.startsWith('/s/')) return 'smart-study';
-      if (path.startsWith('/smartStudy/')) return 'smart-study';
-      if (path.startsWith('/study/')) return 'study-guide';
-      if (path.startsWith('/flashcards')) return 'flashcards';
-      if (path.startsWith('/analytics')) return 'analytics';
-      if (path.startsWith('/create')) return 'create';
+      return resolveStudyModeFromPathname(window.location.pathname);
     }
     return 'home';
   });
@@ -568,6 +578,33 @@ export const App: React.FC = () => {
   useEffect(() => {
     initTheme();
   }, []);
+
+  // Sincronizar título dinámico y meta robots (evitar indexación de rutas privadas/compartidas)
+  useEffect(() => {
+    if (!isDriveLinked || typeof document === 'undefined') return;
+    const brand = theme === 'kitty' ? 'Kitty Study' : 'ContraReloj Study';
+    const modeTitles: Record<StudyMode, string> = {
+      home: `Inicio — ${brand}`,
+      create: `Crear Kit — ${brand}`,
+      'smart-study': `${currentKit?.title ? `${currentKit.title} | ` : ''}Smart Study — ${brand}`,
+      'study-guide': `${currentKit?.title ? `${currentKit.title} | ` : ''}Guía de Estudio — ${brand}`,
+      images: `Imágenes y Diagramas — ${brand}`,
+      podcast: `Podcast Educativo — ${brand}`,
+      'ask-thea': `Chat Tutor IA — ${brand}`,
+      'oral-lesson': `Lección Oral — ${brand}`,
+      tests: `Exámenes & Tests — ${brand}`,
+      flashcards: `Flashcards — ${brand}`,
+      analytics: `Analíticas — ${brand}`,
+    };
+    document.title = modeTitles[currentMode] || brand;
+
+    const path = typeof window !== 'undefined' ? window.location.pathname : '/';
+    const isNoIndexPath = /^\/(?:s|kit|smartStudy|study|analytics)(?:\/|$)/.test(path);
+    const robotsMeta = document.querySelector('meta[name="robots"]');
+    if (robotsMeta) {
+      robotsMeta.setAttribute('content', isNoIndexPath ? 'noindex, nofollow' : 'index, follow');
+    }
+  }, [isDriveLinked, currentMode, currentKit?.title, theme]);
 
   // Reset sereno de scroll únicamente al cambiar de pantalla (nunca en el montaje inicial del arranque)
   useEffect(() => {
@@ -710,15 +747,11 @@ export const App: React.FC = () => {
         setShowAIModal(false);
         setShowAuthModal(false);
         setShowGoogleDriveModal(false);
-        const path = window.location.pathname;
-        if (path.startsWith('/smartStudy/')) {
-          handleSelectMode('smart-study', false);
-        } else if (path.startsWith('/study/')) {
-          handleSelectMode('study-guide', false);
-        } else if (path.startsWith('/kit/') || path.startsWith('/s/')) {
-          handleSelectMode('smart-study', false);
+        const resolved = resolveStudyModeFromPathname(window.location.pathname);
+        if (resolved === 'smart-study' || resolved === 'study-guide') {
+          handleSelectMode(resolved, false);
         } else {
-          setCurrentMode('home');
+          setCurrentMode(resolved);
         }
         return;
       }
@@ -1040,7 +1073,7 @@ export const App: React.FC = () => {
 
   const handleReconnectDrive = async () => {
     try {
-      if (googleDriveService.getRefreshToken()) {
+      if (googleDriveService.hasRefreshSession()) {
         const silentToken = await googleDriveService.attemptSilentTokenRefresh();
         if (silentToken) {
           setDriveNeedsReauth(false);
@@ -1074,17 +1107,12 @@ export const App: React.FC = () => {
     isLoggingOutRef.current = true;
     setIsDriveLinked(false);
     const prevUserId = currentUser?.id || null;
-    const wasDriveLinked = Boolean(
-      googleDriveService.isLinked() ||
-      googleDriveService.getValidAccessToken() ||
-      currentUser?.googleId
-    );
     try {
       googleDriveService.disconnect();
       authService.logout();
       authService.clearGuestData();
-      if (wasDriveLinked && prevUserId) {
-        // Las API keys quedan respaldadas en Google Drive y se borran de este navegador al cerrar sesión
+      if (prevUserId) {
+        // Las API keys quedan respaldadas en Google Drive y se borran incondicionalmente del navegador al cerrar sesión
         authService.clearUserAISettings(prevUserId);
       }
       resetAISettingsToDefault();
@@ -1348,19 +1376,21 @@ export const App: React.FC = () => {
       isScreenFittingMode ? 'md:h-screen md:max-h-screen md:overflow-hidden' : ''
     }`}>
       {/* Navigation */}
-      <Navbar
-        kits={kits}
-        currentKit={currentKit}
-        onSelectKit={handleSelectKit}
-        currentMode={currentMode}
-        onSelectMode={handleSelectMode}
-        onOpenAISettings={handleOpenAIModal}
-        onOpenGoogleDrive={handleOpenGoogleDriveModal}
-        showModeTabs={showModeTabs}
-        currentUser={currentUser}
-        onOpenAuth={handleOpenAuthModal}
-        onLogout={handleLogout}
-      />
+      <React.Suspense fallback={<div className="h-14 border-b border-thea-border/60 bg-thea-surface/95" />}>
+        <Navbar
+          kits={kits}
+          currentKit={currentKit}
+          onSelectKit={handleSelectKit}
+          currentMode={currentMode}
+          onSelectMode={handleSelectMode}
+          onOpenAISettings={handleOpenAIModal}
+          onOpenGoogleDrive={handleOpenGoogleDriveModal}
+          showModeTabs={showModeTabs}
+          currentUser={currentUser}
+          onOpenAuth={handleOpenAuthModal}
+          onLogout={handleLogout}
+        />
+      </React.Suspense>
 
 
       {/* Reconnect Google Drive Discrete Banner */}
@@ -1385,20 +1415,22 @@ export const App: React.FC = () => {
       <main className={`w-full max-w-full overflow-x-hidden min-w-0 flex-1 min-h-0 flex flex-col ${isScreenFittingMode ? 'overflow-y-auto p-0 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] md:pb-4' : 'overflow-y-auto pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] md:pb-12'}`}>
         <ViewErrorBoundary onReset={() => setCurrentMode('home')}>
         {currentMode === 'home' && (
-          <HomeView
-            kits={kits}
-            currentKit={currentKit}
-            onSelectKit={handleSelectKit}
-            onNavigate={handleNavigate}
-            onDeleteKit={handleDeleteKit}
-            onUpdateKit={handleUpdateKit}
-            onDeleteKitsBatch={handleDeleteKitsBatch}
-            onChangeCategoryBatch={handleChangeCategoryBatch}
-            userId={currentUser?.id || authService.getCurrentUser()?.id || null}
-            onOpenAISettings={handleOpenAIModal}
-            onOpenAuth={handleOpenAuthModal}
-            onShareKit={(k) => setKitToShare({ kit: k })}
-          />
+          <React.Suspense fallback={<ViewLoadingFallback />}>
+            <HomeView
+              kits={kits}
+              currentKit={currentKit}
+              onSelectKit={handleSelectKit}
+              onNavigate={handleNavigate}
+              onDeleteKit={handleDeleteKit}
+              onUpdateKit={handleUpdateKit}
+              onDeleteKitsBatch={handleDeleteKitsBatch}
+              onChangeCategoryBatch={handleChangeCategoryBatch}
+              userId={currentUser?.id || authService.getCurrentUser()?.id || null}
+              onOpenAISettings={handleOpenAIModal}
+              onOpenAuth={handleOpenAuthModal}
+              onShareKit={(k) => setKitToShare({ kit: k })}
+            />
+          </React.Suspense>
         )}
         {currentMode === 'create' && (
           <React.Suspense fallback={<ViewLoadingFallback />}>
@@ -1612,23 +1644,27 @@ export const App: React.FC = () => {
       </footer>
 
       {/* Mobile Bottom Navigation Bar (Thumb ergonomic) */}
-      <MobileBottomNav
-        currentMode={currentMode}
-        onSelectMode={(mode) => handleNavigate(mode)}
-        onOpenAISettings={handleOpenAIModal}
-        onOpenAuth={handleOpenAuthModal}
-        onOpenGoogleDrive={handleOpenGoogleDriveModal}
-        currentUser={currentUser}
-        currentKit={currentKit}
-      />
+      <React.Suspense fallback={null}>
+        <MobileBottomNav
+          currentMode={currentMode}
+          onSelectMode={(mode) => handleNavigate(mode)}
+          onOpenAISettings={handleOpenAIModal}
+          onOpenAuth={handleOpenAuthModal}
+          onOpenGoogleDrive={handleOpenGoogleDriveModal}
+          currentUser={currentUser}
+          currentKit={currentKit}
+        />
+      </React.Suspense>
 
       {/* Modal para Compartir Kit con Enlace Público de Google Drive */}
       {kitToShare && (
-        <ShareKitModal
-          isOpen={Boolean(kitToShare)}
-          onClose={() => setKitToShare(null)}
-          kit={kitToShare.kit}
-        />
+        <React.Suspense fallback={null}>
+          <ShareKitModal
+            isOpen={Boolean(kitToShare)}
+            onClose={() => setKitToShare(null)}
+            kit={kitToShare.kit}
+          />
+        </React.Suspense>
       )}
 
       {/* Notificación Toast Flotante */}

@@ -39,8 +39,11 @@ export function buildContraRelojHierarchicalUrl(
   const query = token ? `?st=${token}` : '';
   const path = `/${mode}/${kitId}${query}`;
 
-  const contrarelojDisplayUrl = `contrareloj.study${path}`;
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173';
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://contrareloj-study-ynjt.vercel.app';
+  const displayHost = typeof window !== 'undefined' && window.location?.host
+    ? window.location.host
+    : 'contrareloj-study-ynjt.vercel.app';
+  const contrarelojDisplayUrl = `${displayHost}${path}`;
   const absoluteUrl = `${origin}${path}`;
 
   return {

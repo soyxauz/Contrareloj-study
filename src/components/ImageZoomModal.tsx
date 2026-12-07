@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useTheme } from '../services/themeService';
 import { cleanImageBlackBackground } from '../utils/imageCleaner';
+import { safeImageSrc } from '../utils/urlSafety';
 
 export interface ImageZoomModalProps {
   isOpen: boolean;
@@ -389,22 +390,29 @@ export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
             <div className="h-5 w-px bg-white/10 mx-0.5 hidden sm:block" />
 
             {/* Descargar Imagen */}
-            {sanitizedUrl && (
-              <a
-                href={sanitizedUrl}
-                download="figura-documento.jpg"
-                title="Descargar imagen en alta resolución con fondo limpio"
-                className={`p-2 rounded-xl border transition-colors active:scale-95 ${
-                  theme === 'dark'
-                    ? 'bg-white/[0.04] border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/10'
-                    : theme === 'kitty'
-                    ? 'bg-pink-50 border-pink-200 text-pink-700 hover:bg-pink-100 shadow-xs'
-                    : 'bg-white border-slate-200 text-slate-700 hover:text-zinc-950 hover:bg-slate-100 shadow-xs'
-                }`}
-              >
-                <Download className="w-4 h-4" />
-              </a>
-            )}
+            {safeImageSrc(sanitizedUrl) && (() => {
+              const safeUrl = safeImageSrc(sanitizedUrl)!;
+              const isLocalPayload = safeUrl.startsWith('data:') || safeUrl.startsWith('blob:');
+              return (
+                <a
+                  href={safeUrl}
+                  {...(isLocalPayload
+                    ? { download: 'figura-documento.jpg' }
+                    : { target: '_blank', rel: 'noopener noreferrer' })}
+                  title="Descargar o abrir imagen en alta resolución"
+                  aria-label="Descargar imagen"
+                  className={`p-2 rounded-xl border transition-[background-color,color,transform] duration-160 active:scale-95 ${
+                    theme === 'dark'
+                      ? 'bg-white/[0.04] border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/10'
+                      : theme === 'kitty'
+                      ? 'bg-pink-50 border-pink-200 text-pink-700 hover:bg-pink-100 shadow-xs'
+                      : 'bg-white border-slate-200 text-slate-700 hover:text-zinc-950 hover:bg-slate-100 shadow-xs'
+                  }`}
+                >
+                  <Download className="w-4 h-4" />
+                </a>
+              );
+            })()}
 
             {/* Eliminar de la Galería */}
             {onDelete && (
@@ -500,11 +508,16 @@ export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
 
             {/* Contenedor Centrado de la Imagen */}
             <div className="flex items-center justify-center w-full h-full pointer-events-none">
-              {sanitizedUrl ? (
+              {(() => {
+                const safeImgUrl = safeImageSrc(sanitizedUrl);
+                return safeImgUrl ? (
                 <img
                   ref={imgRef}
-                  src={sanitizedUrl}
+                  src={safeImgUrl}
                   alt={caption || title}
+                  width={1200}
+                  height={900}
+                  decoding="async"
                   style={{
                     transform: 'translate3d(0px, 0px, 0) scale(1)',
                     transformOrigin: 'center center',
@@ -525,7 +538,8 @@ export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
                   <ImageIcon className="w-12 h-12 mx-auto opacity-40" />
                   <p className="text-xs">No se pudo cargar la imagen seleccionada.</p>
                 </div>
-              )}
+              );
+              })()}
             </div>
 
             {/* Indicador de ayuda al usuario */}

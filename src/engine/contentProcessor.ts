@@ -12,6 +12,7 @@ import { analyzeCanvasContent, IMAGE_FILTER_CONFIG } from '../utils/imageClassif
 import { auditAndFilterGeneratedQuestions, sanitizeGeneratedQuestionDirectness } from '../utils/questionValidator';
 import { recognizeImageWithOcr } from '../services/ocrService';
 import JSZip from 'jszip';
+import { serializeSafeSvgElement, isSafePublicFetchUrl } from '../utils/urlSafety';
 
 export interface FileExtractionProgress {
   fileName: string;
@@ -1668,31 +1669,16 @@ async function extractContentFromPDF(
     }
   }
 
-  if (!pdfjs && typeof window !== 'undefined' && typeof document !== 'undefined') {
-    try {
-      await new Promise<void>((resolve) => {
-        const script = document.createElement('script');
-        script.src = '/pdf.min.js';
-        script.onload = () => {
-          if ((window as any).pdfjsLib) {
-            (window as any).pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
-            pdfjs = (window as any).pdfjsLib;
-          }
-          resolve();
-        };
-        script.onerror = () => resolve();
-        document.head.appendChild(script);
-      });
-    } catch {}
-  }
-
   if (typeof pdfjs !== 'undefined') {
     try {
-      if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
-        pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
+      if (pdfjs.GlobalWorkerOptions) {
+        pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
       }
 
-      const loadingTask = pdfjs.getDocument({ data: new Uint8Array(arrayBuffer) });
+      const loadingTask = pdfjs.getDocument({
+        data: new Uint8Array(arrayBuffer),
+        isEvalSupported: false,
+      });
       const pdf = await loadingTask.promise;
 
       let extracted = '';
@@ -2084,13 +2070,39 @@ export async function extractFromYouTube(url: string): Promise<{ text: string; t
   }
 }
 
+async function loadBoundedZip(
+  arrayBuffer: ArrayBuffer,
+  maxFiles = 2500,
+  maxUncompressedBytes = 200 * 1024 * 1024
+): Promise<JSZip> {
+  if (arrayBuffer.byteLength > 120 * 1024 * 1024) {
+    throw new Error('El archivo comprimido excede el tamaño máximo permitido (120 MB).');
+  }
+  const loadedZip = await JSZip.loadAsync(arrayBuffer);
+  const entries = Object.values(loadedZip.files);
+  if (entries.length > maxFiles) {
+    throw new Error(`El archivo contiene demasiadas entradas internas (${entries.length}).`);
+  }
+  let declaredTotal = 0;
+  for (const entry of entries) {
+    const size = Number((entry as any)?._data?.uncompressedSize || 0);
+    if (Number.isFinite(size) && size > 0) {
+      declaredTotal += size;
+      if (declaredTotal > maxUncompressedBytes) {
+        throw new Error('El contenido descomprimido excede el límite de seguridad permitido.');
+      }
+    }
+  }
+  return loadedZip;
+}
+
 /**
  * Extrae texto, tablas e imágenes de un archivo Word (.docx)
  */
 async function extractTextFromDocx(file: File): Promise<{ text: string; assets: DocumentAsset[] }> {
   try {
     const arrayBuffer = await file.arrayBuffer();
-    const zip = await JSZip.loadAsync(arrayBuffer);
+    const zip = await loadBoundedZip(arrayBuffer);
     const docXmlFile = zip.file('word/document.xml');
 
     if (!docXmlFile) {
@@ -2282,7 +2294,7 @@ function findZipEntries(zip: JSZip, regex: RegExp): { name: string; file: JSZip.
 async function extractTextFromPptx(file: File): Promise<{ text: string; assets: DocumentAsset[] }> {
   try {
     const arrayBuffer = await file.arrayBuffer();
-    const zip = await JSZip.loadAsync(arrayBuffer);
+    const zip = await loadBoundedZip(arrayBuffer);
 
     // 1. Identificar y ordenar diapositivas en su secuencia real
     // Primero intentar desde ppt/presentation.xml y sus relaciones
@@ -2508,7 +2520,7 @@ async function extractTextFromPptx(file: File): Promise<{ text: string; assets: 
 async function extractContentFromExcel(file: File): Promise<{ text: string; assets: DocumentAsset[] }> {
   try {
     const arrayBuffer = await file.arrayBuffer();
-    const zip = await JSZip.loadAsync(arrayBuffer);
+    const zip = await loadBoundedZip(arrayBuffer);
     const parser = new DOMParser();
     const textBlocks: string[] = [];
     const assets: DocumentAsset[] = [];
@@ -2627,7 +2639,7 @@ async function extractContentFromExcel(file: File): Promise<{ text: string; asse
 async function extractContentFromOpenDocument(file: File): Promise<{ text: string; assets: DocumentAsset[] }> {
   try {
     const arrayBuffer = await file.arrayBuffer();
-    const zip = await JSZip.loadAsync(arrayBuffer);
+    const zip = await loadBoundedZip(arrayBuffer);
     const parser = new DOMParser();
     const textBlocks: string[] = [];
     const assets: DocumentAsset[] = [];
@@ -2704,7 +2716,7 @@ async function extractContentFromOpenDocument(file: File): Promise<{ text: strin
 async function extractContentFromEpub(file: File): Promise<{ text: string; assets: DocumentAsset[] }> {
   try {
     const arrayBuffer = await file.arrayBuffer();
-    const zip = await JSZip.loadAsync(arrayBuffer);
+    const zip = await loadBoundedZip(arrayBuffer);
     const parser = new DOMParser();
     const textBlocks: string[] = [];
     const assets: DocumentAsset[] = [];
@@ -2807,7 +2819,7 @@ async function extractContentFromHtml(file: File): Promise<{ text: string; asset
   const svgElements = Array.from(doc.getElementsByTagName('svg'));
   for (let s = 0; s < svgElements.length && assets.length < 30; s++) {
     try {
-      const svgXml = new XMLSerializer().serializeToString(svgElements[s]);
+      const svgXml = serializeSafeSvgElement(svgElements[s]);
       const dataUrl = `data:image/svg+xml;utf8,${encodeURIComponent(svgXml)}`;
       assets.push({
         id: `asset-img-${uid()}`,
@@ -2949,6 +2961,9 @@ export async function extractFromURL(url: string): Promise<{ text: string; title
   let cleanUrl = url.trim();
   if (!/^https?:\/\//i.test(cleanUrl)) {
     cleanUrl = `https://${cleanUrl}`;
+  }
+  if (!isSafePublicFetchUrl(cleanUrl)) {
+    throw new Error('Solo se admiten enlaces web públicos HTTP/HTTPS válidos.');
   }
 
   // 1. Intentar con Jina AI Reader (diseñado para LLMs, elimina anuncios, navegación y resuelve CORS)

@@ -1,0 +1,29 @@
+User-agent: *
+Allow: /
+Allow: /funciones
+Allow: /privacidad
+Allow: /terminos
+Disallow: /api/
+Disallow: /kit/
+Disallow: /s/
+Disallow: /smartStudy/
+Disallow: /study/
+Disallow: /analytics
+
+# AI Search & Citation Crawlers
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+Sitemap: https://contrareloj-study-ynjt.vercel.app/sitemap.xml

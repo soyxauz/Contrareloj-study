@@ -29,7 +29,8 @@ function setSessionCookie(key: string, value: string, maxAgeDays = 365): void {
   if (typeof document === 'undefined') return;
   try {
     const maxAge = maxAgeDays * 24 * 60 * 60;
-    document.cookie = `${encodeURIComponent(key)}=${encodeURIComponent(value)}; path=/; max-age=${maxAge}; SameSite=Lax`;
+    const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+    document.cookie = `${encodeURIComponent(key)}=${encodeURIComponent(value)}; path=/; max-age=${maxAge}; SameSite=Strict${isHttps ? '; Secure' : ''}`;
   } catch (e) {
     console.warn('[authService] Error guardando cookie de sesión:', e);
   }
@@ -55,7 +56,8 @@ function getSessionCookie(key: string): string | null {
 function removeSessionCookie(key: string): void {
   if (typeof document === 'undefined') return;
   try {
-    document.cookie = `${encodeURIComponent(key)}=; path=/; max-age=0; SameSite=Lax`;
+    const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+    document.cookie = `${encodeURIComponent(key)}=; path=/; max-age=0; SameSite=Strict${isHttps ? '; Secure' : ''}`;
   } catch (e) {
     console.warn('[authService] Error eliminando cookie de sesión:', e);
   }
@@ -82,12 +84,42 @@ function clearPersistedSessionRecord(): void {
   }
 }
 
-async function hashPassword(password: string): Promise<string> {
+async function hashPassword(password: string, existingSalt?: string): Promise<string> {
   const encoder = new TextEncoder();
-  const data = encoder.encode(password);
+  const saltBytes = existingSalt
+    ? Uint8Array.from(atob(existingSalt), c => c.charCodeAt(0))
+    : crypto.getRandomValues(new Uint8Array(16));
+  const saltB64 = existingSalt || btoa(String.fromCharCode(...saltBytes));
+  if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.importKey === 'function') {
+    const baseKey = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: saltBytes, iterations: 100000, hash: 'SHA-256' },
+      baseKey,
+      256
+    );
+    const hashHex = Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
+    return `pbkdf2$${saltB64}$${hashHex}`;
+  }
+  const data = encoder.encode(`${saltB64}:${password}`);
   const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+  const hashHex = Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
+  return `sha256s$${saltB64}$${hashHex}`;
+}
+
+async function verifyPasswordHash(password: string, storedHash: string): Promise<{ matches: boolean; needsRehash: boolean }> {
+  if (!storedHash) return { matches: false, needsRehash: false };
+  if (storedHash.startsWith('pbkdf2$') || storedHash.startsWith('sha256s$')) {
+    const parts = storedHash.split('$');
+    const salt = parts[1];
+    if (!salt) return { matches: false, needsRehash: false };
+    const candidate = await hashPassword(password, salt);
+    return { matches: candidate === storedHash, needsRehash: storedHash.startsWith('sha256s$') };
+  }
+  // Migración compatible para hashes SHA-256 heredados sin sal
+  const legacyData = new TextEncoder().encode(password);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', legacyData);
+  const legacyHex = Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
+  return { matches: storedHash === legacyHex, needsRehash: storedHash === legacyHex };
 }
 
 function getStoredUsers(): StoredUserRecord[] {
@@ -471,9 +503,13 @@ export const authService = {
       return { success: false, error: 'No existe una cuenta registrada con este usuario.' };
     }
 
-    const pwdHash = await hashPassword(password);
-    if (user.passwordHash !== pwdHash) {
+    const verification = await verifyPasswordHash(password, user.passwordHash);
+    if (!verification.matches) {
       return { success: false, error: 'Contraseña incorrecta. Por favor verifica tus datos.' };
+    }
+    if (verification.needsRehash) {
+      user.passwordHash = await hashPassword(password);
+      saveStoredUsers(users);
     }
 
     // Iniciar sesión persistente extendida (LocalStorage + Cookie 1 año + IndexedDB)
@@ -1378,13 +1414,17 @@ export const authService = {
     if (!userId) return;
     try {
       const key = `thea_user_ai_settings_${userId}`;
+      const podcastKey = `thea_user_podcast_settings_${userId}`;
       localStorage.removeItem(key);
+      localStorage.removeItem(podcastKey);
       removeSessionItem(key).catch(() => {});
+      removeSessionItem(podcastKey).catch(() => {});
 
       const users = getStoredUsers();
       const userIndex = users.findIndex(u => u.id === userId);
-      if (userIndex >= 0 && users[userIndex].aiSettings) {
+      if (userIndex >= 0 && (users[userIndex].aiSettings || users[userIndex].podcastSettings)) {
         delete users[userIndex].aiSettings;
+        delete users[userIndex].podcastSettings;
         saveStoredUsers(users);
       }
     } catch (e) {

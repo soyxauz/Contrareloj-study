@@ -394,6 +394,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
   return (
     <div className="w-full max-w-5xl mx-auto px-3 sm:px-6 py-2 sm:py-3 pb-8 md:pb-6 flex-1 flex flex-col animate-fadeIn">
+      <h1 className="sr-only">{kit.title} — Flashcards y Repaso Activo</h1>
       {/* Top Navigation Tabs Header */}
       <div className={`flex items-center justify-between mb-4 pb-2 border-b ${
         theme === 'kitty'

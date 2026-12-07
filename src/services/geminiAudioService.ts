@@ -598,7 +598,7 @@ async function fetchGeminiAudioPcmChunk(
   let lastError: Error | null = null;
 
   for (const model of modelsToTry) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
     const payload = {
       contents: [
@@ -626,7 +626,10 @@ async function fetchGeminiAudioPcmChunk(
         try {
           response = await fetch(endpoint, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
             body: JSON.stringify(payload),
           });
         } catch {
@@ -637,7 +640,10 @@ async function fetchGeminiAudioPcmChunk(
             body: JSON.stringify({
               url: endpoint,
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey,
+              },
               data: payload,
             }),
           });
