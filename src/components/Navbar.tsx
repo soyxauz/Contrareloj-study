@@ -127,7 +127,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 />
               </div>
             ) : (
-              <div className={`w-7 h-7 rounded-lg flex items-center justify-center font-black text-xs shrink-0 tracking-tight shadow-sm transition-transform active:scale-95 ${
+              <div className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl flex items-center justify-center font-black text-xs shrink-0 tracking-tight shadow-sm transition-transform active:scale-95 ${
                 theme === 'light'
                   ? 'bg-gradient-to-br from-rose-500 to-amber-500 text-white shadow-rose-500/25'
                   : 'bg-gradient-to-br from-rose-600 to-violet-700 text-white shadow-black/40'
@@ -135,15 +135,25 @@ export const Navbar: React.FC<NavbarProps> = ({
                 C
               </div>
             )}
-            <div className="flex items-center whitespace-nowrap min-w-0">
-              <span className={`text-sm sm:text-base font-semibold tracking-tight ${
-                theme === 'dark' ? 'text-white' : 'text-zinc-950'
-              }`}>
-                {theme === 'kitty' ? 'Kitty' : 'ContraReloj'}
+            <div className="inline-grid items-center whitespace-nowrap min-w-0">
+              {/* Ancla de ancho fijo para que ContraReloj <-> Kitty no mueva el ThemeSwitcher */}
+              <span
+                aria-hidden="true"
+                className="col-start-1 row-start-1 invisible pointer-events-none select-none flex items-center"
+              >
+                <span className="text-sm sm:text-base font-semibold tracking-tight">ContraReloj</span>
+                <span className="hidden sm:inline ml-1 text-xs font-normal">Study</span>
               </span>
-              <span className={`hidden sm:inline ml-1 text-xs font-normal ${
-                theme === 'kitty' ? 'text-pink-600 font-medium' : theme === 'light' ? 'text-slate-500' : 'text-slate-400'
-              }`}>Study</span>
+              <span className="col-start-1 row-start-1 flex items-center">
+                <span className={`text-sm sm:text-base font-semibold tracking-tight ${
+                  theme === 'dark' ? 'text-white' : 'text-zinc-950'
+                }`}>
+                  {theme === 'kitty' ? 'Kitty' : 'ContraReloj'}
+                </span>
+                <span className={`hidden sm:inline ml-1 text-xs font-normal ${
+                  theme === 'kitty' ? 'text-pink-600 font-medium' : theme === 'light' ? 'text-slate-500' : 'text-slate-400'
+                }`}>Study</span>
+              </span>
             </div>
           </button>
 
