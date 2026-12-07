@@ -7,6 +7,7 @@ import { useTheme } from '../services/themeService';
 import { hasPersonalApiKey } from '../services/aiService';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { HELLO_KITTY_PNG_DATA_URL } from '../utils/kittyAsset';
+import { useDragScroll } from '../utils/useDragScroll';
 import {
   Flame,
   BookOpen,
@@ -100,6 +101,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   ];
 
   const { theme, setTheme } = useTheme();
+  const navTabsDragScroll = useDragScroll<HTMLElement>();
 
   return (
     <header className="sticky top-0 z-50 w-full max-w-full overflow-hidden bg-thea-surface/95 border-b border-thea-border/60 shadow-sm backdrop-blur-md thea-glass-chrome">
@@ -361,7 +363,13 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Navigation Tabs — only visible in study modes */}
       {showModeTabs && (
-        <nav aria-label="Modos de estudio" className="w-full max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 flex items-center gap-1.5 sm:gap-2 overflow-x-auto py-2 sm:py-2.5 scrollbar-none border-t border-thea-border/40 text-xs sm:text-sm font-medium touch-pan-x min-w-0">
+        <nav
+          {...navTabsDragScroll.dragProps}
+          aria-label="Modos de estudio"
+          className={`w-full max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 flex items-center gap-1.5 sm:gap-2 overflow-x-auto py-2 sm:py-2.5 scrollbar-none border-t border-thea-border/40 text-xs sm:text-sm font-medium touch-pan-x min-w-0 select-none ${
+            navTabsDragScroll.isDragging ? 'cursor-grabbing [&_*]:cursor-grabbing' : 'cursor-grab'
+          }`}
+        >
           {modes.map(mode => {
             const active = currentMode === mode.id;
             return (

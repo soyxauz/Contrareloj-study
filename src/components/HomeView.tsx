@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import type { StudyKit, StudyMode } from '../types';
 import type { InputTab } from './CreateStudyKitView';
 import { useTheme } from '../services/themeService';
+import { useDragScroll } from '../utils/useDragScroll';
 import {
   Plus,
   Brain,
@@ -190,6 +191,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onShareKit,
 }) => {
   const { theme } = useTheme();
+  const actionsDragScroll = useDragScroll<HTMLDivElement>();
+  const materiaDragScroll = useDragScroll<HTMLDivElement>();
 
   const [selectedMateria, setSelectedMateria] = React.useState<string>('all');
   const [materiaVersion, setMateriaVersion] = React.useState<number>(0);
@@ -433,7 +436,12 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
           </div>
 
           {/* Barra de Acciones Globales Unificada */}
-          <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto pb-1 max-w-full min-w-0 scrollbar-none touch-pan-x">
+          <div
+            {...actionsDragScroll.dragProps}
+            className={`flex items-center gap-1.5 sm:gap-2 overflow-x-auto pb-1 max-w-full min-w-0 scrollbar-none touch-pan-x select-none ${
+              actionsDragScroll.isDragging ? 'cursor-grabbing [&_*]:cursor-grabbing' : 'cursor-grab'
+            }`}
+          >
             <button
               type="button"
               onClick={() => onNavigate('create', 'topic')}
@@ -707,7 +715,12 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
       <section className="mb-6 w-full max-w-full min-w-0">
         {/* ── Barra de Filtro de Materias ── */}
         {availableMateriasList.length > 0 && (
-          <div className="w-full max-w-full min-w-0 flex items-center gap-2 mb-5 overflow-x-auto pb-1.5 scrollbar-none touch-pan-x">
+          <div
+            {...materiaDragScroll.dragProps}
+            className={`w-full max-w-full min-w-0 flex items-center gap-2 mb-5 overflow-x-auto pb-1.5 scrollbar-none touch-pan-x select-none ${
+              materiaDragScroll.isDragging ? 'cursor-grabbing [&_*]:cursor-grabbing' : 'cursor-grab'
+            }`}
+          >
             <span className="text-xs text-slate-500 flex items-center gap-1 shrink-0 mr-1 font-medium">
               <Filter className="w-3.5 h-3.5 text-slate-400" />
               Materia:
