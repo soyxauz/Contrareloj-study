@@ -14,6 +14,7 @@ import {
   FileCheck2,
   BarChart3,
   ArrowRight,
+  ChevronRight,
   Flame,
   Trophy,
   Zap,
@@ -166,15 +167,87 @@ interface HomeViewProps {
   onShareKit?: (kit: StudyKit) => void;
 }
 
-const QUICK_ACTIONS: { id: StudyMode; label: string; desc: string; icon: React.ReactNode; gradient: string }[] = [
-  { id: 'smart-study', label: 'Smart Study', desc: 'Preguntas adaptativas con IA', icon: <Brain className="w-6 h-6" />, gradient: 'from-violet-600 to-purple-700' },
-  { id: 'study-guide', label: 'Guía de Estudio', desc: 'Resúmenes inteligentes', icon: <BookOpen className="w-6 h-6" />, gradient: 'from-blue-600 to-indigo-700' },
-  { id: 'images', label: 'Imágenes', desc: 'Figuras, tablas y diagramas', icon: <ImageIcon className="w-6 h-6" />, gradient: 'from-fuchsia-600 to-pink-700' },
-  { id: 'podcast', label: 'Review Podcast', desc: 'Repaso en audio con 2 hosts', icon: <Headphones className="w-6 h-6" />, gradient: 'from-rose-600 to-pink-700' },
-  { id: 'flashcards', label: 'Flashcards', desc: 'Memorización con repetición espaciada', icon: <Layers className="w-6 h-6" />, gradient: 'from-amber-500 to-orange-600' },
-  { id: 'ask-thea', label: 'Chat Tutor', desc: 'Consultas y dudas por escrito', icon: <MessageSquareText className="w-6 h-6" />, gradient: 'from-cyan-500 to-teal-600' },
-  { id: 'oral-lesson', label: 'Lección Oral', desc: 'Práctica oral interactiva con Groq (Voz)', icon: <Mic className="w-6 h-6" />, gradient: 'from-violet-600 to-indigo-600' },
-  { id: 'tests', label: 'Exámenes', desc: 'Tests cronometrados personalizables', icon: <FileCheck2 className="w-6 h-6" />, gradient: 'from-emerald-600 to-green-700' },
+const QUICK_ACTIONS: {
+  id: StudyMode;
+  label: string;
+  desc: string;
+  icon: React.ReactNode;
+  gradient: string;
+  tintDark: string;
+  tintLight: string;
+}[] = [
+  {
+    id: 'smart-study',
+    label: 'Smart Study',
+    desc: 'Preguntas adaptativas con IA',
+    icon: <Brain className="w-6 h-6" />,
+    gradient: 'from-violet-600 to-purple-700',
+    tintDark: 'bg-violet-500/[0.12] border-violet-400/[0.18] text-violet-300 group-hover:bg-violet-500/[0.18] group-hover:border-violet-400/30',
+    tintLight: 'bg-violet-500/[0.09] border-violet-500/[0.14] text-violet-600 group-hover:bg-violet-500/[0.14]',
+  },
+  {
+    id: 'study-guide',
+    label: 'Guía de Estudio',
+    desc: 'Resúmenes inteligentes',
+    icon: <BookOpen className="w-6 h-6" />,
+    gradient: 'from-blue-600 to-indigo-700',
+    tintDark: 'bg-sky-500/[0.12] border-sky-400/[0.18] text-sky-300 group-hover:bg-sky-500/[0.18] group-hover:border-sky-400/30',
+    tintLight: 'bg-sky-500/[0.09] border-sky-500/[0.14] text-sky-600 group-hover:bg-sky-500/[0.14]',
+  },
+  {
+    id: 'images',
+    label: 'Imágenes',
+    desc: 'Figuras, tablas y diagramas',
+    icon: <ImageIcon className="w-6 h-6" />,
+    gradient: 'from-fuchsia-600 to-pink-700',
+    tintDark: 'bg-fuchsia-500/[0.12] border-fuchsia-400/[0.18] text-fuchsia-300 group-hover:bg-fuchsia-500/[0.18] group-hover:border-fuchsia-400/30',
+    tintLight: 'bg-fuchsia-500/[0.09] border-fuchsia-500/[0.14] text-fuchsia-600 group-hover:bg-fuchsia-500/[0.14]',
+  },
+  {
+    id: 'podcast',
+    label: 'Review Podcast',
+    desc: 'Repaso en audio con 2 hosts',
+    icon: <Headphones className="w-6 h-6" />,
+    gradient: 'from-rose-600 to-pink-700',
+    tintDark: 'bg-rose-500/[0.12] border-rose-400/[0.18] text-rose-300 group-hover:bg-rose-500/[0.18] group-hover:border-rose-400/30',
+    tintLight: 'bg-rose-500/[0.09] border-rose-500/[0.14] text-rose-600 group-hover:bg-rose-500/[0.14]',
+  },
+  {
+    id: 'flashcards',
+    label: 'Flashcards',
+    desc: 'Memorización con repetición espaciada',
+    icon: <Layers className="w-6 h-6" />,
+    gradient: 'from-amber-500 to-orange-600',
+    tintDark: 'bg-amber-500/[0.12] border-amber-400/[0.18] text-amber-300 group-hover:bg-amber-500/[0.18] group-hover:border-amber-400/30',
+    tintLight: 'bg-amber-500/[0.10] border-amber-500/[0.16] text-amber-600 group-hover:bg-amber-500/[0.15]',
+  },
+  {
+    id: 'ask-thea',
+    label: 'Chat Tutor',
+    desc: 'Consultas y dudas por escrito',
+    icon: <MessageSquareText className="w-6 h-6" />,
+    gradient: 'from-cyan-500 to-teal-600',
+    tintDark: 'bg-teal-500/[0.12] border-teal-400/[0.18] text-teal-300 group-hover:bg-teal-500/[0.18] group-hover:border-teal-400/30',
+    tintLight: 'bg-teal-500/[0.09] border-teal-500/[0.14] text-teal-600 group-hover:bg-teal-500/[0.14]',
+  },
+  {
+    id: 'oral-lesson',
+    label: 'Lección Oral',
+    desc: 'Práctica oral interactiva con Groq (Voz)',
+    icon: <Mic className="w-6 h-6" />,
+    gradient: 'from-violet-600 to-indigo-600',
+    tintDark: 'bg-indigo-500/[0.12] border-indigo-400/[0.18] text-indigo-300 group-hover:bg-indigo-500/[0.18] group-hover:border-indigo-400/30',
+    tintLight: 'bg-indigo-500/[0.09] border-indigo-500/[0.14] text-indigo-600 group-hover:bg-indigo-500/[0.14]',
+  },
+  {
+    id: 'tests',
+    label: 'Exámenes',
+    desc: 'Tests cronometrados personalizables',
+    icon: <FileCheck2 className="w-6 h-6" />,
+    gradient: 'from-emerald-600 to-green-700',
+    tintDark: 'bg-emerald-500/[0.12] border-emerald-400/[0.18] text-emerald-300 group-hover:bg-emerald-500/[0.18] group-hover:border-emerald-400/30',
+    tintLight: 'bg-emerald-500/[0.09] border-emerald-500/[0.14] text-emerald-600 group-hover:bg-emerald-500/[0.14]',
+  },
 ];
 
 export const HomeView: React.FC<HomeViewProps> = ({
@@ -1133,31 +1206,79 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
         )}
       </section>
 
-      {/* ── Acciones Rápidas ─────────────────────── */}
+      {/* ── Acciones Rápidas (Apple Translucent Utility Tray 4x2) ── */}
       <section className="mb-6">
-        <h2 className="text-base sm:text-lg font-bold text-white mb-3.5 flex items-center gap-2">
-          <Zap className="w-4 h-4 text-amber-400" />
-          Acciones Rápidas
-        </h2>
+        <div className="flex items-center justify-between mb-3.5">
+          <h2 className={`text-[15px] sm:text-base font-semibold tracking-[-0.02em] flex items-center gap-2 ${
+            theme === 'dark' ? 'text-white/95' : 'text-zinc-900'
+          }`}>
+            <Zap className={`w-4 h-4 ${theme === 'dark' ? 'text-amber-400/90' : 'text-amber-500'}`} />
+            Acciones Rápidas
+          </h2>
+        </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-          {QUICK_ACTIONS.map(action => (
-            <button
-              key={action.id}
-              onClick={() => setSelectedActionForKit(action)}
-              className="group relative flex flex-col items-center text-center p-3.5 sm:p-4 rounded-xl sm:rounded-2xl bg-thea-surface border border-thea-border hover:border-violet-500/40 hover:bg-thea-surfaceLight transition-transform duration-160 hover:scale-[1.02]"
-            >
-              <div className={`w-11 h-11 rounded-xl bg-gradient-to-br ${action.gradient} flex items-center justify-center text-white mb-2 shadow-sm group-hover:scale-105 transition-transform duration-200`}>
-                {action.icon}
-              </div>
-              <h3 className="font-semibold text-white text-xs sm:text-sm mb-1 group-hover:text-violet-300 transition-colors">
-                {action.label}
-              </h3>
-              <p className="text-[11px] text-slate-400 leading-tight">
-                {action.desc}
-              </p>
-            </button>
-          ))}
+        <div
+          className={`rounded-[22px] p-1.5 border backdrop-blur-md transition-colors duration-150 ${
+            theme === 'dark'
+              ? 'bg-[#140810]/90 border-white/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.45),0_12px_32px_-8px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.08)]'
+              : 'thea-glass-card'
+          }`}
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1">
+            {QUICK_ACTIONS.map((action) => (
+              <button
+                key={action.id}
+                type="button"
+                onClick={() => setSelectedActionForKit(action)}
+                className={`group relative flex items-center gap-3.5 px-3.5 py-3 rounded-[16px] text-left border border-transparent transform-gpu cursor-pointer select-none transition-[transform,background-color,border-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 ${
+                  theme === 'dark'
+                    ? 'hover:bg-white/[0.055] active:bg-white/[0.08] hover:border-white/[0.07] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] focus-visible:ring-white/30'
+                    : theme === 'kitty'
+                    ? 'hover:bg-pink-50/85 active:bg-pink-100/70 hover:border-pink-200/70 hover:shadow-[0_1px_3px_rgba(236,72,153,0.08),inset_0_1px_0_rgba(255,255,255,0.9)] focus-visible:ring-pink-400/50'
+                    : 'hover:bg-slate-900/[0.035] active:bg-slate-900/[0.06] hover:border-slate-200/70 hover:shadow-[0_1px_3px_rgba(15,23,42,0.04),inset_0_1px_0_rgba(255,255,255,0.9)] focus-visible:ring-slate-400/50'
+                }`}
+              >
+                <div
+                  className={`w-9 h-9 rounded-[11px] border flex items-center justify-center shrink-0 [&>svg]:w-[18px] [&>svg]:h-[18px] [&>svg]:stroke-[1.85] transform-gpu transition-[transform,background-color,border-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:scale-105 ${
+                    theme === 'dark'
+                      ? `${action.tintDark} shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]`
+                      : `${action.tintLight} shadow-[inset_0_1px_0_rgba(255,255,255,0.85)]`
+                  }`}
+                >
+                  {action.icon}
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <h3
+                    className={`text-[13.5px] font-semibold tracking-[-0.015em] leading-snug truncate transition-colors duration-[160ms] ${
+                      theme === 'dark'
+                        ? 'text-white/90 group-hover:text-white'
+                        : 'text-zinc-900 group-hover:text-zinc-950'
+                    }`}
+                  >
+                    {action.label}
+                  </h3>
+                  <p
+                    className={`text-[11.5px] leading-snug truncate mt-0.5 transition-colors duration-[160ms] ${
+                      theme === 'dark'
+                        ? 'text-white/45 group-hover:text-white/65'
+                        : theme === 'kitty'
+                        ? 'text-pink-900/55 group-hover:text-pink-900/75'
+                        : 'text-slate-500 group-hover:text-slate-600'
+                    }`}
+                  >
+                    {action.desc}
+                  </p>
+                </div>
+
+                <ChevronRight
+                  className={`w-3.5 h-3.5 shrink-0 opacity-0 -translate-x-1 group-hover:opacity-55 group-hover:translate-x-0 group-focus-visible:opacity-55 group-focus-visible:translate-x-0 transform-gpu transition-[opacity,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                    theme === 'dark' ? 'text-white' : 'text-zinc-700'
+                  }`}
+                />
+              </button>
+            ))}
+          </div>
         </div>
       </section>
 
