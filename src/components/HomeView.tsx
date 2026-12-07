@@ -15,7 +15,7 @@ import {
   BarChart3,
   ArrowRight,
   ChevronRight,
-  Zap,
+  Command,
   Globe,
   Trash2,
   Microscope,
@@ -1012,10 +1012,21 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
       {/* ── Acciones Rápidas (Apple Translucent Utility Tray 4x2) ── */}
       <section className="mb-6">
         <div className="flex items-center justify-between mb-3.5">
-          <h2 className={`text-[15px] sm:text-base font-semibold tracking-[-0.02em] flex items-center gap-2 ${
+          <h2 className={`text-[15px] sm:text-base font-semibold tracking-[-0.02em] flex items-center gap-2.5 ${
             theme === 'dark' ? 'text-white/95' : 'text-zinc-900'
           }`}>
-            <Zap className={`w-4 h-4 ${theme === 'dark' ? 'text-amber-400/90' : 'text-amber-500'}`} />
+            <span
+              aria-hidden="true"
+              className={`w-6 h-6 rounded-[8px] border flex items-center justify-center shrink-0 ${
+                theme === 'dark'
+                  ? 'bg-white/[0.04] border-white/[0.08] text-white/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
+                  : theme === 'kitty'
+                  ? 'bg-pink-500/[0.08] border-pink-400/[0.20] text-pink-600 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]'
+                  : 'bg-slate-900/[0.04] border-slate-200/80 text-zinc-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]'
+              }`}
+            >
+              <Command className="w-3.5 h-3.5 stroke-[1.85]" />
+            </span>
             Acciones Rápidas
           </h2>
         </div>
