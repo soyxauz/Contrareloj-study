@@ -19,7 +19,6 @@ const MAX_CACHE_ENTRIES = 200;
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const FILE_ID_PATTERN = /^[-_a-zA-Z0-9]{15,70}$/;
 const ALLOWED_AI_HOSTS = new Set([
-  'ollama.com',
   'api.groq.com',
   'api.x.ai',
   'grok.com',
@@ -459,7 +458,13 @@ function aiProxyPlugin(): Plugin {
         try {
           const body = await readBoundedBody(req, MAX_PROXY_BODY_BYTES);
           const { url, headers, method, data } = JSON.parse(body || '{}');
-          const targetUrl = String(url || 'https://ollama.com/v1/chat/completions').trim();
+          const targetUrl = String(url || '').trim();
+          if (!targetUrl) {
+            res.statusCode = 400;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'URL requerida' }));
+            return;
+          }
 
           let parsed: URL;
           try {

@@ -1,5 +1,4 @@
 const ALLOWED_HOSTS = new Set([
-  'ollama.com',
   'api.groq.com',
   'api.x.ai',
   'grok.com',
@@ -84,7 +83,11 @@ export default async function handler(req: any, res: any) {
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
     const { url, method, data, headers } = body || {};
-    const targetUrl = String(url || 'https://ollama.com/v1/chat/completions').trim();
+    const targetUrl = String(url || '').trim();
+    if (!targetUrl) {
+      res.status(400).json({ error: 'URL de destino requerida' });
+      return;
+    }
 
     let parsed: URL;
     try {
