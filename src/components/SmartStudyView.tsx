@@ -1221,6 +1221,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
   // ── Generación Continua de Preguntas IA (Prefetching predictivo mientras avanzas) ──
   const isAutoGeneratingRef = useRef(false);
+  const lastPrefetchAtRef = useRef<number>(0);
   const recentPrefetchedSectionsRef = useRef<number[]>([]);
 
   const documentSections = React.useMemo(
@@ -1245,17 +1246,26 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     return /\b(falsa|falso|falsas|incorrecta|incorrecto|incorrectas|equivocado|equivocada|equivocados|excepto|no corresponde|no pertenecen|no pertenece)\b/i.test(q.question);
   }, []);
 
-  const checkAndPrefetchQuestions = useCallback(async (activeLevel: 1 | 2 | 3, activeIndex: number) => {
+  const checkAndPrefetchQuestions = useCallback(async (
+    activeLevel: 1 | 2 | 3,
+    activeIndex: number,
+    forceLookahead: boolean = false
+  ) => {
     if (isAutoGeneratingRef.current) return;
 
     const targetDiff = activeLevel === 1 ? 'easy' : activeLevel === 2 ? 'medium' : 'hard';
     const currentPool = kit.questions.filter(q => (q.difficulty || 'easy') === targetDiff);
     const unmasteredInPool = currentPool.filter(q => !isQuestionCorrectlyAnswered(q.id));
+    const unseenInPool = currentPool.filter(q => !isQuestionAnswered(q.id) && !isQuestionCorrectlyAnswered(q.id));
     const remainingAhead = unmasteredInPool.length - (activeIndex + 1);
+    const now = Date.now();
+    const minSpacingElapsed = now - lastPrefetchAtRef.current >= 4000;
 
-    // Prefetch continuo equilibrado cuando quedan 3 o menos preguntas no dominadas por delante o el banco tiene pocas
-    if (remainingAhead <= 3 || unmasteredInPool.length < 6) {
+    // Prefetch anticipado en segundo plano antes de agotar el bloque actual (con enfriamiento de 4s para cuidar RPM)
+    const needsMoreInLevel = forceLookahead || unseenInPool.length <= 5 || remainingAhead <= 4 || unmasteredInPool.length < 7;
+    if (needsMoreInLevel && (forceLookahead || minSpacingElapsed)) {
       isAutoGeneratingRef.current = true;
+      lastPrefetchAtRef.current = now;
 
       try {
         // 1. Seleccionar dinámicamente la sección y fragmentos menos evaluados en este nivel y en todo el documento
@@ -1336,12 +1346,28 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         isAutoGeneratingRef.current = false;
       }
     }
-  }, [kit, documentSections, targetTopic, onUpdateKit, isQuestionCorrectlyAnswered]);
+  }, [kit, documentSections, targetTopic, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Disparar verificación y generación continua al cambiar de nivel o avanzar índice
   useEffect(() => {
     checkAndPrefetchQuestions(activePracticeLevel, currentIndex);
   }, [activePracticeLevel, currentIndex, checkAndPrefetchQuestions]);
+
+  // Pre-calentar en segundo plano el SIGUIENTE nivel antes de que termine el nivel actual (cero espera al subir de nivel)
+  useEffect(() => {
+    if (activePracticeLevel !== level || level >= 3) return;
+    if (currentLevelCorrect < Math.max(1, levelTarget - 4)) return;
+
+    const nextLevel = (level + 1) as 1 | 2 | 3;
+    const nextDiff = nextLevel === 2 ? 'medium' : 'hard';
+    const nextUnmasteredCount = kit.questions.filter(
+      q => (q.difficulty || 'easy') === nextDiff && !isQuestionCorrectlyAnswered(q.id)
+    ).length;
+
+    if (nextUnmasteredCount < 8 && !isAutoGeneratingRef.current) {
+      void checkAndPrefetchQuestions(nextLevel, 0, true);
+    }
+  }, [level, activePracticeLevel, currentLevelCorrect, levelTarget, kit.questions, checkAndPrefetchQuestions, isQuestionCorrectlyAnswered]);
 
   // ── Socratic Active Recall & Question Selection Logic ─────────────────────
 
