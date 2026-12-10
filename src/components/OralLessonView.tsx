@@ -18,11 +18,16 @@ import {
   X,
   ArrowLeft,
 } from 'lucide-react';
-import { askTheaAI, getGroqKeyPool, pickActiveGroqKey, GROQ_WHISPER_MODEL } from '../services/aiService';
+import { askTheaAI, getGroqKeyPool, pickActiveGroqKey, GROQ_WHISPER_MODEL, partitionDocumentIntoSections } from '../services/aiService';
 import { synthesizeAzureEdgeSpeech, prefetchAzureEdgeSpeech } from '../services/azureEdgeTtsService';
 import { FormattedText } from './FormattedText';
 import { startWhisperRecording, isWhisperMicSupported, isMeaningfulSpeech, type WhisperRecording } from '../services/whisperMic';
 import { PersistentSpeechPlayer } from '../utils/mobileAudioPlayer';
+import {
+  extractSessionPreferences,
+  resolveOralTargetSection,
+  splitForSpeechAdaptive,
+} from '../engine/oralSessionPlanner';
 
 interface OralLessonViewProps {
   kit: StudyKit;
@@ -51,23 +56,22 @@ type OralMode = 'exam' | 'conversation';
 
 const TTS_RATE = '+25%';
 
-const ORAL_EXAM_DIRECTIVE = `[MODO LECCIÓN ORAL - EXAMEN RIGUROSO: tu respuesta se leerá en voz alta de inmediato]
+const ORAL_EXAM_DIRECTIVE = `[MODO LECCIÓN ORAL - EXAMEN ADAPTATIVO Y CLARIDAD PEDAGÓGICA: tu respuesta se leerá en voz alta de inmediato]
 Reglas obligatorias:
-1. Máximo 2 frases cortas y directas. Habla fluido, conciso y enérgico.
-2. NUNCA uses listas, viñetas, tablas, títulos markdown ni símbolos.
-3. Evalúa con claridad si la respuesta del estudiante fue correcta, parcial o incorrecta. Si el estudiante se equivoca o duda, DEBES DECIRLE DIRECTAMENTE LA RESPUESTA CORRECTA acompañada de una breve explicación pedagógica de una frase.
-4. Tras evaluar (y dar la respuesta correcta con su explicación si falló), concluye SIEMPRE formulando UNA sola nueva pregunta de nivel examen sobre el material.
-5. Si el estudiante dice "empezar", haz la primera pregunta directamente.
+1. Habla fluido, humano y cercano en lenguaje hablado natural. NUNCA uses listas, viñetas, tablas, títulos markdown, negritas ni símbolos raros.
+2. EXTENSIÓN ADAPTATIVA: Para preguntar o dar una indicación rápida, usa 2 a 4 frases ágiles. Cuando debas EXPLICAR un concepto, aclarar una duda o corregir una respuesta errónea, tómate 4 a 8 frases claras (con analogías o ejemplos concretos si hace falta) hasta que el concepto quede completamente claro.
+3. Evalúa con precisión si la respuesta del estudiante fue correcta, parcial o incorrecta. Si el estudiante falla o duda, explica directamente la respuesta correcta y su fundamento antes de continuar.
+4. Tras evaluar y explicar, concluye formulando UNA sola nueva pregunta enfocada en la sección activa asignada o en ángulos distintos (definición, causa-efecto, caso aplicado, cifras o comparación).
+5. Si el estudiante dice "empezar", haz la primera pregunta directamente sobre un concepto relevante.
 
 El estudiante responde: `;
 
-const CONVERSATION_DIRECTIVE = `[MODO CONVERSACIÓN TUTOR LIBRE: tu respuesta se leerá en voz alta de inmediato]
+const CONVERSATION_DIRECTIVE = `[MODO CONVERSATORIO TUTOR LIBRE: tu respuesta se leerá en voz alta de inmediato]
 Reglas obligatorias:
-1. Máximo 2 frases ágiles, conversacionales y pedagógicas. Habla de forma natural y cercana.
-2. NUNCA uses listas, viñetas, tablas, títulos markdown ni símbolos.
-3. Dialoga con el estudiante sobre los conceptos del tema. Responde sus dudas, reflexiona con él o profundiza en las ideas de forma interactiva.
-4. No actúes como examen rígido ni califiques con notas; mantén una charla socrática estimulante y fluida de dos vías.
-5. Termina con un comentario abierto o una pregunta ligera que invite a seguir charlando.
+1. Habla de forma natural, cálida, clara y pedagógica en lenguaje hablado. NUNCA uses listas, viñetas, tablas, títulos markdown ni símbolos.
+2. EXTENSIÓN ADAPTATIVA LIBRE PARA EXPLICAR: Si el estudiante pregunta un concepto, pide aclaración o plantea una duda compleja, desarrolla una explicación cristalina de 4 a 8 frases con ejemplos cotidianos, analogías o comparaciones hasta que quede perfectamente claro. Si es solo un intercambio ágil, mantén 2 a 4 frases.
+3. Dialoga con el estudiante integrando las distintas secciones del documento, adapta el nivel, profundidad y estilo a cualquier preferencia que te haya pedido, y conecta ideas sin convertir la charla en un examen rígido.
+4. Termina con un comentario reflexivo o una pregunta abierta ligera que invite a seguir explorando el tema.
 
 El estudiante dice: `;
 
@@ -75,35 +79,6 @@ const SR: any =
   typeof window !== 'undefined'
     ? (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
     : null;
-
-/**
- * Divide el texto en oraciones optimizadas para streaming de voz ultra-rápido:
- * La primera oración se aísla como chunk 0 para empezar a hablar en <1 segundo,
- * mientras el resto de oraciones se precargan en paralelo en segundo plano.
- */
-function splitForSpeech(text: string): string[] {
-  const clean = text.replace(/[*_#`~>|]/g, '').replace(/\s+/g, ' ').trim();
-  if (!clean) return [];
-  const rawSentences = clean.split(/(?<=[.!?])\s+/).filter(s => s.trim().length > 0);
-  if (rawSentences.length <= 1) return [clean];
-
-  const firstSentence = rawSentences[0].trim();
-  const restSentences = rawSentences.slice(1);
-
-  const restChunks: string[] = [];
-  let current = '';
-  for (const s of restSentences) {
-    if ((current + ' ' + s).trim().length > 220 && current) {
-      restChunks.push(current.trim());
-      current = s;
-    } else {
-      current = (current + ' ' + s).trim();
-    }
-  }
-  if (current) restChunks.push(current.trim());
-
-  return [firstSentence, ...restChunks];
-}
 
 export const OralLessonView: React.FC<OralLessonViewProps> = ({
   kit,
@@ -169,6 +144,17 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   const fallbackAttemptsRef = useRef(0);
   const isBraveRef = useRef(false);
   const messagesRef = useRef(messages);
+  const isMountedRef = useRef(true);
+
+  // Planificador de cobertura por secciones y preferencias persistentes de la sesión oral
+  const documentSections = useMemo(
+    () => partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description || ''),
+    [kit.id, kit.chunks, kit.sourceText, kit.description]
+  );
+  const sessionPreferencesRef = useRef<string[]>([]);
+  const currentSectionIdxRef = useRef(0);
+  const coveredSectionIndicesRef = useRef<number[]>([0]);
+  const turnsInSectionRef = useRef(0);
 
   modeRef.current = mode;
 
@@ -206,6 +192,13 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
 
   const canListen = Boolean(SR) || useWhisper;
 
+  // Reiniciar cobertura de secciones al cambiar de Study Kit
+  useEffect(() => {
+    currentSectionIdxRef.current = 0;
+    coveredSectionIndicesRef.current = [0];
+    turnsInSectionRef.current = 0;
+  }, [kit.id]);
+
   // Detección de Brave Browser
   useEffect(() => {
     const detectBrave = async () => {
@@ -232,6 +225,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
+      isMountedRef.current = false;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       stopSpeaking();
       stopBargeInListener();
@@ -343,27 +337,27 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   const playUrl = (url: string) => getSpeechPlayer().play(url);
 
   const speak = async (text: string): Promise<boolean> => {
+    if (!isMountedRef.current) return false;
     stopSpeaking();
     blockedSpeechRef.current = '';
     setHasBlockedVoice(false);
     const token = ++speakToken.current;
-    const chunks = splitForSpeech(text).slice(0, 6);
+    const chunks = splitForSpeechAdaptive(text);
     if (chunks.length === 0) return false;
     setVoiceError('');
     setSpeaking(true);
 
-    // Pre-sintetizar de inmediato todas las frases posteriores en paralelo mientras se arranca la primera
-    if (chunks.length > 1) {
-      for (let j = 1; j < chunks.length; j++) {
-        prefetchAzureEdgeSpeech(chunks[j], VOICE, TTS_RATE);
-      }
-    }
-
     try {
       for (let i = 0; i < chunks.length; i++) {
-        if (token !== speakToken.current) {
+        if (!isMountedRef.current || token !== speakToken.current) {
           stopBargeInListener();
           return false;
+        }
+        // Ventana deslizante de pre-carga de los siguientes 2 bloques para no saturar red/memoria en explicaciones largas
+        for (let lookahead = 1; lookahead <= 2; lookahead++) {
+          if (i + lookahead < chunks.length) {
+            prefetchAzureEdgeSpeech(chunks[i + lookahead], VOICE, TTS_RATE);
+          }
         }
         let url: string | null = null;
         try {
@@ -372,7 +366,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
           console.warn('[OralLesson] Error al sintetizar audio con Azure Neural:', err);
           url = null;
         }
-        if (token !== speakToken.current) {
+        if (!isMountedRef.current || token !== speakToken.current) {
           stopBargeInListener();
           return false;
         }
@@ -381,7 +375,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
           return false;
         }
         const outcome = await playUrl(url);
-        if (outcome === 'stopped' || token !== speakToken.current) {
+        if (outcome === 'stopped' || !isMountedRef.current || token !== speakToken.current) {
           stopBargeInListener();
           return false;
         }
@@ -392,10 +386,10 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
           return false;
         }
       }
-      return token === speakToken.current;
+      return isMountedRef.current && token === speakToken.current;
     } finally {
       stopBargeInListener();
-      if (token === speakToken.current) setSpeaking(false);
+      if (isMountedRef.current && token === speakToken.current) setSpeaking(false);
     }
   };
 
@@ -437,6 +431,10 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
           setTranscribing(true);
         },
       });
+      if (!isMountedRef.current) {
+        rec.cancel();
+        return;
+      }
       whisperRef.current = rec;
       rec.result
         .then((text) => {
@@ -718,8 +716,29 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   const nowLabel = () =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
+  const isTopicChangeRequested = (text: string): boolean => {
+    const t = text.toLowerCase();
+    return (
+      t.includes('cambiar de tema') ||
+      t.includes('cambia de tema') ||
+      t.includes('cambiemos de tema') ||
+      t.includes('cambiemos de sección') ||
+      t.includes('cambiemos de seccion') ||
+      t.includes('otro tema') ||
+      t.includes('otra parte') ||
+      t.includes('hablemos de otra cosa') ||
+      t.includes('pasemos a otra cosa') ||
+      t.includes('pasemos a otro tema') ||
+      t.includes('siguiente tema') ||
+      t.includes('siguiente sección') ||
+      t.includes('siguiente seccion') ||
+      t.includes('cambiar el tema') ||
+      t.includes('tema nuevo')
+    );
+  };
+
   const handleSend = async (displayText: string, promptText?: string) => {
-    if (!displayText.trim() || isTyping) return;
+    if (!displayText.trim() || isTyping || !isMountedRef.current) return;
 
     const newMsg: Message = {
       id: Date.now().toString(),
@@ -728,23 +747,68 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
       timestamp: nowLabel(),
     };
 
-    const previousHistory = messages;
+    const previousHistory = messagesRef.current;
     setMessages((prev) => [...prev, newMsg]);
     setInput('');
     setIsTyping(true);
     stopSpeaking();
+
+    // 1. Actualizar memoria persistente de preferencias del estudiante para toda la sesión
+    const updatedPreferences = extractSessionPreferences(displayText, sessionPreferencesRef.current);
+    sessionPreferencesRef.current = updatedPreferences;
+
+    // 2. Planificar sección activa del documento para rotación integral sin repeticiones
+    const explicitTopicChange = isTopicChangeRequested(displayText);
+    const sectionDecision = resolveOralTargetSection(
+      documentSections,
+      displayText,
+      currentSectionIdxRef.current,
+      coveredSectionIndicesRef.current,
+      turnsInSectionRef.current,
+      explicitTopicChange
+    );
+
+    if (sectionDecision.sectionIdx !== currentSectionIdxRef.current || sectionDecision.jumpedByUser) {
+      currentSectionIdxRef.current = sectionDecision.sectionIdx;
+      turnsInSectionRef.current = 1;
+    } else {
+      turnsInSectionRef.current += 1;
+    }
+    if (!coveredSectionIndicesRef.current.includes(sectionDecision.sectionIdx)) {
+      coveredSectionIndicesRef.current = [...coveredSectionIndicesRef.current, sectionDecision.sectionIdx];
+    }
+
+    const coveredSections = documentSections
+      .filter((_, idx) => coveredSectionIndicesRef.current.includes(idx))
+      .map(s => `Parte ${s.index}: ${s.title}`);
+    const uncoveredSections = documentSections
+      .filter((_, idx) => !coveredSectionIndicesRef.current.includes(idx))
+      .map(s => `Parte ${s.index}: ${s.title}`);
+
     const activeDirective = modeRef.current === 'exam' ? ORAL_EXAM_DIRECTIVE : CONVERSATION_DIRECTIVE;
     const queryForAI = promptText ?? (activeDirective + displayText);
 
     let replyText: string;
     try {
-      replyText = await askTheaAI(queryForAI, kit, previousHistory, 'groq');
+      replyText = await askTheaAI(queryForAI, kit, previousHistory, 'groq', {
+        mode: modeRef.current === 'exam' ? 'oral-exam' : 'oral-conversation',
+        activeSection: sectionDecision.section,
+        coveredSections,
+        uncoveredSections,
+        sessionPreferences: updatedPreferences,
+        allowExtendedExplanation:
+          modeRef.current === 'conversation' ||
+          updatedPreferences.some(p => p.includes('amplias') || p.includes('ejemplos')),
+        historyWindow: 12,
+      });
     } catch {
       replyText =
         modeRef.current === 'exam'
           ? `He analizado tu respuesta sobre "${kit.title}". ¿Podrías resumir la idea central o reformularla brevemente?`
           : `Es un punto interesante sobre "${kit.title}". ¿Cómo lo relacionarías con el concepto principal?`;
     }
+
+    if (!isMountedRef.current) return;
 
     setMessages((prev) => [
       ...prev,
@@ -753,29 +817,14 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
     lastTheaStatementRef.current = replyText;
     setIsTyping(false);
 
-    if (voiceOnRef.current) {
+    if (voiceOnRef.current && isMountedRef.current) {
       const finished = await speak(replyText);
-      if (finished && handsFreeRef.current && (SR || useWhisperRef.current)) {
+      if (isMountedRef.current && finished && handsFreeRef.current && (SR || useWhisperRef.current)) {
         startListening();
       }
     }
   };
   handleSendRef.current = handleSend;
-
-  const isTopicChangeRequested = (text: string): boolean => {
-    const t = text.toLowerCase();
-    return (
-      t.includes('cambiar de tema') ||
-      t.includes('cambia de tema') ||
-      t.includes('cambiemos de tema') ||
-      t.includes('otro tema') ||
-      t.includes('hablemos de otra cosa') ||
-      t.includes('pasemos a otra cosa') ||
-      t.includes('siguiente tema') ||
-      t.includes('cambiar el tema') ||
-      t.includes('tema nuevo')
-    );
-  };
 
   const handleInterruption = async (userSpeech: string) => {
     stopSpeaking();
@@ -791,43 +840,37 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
         modeRef.current === 'exam'
           ? `[CAMBIO DE TEMA SOLICITADO POR EL ESTUDIANTE EN EXAMEN ORAL - tu respuesta se leerá en voz alta de inmediato]
 Reglas obligatorias:
-1. Máximo 2 frases concisas y amables.
-2. Acepta el cambio de tema solicitado por el estudiante ("${userSpeech}").
-3. Plantea de inmediato la primera pregunta de examen sobre el nuevo tema o ángulo de "${kit.title}".
-4. NUNCA uses listas, viñetas ni símbolos raros.
+1. Acepta con amabilidad y claridad el cambio de tema o sección solicitado por el estudiante ("${userSpeech}"), en 2 a 4 frases naturales.
+2. Introduce brevemente si ayuda y plantea de inmediato la primera pregunta de examen sobre la nueva sección o ángulo de "${kit.title}".
+3. NUNCA uses listas, viñetas, negritas ni símbolos raros.
 
 El estudiante solicitó cambiar de tema diciendo: "${userSpeech}"`
-          : `[CAMBIO DE TEMA SOLICITADO EN CONVERSACIÓN - tu respuesta se leerá en voz alta de inmediato]
+          : `[CAMBIO DE TEMA SOLICITADO EN CONVERSATORIO - tu respuesta se leerá en voz alta de inmediato]
 Reglas obligatorias:
-1. Máximo 2 frases naturales, fluidas y cálidas.
-2. Acepta el nuevo rumbo propuesto por el estudiante ("${userSpeech}").
-3. Abre la conversación sobre ese nuevo aspecto de "${kit.title}" con un comentario reflexivo o pregunta abierta.
-4. NUNCA uses listas, viñetas ni símbolos raros.
+1. Acepta de forma natural y cercana el nuevo rumbo propuesto por el estudiante ("${userSpeech}").
+2. Explica o contextualiza el nuevo aspecto con claridad (3 a 6 frases si aporta fundamento o ejemplos) y abre el diálogo con un comentario reflexivo o pregunta abierta.
+3. NUNCA uses listas, viñetas, negritas ni símbolos raros.
 
 El estudiante solicitó cambiar de tema diciendo: "${userSpeech}"`;
     } else {
       directive =
         modeRef.current === 'exam'
-          ? `[INTERRUPCIÓN CON CONTINUIDAD OBLIGATORIA DE LA LECCIÓN - tu respuesta se leerá en voz alta de inmediato]
+          ? `[INTERRUPCIÓN CON EXPLICACIÓN CLARA Y CONTINUIDAD - tu respuesta se leerá en voz alta de inmediato]
 Contexto: Antes de que el estudiante te interrumpiera, tú le estabas diciendo o preguntando: "${lastStatement}".
 El estudiante te interrumpió diciendo: "${userSpeech}".
 
 Reglas obligatorias estrictas:
-1. Máximo 2 o 3 frases directas y concisas.
-2. PASO 1 (Acotación): Responde o aclara brevemente la duda, acotación o comentario que acaba de hacer el estudiante.
-3. PASO 2 (Continuidad): Retoma INMEDIATAMENTE la lección desde el punto exacto donde se quedó antes de la pausa, volviendo a plantear o continuar la pregunta original que tenías pendiente ("${lastStatement}").
-4. NO cambies de tema ni inventes otra dirección, porque el estudiante NO pidió cambiar de tema.
-5. NUNCA uses listas, viñetas ni símbolos raros.`
-          : `[INTERRUPCIÓN CON CONTINUIDAD EN CONVERSACIÓN - tu respuesta se leerá en voz alta de inmediato]
+1. Habla fluido en lenguaje hablado, sin listas ni símbolos.
+2. PASO 1 (Aclaración clara): Si el estudiante pidió una explicación, duda o cambio de estilo ("${userSpeech}"), explícalo con total claridad (3 a 7 frases bien estructuradas y ejemplos si hace falta) hasta que quede entendido.
+3. PASO 2 (Continuidad): Conecta de vuelta con la pregunta o punto que tenías pendiente ("${lastStatement}") para retomar el hilo sin perderlo.`
+          : `[INTERRUPCIÓN CON DIALOGO PROFUNDO Y CONTINUIDAD - tu respuesta se leerá en voz alta de inmediato]
 Contexto: Antes de que el estudiante te interrumpiera, tú le estabas diciendo o preguntando: "${lastStatement}".
 El estudiante te interrumpió diciendo: "${userSpeech}".
 
 Reglas obligatorias estrictas:
-1. Máximo 2 o 3 frases ágiles, cálidas y conversacionales.
-2. PASO 1 (Acotación): Responde con naturalidad a la duda o acotación del estudiante.
-3. PASO 2 (Continuidad): Conecta de vuelta con la idea o pregunta que estabas tratando antes de la pausa ("${lastStatement}").
-4. NO cambies de tema a menos que el estudiante lo haya pedido explícitamente.
-5. NUNCA uses listas, viñetas ni símbolos raros.`;
+1. Habla de forma natural, cercana y didáctica, sin listas ni símbolos.
+2. PASO 1 (Respuesta / Explicación): Responde a fondo la duda, ejemplo o acotación del estudiante (4 a 8 frases si requiere claridad o analogía para entender el concepto).
+3. PASO 2 (Continuidad): Enlaza con el hilo que venían tratando ("${lastStatement}") o pregunta cómo prefiere continuar si cambió el enfoque.`;
     }
 
     await handleSend(userSpeech, directive);
@@ -867,6 +910,10 @@ Reglas obligatorias estrictas:
   const clearConversation = () => {
     stopSpeaking();
     stopListening(false);
+    sessionPreferencesRef.current = [];
+    currentSectionIdxRef.current = 0;
+    coveredSectionIndicesRef.current = [0];
+    turnsInSectionRef.current = 0;
     const initialText =
       mode === 'exam'
         ? `Bienvenido a tu lección oral sobre "${kit.title}". Te haré preguntas habladas como en un examen real y evaluaré tus respuestas en voz alta. ¿Listo para empezar? Pulsa el micrófono o la barra espaciadora.`

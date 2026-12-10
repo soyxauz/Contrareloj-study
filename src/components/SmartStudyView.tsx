@@ -60,6 +60,7 @@ import {
   parseCorrectIndex,
   parseCorrectIndices,
   partitionDocumentIntoSections,
+  selectUncoveredSectionAndChunks,
 } from '../services/aiService';
 import {
   createInitialSocraticProfile,
@@ -812,7 +813,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     } catch {}
     return {
       multipleChoice: true,
-      shortAnswer: false, // Apagada por defecto al inicio; el usuario decide si prenderla
+      shortAnswer: true,
       trueFalse: true,
       practical: true,
     };
@@ -1220,6 +1221,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
   // ── Generación Continua de Preguntas IA (Prefetching predictivo mientras avanzas) ──
   const isAutoGeneratingRef = useRef(false);
+  const recentPrefetchedSectionsRef = useRef<number[]>([]);
+
+  const documentSections = React.useMemo(
+    () => partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description),
+    [kit.id, kit.chunks, kit.sourceText, kit.description]
+  );
+
+  const getQuestionSectionIndex = useCallback((q: Question): number => {
+    for (const s of documentSections) {
+      if (q.sourceChunkId && s.chunks.some(c => c.id === q.sourceChunkId)) return s.index;
+      if (typeof q.sourcePageOrSlide === 'number' && typeof s.startPage === 'number' && typeof s.endPage === 'number') {
+        if (q.sourcePageOrSlide >= s.startPage && q.sourcePageOrSlide <= s.endPage) return s.index;
+      }
+      if (q.topic && s.title && isSameOrRelatedTopic(q.topic, s.title)) return s.index;
+    }
+    return 0;
+  }, [documentSections]);
 
   // Helper para identificar preguntas de detección de concepto falso, afirmación falsa o impostor
   const isFalseConceptQuestion = useCallback((q?: Question | null): boolean => {
@@ -1240,57 +1258,64 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       isAutoGeneratingRef.current = true;
 
       try {
-        // 1. Particionar el documento en 4-6 secciones para ubicar la parte con menor cobertura
-        const sections = partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description, 5);
+        // 1. Seleccionar dinámicamente la sección y fragmentos menos evaluados en este nivel y en todo el documento
+        const selection = selectUncoveredSectionAndChunks(
+          documentSections,
+          kit.questions,
+          targetDiff,
+          recentPrefetchedSectionsRef.current
+        );
+        const targetSection = selection.section;
+        recentPrefetchedSectionsRef.current = [
+          ...recentPrefetchedSectionsRef.current.slice(-2),
+          targetSection.index,
+        ];
 
-        // 2. Contar cobertura actual por sección
-        const countsBySec = sections.map(s => {
-          const matching = kit.questions.filter(q => {
-            if (q.sourceChunkId && s.chunks.some(c => c.id === q.sourceChunkId)) return true;
-            if (q.sourcePageOrSlide && s.startPage && s.endPage) {
-              return q.sourcePageOrSlide >= s.startPage && q.sourcePageOrSlide <= s.endPage;
-            }
-            return isSameOrRelatedTopic(q.topic, s.title);
-          });
-          return { section: s, count: matching.length };
-        });
-
-        countsBySec.sort((a, b) => a.count - b.count);
-        const targetSection = countsBySec[0]?.section || sections[0];
-
-        // 3. Prohibir explícitamente todos los subtemas ya evaluados para garantizar surtido diverso
-        const existingSubtopics = kit.questions
-          .map(q => q.topic || deriveGranularSubtopic(q, kit.title))
+        // 2. Prohibir subtemas y enunciados ya evaluados para evitar repeticiones
+        const existingSubtopics = Array.from(new Set(
+          kit.questions
+            .map(q => q.topic || deriveGranularSubtopic(q, kit.title))
+            .filter(Boolean)
+        ));
+        const existingStems = kit.questions
+          .slice(-20)
+          .map(q => q.question)
           .filter(Boolean);
 
         const sectionMeta = {
           sectionIndex: targetSection.index,
           totalSections: targetSection.total,
           sectionTitle: targetSection.title,
+          keyConcepts: targetSection.keywords,
           pageRange: targetSection.startPage && targetSection.endPage
             ? `${targetSection.startPage} - ${targetSection.endPage}`
             : undefined,
         };
 
         const activeTopic = targetTopic.trim() || kit.targetTopic?.trim();
+        const sectionChunks = selection.prioritizedChunks.length > 0
+          ? selection.prioritizedChunks
+          : (targetSection.chunks.length > 0 ? targetSection.chunks : kit.chunks);
         let generated: Question[] = [];
 
         if (activeTopic) {
           generated = await generateTargetedPedagogicalQuestions(
-            targetSection.text || kit.sourceText || kit.description,
+            selection.prioritizedText || targetSection.text || kit.sourceText || kit.description,
             activeTopic,
             activeLevel,
-            4,
-            targetSection.chunks.length > 0 ? targetSection.chunks : kit.chunks
+            5,
+            sectionChunks,
+            existingSubtopics
           );
         } else {
           generated = await generateAIPedagogicalQuestions(
-            targetSection.text,
+            selection.prioritizedText || targetSection.text,
             5,
             targetDiff,
-            targetSection.chunks.length > 0 ? targetSection.chunks : kit.chunks,
+            sectionChunks,
             sectionMeta,
-            existingSubtopics
+            existingSubtopics,
+            existingStems
           );
         }
 
@@ -1301,7 +1326,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             onUpdateKit({
               ...kit,
               targetTopic: activeTopic || kit.targetTopic,
-              questions: [...kit.questions, ...fresh], // Siempre adjuntar al final para mantener el orden
+              questions: [...kit.questions, ...fresh],
             });
           }
         }
@@ -1311,7 +1336,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         isAutoGeneratingRef.current = false;
       }
     }
-  }, [kit, onUpdateKit, isQuestionCorrectlyAnswered]);
+  }, [kit, documentSections, targetTopic, onUpdateKit, isQuestionCorrectlyAnswered]);
 
   // Disparar verificación y generación continua al cambiar de nivel o avanzar índice
   useEffect(() => {
@@ -1441,7 +1466,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     ).filter(cat => typeFilters[cat]);
     const safeActiveCategories = activeCategories.length > 0 ? activeCategories : (['multipleChoice'] as (keyof SmartStudyTypeFilters)[]);
 
-    // Barajado inteligente ponderado (60% Opción Múltiple de 4 opciones / 40% Estilos Variados con máx 3 consecutivas)
+    // Barajado inteligente ponderado (~45% Opción Múltiple / ~55% Estilos Variados con máx 2 consecutivas)
     let targetCat: keyof SmartStudyTypeFilters;
     if (safeActiveCategories.length === 1) {
       targetCat = safeActiveCategories[0];
@@ -1449,23 +1474,20 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       const recent = recentCategoriesRef.current;
       const otherActiveCategories = safeActiveCategories.filter(c => c !== 'multipleChoice');
 
-      // Control estricto de rachas: permitir hasta 3 preguntas seguidas de 4 opciones antes de alternar obligatoriamente
-      const lastThree = recent.slice(-3);
-      const isConsecutiveThreeMC = lastThree.length >= 3 && lastThree.every(c => c === 'multipleChoice');
+      // Control estricto de rachas: máximo 2 seguidas de opción múltiple antes de rotar obligatoriamente
+      const lastTwo = recent.slice(-2);
+      const isConsecutiveTwoMC = lastTwo.length >= 2 && lastTwo.every(c => c === 'multipleChoice');
 
-      if (isConsecutiveThreeMC && otherActiveCategories.length > 0) {
-        // Se cumplieron 3 seguidas de opción múltiple: forzar un formato variado activo para asegurar variedad continua
+      if (isConsecutiveTwoMC && otherActiveCategories.length > 0) {
         const lastCat = recent[recent.length - 1];
         const nonConsecutiveOthers = otherActiveCategories.filter(c => c !== lastCat);
         const candidates = nonConsecutiveOthers.length > 0 ? nonConsecutiveOthers : otherActiveCategories;
         targetCat = candidates[Math.floor(Math.random() * candidates.length)];
       } else if (safeActiveCategories.includes('multipleChoice') && otherActiveCategories.length > 0) {
-        // Ponderación precisa: 60% probabilidad para Opción Múltiple (4 opciones) y 40% para Estilos Variados
         const roll = Math.random();
-        if (roll < 0.60) {
+        if (roll < 0.45) {
           targetCat = 'multipleChoice';
         } else {
-          // 40% restante distribuido entre los otros formatos activos (evitando repetir el mismo estilo no-MC inmediatamente)
           const lastCat = recent[recent.length - 1];
           const nonConsecutiveOthers = otherActiveCategories.filter(c => c !== lastCat);
           const candidates = nonConsecutiveOthers.length > 0 ? nonConsecutiveOthers : otherActiveCategories;
@@ -1488,20 +1510,30 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     // Frecuencia moderada y aleatoria de afirmaciones falsas (~15% - 20%): solo ocasionalmente y de forma impredecible
     const shouldPreferFalseConcept = (targetCat === 'multipleChoice') && (Math.random() < 0.18);
 
-    // Pre-calcular metadatos conceptuales para el pool de preguntas
+    // Contar cuántas preguntas ya respondidas pertenecen a cada sección para equilibrar cobertura del documento
+    const sectionLoadMap = new Map<number, number>();
+    for (const q of pool) {
+      if (isQuestionAnswered(q.id)) {
+        const secIdx = getQuestionSectionIndex(q);
+        if (secIdx > 0) {
+          sectionLoadMap.set(secIdx, (sectionLoadMap.get(secIdx) || 0) + 1);
+        }
+      }
+    }
+
+    // Pre-calcular metadatos conceptuales y de sección para el pool de preguntas
     const poolSignatures = pool.map(candidate => ({
       candidate,
       subtopic: deriveGranularSubtopic(candidate, kit.title),
       stemTokens: extractQuestionStemTokens(candidate, kit.title),
       allTokens: extractQuestionSemanticTokens(candidate, kit.title),
+      sectionIdx: getQuestionSectionIndex(candidate),
     }));
 
     // Shuffle inicial de índices para variabilidad
     const shuffledIndices = Array.from({ length: pool.length }, (_, i) => i).sort(() => Math.random() - 0.5);
 
-    // Intercalado estricto por huella conceptual y subtema (Anti-Monotonía Thea Engine)
-    // Aquellas preguntas cuyo subtema o tokens nucleares NO hayan aparecido en las últimas 5 preguntas
-    // recibirán penalización 0 y se evaluarán con máxima prioridad.
+    // Intercalado estricto por huella conceptual + equilibrio por secciones (Anti-Monotonía Thea Engine)
     shuffledIndices.sort((a, b) => {
       const sigA = poolSignatures[a];
       const sigB = poolSignatures[b];
@@ -1512,7 +1544,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         sigA.subtopic,
         recentSignaturesRef.current,
         5
-      );
+      ) + (sigA.sectionIdx > 0 ? (sectionLoadMap.get(sigA.sectionIdx) || 0) * 4.0 : 0);
       const penaltyB = calculateInterleavingPenalty(
         sigB.candidate,
         sigB.stemTokens,
@@ -1520,7 +1552,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         sigB.subtopic,
         recentSignaturesRef.current,
         5
-      );
+      ) + (sigB.sectionIdx > 0 ? (sectionLoadMap.get(sigB.sectionIdx) || 0) * 4.0 : 0);
       if (Math.abs(penaltyA - penaltyB) > 0.5) {
         return penaltyA - penaltyB;
       }
@@ -1704,7 +1736,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     }
 
     return finalizeQuestionSelection(bestCandidate);
-  }, [kit.questions, socraticProfile, typeFilters, getCategoryForQuestion, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionCorrectlyAnswered]);
+  }, [kit.questions, kit.title, socraticProfile, typeFilters, getCategoryForQuestion, getQuestionSectionIndex, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Pregunta activa fijada en estado: NUNCA cambia por efectos secundarios en segundo plano
   const [currentQuestion, setCurrentQuestion] = useState<Question>(() => {
