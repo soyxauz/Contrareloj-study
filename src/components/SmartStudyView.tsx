@@ -1253,8 +1253,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   ) => {
     if (isAutoGeneratingRef.current) return;
 
+    const compliantQuestions = filterCompliantQuestions(kit.questions);
     const targetDiff = activeLevel === 1 ? 'easy' : activeLevel === 2 ? 'medium' : 'hard';
-    const currentPool = kit.questions.filter(q => (q.difficulty || 'easy') === targetDiff);
+    const currentPool = compliantQuestions.filter(q => (q.difficulty || 'easy') === targetDiff);
     const unmasteredInPool = currentPool.filter(q => !isQuestionCorrectlyAnswered(q.id));
     const unseenInPool = currentPool.filter(q => !isQuestionAnswered(q.id) && !isQuestionCorrectlyAnswered(q.id));
     const remainingAhead = unmasteredInPool.length - (activeIndex + 1);
@@ -1271,7 +1272,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         // 1. Seleccionar dinámicamente la sección y fragmentos menos evaluados en este nivel y en todo el documento
         const selection = selectUncoveredSectionAndChunks(
           documentSections,
-          kit.questions,
+          compliantQuestions,
           targetDiff,
           recentPrefetchedSectionsRef.current
         );
@@ -1283,11 +1284,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
         // 2. Prohibir subtemas y enunciados ya evaluados para evitar repeticiones
         const existingSubtopics = Array.from(new Set(
-          kit.questions
+          compliantQuestions
             .map(q => q.topic || deriveGranularSubtopic(q, kit.title))
             .filter(Boolean)
         ));
-        const existingStems = kit.questions
+        const existingStems = compliantQuestions
           .slice(-20)
           .map(q => q.question)
           .filter(Boolean);
@@ -1330,13 +1331,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         }
 
         if (generated.length > 0 && onUpdateKit) {
-          const existingIds = new Set(kit.questions.map(q => q.id));
+          const existingIds = new Set(compliantQuestions.map(q => q.id));
           const fresh = generated.filter(q => !existingIds.has(q.id));
           if (fresh.length > 0) {
             onUpdateKit({
               ...kit,
               targetTopic: activeTopic || kit.targetTopic,
-              questions: [...kit.questions, ...fresh],
+              questions: [...compliantQuestions, ...fresh],
             });
           }
         }
@@ -1529,9 +1530,22 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     recentCategoriesRef.current = [...recentCategoriesRef.current.slice(-5), targetCat];
 
     const compliantKit = filterCompliantQuestions(kit.questions);
+    if (compliantKit.length === 0) {
+      void checkAndPrefetchQuestions(targetLevel, targetIndex, false);
+      return {
+        id: 'thea-placeholder-loading',
+        question: 'Cargando preguntas limpias y verificadas...',
+        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+        correctIndex: 0,
+        explanation: 'Preparando el kit de estudio.',
+        difficulty: 'easy',
+        topic: 'General',
+        type: 'multiple-choice',
+      };
+    }
     const targetDiff = targetLevel === 1 ? 'easy' : targetLevel === 2 ? 'medium' : 'hard';
     const levelQuestions = compliantKit.filter(q => (q.difficulty || 'easy') === targetDiff);
-    const pool = levelQuestions.length > 0 ? levelQuestions : (compliantKit.length > 0 ? compliantKit : kit.questions);
+    const pool = levelQuestions.length > 0 ? levelQuestions : compliantKit;
 
     // Frecuencia moderada y aleatoria de afirmaciones falsas (~15% - 20%): solo ocasionalmente y de forma impredecible
     const shouldPreferFalseConcept = (targetCat === 'multipleChoice') && (Math.random() < 0.18);
@@ -1828,7 +1842,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     }
 
     const compliantAll = filterCompliantQuestions(kit.questions);
-    const baseSource = compliantAll.length > 0 ? compliantAll : kit.questions;
+    if (compliantAll.length === 0) {
+      return {
+        id: 'thea-placeholder-loading',
+        question: 'Cargando preguntas limpias y verificadas...',
+        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+        correctIndex: 0,
+        explanation: 'Preparando el kit de estudio.',
+        difficulty: 'easy',
+        topic: 'General',
+        type: 'multiple-choice',
+      };
+    }
+    const baseSource = compliantAll;
     const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
     const pool = baseSource.filter(q => (q.difficulty || 'easy') === targetDiff);
     const finalPool = pool.length > 0 ? pool : baseSource;
@@ -1845,6 +1871,24 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     const raw = matchingCatQ || candidatePool[Math.floor(Math.random() * candidatePool.length)] || baseSource[0];
     return sanitizeQuestionStructure(raw, kit.questions);
   });
+
+  const purgedKitReplenishRef = useRef<string>('');
+
+  // Purgar del kit en memoria/IndexedDB cualquier pregunta heredada no conforme y reabastecer si quedan pocas válidas
+  useEffect(() => {
+    if (!kit.questions || kit.questions.length === 0) return;
+    const compliant = filterCompliantQuestions(kit.questions);
+    if (compliant.length < kit.questions.length && onUpdateKit) {
+      onUpdateKit({
+        ...kit,
+        questions: compliant,
+      });
+    }
+    if (compliant.length < 5 && purgedKitReplenishRef.current !== kit.id) {
+      purgedKitReplenishRef.current = kit.id;
+      void checkAndPrefetchQuestions(activePracticeLevel, 0, true);
+    }
+  }, [kit, onUpdateKit, activePracticeLevel, checkAndPrefetchQuestions]);
 
   // Auto-reemplazar cualquier pregunta activa inválida heredada de caché antigua
   useEffect(() => {

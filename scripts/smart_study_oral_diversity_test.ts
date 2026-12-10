@@ -5,6 +5,8 @@ import {
   mergeSectionsForInitialBatch,
   selectUncoveredSectionAndChunks,
   buildContextualDocumentBrief,
+  stripNonAcademicSlideNoise,
+  isQuestionGroundedInSourceText,
 } from '../src/services/aiService';
 import {
   isQuestionCompliantWithStandard,
@@ -354,6 +356,88 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
   assert.equal(isQuestionCompliantWithStandard(graciasFinalSlideQ), false);
   assert.equal(filterCompliantQuestions([graciasFinalSlideQ]).length, 0);
 
+  // Nuevas capturas del usuario (Diapositiva 9, gráficos 9 y 10, ejes X/Y inventados, una sección GRACIAS y alucinación bioquímica)
+  const slide9StructureQ: Question = {
+    id: 'q-bug-slide9',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Naturaleza del contenido de la Diapositiva 9',
+    question: '¿Qué tipo de elemento principal se identifica como el contenido central de la sección 9 según la descripción de su estructura?',
+    options: [
+      'Un bloque de texto extenso con bibliografía',
+      'Una tabla de datos numéricos compleja',
+      'Un esquema o gráfico visual',
+      'Una imagen fotográfica de alta resolución',
+    ],
+    correctIndex: 2,
+    explanation: 'Basado en marcador visual.',
+  };
+  const graphs910Q: Question = {
+    id: 'q-bug-graphs-9-10',
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: 'Anomalías Vasculares',
+    question: '¿Cuál es la función principal de los esquemas y gráficos visuales 9 y 10 para el estudio de las lesiones vasculares cutáneas?',
+    options: [
+      'Listar las contraindicaciones farmacológicas de los tratamientos tópicos',
+      'Proporcionar una representación gráfica simplificada de la morfología y la evolución temporal de las lesiones',
+      'Mostrar exclusivamente los resultados de biopsias histológicas con tinciones específicas',
+      'Detallar la anatomía microscópica de los capilares en alta resolución',
+    ],
+    correctIndex: 1,
+    explanation: 'Referencia a gráficos no visibles.',
+  };
+  const inventedChartAxesQ: Question = {
+    id: 'q-bug-axes',
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: 'Interpretación de gráficos de evolución temporal',
+    question: 'Un gráfico clínico muestra el tamaño de una lesión vascular en el eje Y y la edad del paciente en el eje X. La curva inicia con una pendiente pronunciada, se aplanan gradualmente y se vuelve horizontal en la adolescencia. ¿Qué patrón de progresión biológica describe fielmente esta trayectoria gráfica?',
+    options: [
+      'Crecimiento exponencial incontrolado',
+      'Expansión acelerada inicial seguida de una fase de estancamiento o maduración donde el tamaño se estabiliza',
+      'Crecimiento lineal constante',
+      'Reducción progresiva continua',
+    ],
+    correctIndex: 1,
+    explanation: 'Gráfico sintético.',
+  };
+  const unaSeccionGraciasQ: Question = {
+    id: 'q-bug-una-gracias',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Cierre de exposición',
+    question: '¿Cuál es la función principal de una sección que contiene únicamente la palabra "GRACIAS" al final de una presentación académica?',
+    options: [
+      'Indicar el fin de la exposición y agradecer la atención del público',
+      'Presentar las conclusiones finales y los resultados estadísticos clave',
+      'Mostrar los datos de contacto del autor para futuras colaboraciones',
+      'Servir como espacio para listar las referencias bibliográficas completas del trabajo',
+    ],
+    correctIndex: 0,
+    explanation: 'Pregunta de cierre.',
+  };
+  const offTopicBiochemSlide9Q: Question = {
+    id: 'q-bug-biochem-slide9',
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: 'Identificación de contenido visual en Diapositiva 9',
+    question: 'En una clase de bioquímica, la sección 9 muestra un esquema con flechas y recuadros que describen la secuencia de reacciones de la glucólisis. ¿Qué tipo de representación gráfica predomina como contenido principal 9?',
+    options: [
+      'Una tabla comparativa de enzimas y sus Km',
+      'Una fotografía de tejido hepático',
+      'Un diagrama de flujo que conecta los pasos metabólicos',
+      'Una lista numerada de los sustratos involucrados',
+    ],
+    correctIndex: 2,
+    explanation: 'Alucinación fuera de materia.',
+  };
+  assert.equal(
+    filterCompliantQuestions([slide9StructureQ, graphs910Q, inventedChartAxesQ, unaSeccionGraciasQ, offTopicBiochemSlide9Q]).length,
+    0,
+    'Debe rechazar las 5 variantes nuevas de las capturas'
+  );
+
   // Preguntas legítimas con términos numerados médicos/legales o "tabla periódica" / "imagen clínica" SÍ deben pasar
   const legitimateDomainQs: Question[] = [
     {
@@ -451,6 +535,59 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
   const cleaned = cleanOcrOutputText('  Anomalía   vas-\n  cular\n\n\n  y  hemangioma  \n  infantil ');
   assert.equal(cleaned, 'Anomalía vascular\n\ny hemangioma \ninfantil');
   console.log('✓ 10. Utilidades OCR detectan fondos oscuros y limpian cortes silábicos/espacios');
+}
+
+// 11. Limpieza de marcadores heredados de diapositivas y bloqueo de alucinaciones fuera de materia
+{
+  const noisyRawText = [
+    '## Diapositiva 9: Diapositiva 9\n[Diapositiva con esquema/gráfico visual]',
+    '## Diapositiva 10: Hemangioma Infantil\nEl hemangioma infantil es el tumor vascular benigno más frecuente en pediatría, caracterizado por una fase proliferativa rápida seguida de involución espontánea y respuesta clínica favorable al propranolol oral. Las malformaciones capilares, venosas y linfáticas crecen de manera proporcional al niño sin regresión espontánea, diferenciándose histológicamente mediante marcadores endoteliales como GLUT-1.',
+    '## Diapositiva 24: GRACIAS\nGRACIAS',
+  ].join('\n\n');
+
+  const cleanedText = stripNonAcademicSlideNoise(noisyRawText);
+  assert.ok(!cleanedText.includes('[Diapositiva con esquema/gráfico visual]'), 'Debe limpiar el placeholder visual');
+  assert.ok(!/Diapositiva 9/i.test(cleanedText), 'Debe limpiar diapositiva 9 vacía');
+  assert.ok(!/GRACIAS/i.test(cleanedText), 'Debe limpiar diapositiva 24 GRACIAS');
+  assert.ok(cleanedText.includes('GLUT-1'), 'Debe conservar íntegramente el contenido médico real');
+
+  const rawFallbackSections = partitionDocumentIntoSections(undefined, noisyRawText);
+  const joinedSections = rawFallbackSections.map(s => s.text).join('\n');
+  assert.ok(!joinedSections.includes('[Diapositiva con esquema/gráfico visual]'));
+  assert.ok(!/GRACIAS/i.test(joinedSections));
+
+  const biochemHallucination: Question = {
+    id: 'q-offtopic-biochem',
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: 'Metabolismo de carbohidratos',
+    question: '¿Qué enzima alostérica regula el paso limitante de la glucólisis hepática convirtiendo la fructosa-6-fosfato en fructosa-1,6-bisfosfato?',
+    options: ['Fosfofructoquinasa-1', 'Hexoquinasa', 'Piruvato deshidrogenasa', 'Glucógeno fosforilasa'],
+    correctIndex: 0,
+    explanation: 'Bioquímica del metabolismo glucídico.',
+  };
+  assert.equal(
+    isQuestionGroundedInSourceText(biochemHallucination, cleanedText),
+    false,
+    'Debe bloquear alucinación bioquímica dentro de un documento de dermatología pediátrica'
+  );
+
+  const validDermQ: Question = {
+    id: 'q-valid-derm',
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: 'Tumores y malformaciones vasculares',
+    question: '¿Qué marcador endotelial permite diferenciar un hemangioma infantil en fase proliferativa de una malformación capilar?',
+    options: ['GLUT-1 positivo en el hemangioma infantil', 'Ausencia de proliferación endotelial', 'Calcificación ósea primaria', 'Elevación aislada de amilasa sérica'],
+    correctIndex: 0,
+    explanation: 'Inmunohistoquímica diagnóstica.',
+  };
+  assert.equal(
+    isQuestionGroundedInSourceText(validDermQ, cleanedText),
+    true,
+    'Debe aprobar preguntas realmente ancladas al contenido dermatológico del documento'
+  );
+  console.log('✓ 11. Limpieza de marcadores visuales heredados y guardia anti-alucinación fuera de materia verificadas');
 }
 
 console.log('ALL SMART STUDY & ORAL DIVERSITY TESTS PASSED');

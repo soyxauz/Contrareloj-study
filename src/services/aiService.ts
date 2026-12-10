@@ -3360,7 +3360,11 @@ function formatChunksWithinBudget(
   maxChars: number = 9000,
   priorityChunkIds?: Set<string>
 ): string {
-  if (secChunks.length === 0) return '';
+  const cleanedChunks = secChunks
+    .map(c => ({ ...c, text: stripNonAcademicSlideNoise(c.text) }))
+    .filter(c => c.text.replace(/[^a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ]/g, '').length >= 25);
+  const workingChunks = cleanedChunks.length > 0 ? cleanedChunks : secChunks;
+  if (workingChunks.length === 0) return '';
 
   const formatChunk = (c: DocumentChunk, clipLen?: number): string => {
     const tag = priorityChunkIds?.has(c.id)
@@ -3377,27 +3381,27 @@ function formatChunksWithinBudget(
     return `${tag}\n${body}`;
   };
 
-  const fullJoined = secChunks.map(c => formatChunk(c)).join('\n\n---\n\n');
+  const fullJoined = workingChunks.map(c => formatChunk(c)).join('\n\n---\n\n');
   if (fullJoined.length <= maxChars) return fullJoined;
 
   // Muestreo estratificado uniforme del inicio, centro y cierre de la sección escalado al presupuesto TPM
-  const maxSlots = Math.min(secChunks.length, Math.max(4, Math.floor(maxChars / 650)));
+  const maxSlots = Math.min(workingChunks.length, Math.max(4, Math.floor(maxChars / 650)));
   const chosenIndices = new Set<number>();
   if (priorityChunkIds && priorityChunkIds.size > 0) {
-    secChunks.forEach((c, idx) => {
+    workingChunks.forEach((c, idx) => {
       if (priorityChunkIds.has(c.id) && chosenIndices.size < Math.ceil(maxSlots * 0.7)) {
         chosenIndices.add(idx);
       }
     });
   }
-  const step = secChunks.length > 1 ? (secChunks.length - 1) / Math.max(1, maxSlots - 1) : 1;
+  const step = workingChunks.length > 1 ? (workingChunks.length - 1) / Math.max(1, maxSlots - 1) : 1;
   for (let i = 0; i < maxSlots && chosenIndices.size < maxSlots; i++) {
-    const idx = Math.min(secChunks.length - 1, Math.round(i * step));
+    const idx = Math.min(workingChunks.length - 1, Math.round(i * step));
     chosenIndices.add(idx);
   }
   const sampled = Array.from(chosenIndices)
     .sort((a, b) => a - b)
-    .map(i => secChunks[i]);
+    .map(i => workingChunks[i]);
   const perChunkBudget = Math.max(240, Math.floor(maxChars / Math.max(1, sampled.length)) - 115);
   return sampled.map(c => formatChunk(c, perChunkBudget)).join('\n\n---\n\n').slice(0, maxChars);
 }
@@ -3429,6 +3433,26 @@ const BOILERPLATE_HEADING_REGEX =
 const BOILERPLATE_BODY_REGEX =
   /^(?:muchas\s+gracias|gracias(?:\s+por\s+su\s+atenci[oó]n)?|fin(?:\s+de\s+la\s+presentaci[oó]n)?|¿?\s*(?:dudas|preguntas|comentarios)\s*\??|bibliograf[ií]a|referencias\s+bibliogr[aá]ficas)[.!\s]*$/i;
 
+/**
+ * Elimina marcadores heredados de diapositivas visuales sin OCR y bloques de relleno
+ * (p. ej. "[Diapositiva con esquema/gráfico visual]", "Diapositiva 24: GRACIAS") antes de enviar texto a la IA.
+ */
+export function stripNonAcademicSlideNoise(text: string): string {
+  if (typeof text !== 'string' || !text.trim()) return '';
+  return text
+    .replace(/\[Diapositiva\s+con\s+esquema\/gr[aá]fico\s+visual\]/gi, '')
+    .replace(
+      /(?:^|\n)\s*##\s*Diapositiva\s+\d+\s*:?\s*(?:Diapositiva\s+\d+|(?:muchas\s+)?gracias(?:\s+por\s+su\s+atenci[oó]n)?|fin|¿?\s*(?:dudas|preguntas)\s*\??)?\s*(?:\n\s*(?:Diapositiva\s+\d+|(?:muchas\s+)?gracias(?:\s+por\s+su\s+atenci[oó]n)?|fin|¿?\s*(?:dudas|preguntas)\s*\??)\s*)*(?=\n##|\n\n|$)/gi,
+      '\n'
+    )
+    .replace(
+      /(?:^|\n)\s*##\s*Diapositiva\s+\d+\s*:?\s*[^\n]*\n+\s*(?=(?:^|\n)\s*##|\s*$)/gim,
+      '\n'
+    )
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function isNonAcademicBoilerplateChunk(chunk: DocumentChunk): boolean {
   const normHeading = (chunk.heading || '')
     .toLowerCase()
@@ -3436,7 +3460,7 @@ function isNonAcademicBoilerplateChunk(chunk: DocumentChunk): boolean {
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  const rawBody = (chunk.text || '').trim();
+  const rawBody = stripNonAcademicSlideNoise(chunk.text || '');
   const strippedNormBody = rawBody
     .toLowerCase()
     .normalize('NFD')
@@ -3525,9 +3549,13 @@ export function partitionDocumentIntoSections(
     return sections;
   }
 
-  // Fallback si no hay chunks estructurados: partición proporcional del texto plano
-  const clean = rawText.trim();
-  const paragraphs = clean.split(/\n\s*\n/).filter(p => p.trim().length > 30);
+  // Fallback si no hay chunks estructurados: partición proporcional del texto plano limpio
+  const clean = stripNonAcademicSlideNoise(rawText);
+  const rawParagraphs = clean.split(/\n\s*\n/).filter(p => p.trim().length > 30);
+  const academicParagraphs = rawParagraphs.filter(
+    p => !isNonAcademicBoilerplateChunk({ id: 'para', chunkIndex: 0, text: p, heading: '', tokenCount: 0, pageOrSlide: 1 })
+  );
+  const paragraphs = academicParagraphs.length > 0 ? academicParagraphs : rawParagraphs;
   const autoParaSections = Math.min(10, Math.max(3, Math.ceil(paragraphs.length / 5)));
   const sectionCount =
     typeof desiredSections === 'number'
@@ -4120,6 +4148,82 @@ function resolveQuestionDifficulty(
   return cycle[fallbackIdx % 3];
 }
 
+const GROUNDING_STOPWORDS = new Set([
+  'sobre', 'entre', 'hacia', 'desde', 'hasta', 'segun', 'contra', 'durante', 'mediante',
+  'porque', 'aunque', 'cuando', 'donde', 'como', 'cuales', 'quienes', 'todos', 'todas',
+  'otros', 'otras', 'mismo', 'misma', 'estos', 'estas', 'aquel', 'aquella', 'puede',
+  'pueden', 'deben', 'tiene', 'tienen', 'siendo', 'haber', 'hacer', 'forma', 'manera',
+  'nivel', 'niveles', 'parte', 'partes', 'punto', 'puntos', 'caso', 'casos', 'tipo',
+  'tipos', 'clase', 'clases', 'grupo', 'grupos', 'paciente', 'pacientes', 'clinico',
+  'clinica', 'clinicos', 'clinicas', 'medico', 'medica', 'estudio', 'estudios',
+  'diagnostico', 'diagnostica', 'tratamiento', 'manejo', 'funcion', 'funciones',
+  'principal', 'principales', 'general', 'generales', 'especifico', 'especifica',
+  'proceso', 'procesos', 'sistema', 'sistemas', 'elemento', 'elementos', 'estructura',
+  'estructuras', 'patron', 'patrones', 'evolucion', 'tamano', 'curso', 'edad',
+  'imagen', 'imagenes', 'grafico', 'graficos', 'grafica', 'graficas', 'esquema',
+  'esquemas', 'tabla', 'tablas', 'figura', 'figuras', 'seccion', 'secciones',
+  'diapositiva', 'diapositivas', 'pregunta', 'preguntas', 'respuesta', 'respuestas',
+  'opcion', 'opciones', 'verdadero', 'falso', 'correcto', 'correcta', 'incorrecto',
+  'incorrecta', 'siguiente', 'siguientes', 'anterior', 'anteriores', 'mayor', 'menor',
+  'alta', 'baja', 'largo', 'primera', 'primer', 'segundo', 'segunda', 'tercer',
+  'representa', 'muestra', 'indica', 'describe', 'presenta', 'identifica', 'explica',
+  'permite', 'produce', 'genera', 'contiene', 'academico', 'academica', 'presentacion',
+  'documento', 'archivo', 'material', 'contenido', 'texto', 'fuente',
+]);
+
+function extractGroundingTokens(text: string): Set<string> {
+  const norm = (text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ');
+  const tokens = new Set<string>();
+  for (const w of norm.split(/\s+/)) {
+    if (w.length >= 5 && !GROUNDING_STOPWORDS.has(w)) {
+      tokens.add(w);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Verifica que una pregunta generada comparta vocabulario temático real con el texto fuente
+ * para bloquear alucinaciones de otra disciplina (ej. bioquímica dentro de dermatología).
+ */
+export function isQuestionGroundedInSourceText(q: Question, sourceText: string): boolean {
+  const sourceTokens = extractGroundingTokens(sourceText);
+  if (sourceTokens.size < 12) return true;
+
+  const qParts: string[] = [
+    q.question || '',
+    q.topic || '',
+    ...(Array.isArray(q.options) ? q.options : []),
+    q.idealAnswer || '',
+    ...(Array.isArray(q.keyPoints) ? q.keyPoints : []),
+    ...(Array.isArray(q.matchingPairs) ? q.matchingPairs.flatMap(p => [p.term, p.definition]) : []),
+    q.templateSentence || '',
+    q.sourceExcerpt || '',
+  ];
+  const qTokens = extractGroundingTokens(qParts.join(' '));
+  if (qTokens.size === 0) return true;
+
+  const sourceList = Array.from(sourceTokens);
+  let matches = 0;
+  for (const qt of qTokens) {
+    if (sourceTokens.has(qt)) {
+      matches++;
+    } else if (qt.length >= 7) {
+      const stem = qt.slice(0, 6);
+      if (sourceList.some(st => st.startsWith(stem) || qt.startsWith(st.slice(0, 6)))) {
+        matches++;
+      }
+    }
+    if (matches >= 2) return true;
+  }
+
+  return qTokens.size < 5 && matches >= 1;
+}
+
 export async function generateAIPedagogicalQuestions(
   rawText: string,
   count: number = 10,
@@ -4155,9 +4259,9 @@ export async function generateAIPedagogicalQuestions(
 ${translationDirective}
 
 FASE 1: ANÁLISIS DEL TEXTO Y DETECCIÓN CONCEPTUAL
-1. Limpieza de ruido: Ignora encabezados, pies de página, bibliografías, números de página, portadas, índices, diapositivas de cierre o agradecimiento ("Muchas gracias", "¿Preguntas?") o ejemplos anecdóticos sin peso académico. QUEDA PROHIBIDO generar preguntas sobre la posición, número, orden o título formal de diapositivas/secciones, o sobre secciones numeradas ("en la sección 10") o gráficos/figuras visuales que el estudiante no tiene delante ("los gráficos visuales de la sección 10", "la figura 2").
+1. Limpieza de ruido y cero inventos fuera de materia: Ignora encabezados, pies de página, bibliografías, números de página, portadas, índices, diapositivas de cierre o agradecimiento ("Muchas gracias", "¿Preguntas?") o ejemplos anecdóticos sin peso académico. QUEDA PROHIBIDO generar preguntas sobre la posición, número, orden o título formal de diapositivas/secciones, sobre secciones numeradas ("en la sección 9/10"), o sobre gráficos/figuras visuales ("los gráficos visuales 9 y 10", "la figura 2"). QUEDA TERMINANTEMENTE PROHIBIDO inventar analogías, escenarios o ejemplos de otra asignatura o disciplina ajena al documento, o inventar gráficos ficticios con ejes X/Y y curvas que no están descritos textualmente.
 2. Detección disciplinar: Identifica la rama (Ciencias Médicas, Derecho, Ingeniería, Historia, etc.) y los núcleos esenciales.
-3. Fidelidad (Anclaje): Toda pregunta debe sustentarse estrictamente en la lógica y contenido del texto.
+3. Fidelidad (Anclaje): Toda pregunta debe sustentarse estrictamente en la lógica y contenido del texto. Si un fragmento no contiene datos conceptuales suficientes, NO inventes preguntas sobre su formato ni sobre gráficos no leídos.
 4. Directriz de dificultad: ${difficultyDirectives[difficulty]}
 
 FASE 2: DISTRIBUCIÓN EQUILIBRADA Y VARIEDAD DE FORMATOS (~45% OPCIÓN MÚLTIPLE / ~55% FORMATOS INTERACTIVOS VARIADOS)
@@ -4277,14 +4381,22 @@ REGLA ESTRICTA DE RETROALIMENTACIÓN (BÚSQUEDA FACTUAL EXTERNA):
 - NO cites fragmentos, diapositivas, títulos de páginas ni uses la frase 'Referencia en el texto'.
 - La justificación DEBE formularse como una búsqueda enciclopédica externa en Google/Wikipedia con exactamente 3 viñetas completas, gramaticalmente perfectas y con rigor científico universal.`;
 
+  const cleanedRawText = stripNonAcademicSlideNoise(rawText);
   let sourceRepresentation = '';
-  if (sectionMeta && rawText) {
+  if (sectionMeta && cleanedRawText) {
     // Usar el texto representativo estratificado de la sección acotado al presupuesto TPM (<= 9000 caracteres)
-    sourceRepresentation = rawText.slice(0, 9000);
+    sourceRepresentation = cleanedRawText.slice(0, 9000);
   } else if (chunks && chunks.length > 0) {
     sourceRepresentation = formatChunksWithinBudget(chunks, 11000);
   } else {
-    sourceRepresentation = sampleDocumentBalanced(rawText, 11000);
+    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 11000);
+  }
+
+  const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
+    .replace(/\[FRAGMENTO[^\]]*\]/g, '')
+    .replace(/[^a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ]/g, '');
+  if (effectiveSourceAlpha.length < 60) {
+    return [];
   }
 
   const sectionDirective = sectionMeta
@@ -4634,7 +4746,15 @@ Genera el JSON completo respetando la estructura exigida:`;
       difficulty === 'mixed' ? 'medium' : difficulty,
       chunks
     );
-    return filterCompliantQuestions(auditedQuestions);
+    const groundingSource = `${sourceRepresentation}\n${(chunks || []).map(c => c.text).join('\n')}`;
+    const groundedQuestions = auditedQuestions.filter(q => {
+      const ok = isQuestionGroundedInSourceText(q, groundingSource);
+      if (!ok) {
+        console.warn(`[ContraReloj Study AI Engine] Pregunta descartada por falta de anclaje temático con la materia (${q.id}): ${q.question}`);
+      }
+      return ok;
+    });
+    return filterCompliantQuestions(groundedQuestions);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[ContraReloj Study AI Engine] Error generando preguntas (${difficulty}):`, msg);
