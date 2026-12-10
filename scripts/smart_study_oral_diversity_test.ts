@@ -9,12 +9,18 @@ import {
 import {
   isQuestionCompliantWithStandard,
   filterCompliantQuestions,
+  repairQuestionStructure,
+  isNonAcademicMetaTrivia,
 } from '../src/utils/questionValidator';
 import {
   extractSessionPreferences,
   resolveOralTargetSection,
   splitForSpeechAdaptive,
 } from '../src/engine/oralSessionPlanner';
+import {
+  cleanOcrOutputText,
+  shouldInvertForDarkSlide,
+} from '../src/services/ocrService';
 
 function makeChunks(count: number, bodySize: number = 420): DocumentChunk[] {
   return Array.from({ length: count }, (_, idx) => {
@@ -255,6 +261,196 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
     'No debe duplicar en fragmentos externos un chunk que ya viene en la sección activa'
   );
   console.log('✓ 8. buildContextualDocumentBrief acota tokens (<=6500 chars), lista todo el documento y evita duplicar chunks');
+}
+
+// 9. Filtro estricto contra truncamiento de comillas y preguntas triviales de diapositivas/agradecimiento
+{
+  const brokenScreenshotQ: Question = {
+    id: 'q-bug-screenshot',
+    type: 'true-false',
+    difficulty: 'easy',
+    topic: 'Posición secuencial de la diapositiva de agradecimiento',
+    question: '"La sección titulada"',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 0,
+    explanation: 'Explicación de prueba.',
+  };
+  assert.equal(isNonAcademicMetaTrivia(brokenScreenshotQ.question, brokenScreenshotQ.topic), true);
+  assert.equal(isQuestionCompliantWithStandard(brokenScreenshotQ), false);
+  assert.equal(filterCompliantQuestions([brokenScreenshotQ]).length, 0);
+
+  // Afirmación V/F válida con comillas internas NO debe ser amputada por repairQuestionStructure
+  const validQuotedTF: Question = {
+    id: 'q-valid-quoted-tf',
+    type: 'true-false',
+    difficulty: 'medium',
+    topic: 'Semiología Abdominal',
+    question: 'El signo de "Murphy positivo" orienta hacia colecistitis aguda durante la palpación del hipocondrio derecho.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 0,
+    explanation: 'Dolor e interrupción inspiratoria al palpar el punto cístico.',
+  };
+  const repairedValid = repairQuestionStructure(validQuotedTF);
+  assert.ok(
+    repairedValid.question.includes('colecistitis aguda'),
+    `repairQuestionStructure no debe truncar una afirmación válida por tener comillas internas: ${repairedValid.question}`
+  );
+  assert.equal(filterCompliantQuestions([validQuotedTF]).length, 1);
+
+  // Preguntas triviales de portada/bibliografía/agradecimiento deben filtrarse en cualquier formato
+  const metaMc: Question = {
+    id: 'q-meta-mc',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Bibliografía final',
+    question: '¿En qué número de diapositiva aparece la sección titulada "Muchas gracias" al cierre de la presentación?',
+    options: ['Diapositiva 24', 'Diapositiva 12', 'Diapositiva 18', 'Diapositiva 2'],
+    correctIndex: 0,
+    explanation: 'Referencia estructural.',
+  };
+  const metaShort: Question = {
+    id: 'q-meta-sa',
+    type: 'short-answer',
+    difficulty: 'easy',
+    topic: 'Índice del documento',
+    question: 'Menciona qué elementos componen la portada de la presentación académica.',
+    options: [],
+    correctIndex: 0,
+    idealAnswer: 'Título, nombre de los autores y fecha de exposición.',
+    keyPoints: ['Título', 'Autores'],
+    explanation: 'Portada formal.',
+  };
+  assert.equal(filterCompliantQuestions([metaMc, metaShort]).length, 0);
+
+  // Screenshots 2 y 3: referencias ciegas a gráficos / secciones numeradas y diapositiva final "GRACIAS"
+  const blindVisualSectionQ: Question = {
+    id: 'q-bug-screenshot-2',
+    type: 'true-false',
+    difficulty: 'medium',
+    topic: 'Anomalías Vasculares',
+    question: '"Los gráficos visuales de la sección 10 representan la progresión lineal y constante del tamaño de la lesión vascular a lo largo de toda la infancia, sin fases de estancamiento."',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 1,
+    explanation: 'Prueba de referencia ciega a gráficos.',
+  };
+  assert.equal(isQuestionCompliantWithStandard(blindVisualSectionQ), false);
+  assert.equal(filterCompliantQuestions([blindVisualSectionQ]).length, 0);
+
+  const graciasFinalSlideQ: Question = {
+    id: 'q-bug-screenshot-3',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Función comunicativa de la diapositiva final',
+    question: '¿Cuál es la función principal de la sección que contiene únicamente la palabra "GRACIAS" al final de una presentación académica?',
+    options: [
+      'Servir como espacio para que el público formule preguntas finales',
+      'Resumir los puntos clave de la presentación para repaso',
+      'Mostrar las referencias bibliográficas utilizadas en el trabajo',
+      'Indicar el fin de la exposición y agradecer la atención del auditorio',
+    ],
+    correctIndex: 3,
+    explanation: 'Meta-pregunta de cierre.',
+  };
+  assert.equal(isQuestionCompliantWithStandard(graciasFinalSlideQ), false);
+  assert.equal(filterCompliantQuestions([graciasFinalSlideQ]).length, 0);
+
+  // Preguntas legítimas con términos numerados médicos/legales o "tabla periódica" / "imagen clínica" SÍ deben pasar
+  const legitimateDomainQs: Question[] = [
+    {
+      id: 'q-valid-nyha',
+      type: 'multiple-choice',
+      difficulty: 'medium',
+      topic: 'Cardiología Clínica',
+      question: 'En la insuficiencia cardíaca estadio 3 de la clasificación funcional, ¿qué hallazgo caracteriza la limitación física del paciente?',
+      options: [
+        'Limitación marcada de la actividad física, asintomático en reposo',
+        'Sin limitación para la actividad física ordinaria',
+        'Síntomas graves incluso en reposo absoluto',
+        'Ausencia total de disnea ante esfuerzos intensos',
+      ],
+      correctIndex: 0,
+      explanation: 'Criterio clínico estándar.',
+    },
+    {
+      id: 'q-valid-art15',
+      type: 'multiple-choice',
+      difficulty: 'medium',
+      topic: 'Derecho Constitucional',
+      question: 'Según el artículo 15 del reglamento disciplinario vigente, ¿qué principio rige la proporcionalidad de las sanciones?',
+      options: [
+        'La sanción debe corresponder con la gravedad de la falta acreditada',
+        'Toda falta menor implica destitución automática',
+        'No se requiere audiencia previa del sancionado',
+        'Las sanciones son retroactivas sin excepción',
+      ],
+      correctIndex: 0,
+      explanation: 'Principio de proporcionalidad.',
+    },
+    {
+      id: 'q-valid-tabla-imagen',
+      type: 'true-false',
+      difficulty: 'easy',
+      topic: 'Química y Semiología',
+      question: 'En la tabla periódica moderna los elementos del grupo 17 presentan alta electronegatividad y forman haluros con metales alcalinos.',
+      options: ['Verdadero', 'Falso'],
+      correctIndex: 0,
+      explanation: 'Propiedad periódica de los halógenos.',
+    },
+  ];
+  assert.equal(filterCompliantQuestions(legitimateDomainQs).length, 3);
+
+  // partitionDocumentIntoSections omite diapositivas de agradecimiento, "GRACIAS", vacías y bibliografía cuando existen chunks reales
+  const chunksWithNoise: DocumentChunk[] = [
+    ...makeChunks(4, 300),
+    {
+      id: 'chk-gracias',
+      chunkIndex: 4,
+      heading: 'Muchas Gracias',
+      text: '¡Muchas gracias por su atención! ¿Preguntas?',
+      tokenCount: 10,
+      pageOrSlide: 5,
+    },
+    {
+      id: 'chk-pptx-gracias',
+      chunkIndex: 5,
+      heading: 'Diapositiva 24: GRACIAS',
+      text: '## Diapositiva 24: GRACIAS\nGRACIAS',
+      tokenCount: 6,
+      pageOrSlide: 24,
+    },
+    {
+      id: 'chk-pptx-empty-visual',
+      chunkIndex: 6,
+      heading: 'Diapositiva 10',
+      text: '## Diapositiva 10: Diapositiva 10\n[Diapositiva con esquema/gráfico visual]',
+      tokenCount: 10,
+      pageOrSlide: 10,
+    },
+    {
+      id: 'chk-bib',
+      chunkIndex: 7,
+      heading: 'Bibliografía',
+      text: 'Harrison Principios de Medicina Interna, 21a edición. Guía clínica OMS 2024.',
+      tokenCount: 18,
+      pageOrSlide: 6,
+    },
+  ];
+  const filteredSections = partitionDocumentIntoSections(chunksWithNoise);
+  const allChunkIds = filteredSections.flatMap(s => s.chunks.map(c => c.id));
+  assert.ok(!allChunkIds.includes('chk-gracias'), 'Debe omitir la diapositiva de agradecimiento');
+  assert.ok(!allChunkIds.includes('chk-pptx-gracias'), 'Debe omitir la diapositiva con solo GRACIAS');
+  assert.ok(!allChunkIds.includes('chk-pptx-empty-visual'), 'Debe omitir marcadores visuales vacíos de PPTX');
+  assert.ok(!allChunkIds.includes('chk-bib'), 'Debe omitir la diapositiva de bibliografía');
+  console.log('✓ 9. Filtro bloquea truncamientos, gráficos ciegos, secciones numeradas, diapositiva GRACIAS y preserva términos médicos/legales válidos');
+}
+
+// 10. Utilidades del servicio OCR (inversión de diapositivas oscuras y limpieza de texto)
+{
+  assert.equal(shouldInvertForDarkSlide(35), true, 'Fondo oscuro (<115) debe invertirse para OCR');
+  assert.equal(shouldInvertForDarkSlide(210), false, 'Fondo claro (>=115) no debe invertirse');
+  const cleaned = cleanOcrOutputText('  Anomalía   vas-\n  cular\n\n\n  y  hemangioma  \n  infantil ');
+  assert.equal(cleaned, 'Anomalía vascular\n\ny hemangioma \ninfantil');
+  console.log('✓ 10. Utilidades OCR detectan fondos oscuros y limpian cortes silábicos/espacios');
 }
 
 console.log('ALL SMART STUDY & ORAL DIVERSITY TESTS PASSED');

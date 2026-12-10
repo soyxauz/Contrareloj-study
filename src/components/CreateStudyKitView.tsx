@@ -153,10 +153,15 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
     size: number;
     ocrUsed?: boolean;
     ocrPagesCount?: number;
+    ocrWarning?: string;
   }[]>([]);
   const [isExtractingFile, setIsExtractingFile] = useState(false);
   const [extractionProgress, setExtractionProgress] = useState<FileExtractionProgress | null>(null);
   const [fileExtractError, setFileExtractError] = useState('');
+  const fileOcrWarning = React.useMemo(
+    () => uploadedMaterials.map(m => m.ocrWarning).filter((w): w is string => Boolean(w)).join('\n'),
+    [uploadedMaterials]
+  );
   const extractionAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -354,6 +359,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         size: number;
         ocrUsed?: boolean;
         ocrPagesCount?: number;
+        ocrWarning?: string;
       }[] = [];
 
       for (let idx = 0; idx < filesToProcess.length; idx++) {
@@ -378,6 +384,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
           size: file.size,
           ocrUsed: data.ocrUsed,
           ocrPagesCount: data.ocrPagesCount,
+          ocrWarning: data.ocrWarning,
         });
       }
 
@@ -988,6 +995,17 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
                   <span>Atención con este archivo</span>
                 </div>
                 <p>{fileExtractError}</p>
+              </div>
+            )}
+
+            {/* Non-blocking OCR warning display */}
+            {fileOcrWarning && (
+              <div className="bg-amber-950/30 border border-amber-500/40 rounded-xl p-4 text-xs text-amber-200 whitespace-pre-line space-y-2">
+                <div className="flex items-center gap-2 font-bold text-amber-400">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>Aviso del lector OCR</span>
+                </div>
+                <p>{fileOcrWarning}</p>
               </div>
             )}
 

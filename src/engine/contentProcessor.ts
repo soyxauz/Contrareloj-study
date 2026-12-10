@@ -36,6 +36,7 @@ export interface ExtractedFileResult {
   assets?: DocumentAsset[];
   ocrUsed?: boolean;
   ocrPagesCount?: number;
+  ocrWarning?: string;
 }
 
 /**
@@ -1648,7 +1649,7 @@ async function renderPdfPageForOcr(page: any, maxDim = 2000): Promise<HTMLCanvas
 async function extractContentFromPDF(
   file: File,
   options?: ExtractFileOptions
-): Promise<{ text: string; assets: DocumentAsset[]; ocrUsed: boolean; ocrPagesCount: number }> {
+): Promise<{ text: string; assets: DocumentAsset[]; ocrUsed: boolean; ocrPagesCount: number; ocrWarning?: string }> {
   const enableOcr = options?.enableOcr !== false;
   const signal = options?.signal;
   const onProgress = options?.onProgress;
@@ -1687,6 +1688,7 @@ async function extractContentFromPDF(
       const totalPages = pdf.numPages;
       const maxAssets = 300;
       let ocrPagesCount = 0;
+      let ocrFailedPagesCount = 0;
 
       try {
         for (let i = 1; i <= totalPages; i++) {
@@ -1742,9 +1744,30 @@ async function extractContentFromPDF(
               lastFontSize = curFontSize;
             }
 
-            // Si la página es escaneada o tiene < 60 caracteres útiles, aplicar OCR local automático
+            let pageOps: any = null;
+            let hasRasterImageOp = false;
+            const OPS = pdfjs.OPS || {};
+            try {
+              pageOps = await page.getOperatorList();
+              const fnArray = pageOps?.fnArray || [];
+              for (let opIdx = 0; opIdx < fnArray.length; opIdx++) {
+                const fn = fnArray[opIdx];
+                if (
+                  fn === OPS.paintImageXObject ||
+                  fn === OPS.paintInlineImageXObject ||
+                  fn === (OPS as any).paintJpegXObject
+                ) {
+                  hasRasterImageOp = true;
+                  break;
+                }
+              }
+            } catch {
+              pageOps = null;
+            }
+
+            // Si la página es escaneada o híbrida (poco texto digital + imagen/captura embebida), aplicar OCR local
             const meaningfulCharCount = pageStr.replace(/\s+/g, '').length;
-            if (enableOcr && meaningfulCharCount < 60) {
+            if (enableOcr && (meaningfulCharCount < 80 || (hasRasterImageOp && meaningfulCharCount < 280))) {
               let ocrCanvas: HTMLCanvasElement | null = null;
               try {
                 ocrCanvas = await renderPdfPageForOcr(page);
@@ -1773,17 +1796,40 @@ async function extractContentFromPDF(
 
                   const ocrCleanChars = ocrResult.text.replace(/\s+/g, '').length;
                   if (ocrCleanChars >= 12) {
-                    ocrPagesCount++;
                     const existingTrimmed = pageStr.trim();
-                    pageStr = existingTrimmed && !ocrResult.text.includes(existingTrimmed)
-                      ? `${existingTrimmed}\n${ocrResult.text}`
-                      : ocrResult.text;
+                    if (!existingTrimmed) {
+                      ocrPagesCount++;
+                      pageStr = ocrResult.text;
+                    } else {
+                      const normExisting = existingTrimmed
+                        .toLowerCase()
+                        .normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '')
+                        .replace(/\s+/g, ' ');
+                      const newOcrLines = ocrResult.text
+                        .split(/\n+/)
+                        .map(line => line.trim())
+                        .filter(line => {
+                          if (line.replace(/\s+/g, '').length < 6) return false;
+                          const normLine = line
+                            .toLowerCase()
+                            .normalize('NFD')
+                            .replace(/[\u0300-\u036f]/g, '')
+                            .replace(/\s+/g, ' ');
+                          return !normExisting.includes(normLine);
+                        });
+                      if (newOcrLines.length > 0) {
+                        ocrPagesCount++;
+                        pageStr = `${existingTrimmed}\n${newOcrLines.join('\n')}`;
+                      }
+                    }
                   }
                 }
               } catch (ocrErr) {
                 if (ocrErr instanceof DOMException && ocrErr.name === 'AbortError') {
                   throw ocrErr;
                 }
+                ocrFailedPagesCount++;
                 console.warn(`[PDF OCR Pág. ${i}] No se pudo aplicar OCR en esta página:`, ocrErr);
               } finally {
                 if (ocrCanvas) {
@@ -1799,10 +1845,9 @@ async function extractContentFromPDF(
 
             // Extracción exhaustiva de imágenes reales (fotos, figuras y esquemas incrustados)
             try {
-              const ops = await page.getOperatorList();
+              const ops = pageOps || (await page.getOperatorList());
               const fnArray = ops.fnArray;
               const argsArray = ops.argsArray;
-              const OPS = pdfjs.OPS || {};
 
               for (let j = 0; j < fnArray.length && assets.length < maxAssets; j++) {
                 const fn = fnArray[j];
@@ -1990,16 +2035,21 @@ async function extractContentFromPDF(
             : `${file.name} analizado`,
         });
 
+        const ocrWarning =
+          ocrFailedPagesCount > 0 && ocrPagesCount === 0
+            ? `El lector OCR no pudo procesar ${ocrFailedPagesCount} página(s) escaneada(s) o con imágenes en "${file.name}".`
+            : undefined;
+
         // Si se obtuvo texto legible (digital o vía OCR), devolverlo incluso si venía en viñetas sin punto
         if (cleanBodyOnly.length >= 25 && (validSents.length > 0 || hasReadableStructuredLines(cleanBodyOnly) || ocrPagesCount > 0)) {
-          return { text: cleanText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount };
+          return { text: cleanText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount, ocrWarning };
         }
 
         // Si el texto extraído es escaso pero tiene imágenes reales extraídas
         if (cleanText.length < 60 || validSents.length === 0) {
           if (assets.length > 0) {
             const fallbackText = `Documento PDF: ${file.name}. Contiene ${totalPages} pagina(s) y ${assets.length} figura(s) extraida(s) para estudio academico.`;
-            return { text: fallbackText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount };
+            return { text: fallbackText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount, ocrWarning };
           }
         }
       } finally {
@@ -2099,7 +2149,10 @@ async function loadBoundedZip(
 /**
  * Extrae texto, tablas e imágenes de un archivo Word (.docx)
  */
-async function extractTextFromDocx(file: File): Promise<{ text: string; assets: DocumentAsset[] }> {
+async function extractTextFromDocx(
+  file: File,
+  options?: ExtractFileOptions
+): Promise<{ text: string; assets: DocumentAsset[]; ocrUsed: boolean; ocrPagesCount: number; ocrWarning?: string }> {
   try {
     const arrayBuffer = await file.arrayBuffer();
     const zip = await loadBoundedZip(arrayBuffer);
@@ -2254,10 +2307,71 @@ async function extractTextFromDocx(file: File): Promise<{ text: string; assets: 
       } catch {}
     }
 
+    let ocrPagesCount = 0;
+    let ocrFailedCount = 0;
+    const enableOcr = options?.enableOcr !== false;
+    const signal = options?.signal;
+    const onProgress = options?.onProgress;
+    const totalDigitalChars = extractedBlocks.join(' ').replace(/\s+/g, '').length;
+
+    if (enableOcr) {
+      const candidateOcrImages = assets
+        .filter(a => a.type === 'image' && Boolean(a.dataUrl) && !a.dataUrl!.startsWith('data:image/svg'))
+        .filter(a => totalDigitalChars < 200 || (a.contextNearby || '').replace(/\s+/g, '').length < 30)
+        .slice(0, 20);
+
+      for (let imgIdx = 0; imgIdx < candidateOcrImages.length; imgIdx++) {
+        if (signal?.aborted) {
+          throw new DOMException('Lectura cancelada por el usuario.', 'AbortError');
+        }
+        const asset = candidateOcrImages[imgIdx];
+        if (!asset.dataUrl) continue;
+        try {
+          const ocrRes = await recognizeImageWithOcr(asset.dataUrl, {
+            fileName: file.name,
+            pageNumber: imgIdx + 1,
+            totalPages: candidateOcrImages.length,
+            signal,
+            onProgress: (ocrUpdate) => {
+              const pct = Math.min(99, Math.round(((imgIdx + ocrUpdate.percent / 100) / Math.max(1, candidateOcrImages.length)) * 100));
+              onProgress?.({
+                fileName: file.name,
+                stage: ocrUpdate.phase === 'loading_engine' ? 'ocr_init' : 'ocr_page',
+                percent: pct,
+                currentPage: imgIdx + 1,
+                totalPages: candidateOcrImages.length,
+                ocrPagesCount,
+                message: ocrUpdate.message,
+              });
+            },
+          });
+          const cleanOcr = sanitizeExtractedText(ocrRes.text);
+          if (cleanOcr.replace(/\s+/g, '').length >= 12) {
+            ocrPagesCount++;
+            extractedBlocks.push(cleanOcr);
+            asset.contextNearby = cleanOcr.slice(0, 200);
+          }
+        } catch (ocrErr) {
+          if (ocrErr instanceof DOMException && ocrErr.name === 'AbortError') {
+            throw ocrErr;
+          }
+          ocrFailedCount++;
+          console.warn(`[DOCX OCR Img ${imgIdx + 1}] No se pudo aplicar OCR:`, ocrErr);
+        }
+      }
+    }
+
     const result = sanitizeExtractedText(extractedBlocks.join('\n\n'));
+    const ocrWarning =
+      ocrFailedCount > 0 && ocrPagesCount === 0
+        ? `El lector OCR no pudo procesar ${ocrFailedCount} imagen(es) incrustada(s) en "${file.name}".`
+        : undefined;
     return {
       text: result || `Documento Word: ${file.name}. Contiene ${assets.length} elemento(s) visual(es) extraído(s).`,
-      assets
+      assets,
+      ocrUsed: ocrPagesCount > 0,
+      ocrPagesCount,
+      ocrWarning,
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -2291,7 +2405,13 @@ function findZipEntries(zip: JSZip, regex: RegExp): { name: string; file: JSZip.
   return matches;
 }
 
-async function extractTextFromPptx(file: File): Promise<{ text: string; assets: DocumentAsset[] }> {
+async function extractTextFromPptx(
+  file: File,
+  options?: ExtractFileOptions
+): Promise<{ text: string; assets: DocumentAsset[]; ocrUsed: boolean; ocrPagesCount: number; ocrWarning?: string }> {
+  const enableOcr = options?.enableOcr !== false;
+  const signal = options?.signal;
+  const onProgress = options?.onProgress;
   try {
     const arrayBuffer = await file.arrayBuffer();
     const zip = await loadBoundedZip(arrayBuffer);
@@ -2437,9 +2557,11 @@ async function extractTextFromPptx(file: File): Promise<{ text: string; assets: 
           } catch {}
         }
 
-        const slideTitle = slideLines[0] || `Diapositiva ${i + 1}`;
-        const slideBody = slideLines.slice(1).join('\n') || (slideLines[0] ? '' : '[Diapositiva con esquema/gráfico visual]');
-        const fullSlideText = `## Diapositiva ${i + 1}: ${slideTitle}\n${slideBody}${notesText}`.trim();
+        const slideTitle = slideLines[0] || '';
+        const slideBody = slideLines.slice(1).join('\n');
+        const fullSlideText = slideLines.length > 0
+          ? `## Diapositiva ${i + 1}: ${slideTitle}\n${slideBody}${notesText}`.trim()
+          : notesText.trim();
 
         return {
           index: i + 1,
@@ -2449,11 +2571,13 @@ async function extractTextFromPptx(file: File): Promise<{ text: string; assets: 
       })
     );
 
-    const slidesContent: string[] = [];
+    const slideTextByNum = new Map<number, string>();
     const slideTextMap = new Map<number, string>();
     for (const item of parsedSlides) {
       if (!item) continue;
-      slidesContent.push(item.fullSlideText);
+      if (item.fullSlideText) {
+        slideTextByNum.set(item.index, item.fullSlideText);
+      }
       slideTextMap.set(item.index, item.slideLinesText);
     }
 
@@ -2503,10 +2627,107 @@ async function extractTextFromPptx(file: File): Promise<{ text: string; assets: 
       });
     }
 
+    let ocrPagesCount = 0;
+    let ocrFailedCount = 0;
+    if (enableOcr && assets.length > 0) {
+      const candidateSlideAssets = assets
+        .filter(a => a.type === 'image' && Boolean(a.dataUrl) && !a.dataUrl!.startsWith('data:image/svg'))
+        .filter(a => {
+          const slideIdx = a.pageOrSlide || 1;
+          return (slideTextMap.get(slideIdx) || '').replace(/\s+/g, '').length < 80;
+        })
+        .slice(0, 35);
+
+      for (let imgIdx = 0; imgIdx < candidateSlideAssets.length; imgIdx++) {
+        if (signal?.aborted) {
+          throw new DOMException('Lectura cancelada por el usuario.', 'AbortError');
+        }
+        const asset = candidateSlideAssets[imgIdx];
+        const slideIdx = asset.pageOrSlide || 1;
+        if (!asset.dataUrl) continue;
+
+        try {
+          const ocrRes = await recognizeImageWithOcr(asset.dataUrl, {
+            fileName: file.name,
+            pageNumber: slideIdx,
+            totalPages: orderedSlidePaths.length,
+            signal,
+            onProgress: (ocrUpdate) => {
+              const pct = Math.min(
+                99,
+                Math.round(((imgIdx + ocrUpdate.percent / 100) / Math.max(1, candidateSlideAssets.length)) * 100)
+              );
+              onProgress?.({
+                fileName: file.name,
+                stage: ocrUpdate.phase === 'loading_engine' ? 'ocr_init' : 'ocr_page',
+                percent: pct,
+                currentPage: slideIdx,
+                totalPages: orderedSlidePaths.length,
+                ocrPagesCount,
+                message: ocrUpdate.message,
+              });
+            },
+          });
+
+          const cleanOcr = sanitizeExtractedText(ocrRes.text);
+          if (cleanOcr.replace(/\s+/g, '').length >= 12) {
+            ocrPagesCount++;
+            const existingRaw = slideTextMap.get(slideIdx) || '';
+            const normExisting = existingRaw
+              .toLowerCase()
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '')
+              .replace(/\s+/g, ' ');
+            const newLines = cleanOcr
+              .split(/\n+/)
+              .map(line => line.trim())
+              .filter(line => {
+                if (line.replace(/\s+/g, '').length < 6) return false;
+                const normLine = line
+                  .toLowerCase()
+                  .normalize('NFD')
+                  .replace(/[\u0300-\u036f]/g, '')
+                  .replace(/\s+/g, ' ');
+                return !normExisting.includes(normLine);
+              });
+
+            const ocrBlock = (newLines.length > 0 ? newLines.join('\n') : cleanOcr).trim();
+            const currentFull = slideTextByNum.get(slideIdx) || '';
+            if (currentFull) {
+              slideTextByNum.set(slideIdx, `${currentFull}\n${ocrBlock}`);
+            } else {
+              const firstLine = ocrBlock.split(/\n+/)[0] || `Diapositiva ${slideIdx}`;
+              slideTextByNum.set(slideIdx, `## Diapositiva ${slideIdx}: ${firstLine}\n${ocrBlock}`);
+            }
+            slideTextMap.set(slideIdx, `${existingRaw} ${ocrBlock}`.trim());
+            asset.contextNearby = ocrBlock.slice(0, 200);
+          }
+        } catch (ocrErr) {
+          if (ocrErr instanceof DOMException && ocrErr.name === 'AbortError') {
+            throw ocrErr;
+          }
+          ocrFailedCount++;
+          console.warn(`[PPTX OCR Diap. ${slideIdx}] No se pudo aplicar OCR:`, ocrErr);
+        }
+      }
+    }
+
+    const slidesContent = Array.from(slideTextByNum.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([, txt]) => txt)
+      .filter(Boolean);
+
     const result = sanitizeExtractedText(slidesContent.join('\n\n'));
+    const ocrWarning =
+      ocrFailedCount > 0 && ocrPagesCount === 0
+        ? `El lector OCR no pudo leer texto de ${ocrFailedCount} imagen(es) en "${file.name}".`
+        : undefined;
     return {
       text: result || `Presentación PowerPoint: ${file.name}. Contiene ${orderedSlidePaths.length} diapositivas y ${assets.length} figuras extraídas.`,
-      assets
+      assets,
+      ocrUsed: ocrPagesCount > 0,
+      ocrPagesCount,
+      ocrWarning,
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -3091,6 +3312,7 @@ export async function extractFromFile(
 
     let extractedImgText = '';
     let ocrUsed = false;
+    let ocrWarning: string | undefined;
 
     // Si es SVG vectorial, extraer primero etiquetas <text>/<tspan> nativas
     if (file.type === 'image/svg+xml' || lowerName.endsWith('.svg')) {
@@ -3130,11 +3352,14 @@ export async function extractFromFile(
         if (cleanOcr.replace(/\s+/g, '').length >= 12) {
           extractedImgText = cleanOcr;
           ocrUsed = true;
+        } else {
+          ocrWarning = `No se detectó texto legible por OCR en "${fileName}". Si la imagen contiene texto, verifica su resolución o contraste.`;
         }
       } catch (ocrErr) {
         if (ocrErr instanceof DOMException && ocrErr.name === 'AbortError') {
           throw ocrErr;
         }
+        ocrWarning = `No se pudo ejecutar el lector OCR sobre "${fileName}".`;
         console.warn(`[Image OCR] No se pudo extraer texto de "${fileName}":`, ocrErr);
       }
     }
@@ -3159,7 +3384,7 @@ export async function extractFromFile(
 
     const text = extractedImgText
       ? `[Imagen: ${title}]\n${extractedImgText}`
-      : `Documento visual: ${title} (${fileName}). Ilustración y esquema conceptual de estudio sobre ${title}. Este recurso visual contiene diagramas, conceptos clave y elementos gráficos esenciales para el análisis y evaluación académica del tema.`;
+      : `Imagen: ${title} (${fileName}). Recurso visual sin texto legible detectado por OCR.`;
 
     return {
       text,
@@ -3167,6 +3392,7 @@ export async function extractFromFile(
       assets: [asset],
       ocrUsed,
       ocrPagesCount: ocrUsed ? 1 : 0,
+      ocrWarning,
     };
   }
 
@@ -3179,6 +3405,7 @@ export async function extractFromFile(
       assets: pdfData.assets,
       ocrUsed: pdfData.ocrUsed,
       ocrPagesCount: pdfData.ocrPagesCount,
+      ocrWarning: pdfData.ocrWarning,
     };
   }
 
@@ -3187,8 +3414,15 @@ export async function extractFromFile(
     file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
     lowerName.endsWith('.docx')
   ) {
-    const docData = await extractTextFromDocx(file);
-    return { text: docData.text, title, assets: docData.assets };
+    const docData = await extractTextFromDocx(file, options);
+    return {
+      text: docData.text,
+      title,
+      assets: docData.assets,
+      ocrUsed: docData.ocrUsed,
+      ocrPagesCount: docData.ocrPagesCount,
+      ocrWarning: docData.ocrWarning,
+    };
   }
 
   // 3. PowerPoint (.pptx)
@@ -3196,8 +3430,15 @@ export async function extractFromFile(
     file.type === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
     lowerName.endsWith('.pptx')
   ) {
-    const pptData = await extractTextFromPptx(file);
-    return { text: pptData.text, title, assets: pptData.assets };
+    const pptData = await extractTextFromPptx(file, options);
+    return {
+      text: pptData.text,
+      title,
+      assets: pptData.assets,
+      ocrUsed: pptData.ocrUsed,
+      ocrPagesCount: pptData.ocrPagesCount,
+      ocrWarning: pptData.ocrWarning,
+    };
   }
 
   // 4. Excel (.xlsx, .xlsm, .xltx)

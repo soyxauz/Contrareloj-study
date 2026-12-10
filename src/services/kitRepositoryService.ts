@@ -61,6 +61,21 @@ function purgeRetiredTestKitsFromStorage() {
 
 purgeRetiredTestKitsFromStorage();
 
+function filterNonCompliantKitQuestions(kits: StudyKit[]): StudyKit[] {
+  if (!Array.isArray(kits) || kits.length === 0) return kits;
+  return kits.map(k => {
+    if (!k || !Array.isArray(k.questions) || k.questions.length === 0) return k;
+    const compliant = filterCompliantQuestions(k.questions);
+    if (compliant.length !== k.questions.length) {
+      return {
+        ...k,
+        questions: compliant,
+      };
+    }
+    return k;
+  });
+}
+
 /**
  * Hidrata las flashcards de cada kit con el estado de dominio más reciente guardado en memoria y LocalStorage.
  * Garantiza que cualquier cambio ("dominada", "no dominada", "la conozco") persista de inmediato en todo el sistema.
@@ -120,7 +135,9 @@ export const kitRepositoryService = {
       if (inMemoryKitsCache.has(key)) {
         const mem = inMemoryKitsCache.get(key);
         if (mem && Array.isArray(mem) && mem.length > 0) {
-          const cleanMem = mem.filter(k => !isCorruptedKit(k) && !deletedIds.has(k.id));
+          const cleanMem = filterNonCompliantKitQuestions(
+            mem.filter(k => !isCorruptedKit(k) && !deletedIds.has(k.id))
+          );
           if (cleanMem.length > 0) return hydrateFlashcardsMastery(userId, cleanMem);
         }
       }
@@ -131,7 +148,9 @@ export const kitRepositoryService = {
         try {
           const parsed = JSON.parse(stored);
           if (Array.isArray(parsed) && parsed.length > 0) {
-            const clean = parsed.filter(k => !isCorruptedKit(k) && !deletedIds.has(k.id));
+            const clean = filterNonCompliantKitQuestions(
+              parsed.filter(k => !isCorruptedKit(k) && !deletedIds.has(k.id))
+            );
             if (clean.length > 0) {
               const activeKitId = typeof localStorage !== 'undefined' ? localStorage.getItem('thea_currentkit_id') : null;
               const stripped = clean.map(k => stripAssetDataUrlsFromKit(k, k.id === activeKitId));
@@ -186,7 +205,9 @@ export const kitRepositoryService = {
           try {
             const parsedLegacy = JSON.parse(legacy);
             if (Array.isArray(parsedLegacy) && parsedLegacy.length > 0) {
-              const cleanLegacy = parsedLegacy.filter(k => !isCorruptedKit(k) && !deletedIds.has(k.id));
+              const cleanLegacy = filterNonCompliantKitQuestions(
+                parsedLegacy.filter(k => !isCorruptedKit(k) && !deletedIds.has(k.id))
+              );
               if (cleanLegacy.length > 0) {
                 const hydrated = hydrateFlashcardsMastery(userId, cleanLegacy);
                 inMemoryKitsCache.set(key, hydrated);
@@ -237,10 +258,11 @@ export const kitRepositoryService = {
       }
 
       if (merged.length > 0) {
+        const sanitizedMerged = filterNonCompliantKitQuestions(merged);
         const activeKitId = typeof localStorage !== 'undefined' ? localStorage.getItem('thea_currentkit_id') : null;
-        const strippedMerged = merged.map(k => stripAssetDataUrlsFromKit(k, k.id === activeKitId));
+        const strippedMerged = sanitizedMerged.map(k => stripAssetDataUrlsFromKit(k, k.id === activeKitId));
         const hydrated = hydrateFlashcardsMastery(userId, strippedMerged);
-        const losslessMerged = hydrateFlashcardsMastery(userId, merged);
+        const losslessMerged = hydrateFlashcardsMastery(userId, sanitizedMerged);
         inMemoryKitsCache.set(key, hydrated);
         this.writeIndexToLocalStorage(userId, hydrated, false);
 

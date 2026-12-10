@@ -6,6 +6,7 @@ import { sanitizePodcastText } from '../utils/podcastTextSanitizer';
 import {
   auditAndFilterGeneratedQuestions,
   explainStrictGeneratedQuestionLogicalDefect,
+  filterCompliantQuestions,
   isPlaceholderMatchingValue,
   isQuestionCompliantWithStandard,
   repairQuestionStructure,
@@ -3422,6 +3423,41 @@ function sampleParagraphsWithinBudget(paragraphs: string[], maxChars: number = 9
     .slice(0, maxChars);
 }
 
+const BOILERPLATE_HEADING_REGEX =
+  /^(?:muchas\s+gracias|gracias(?:\s+por\s+su\s+atenci[oó]n)?|bibliograf[ií]a|referencias(?:\s+bibliogr[aá]ficas)?|fuentes(?:\s+consultadas)?|webgraf[ií]a|[ií]ndice(?:\s+general|\s+de\s+contenidos?)?|tabla\s+de\s+contenido|portada|car[aá]tula|preguntas\s*\??|dudas\s*(?:o|y)\s*preguntas\s*\??)$/i;
+
+const BOILERPLATE_BODY_REGEX =
+  /^(?:muchas\s+gracias|gracias(?:\s+por\s+su\s+atenci[oó]n)?|fin(?:\s+de\s+la\s+presentaci[oó]n)?|¿?\s*(?:dudas|preguntas|comentarios)\s*\??|bibliograf[ií]a|referencias\s+bibliogr[aá]ficas)[.!\s]*$/i;
+
+function isNonAcademicBoilerplateChunk(chunk: DocumentChunk): boolean {
+  const normHeading = (chunk.heading || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const rawBody = (chunk.text || '').trim();
+  const strippedNormBody = rawBody
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/##\s*diapositiva\s+\d+:?/gi, ' ')
+    .replace(/\[(?:pagina|diapositiva)\s+\d+\]/gi, ' ')
+    .replace(/\[diapositiva\s+con\s+esquema\/grafico\s+visual\]/gi, ' ')
+    .replace(/\bdiapositiva\s+\d+:?/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const alphaLen = strippedNormBody.replace(/[^a-z0-9]/g, '').length;
+
+  if (alphaLen < 45) return true;
+  if (normHeading && BOILERPLATE_HEADING_REGEX.test(normHeading) && alphaLen < 350) return true;
+  if (BOILERPLATE_BODY_REGEX.test(strippedNormBody)) return true;
+  if (/^(?:bibliografia|referencias(?:\s+bibliograficas)?|webgrafia)\b/i.test(strippedNormBody) && alphaLen < 700) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Particiona el documento de forma dinámica y secuencial (de 3 hasta 12 secciones según su extensión)
  * para garantizar un análisis integral por partes y cobertura completa de todo el documento sin concentrarse solo en el inicio.
@@ -3432,7 +3468,9 @@ export function partitionDocumentIntoSections(
   desiredSections?: number
 ): DocumentSection[] {
   if (chunks && chunks.length > 0) {
-    const totalChunks = chunks.length;
+    const academicChunks = chunks.filter(c => !isNonAcademicBoilerplateChunk(c));
+    const effectiveChunks = academicChunks.length > 0 ? academicChunks : chunks;
+    const totalChunks = effectiveChunks.length;
     const autoTarget = Math.min(12, Math.max(3, Math.ceil(totalChunks / 4)));
     const sectionCount =
       typeof desiredSections === 'number'
@@ -3444,7 +3482,7 @@ export function partitionDocumentIntoSections(
     for (let i = 0; i < sectionCount; i++) {
       const startIdx = i * chunkSize;
       const endIdx = Math.min(totalChunks, (i + 1) * chunkSize);
-      const secChunks = chunks.slice(startIdx, endIdx);
+      const secChunks = effectiveChunks.slice(startIdx, endIdx);
       if (secChunks.length === 0) continue;
 
       const secFullText = secChunks.map(c => c.text).join(' ');
@@ -4117,7 +4155,7 @@ export async function generateAIPedagogicalQuestions(
 ${translationDirective}
 
 FASE 1: ANÁLISIS DEL TEXTO Y DETECCIÓN CONCEPTUAL
-1. Limpieza de ruido: Ignora encabezados, pies de página, bibliografías, números de página o ejemplos anecdóticos sin peso académico.
+1. Limpieza de ruido: Ignora encabezados, pies de página, bibliografías, números de página, portadas, índices, diapositivas de cierre o agradecimiento ("Muchas gracias", "¿Preguntas?") o ejemplos anecdóticos sin peso académico. QUEDA PROHIBIDO generar preguntas sobre la posición, número, orden o título formal de diapositivas/secciones, o sobre secciones numeradas ("en la sección 10") o gráficos/figuras visuales que el estudiante no tiene delante ("los gráficos visuales de la sección 10", "la figura 2").
 2. Detección disciplinar: Identifica la rama (Ciencias Médicas, Derecho, Ingeniería, Historia, etc.) y los núcleos esenciales.
 3. Fidelidad (Anclaje): Toda pregunta debe sustentarse estrictamente en la lógica y contenido del texto.
 4. Directriz de dificultad: ${difficultyDirectives[difficulty]}
@@ -4422,10 +4460,10 @@ Genera el JSON completo respetando la estructura exigida:`;
 
       if (qType === 'true-false' || (qType !== 'short-answer' && (detectedType.includes('true-false') || detectedType.includes('verdadero')))) {
         qType = 'true-false';
-        const match = rawPregunta.match(/describe con mayor precisión a\s*["“](.+?)["”]\??/i) ||
-          rawPregunta.match(/^¿(?:cuál de las siguientes opciones|es verdadero o falso que)\s+["“](.+?)["”]\??/i) ||
-          rawPregunta.match(/["“](.+?)["”]/);
-        if (match && match[1] && match[1].trim().length > 8) {
+        const match = rawPregunta.match(
+          /^(?:¿\s*)?(?:cu[aá]l de las siguientes opciones\s+describe con mayor precisi[oó]n a|es verdadero o falso que|es correcto afirmar que)\s*["“](.+?)["”]\s*\??$/i
+        );
+        if (match && match[1] && match[1].trim().length >= 24 && match[1].trim().split(/\s+/).length >= 5) {
           rawPregunta = `"${match[1].trim()}"`;
         }
       } else if (qType === 'multiple-choice' && !rawPregunta.includes('?') && !/^(identifica|selecciona|indica|señala|determina|empareja|ordena|completa|cuál|qué|cómo|dónde|por qué|cuándo|en qué|de qué|a qué)\b/i.test(rawPregunta)) {
@@ -4590,12 +4628,13 @@ Genera el JSON completo respetando la estructura exigida:`;
       [mappedQuestions[i], mappedQuestions[j]] = [mappedQuestions[j], mappedQuestions[i]];
     }
 
-    return await auditAndSelfCorrectQuestionsWithSameAI(
+    const auditedQuestions = await auditAndSelfCorrectQuestionsWithSameAI(
       mappedQuestions,
       sourceRepresentation,
       difficulty === 'mixed' ? 'medium' : difficulty,
       chunks
     );
+    return filterCompliantQuestions(auditedQuestions);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[ContraReloj Study AI Engine] Error generando preguntas (${difficulty}):`, msg);
@@ -6882,9 +6921,11 @@ DIRECTRICES GENERALES DE GENERACIÓN:
 3. PROHIBICIÓN TOTAL DE PREÁMBULOS VACÍOS O METATEXTO:
    - Queda TERMINANTEMENTE PROHIBIDO anteponer preámbulos tipo "Análisis Crítico:", "Evalúa la rigurosidad conceptual de la siguiente proposición:", "A continuación se presenta...", etc.
    - El enunciado debe formular el escenario o la interrogante directamente, nombrando la patología, fármaco, precepto o concepto involucrado.
-4. PROHIBICIÓN DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS):
+4. PROHIBICIÓN DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS) Y CERO TRIVIA EDITORIAL:
    - NUNCA uses "según el texto", "conforme al documento", "descritas en el material", "descritas en el texto", "citadas en el texto", "expuesto en el documento", "en la lectura", "en los apuntes" ni frases similares (ni en pregunta, ni en opciones). Las preguntas evalúan directamente la materia.
    - Si citas una organización, guía o institución real ("Según las recomendaciones de la OMS..."), conserva la institución pero elimina cualquier muletilla ("citadas en el texto", "descritas en el material").
+   - PROHIBIDO generar preguntas sobre agradecimientos ("Muchas gracias"), portadas, índices, bibliografía, número o posición secuencial de diapositivas, títulos de secciones o estructura formal del documento.
+   - PROHIBIDO mencionar secciones o páginas numeradas ("en la sección 10", "diapositiva 8") o hacer referencias ciegas a gráficos, figuras o tablas no adjuntas ("los gráficos visuales de la sección 10", "la figura 2", "según el gráfico"). Evalúa el concepto médico/académico directamente sin aludir a gráficos ni secciones del PDF.
 5. PROHIBICIÓN DE COMILLAS ANGULARES «»:
    - Queda prohibido usar « y ». Usa comillas dobles estándar " o negritas **...**.
 6. OPCIONES EQUILIBRADAS Y PARALELAS:

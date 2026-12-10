@@ -89,7 +89,7 @@ import {
   ShortAnswerRenderer,
 } from './smart-study';
 import { synthesizeAzureEdgeSpeech } from '../services/azureEdgeTtsService';
-import { filterCompliantQuestions, isPlaceholderMatchingValue, repairQuestionStructure } from '../utils/questionValidator';
+import { explainQuestionNonCompliance, filterCompliantQuestions, isPlaceholderMatchingValue, isQuestionCompliantWithStandard, repairQuestionStructure } from '../utils/questionValidator';
 import { syncBrowserHierarchicalUrl } from '../utils/hierarchicalLink';
 
 // ── Indicador Minimalista de Nivel de Dominio (Apple / Linear Studio) ──
@@ -536,7 +536,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   const [levelUpBanner, setLevelUpBanner] = useState<string>('');
 
   // Queue of questions answered incorrectly in this level
-  const [errorQueue, setErrorQueue] = useState<Question[]>(savedSession?.errorQueue || []);
+  const [errorQueue, setErrorQueue] = useState<Question[]>(() => filterCompliantQuestions(savedSession?.errorQueue || []));
   const [isReinforcementMode, setIsReinforcementMode] = useState(savedSession?.isReinforcementMode || false);
   const [showLevelCompleteModal, setShowLevelCompleteModal] = useState(false);
   const [allCompleted, setAllCompleted] = useState(false);
@@ -1767,27 +1767,35 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   // Pregunta activa fijada en estado: NUNCA cambia por efectos secundarios en segundo plano
   const [currentQuestion, setCurrentQuestion] = useState<Question>(() => {
     if (savedSession?.errorQueue && savedSession.errorQueue.length > 0 && savedSession.isReinforcementMode) {
-      return sanitizeQuestionStructure(savedSession.errorQueue[0], kit.questions);
+      const sanitizedErrQ = sanitizeQuestionStructure(savedSession.errorQueue[0], kit.questions);
+      if (isQuestionCompliantWithStandard(sanitizedErrQ)) {
+        return sanitizedErrQ;
+      }
     }
 
     const wasAnswered = Boolean(savedSession?.isAnswered);
     const prevQId = savedSession?.currentQuestion?.id || savedSession?.currentQuestionId;
 
     // Caso 1: La pregunta NO estaba respondida previamente.
-    // Preservar exactamente la misma pregunta para que el usuario pueda continuar respondiendo justo donde se quedó,
-    // incluso si el kit ya dio una vuelta al banco o tiene historial previo.
+    // Preservar exactamente la misma pregunta válida para que el usuario pueda continuar justo donde se quedó.
     if (!wasAnswered && prevQId && prevQId !== 'thea-placeholder-loading') {
       if (savedSession?.currentQuestion && savedSession.currentQuestion.id) {
         const currQ = savedSession.currentQuestion;
         const rawId = normalizeQId(currQ.id);
         const found = kit.questions?.find(q => q.id === currQ.id) || kit.questions?.find(q => q.id === rawId);
-        return sanitizeQuestionStructure(found || currQ, kit.questions);
+        const sanitizedFound = sanitizeQuestionStructure(found || currQ, kit.questions);
+        if (isQuestionCompliantWithStandard(sanitizedFound)) {
+          return sanitizedFound;
+        }
       }
       if (savedSession?.currentQuestionId && kit.questions && kit.questions.length > 0) {
         const rawId = normalizeQId(savedSession.currentQuestionId);
         const found = kit.questions.find(q => q.id === savedSession.currentQuestionId) || kit.questions.find(q => q.id === rawId);
         if (found) {
-          return sanitizeQuestionStructure(found, kit.questions);
+          const sanitizedFound = sanitizeQuestionStructure(found, kit.questions);
+          if (isQuestionCompliantWithStandard(sanitizedFound)) {
+            return sanitizedFound;
+          }
         }
       }
     }
@@ -1807,7 +1815,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
     const practiceLevel = (savedSession as any)?.activePracticeLevel || (savedSession?.level as 1 | 2 | 3) || 1;
 
-    // Caso 2: Si ya estaba respondida (o ya está registrada en answeredQuestionIds), avanzar automáticamente a una nueva pregunta no respondida
+    // Caso 2: Si ya estaba respondida o la pregunta en caché no cumple el estándar de calidad, avanzar a una pregunta válida
     const nextQ = resolveNextQuestion(
       practiceLevel,
       (savedSession?.currentIndex || 0) + (wasAnswered ? 1 : 0),
@@ -1815,13 +1823,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       [],
       prevQId
     );
-    if (nextQ && nextQ.id !== 'thea-placeholder-loading') {
+    if (nextQ && nextQ.id !== 'thea-placeholder-loading' && isQuestionCompliantWithStandard(nextQ)) {
       return sanitizeQuestionStructure(nextQ, kit.questions);
     }
 
+    const compliantAll = filterCompliantQuestions(kit.questions);
+    const baseSource = compliantAll.length > 0 ? compliantAll : kit.questions;
     const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
-    const pool = kit.questions.filter(q => (q.difficulty || 'easy') === targetDiff);
-    const finalPool = pool.length > 0 ? pool : kit.questions;
+    const pool = baseSource.filter(q => (q.difficulty || 'easy') === targetDiff);
+    const finalPool = pool.length > 0 ? pool : baseSource;
     const activeCategories: (keyof SmartStudyTypeFilters)[] = (
       ['multipleChoice', 'shortAnswer', 'trueFalse', 'practical'] as (keyof SmartStudyTypeFilters)[]
     ).filter(cat => typeFilters[cat]);
@@ -1832,9 +1842,25 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     const candidatePool = unansPool.length > 0 ? unansPool : finalPool;
     const randomCat = safeActiveCategories[Math.floor(Math.random() * safeActiveCategories.length)];
     const matchingCatQ = candidatePool.find(q => getCategoryForQuestion(q) === randomCat);
-    const raw = matchingCatQ || candidatePool[Math.floor(Math.random() * candidatePool.length)] || kit.questions[0];
+    const raw = matchingCatQ || candidatePool[Math.floor(Math.random() * candidatePool.length)] || baseSource[0];
     return sanitizeQuestionStructure(raw, kit.questions);
   });
+
+  // Auto-reemplazar cualquier pregunta activa inválida heredada de caché antigua
+  useEffect(() => {
+    if (
+      currentQuestion &&
+      currentQuestion.id !== 'thea-placeholder-loading' &&
+      explainQuestionNonCompliance(currentQuestion) !== null &&
+      filterCompliantQuestions(kit.questions).length > 0
+    ) {
+      const replacement = resolveNextQuestion(activePracticeLevel, currentIndex, false, [], currentQuestion.id);
+      if (replacement && replacement.id !== currentQuestion.id) {
+        skipNextQuestionResetRef.current = true;
+        setCurrentQuestion(replacement);
+      }
+    }
+  }, [currentQuestion, kit.questions, activePracticeLevel, currentIndex, resolveNextQuestion]);
 
   // Hidratar pregunta activa si el kit llega asíncronamente con preguntas completas
   useEffect(() => {
@@ -1848,17 +1874,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             const currQ = savedSession.currentQuestion;
             const rawId = normalizeQId(currQ.id);
             const matched = kit.questions.find(q => q.id === currQ.id) || kit.questions.find(q => q.id === rawId) || currQ;
-            skipNextQuestionResetRef.current = true;
-            setCurrentQuestion(sanitizeQuestionStructure(matched, kit.questions));
-            return;
+            const sanitizedMatched = sanitizeQuestionStructure(matched, kit.questions);
+            if (isQuestionCompliantWithStandard(sanitizedMatched)) {
+              skipNextQuestionResetRef.current = true;
+              setCurrentQuestion(sanitizedMatched);
+              return;
+            }
           }
           if (savedSession?.currentQuestionId) {
             const rawId = normalizeQId(savedSession.currentQuestionId);
             const found = kit.questions.find(q => q.id === savedSession.currentQuestionId) || kit.questions.find(q => q.id === rawId);
             if (found) {
-              skipNextQuestionResetRef.current = true;
-              setCurrentQuestion(sanitizeQuestionStructure(found, kit.questions));
-              return;
+              const sanitizedFound = sanitizeQuestionStructure(found, kit.questions);
+              if (isQuestionCompliantWithStandard(sanitizedFound)) {
+                skipNextQuestionResetRef.current = true;
+                setCurrentQuestion(sanitizedFound);
+                return;
+              }
             }
           }
         }
@@ -2380,7 +2412,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           3: rLevel === 3 ? (idbSession.levelCorrectCount || 0) : 0,
         };
         const rSeed = (idbSession as any).shuffleSeed || 1;
-        const rErrorQ = idbSession.errorQueue || [];
+        const rErrorQ = filterCompliantQuestions(idbSession.errorQueue || []);
         const rReinforce = Boolean(idbSession.isReinforcementMode);
 
         setActiveTab(idbSession.activeTab || 'practice');
@@ -2410,6 +2442,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         const wasIdbAnswered = Boolean(idbSession.isAnswered);
         const idbQId = idbSession.currentQuestion?.id || idbSession.currentQuestionId;
         let resolvedQ: Question | null = null;
+        let wasIdbQRejected = false;
         if (!wasIdbAnswered && idbQId && idbQId !== 'thea-placeholder-loading') {
           if (idbSession.currentQuestion && idbSession.currentQuestion.id) {
             const rawId = normalizeQId(idbSession.currentQuestion.id);
@@ -2419,6 +2452,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             const rawId = normalizeQId(idbQId);
             const found = kit.questions.find(q => q.id === idbQId) || kit.questions.find(q => q.id === rawId);
             if (found) resolvedQ = sanitizeQuestionStructure(found, kit.questions);
+          }
+          if (resolvedQ && explainQuestionNonCompliance(resolvedQ) !== null) {
+            resolvedQ = null;
+            wasIdbQRejected = true;
           }
         }
 
@@ -2470,8 +2507,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             historyLevelFilter: idbSession.historyLevelFilter ?? 'all',
             shuffleSeed: rSeed,
           });
-        } else if (wasIdbAnswered && kit.questions && kit.questions.length > 0) {
-          const nextIdx = (idbSession.currentIndex || 0) + 1;
+        } else if ((wasIdbAnswered || wasIdbQRejected) && kit.questions && kit.questions.length > 0) {
+          const nextIdx = (idbSession.currentIndex || 0) + (wasIdbAnswered ? 1 : 0);
           const nextUnans = sanitizeQuestionStructure(
             resolveNextQuestion(rActiveLevel, nextIdx, rReinforce, rErrorQ, idbQId),
             kit.questions

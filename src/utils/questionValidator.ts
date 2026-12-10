@@ -70,15 +70,78 @@ export function isPlaceholderOption(text: string | null | undefined): boolean {
 }
 
 /**
+ * Normaliza un texto para comparaciones estructurales y filtros de ruido editorial.
+ */
+function normalizeValidatorText(text: string | null | undefined): string {
+  if (typeof text !== 'string') return '';
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const META_TRIVIA_SLIDE_REGEX =
+  /(?:\b(?:diapositiva\s+de\s+agradecimiento|diapositiva\s+(?:final|de\s+cierre|inicial|de\s+titulo|de\s+portada|de\s+despedida|de\s+preguntas|de\s+referencias|de\s+bibliografia)|(?:funcion|proposito|objetivo|finalidad|rol)\s+(?:comunicativa|principal)?\s*de\s+la\s+(?:diapositiva|seccion\s+(?:final|de\s+cierre)|portada|caratula)|palabra\s+["'“«]?(?:muchas\s+)?gracias\b["'”»]?|(?:al\s+)?final\s+de\s+una\s+(?:presentacion|exposicion|charla|ponencia)|(?:presentacion|exposicion)\s+(?:academica|oral|de\s+diapositivas|en\s+powerpoint)|fin\s+de\s+la\s+(?:exposicion|presentacion|charla)|agradecer\s+la\s+atencion|(?:la\s+)?seccion\s+que\s+contiene\s+(?:unicamente|solo|solamente)\s+la\s+palabra|agradecimientos?|muchas\s+gracias|gracias\s+por\s+su\s+atencion|portada\s+de\s+la|caratula|bibliografia|referencias\s+bibliograficas|tabla\s+de\s+contenido|indice\s+(?:general|del\s+documento|de\s+contenidos?)|pie\s+de\s+pagina|encabezado\s+de\s+pagina|posicion\s+secuencial\s+de\s+la\s+diapositiva|en\s+que\s+(?:diapositiva|pagina|lamina)\s+(?:aparece|se\s+encuentra|esta)|numero\s+de\s+(?:diapositiva|pagina|lamina)|(?:la\s+)?seccion\s+titulada|(?:el\s+)?apartado\s+titulado|titulo\s+de\s+la\s+(?:diapositiva|presentacion|lamina)|orden\s+de\s+las\s+diapositivas|autores?\s+de\s+la\s+presentacion)\b)/i;
+
+const NUMBERED_DOC_SECTION_REF_REGEX =
+  /\b(?:seccion|diapositiva|lamina|pagina|apartado)\s+(?:numero\s+|n[°º.]?\s*)?\d+\b/i;
+
+const BLIND_VISUAL_REF_REGEX =
+  /\b(?:(?:los|las|el|la)\s+(?:grafic[oa]s?\s+visual(?:es)?|grafic[oa]s?\s+de\s+la\s+(?:seccion|diapositiva|pagina|lamina))|(?:segun|como\s+(?:se\s+)?(?:muestra|indica|ilustra|representa|observa|ve)|en)\s+(?:el|la|los|las)\s+(?:grafic[oa]s?|imagen(?:es)?\b(?!\s+(?:corporal|clinica|publica|de\s+marca))|figuras?|tablas?(?!\s+periodica)|diagramas?|esquemas?|ilustracion(?:es)?)|(?:el|la|los|las)\s+(?:grafic[oa]s?|figuras?|tablas?(?!\s+periodica)|diagramas?|esquemas?|ilustracion(?:es)?)\s+(?:de\s+la\s+(?:seccion|diapositiva|pagina|lamina)|visual(?:es)?|muestra[n]?|indica[n]?|representa[n]?|ilustra[n]?)|(?:figura|tabla|grafic[oa]|esquema|diagrama|imagen)\s+(?:numero\s+|n[°º.]?\s*)?\d+)\b/i;
+
+const DANGLING_STEM_END_REGEX =
+  /\b(?:titulad[oa]s?|llamad[oa]s?|denominad[oa]s?|conocid[oa]s?\s+como|definid[oa]s?\s+como|se\s+refiere\s+a|consiste\s+en|debido\s+a\s+que|porque|puesto\s+que|dado\s+que|es\s+decir|de|del|al|en|con|por|para|sobre|entre|hacia|desde|segun|que|el|la|los|las|un|una|unos|unas|y|e|o|u)\s*[:?,.]*$/i;
+
+/**
+ * Detecta preguntas o subtemas triviales sobre estructura formal de diapositivas,
+ * secciones numeradas, gráficos visuales no adjuntos, portadas, índices o bibliografía.
+ */
+export function isNonAcademicMetaTrivia(
+  questionText?: string | null,
+  topic?: string | null,
+  hasAttachedVisual: boolean = false
+): boolean {
+  const normQ = normalizeValidatorText(questionText);
+  const normTopic = normalizeValidatorText(topic);
+  if (
+    (normQ.length > 0 && (META_TRIVIA_SLIDE_REGEX.test(normQ) || NUMBERED_DOC_SECTION_REF_REGEX.test(normQ))) ||
+    (normTopic.length > 0 && (META_TRIVIA_SLIDE_REGEX.test(normTopic) || NUMBERED_DOC_SECTION_REF_REGEX.test(normTopic)))
+  ) {
+    return true;
+  }
+  if (!hasAttachedVisual) {
+    if (
+      (normQ.length > 0 && BLIND_VISUAL_REF_REGEX.test(normQ)) ||
+      (normTopic.length > 0 && BLIND_VISUAL_REF_REGEX.test(normTopic))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Valida si el enunciado de la pregunta tiene suficiente sustancia académica y no está truncado.
  */
-export function isValidQuestionStem(stem: string | null | undefined): boolean {
+export function isValidQuestionStem(
+  stem: string | null | undefined,
+  topic?: string | null,
+  hasAttachedVisual: boolean = false
+): boolean {
   if (typeof stem !== 'string') return false;
   const trimmed = stem.trim();
-  if (trimmed.length < 12) return false;
+  const unquoted = trimmed.replace(/^["'“«\s]+|["'”»\s]+$/g, '').trim();
+  if (unquoted.length < 18) return false;
+
+  const words = unquoted.split(/\s+/).filter(Boolean);
+  if (words.length < 4) return false;
+
+  if (isNonAcademicMetaTrivia(unquoted, topic, hasAttachedVisual)) return false;
 
   // Enunciados puramente genéricos o preámbulos vacíos sin contenido real
-  const lower = trimmed.toLowerCase();
+  const lower = unquoted.toLowerCase();
   if (
     lower === 'selecciona la opción correcta:' ||
     lower === 'selecciona la opcion correcta:' ||
@@ -94,15 +157,15 @@ export function isValidQuestionStem(stem: string | null | undefined): boolean {
   }
 
   // Verificación de enunciado amputado o truncado al final
-  if (/[(\[{/]\s*$/.test(trimmed)) return false;
-  if (/\b(?:debido a que|porque|puesto que|dado que|es decir)\s*[:?]?$/i.test(trimmed)) return false;
+  if (/[(\[{/]\s*$/.test(unquoted)) return false;
+  if (DANGLING_STEM_END_REGEX.test(normalizeValidatorText(unquoted))) return false;
 
   // Si hace alusión a "este paciente" o "el caso clínico", debe contener un escenario mínimo de al menos 45 caracteres
   if (
     /\b(?:este paciente|el paciente descrito|dicho paciente|el caso anterior|la paciente de|el cuadro expuesto)\b/i.test(
-      trimmed
+      unquoted
     ) &&
-    trimmed.length < 45
+    unquoted.length < 45
   ) {
     return false;
   }
@@ -116,7 +179,19 @@ export function isValidQuestionStem(stem: string | null | undefined): boolean {
 export function explainQuestionNonCompliance(q: any): string | null {
   if (!q || typeof q !== 'object') return 'Objeto de pregunta nulo o inválido';
   if (!q.id) return 'La pregunta carece de identificador (id)';
-  if (!isValidQuestionStem(q.question)) return 'El enunciado de la pregunta es demasiado corto, genérico o está incompleto';
+  const hasAttachedVisual = Boolean(q.imageUrl || q.imageAssetId || q.diagramImageUrl);
+  if (isNonAcademicMetaTrivia(q.question, q.topic, hasAttachedVisual)) {
+    return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
+  }
+  if (
+    Array.isArray(q.options) &&
+    q.options.some((opt: unknown) => typeof opt === 'string' && META_TRIVIA_SLIDE_REGEX.test(normalizeValidatorText(opt)))
+  ) {
+    return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
+  }
+  if (!isValidQuestionStem(q.question, q.topic, hasAttachedVisual)) {
+    return 'El enunciado de la pregunta es demasiado corto, genérico o está incompleto';
+  }
 
   const type: QuestionType = q.type || 'multiple-choice';
 
@@ -166,9 +241,12 @@ export function explainQuestionNonCompliance(q: any): string | null {
   }
 
   if (type === 'true-false') {
-    const trimmed = (q.question || '').trim();
-    if (trimmed.length < 15) return 'Enunciado de Verdadero/Falso demasiado corto';
-    if (/^(?:¿cu[aá]l|selecciona|qu[eé] opci[oó]n|indica la opci[oó]n)\b/i.test(trimmed)) {
+    const unquoted = (q.question || '').replace(/^["'“«\s]+|["'”»\s]+$/g, '').trim();
+    const words = unquoted.split(/\s+/).filter(Boolean);
+    if (unquoted.length < 24 || words.length < 5) {
+      return 'Enunciado de Verdadero/Falso demasiado corto o amputado';
+    }
+    if (/^(?:¿cu[aá]l|selecciona|qu[eé] opci[oó]n|indica la opci[oó]n)\b/i.test(unquoted)) {
       return 'Pregunta marcada como Verdadero/Falso pero redactada como selección múltiple';
     }
     return null;
@@ -446,16 +524,22 @@ export function repairQuestionStructure(q: Question): Question {
   if (currentType === 'true-false' || isTFOptions) {
     currentType = 'true-false';
     let assertion = '';
-    const quotedMatch = promptText.match(/(?:describe con mayor precisión a|sobre|respecto a|acerca de)\s*["“«](.+?)["”»]\??/i) ||
-      promptText.match(/^¿(?:cuál de las siguientes opciones|es verdadero o falso que)\s+["“«](.+?)["”»]\??/i) ||
-      promptText.match(/["“«](.+?)["”»]/);
+    const wrapperMatch = promptText.match(
+      /^(?:¿\s*)?(?:cu[aá]l de las siguientes opciones\s+describe con mayor precisi[oó]n a|es verdadero o falso que|es correcto afirmar que)\s*["“«](.+?)["”»]\s*\??$/i
+    );
 
-    if (quotedMatch && quotedMatch[1] && quotedMatch[1].trim().length > 10) {
-      assertion = quotedMatch[1].trim();
+    const extractedCandidate = wrapperMatch?.[1]?.trim() || '';
+    if (
+      extractedCandidate.length >= 24 &&
+      extractedCandidate.split(/\s+/).filter(Boolean).length >= 5 &&
+      isValidQuestionStem(extractedCandidate, q.topic)
+    ) {
+      assertion = extractedCandidate;
     } else {
-      // Limpiar prefijos de pregunta retórica para dejar la afirmación directa
+      // Limpiar únicamente prefijos de pregunta retórica preservando intactas todas las comillas internas
       assertion = promptText
-        .replace(/^¿(?:es\s+verdadero\s+o\s+falso\s+que|es\s+correcto\s+afirmar\s+que)\s+/i, '')
+        .replace(/^¿\s*(?:es\s+verdadero\s+o\s+falso\s+que|es\s+correcto\s+afirmar\s+que)\s+/i, '')
+        .replace(/^¿/, '')
         .replace(/\?$/, '')
         .trim();
     }

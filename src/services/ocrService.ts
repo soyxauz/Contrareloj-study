@@ -39,6 +39,114 @@ let activeContextLabel = '';
 
 const DEFAULT_OCR_LANGS = ['spa', 'eng'];
 const WORKER_IDLE_TIMEOUT_MS = 45_000;
+const OCR_OPERATION_TIMEOUT_MS = 45_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+/**
+ * Determina por luminancia media si una diapositiva o captura tiene fondo oscuro y texto claro.
+ */
+export function shouldInvertForDarkSlide(avgLuminance: number): boolean {
+  return avgLuminance < 115;
+}
+
+/**
+ * Normaliza contraste e invierte diapositivas con fondo oscuro a texto oscuro sobre fondo blanco
+ * en un canvas nuevo (sin mutar el canvas original del llamador cuando realiza cambios).
+ */
+export function preprocessCanvasForOcr(canvas: HTMLCanvasElement): HTMLCanvasElement {
+  const width = canvas?.width || 0;
+  const height = canvas?.height || 0;
+  if (width <= 0 || height <= 0) return canvas;
+
+  const srcCtx = canvas.getContext('2d');
+  if (!srcCtx) return canvas;
+
+  let imgData: ImageData;
+  try {
+    imgData = srcCtx.getImageData(0, 0, width, height);
+  } catch {
+    return canvas;
+  }
+
+  const data = imgData.data;
+  let lumSum = 0;
+  let sampleCount = 0;
+  let minLum = 255;
+  let maxLum = 0;
+
+  for (let i = 0; i < data.length; i += 32) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    lumSum += lum;
+    sampleCount++;
+    if (lum < minLum) minLum = lum;
+    if (lum > maxLum) maxLum = lum;
+  }
+
+  if (sampleCount === 0) return canvas;
+  const avgLum = lumSum / sampleCount;
+  const isDarkSlide = shouldInvertForDarkSlide(avgLum);
+  const lumRange = maxLum - minLum;
+  const needsContrastStretch = !isDarkSlide && lumRange > 12 && (minLum > 35 || maxLum < 220);
+
+  if (!isDarkSlide && !needsContrastStretch) {
+    return canvas;
+  }
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = width;
+  outCanvas.height = height;
+  const outCtx = outCanvas.getContext('2d');
+  if (!outCtx) {
+    outCanvas.width = 0;
+    outCanvas.height = 0;
+    return canvas;
+  }
+
+  const outData = outCtx.createImageData(width, height);
+  const dst = outData.data;
+
+  if (isDarkSlide) {
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const inverted = 255 - gray;
+      const boosted = Math.max(0, Math.min(255, Math.round((inverted - 128) * 1.25 + 128)));
+      dst[i] = boosted;
+      dst[i + 1] = boosted;
+      dst[i + 2] = boosted;
+      dst[i + 3] = 255;
+    }
+  } else {
+    const safeRange = Math.max(1, lumRange);
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const stretched = Math.max(0, Math.min(255, Math.round(((gray - minLum) / safeRange) * 255)));
+      dst[i] = stretched;
+      dst[i + 1] = stretched;
+      dst[i + 2] = stretched;
+      dst[i + 3] = 255;
+    }
+  }
+
+  outCtx.putImageData(outData, 0, 0);
+  return outCanvas;
+}
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -106,19 +214,48 @@ async function createConfiguredWorker(
     }
   };
 
+  let rejectInitError!: (err: Error) => void;
+  const workerErrorPromise = new Promise<never>((_resolve, reject) => {
+    rejectInitError = reject;
+  });
+
+  const errorHandler = (errMsg: unknown) => {
+    const msg = typeof errMsg === 'string'
+      ? errMsg
+      : errMsg instanceof Error
+      ? errMsg.message
+      : 'Error interno al cargar el motor OCR.';
+    rejectInitError(new Error(msg));
+  };
+
   const options = useLocalAssets
     ? {
         workerPath: '/tesseract/worker.min.js',
         corePath: '/tesseract',
+        workerBlobURL: false,
         cacheMethod: 'write',
         logger,
+        errorHandler,
       }
     : {
         cacheMethod: 'write',
         logger,
+        errorHandler,
       };
 
-  const worker = await tess.createWorker(langs, OEM.LSTM_ONLY, options);
+  const workerPromise = tess.createWorker(langs, OEM.LSTM_ONLY, options);
+  let worker: TesseractWorker;
+  try {
+    worker = await withTimeout(
+      Promise.race([workerPromise, workerErrorPromise]),
+      OCR_OPERATION_TIMEOUT_MS,
+      'Tiempo de espera agotado al inicializar el motor OCR.'
+    );
+  } catch (err) {
+    workerPromise.then((lateWorker) => lateWorker?.terminate?.()).catch(() => {});
+    throw err;
+  }
+
   try {
     await worker.setParameters({
       tessedit_pageseg_mode: PSM.AUTO,
@@ -155,13 +292,31 @@ async function getOrCreateOcrWorker(langs: string[], signal?: AbortSignal): Prom
     const tess = await import('tesseract.js');
     throwIfAborted(signal);
 
-    let worker: TesseractWorker;
-    try {
-      worker = await createConfiguredWorker(tess, langs, true);
-    } catch {
-      // Fallback automático a CDN si los activos locales no están disponibles (p. ej. base path custom)
+    let worker: TesseractWorker | null = null;
+    let lastError: unknown = null;
+
+    const attempts: Array<{ attemptLangs: string[]; local: boolean }> = [
+      { attemptLangs: langs, local: true },
+      ...(langs.length > 1 ? [{ attemptLangs: [langs[0]], local: true }] : []),
+      { attemptLangs: langs, local: false },
+      ...(langs.length > 1 ? [{ attemptLangs: [langs[0]], local: false }] : []),
+    ];
+
+    for (const attempt of attempts) {
       throwIfAborted(signal);
-      worker = await createConfiguredWorker(tess, langs, false);
+      try {
+        worker = await createConfiguredWorker(tess, attempt.attemptLangs, attempt.local);
+        break;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        lastError = err;
+      }
+    }
+
+    if (!worker) {
+      throw lastError instanceof Error ? lastError : new Error('No se pudo inicializar el motor OCR.');
     }
 
     sharedWorker = worker;
@@ -281,11 +436,22 @@ export async function recognizeImageWithOcr(
     }
 
     const prepared = await prepareOcrCanvas(source);
+    const processedCanvas = preprocessCanvasForOcr(prepared.canvas);
     try {
       const worker = await getOrCreateOcrWorker(langs, signal);
       throwIfAborted(signal);
 
-      const result = await worker.recognize(prepared.canvas);
+      let result;
+      try {
+        result = await withTimeout(
+          worker.recognize(processedCanvas),
+          OCR_OPERATION_TIMEOUT_MS,
+          `Tiempo de espera agotado en reconocimiento OCR${fileName ? ` (${fileName})` : ''}.`
+        );
+      } catch (recErr) {
+        await terminateOcrWorker();
+        throw recErr;
+      }
       throwIfAborted(signal);
 
       const cleaned = cleanOcrOutputText(result?.data?.text || '');
@@ -301,6 +467,10 @@ export async function recognizeImageWithOcr(
     } finally {
       activeProgressCallback = null;
       activeContextLabel = '';
+      if (processedCanvas !== prepared.canvas) {
+        processedCanvas.width = 0;
+        processedCanvas.height = 0;
+      }
       if (prepared.owned) {
         prepared.canvas.width = 0;
         prepared.canvas.height = 0;
