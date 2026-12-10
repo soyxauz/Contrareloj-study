@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import type { DocumentChunk, Question } from '../src/types';
+import type { DocumentChunk, Question, StudyKit } from '../src/types';
 import {
   partitionDocumentIntoSections,
+  mergeSectionsForInitialBatch,
   selectUncoveredSectionAndChunks,
+  buildContextualDocumentBrief,
 } from '../src/services/aiService';
 import {
   isQuestionCompliantWithStandard,
@@ -188,6 +190,71 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
   const rejoined = chunks.join(' ');
   assert.ok(rejoined.includes('Oración número 10'), 'No debe truncar explicaciones extensas al superar 6 frases/bloques');
   console.log('✓ 6. splitForSpeechAdaptive conserva explicaciones completas sin recortar a 6 bloques');
+}
+
+// 7. mergeSectionsForInitialBatch: caps initial API calls while preserving 100% sections/chunks within <=9000 chars
+{
+  const longChunks = makeChunks(40, 600);
+  const fullSections = partitionDocumentIntoSections(longChunks); // 10 secciones
+  assert.equal(fullSections.length, 10);
+
+  const merged = mergeSectionsForInitialBatch(fullSections, 6);
+  assert.equal(merged.length, 6, 'Debe consolidar 10 secciones en exactamente 6 macro-bloques para cuidar TPM');
+
+  const totalMergedChunks = merged.reduce((sum, s) => sum + s.chunks.length, 0);
+  assert.equal(totalMergedChunks, 40, 'Los 6 macro-bloques deben conservar todos los chunks sin omitir ninguno');
+  assert.equal(merged[0].chunks[0].id, 'chk-0');
+  assert.equal(merged[5].chunks[merged[5].chunks.length - 1].id, 'chk-39');
+
+  for (const s of merged) {
+    assert.ok(s.text.length <= 9000, `Macro-sección ${s.index} excedió presupuesto TPM de 9000 chars: ${s.text.length}`);
+  }
+  assert.ok(
+    merged[5].text.includes('MARCADOR_FINAL_CHUNK_40'),
+    'El último macro-bloque debe conservar el marcador final del documento'
+  );
+  console.log('✓ 7. mergeSectionsForInitialBatch protege cuotas (<=6 bloques, <=9000 chars) abarcando 100% de chunks');
+}
+
+// 8. buildContextualDocumentBrief: compact TPM budget (<=6500 chars), full section index, no active-section duplicate chunks
+{
+  const chunks = makeChunks(24, 900);
+  chunks[20] = {
+    ...chunks[20],
+    heading: 'Eje Renina Angiotensina Aldosterona',
+    text: `${chunks[20].text} Mecanismo especifico de la aldosterona sobre el tubulo colector.`,
+  };
+  const sections = partitionDocumentIntoSections(chunks);
+  const activeSection = sections[0];
+  const kit: StudyKit = {
+    id: 'kit-brief-test',
+    title: 'Fisiología Integral',
+    category: 'Medicina',
+    createdAt: Date.now(),
+    sourceType: 'text',
+    sourceText: chunks.map(c => c.text).join('\n\n'),
+    studyGuideMarkdown: 'Guía resumen '.repeat(500),
+    chunks,
+    questions: [],
+    flashcards: [],
+    summary: 'Resumen',
+  };
+
+  const query = `Concepto_${activeSection.chunks[0].pageOrSlide} aldosterona tubulo colector`;
+  const brief = buildContextualDocumentBrief(kit, query, activeSection);
+
+  assert.ok(brief.length <= 6500, `Brief oral demasiado largo para presupuesto TPM: ${brief.length}`);
+  assert.ok(brief.includes(`• ${sections.length}/${sections.length}`), 'El índice debe incluir hasta la última sección');
+  assert.ok(
+    brief.includes(`Pág/Diap ${chunks[20].pageOrSlide}`),
+    'Debe recuperar fragmentos externos relevantes a la consulta aunque pertenezcan al final del documento'
+  );
+  const externalBlock = brief.split('FRAGMENTOS EXTERNOS RELEVANTES:')[1]?.split('---')[0] || '';
+  assert.ok(
+    !externalBlock.includes(`Pág/Diap ${activeSection.chunks[0].pageOrSlide}\n`),
+    'No debe duplicar en fragmentos externos un chunk que ya viene en la sección activa'
+  );
+  console.log('✓ 8. buildContextualDocumentBrief acota tokens (<=6500 chars), lista todo el documento y evita duplicar chunks');
 }
 
 console.log('ALL SMART STUDY & ORAL DIVERSITY TESTS PASSED');

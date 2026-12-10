@@ -3356,7 +3356,7 @@ export interface SectionCoverageSelection {
 
 function formatChunksWithinBudget(
   secChunks: DocumentChunk[],
-  maxChars: number = 16000,
+  maxChars: number = 9000,
   priorityChunkIds?: Set<string>
 ): string {
   if (secChunks.length === 0) return '';
@@ -3365,15 +3365,22 @@ function formatChunksWithinBudget(
     const tag = priorityChunkIds?.has(c.id)
       ? `[FRAGMENTO PRIORITARIO SIN EVALUAR | ID: ${c.id} | ${c.heading || 'Sección'} | Pág/Diapositiva: ${c.pageOrSlide || 1}]`
       : `[FRAGMENTO ID: ${c.id} | ${c.heading || 'Sección'} | Pág/Diapositiva: ${c.pageOrSlide || 1}]`;
-    const body = clipLen && c.text.length > clipLen ? `${c.text.slice(0, clipLen)}...` : c.text;
+    let body = c.text;
+    if (clipLen && c.text.length > clipLen) {
+      const headLen = Math.floor(clipLen * 0.6);
+      const tailLen = Math.max(0, clipLen - headLen - 7);
+      body = tailLen > 80
+        ? `${c.text.slice(0, headLen)}\n...\n${c.text.slice(-tailLen)}`
+        : `${c.text.slice(0, clipLen)}...`;
+    }
     return `${tag}\n${body}`;
   };
 
   const fullJoined = secChunks.map(c => formatChunk(c)).join('\n\n---\n\n');
   if (fullJoined.length <= maxChars) return fullJoined;
 
-  // Muestreo estratificado uniforme del inicio, centro y cierre de la sección sin amputar el final
-  const maxSlots = Math.min(secChunks.length, 16);
+  // Muestreo estratificado uniforme del inicio, centro y cierre de la sección escalado al presupuesto TPM
+  const maxSlots = Math.min(secChunks.length, Math.max(4, Math.floor(maxChars / 650)));
   const chosenIndices = new Set<number>();
   if (priorityChunkIds && priorityChunkIds.size > 0) {
     secChunks.forEach((c, idx) => {
@@ -3390,16 +3397,16 @@ function formatChunksWithinBudget(
   const sampled = Array.from(chosenIndices)
     .sort((a, b) => a - b)
     .map(i => secChunks[i]);
-  const perChunkBudget = Math.max(450, Math.floor(maxChars / Math.max(1, sampled.length)) - 110);
+  const perChunkBudget = Math.max(240, Math.floor(maxChars / Math.max(1, sampled.length)) - 115);
   return sampled.map(c => formatChunk(c, perChunkBudget)).join('\n\n---\n\n').slice(0, maxChars);
 }
 
-function sampleParagraphsWithinBudget(paragraphs: string[], maxChars: number = 16000): string {
+function sampleParagraphsWithinBudget(paragraphs: string[], maxChars: number = 9000): string {
   const full = paragraphs.join('\n\n');
   if (full.length <= maxChars || paragraphs.length <= 2) {
     return full.slice(0, maxChars);
   }
-  const maxSlots = Math.min(paragraphs.length, 16);
+  const maxSlots = Math.min(paragraphs.length, Math.max(4, Math.floor(maxChars / 650)));
   const step = (paragraphs.length - 1) / Math.max(1, maxSlots - 1);
   const chosen = new Set<number>();
   for (let i = 0; i < maxSlots; i++) {
@@ -3408,7 +3415,7 @@ function sampleParagraphsWithinBudget(paragraphs: string[], maxChars: number = 1
   const sampled = Array.from(chosen)
     .sort((a, b) => a - b)
     .map(i => paragraphs[i]);
-  const perParaBudget = Math.max(400, Math.floor(maxChars / Math.max(1, sampled.length)) - 16);
+  const perParaBudget = Math.max(240, Math.floor(maxChars / Math.max(1, sampled.length)) - 16);
   return sampled
     .map(p => (p.length > perParaBudget ? `${p.slice(0, perParaBudget)}...` : p))
     .join('\n\n')
@@ -3464,7 +3471,7 @@ export function partitionDocumentIntoSections(
 
       const startPage = secChunks[0]?.pageOrSlide;
       const endPage = secChunks[secChunks.length - 1]?.pageOrSlide;
-      const text = formatChunksWithinBudget(secChunks, 16000);
+      const text = formatChunksWithinBudget(secChunks, 9000);
 
       sections.push({
         index: i + 1,
@@ -3519,7 +3526,7 @@ export function partitionDocumentIntoSections(
       total: sectionCount,
       title,
       chunks: [],
-      text: sampleParagraphsWithinBudget(secParas, 16000),
+      text: sampleParagraphsWithinBudget(secParas, 9000),
       keywords: secKeywords,
     });
   }
@@ -3529,9 +3536,61 @@ export function partitionDocumentIntoSections(
     total: 1,
     title: 'Contenido General del Documento',
     chunks: [],
-    text: clean.slice(0, 20000),
+    text: clean.slice(0, 12000),
     keywords: extractSectionKeywords(clean, 6),
   }];
+}
+
+/**
+ * Agrupa uniformemente todas las secciones en un máximo de `maxBatches` macro-bloques para la generación inicial,
+ * protegiendo cuotas TPM/RPM sin omitir ninguna sección, chunk ni dato de inicio a fin del documento.
+ */
+export function mergeSectionsForInitialBatch(
+  sections: DocumentSection[],
+  maxBatches: number = 6
+): DocumentSection[] {
+  if (!sections || sections.length <= maxBatches) {
+    return sections;
+  }
+
+  const targetCount = Math.max(1, maxBatches);
+  const merged: DocumentSection[] = [];
+
+  for (let i = 0; i < targetCount; i++) {
+    const startIdx = Math.floor((i * sections.length) / targetCount);
+    const endIdx = Math.floor(((i + 1) * sections.length) / targetCount);
+    const group = sections.slice(startIdx, endIdx);
+    if (group.length === 0) continue;
+
+    const combinedChunks = group.flatMap(s => s.chunks);
+    const combinedKeywords = Array.from(new Set(group.flatMap(s => s.keywords))).slice(0, 8);
+    const uniqueTitles = Array.from(new Set(group.map(s => s.title).filter(Boolean)));
+    const combinedTitle =
+      uniqueTitles.length <= 2
+        ? uniqueTitles.join(' + ')
+        : `${uniqueTitles[0]} → ${uniqueTitles[uniqueTitles.length - 1]}`;
+
+    const startPage = group.find(s => typeof s.startPage === 'number')?.startPage;
+    const endPage = [...group].reverse().find(s => typeof s.endPage === 'number')?.endPage;
+
+    const combinedText =
+      combinedChunks.length > 0
+        ? formatChunksWithinBudget(combinedChunks, 9000)
+        : sampleParagraphsWithinBudget(group.map(s => s.text).filter(Boolean), 9000);
+
+    merged.push({
+      index: i + 1,
+      total: targetCount,
+      title: combinedTitle.slice(0, 120),
+      chunks: combinedChunks,
+      text: combinedText,
+      keywords: combinedKeywords,
+      startPage,
+      endPage,
+    });
+  }
+
+  return merged;
 }
 
 /**
@@ -3625,7 +3684,7 @@ export function selectUncoveredSectionAndChunks(
 
   const prioritizedText =
     prioritizedChunks.length > 0
-      ? formatChunksWithinBudget(prioritizedChunks, 16000, uncoveredInLevelIds)
+      ? formatChunksWithinBudget(prioritizedChunks, 9000, uncoveredInLevelIds)
       : section.text;
 
   return {
@@ -4182,30 +4241,12 @@ REGLA ESTRICTA DE RETROALIMENTACIÓN (BÚSQUEDA FACTUAL EXTERNA):
 
   let sourceRepresentation = '';
   if (sectionMeta && rawText) {
-    // Cuando se analiza una sección temática específica del documento,
-    // usamos directamente el texto representativo de dicha sección (hasta 16000 caracteres)
-    sourceRepresentation = rawText.slice(0, 16000);
+    // Usar el texto representativo estratificado de la sección acotado al presupuesto TPM (<= 9000 caracteres)
+    sourceRepresentation = rawText.slice(0, 9000);
   } else if (chunks && chunks.length > 0) {
-    let selectedChunks = chunks;
-    if (chunks.length > 36) {
-      // Muestreo uniforme estratificado para cubrir desde la diapositiva/página 1 hasta la última sin omisiones
-      const maxSlots = 36;
-      const step = (chunks.length - 1) / (maxSlots - 1);
-      const chosen = new Set<number>();
-      selectedChunks = [];
-      for (let i = 0; i < maxSlots; i++) {
-        const idx = Math.min(chunks.length - 1, Math.round(i * step));
-        if (!chosen.has(idx)) {
-          chosen.add(idx);
-          selectedChunks.push(chunks[idx]);
-        }
-      }
-    }
-    sourceRepresentation = selectedChunks.map(c =>
-      `[FRAGMENTO ID: ${c.id} | ${c.heading || 'Sección'} | Pág/Diapositiva: ${c.pageOrSlide || 1}]\n${c.text}`
-    ).join('\n\n---\n\n');
+    sourceRepresentation = formatChunksWithinBudget(chunks, 11000);
   } else {
-    sourceRepresentation = rawText.slice(0, 35000);
+    sourceRepresentation = sampleDocumentBalanced(rawText, 11000);
   }
 
   const sectionDirective = sectionMeta
@@ -4582,23 +4623,25 @@ export async function generateCompleteAIPedagogicalBatch(
 
   onProgress?.('Segmentando documento por secciones temáticas para análisis integral...');
 
-  // 1. Particionar dinámicamente el documento según su tamaño real (de 3 a 12 secciones)
-  const sections = partitionDocumentIntoSections(chunks, rawText);
+  // 1. Particionar dinámicamente todo el documento y consolidarlo en máximo 6 macro-bloques para cuidar cuotas TPM/RPM sin perder ningún tema
+  const fullSections = partitionDocumentIntoSections(chunks, rawText);
+  const sections = mergeSectionsForInitialBatch(fullSections, 6);
   const totalSections = sections.length;
 
-  onProgress?.(`Analizando ${totalSections} secciones del documento para abarcar todos los temas y niveles...`);
+  onProgress?.(`Analizando ${fullSections.length} temas en ${totalSections} bloques equilibrados para abarcar todo el documento...`);
 
-  onProgress?.(`Generando catálogo variado y multinivel sobre las ${totalSections} partes del documento...`);
-
-  // 3. Ejecutar las llamadas de generación de manera secuencial por sección con mezcla multinivel
+  // 3. Ejecutar las llamadas de generación de manera secuencial con pausa breve anti-ráfaga 429
   // y acumulación continua de temas y enunciados excluidos para impedir repeticiones
   const collectedQuestions: Question[] = [];
   const accumulatedTopics: string[] = [];
   const accumulatedStems: string[] = [];
 
   for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+    if (sIdx > 0) {
+      await new Promise(resolve => setTimeout(resolve, 650));
+    }
     const sec = sections[sIdx];
-    const qCount = totalSections <= 4 ? 6 : totalSections <= 7 ? 5 : 4;
+    const qCount = totalSections <= 4 ? 6 : 5;
 
     onProgress?.(`Analizando sección ${sIdx + 1}/${totalSections} (${Math.round(((sIdx + 1) / totalSections) * 100)}%): "${sec.title.slice(0, 40)}"...`);
 
@@ -6137,30 +6180,49 @@ export interface AskTheaOptions {
   historyWindow?: number;
 }
 
-function buildContextualDocumentBrief(
+export function buildContextualDocumentBrief(
   kit: StudyKit,
   userQuery: string,
   activeSection?: DocumentSection | null
 ): string {
   const parts: string[] = [];
 
-  // 1. Índice completo de secciones para que el tutor conozca toda la estructura del documento
+  // 1. Índice compacto de todas las secciones para preservar visibilidad completa del documento
   const allSections = partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description || '');
   if (allSections.length > 0) {
+    const kwLimit = allSections.length > 8 ? 3 : 4;
     const indexLines = allSections.map(s => {
-      const range = s.startPage && s.endPage ? ` (Págs ${s.startPage}-${s.endPage})` : '';
-      const kws = s.keywords.length > 0 ? ` — Claves: ${s.keywords.slice(0, 4).join(', ')}` : '';
-      return `• Parte ${s.index}/${s.total}: ${s.title}${range}${kws}`;
+      const range = s.startPage && s.endPage ? ` (${s.startPage}-${s.endPage})` : '';
+      const kws = s.keywords.length > 0 ? `: ${s.keywords.slice(0, kwLimit).join(', ')}` : '';
+      return `• ${s.index}/${s.total} ${s.title.slice(0, 48)}${range}${kws}`;
     });
-    parts.push(`ÍNDICE INTEGRAL DEL DOCUMENTO:\n${indexLines.join('\n')}`);
+    const rawIndex = `ÍNDICE INTEGRAL DEL DOCUMENTO:\n${indexLines.join('\n')}`;
+    parts.push(rawIndex.length > 1350 ? `${rawIndex.slice(0, 1347)}...` : rawIndex);
   }
 
-  // 2. Fragmentos más relevantes al turno actual del estudiante
+  // 2. Sección activa asignada (acotada a 2800 chars con muestreo uniforme si es grande)
+  const activeChunkIds = new Set((activeSection?.chunks || []).map(c => c.id));
+  if (activeSection && (activeSection.text || (activeSection.chunks && activeSection.chunks.length > 0))) {
+    const pageInfo =
+      activeSection.startPage && activeSection.endPage
+        ? ` (Págs ${activeSection.startPage}-${activeSection.endPage})`
+        : '';
+    const sectionBody =
+      activeSection.chunks && activeSection.chunks.length > 0
+        ? formatChunksWithinBudget(activeSection.chunks, 2800)
+        : activeSection.text.slice(0, 2800);
+    parts.push(
+      `SECCIÓN ASIGNADA ACTUALMENTE (Parte ${activeSection.index}/${activeSection.total}: ${activeSection.title}${pageInfo}):\n${sectionBody}`
+    );
+  }
+
+  // 3. Fragmentos externos relevantes al turno del estudiante (deduplicados respecto a activeSection)
   if (kit.chunks && kit.chunks.length > 0) {
     const queryTokens = extractCleanTokens(userQuery);
     const rankedChunks = kit.chunks
+      .filter(c => !activeChunkIds.has(c.id))
       .map(c => {
-        const hayTokens = extractCleanTokens(`${c.heading || ''} ${c.text.slice(0, 1200)}`);
+        const hayTokens = extractCleanTokens(`${c.heading || ''} ${c.text.slice(0, 1000)}`);
         let hits = 0;
         queryTokens.forEach(t => {
           if (hayTokens.has(t)) hits++;
@@ -6169,34 +6231,23 @@ function buildContextualDocumentBrief(
       })
       .filter(r => r.hits > 0)
       .sort((a, b) => b.hits - a.hits)
-      .slice(0, 4)
+      .slice(0, 3)
       .map(r => r.chunk);
 
     if (rankedChunks.length > 0) {
       parts.push(
-        `FRAGMENTOS RELEVANTES PARA LA CONSULTA:\n${rankedChunks
-          .map(c => `[${c.heading || 'Sección'} | Pág/Diap ${c.pageOrSlide || 1}]\n${c.text.slice(0, 950)}`)
+        `FRAGMENTOS EXTERNOS RELEVANTES:\n${rankedChunks
+          .map(c => `[${c.heading || 'Sección'} | Pág/Diap ${c.pageOrSlide || 1}]\n${c.text.slice(0, 650)}`)
           .join('\n\n')}`
       );
     }
   }
 
-  // 3. Sección activa asignada para rotación sistemática del material
-  if (activeSection && activeSection.text) {
-    const pageInfo =
-      activeSection.startPage && activeSection.endPage
-        ? ` (Págs ${activeSection.startPage}-${activeSection.endPage})`
-        : '';
-    parts.push(
-      `SECCIÓN ASIGNADA ACTUALMENTE (Parte ${activeSection.index}/${activeSection.total}: ${activeSection.title}${pageInfo}):\n${activeSection.text.slice(0, 5200)}`
-    );
-  }
-
-  // 4. Respaldo de guía de estudio si no hubo chunks suficientes
+  // 4. Respaldo compacto de guía de estudio solo si no hubo chunks ni sección activa suficiente
   if ((!kit.chunks || kit.chunks.length === 0) && !activeSection && kit.studyGuideMarkdown) {
-    parts.push(`RESUMEN DEL MATERIAL DE ESTUDIO:\n${kit.studyGuideMarkdown.slice(0, 5000)}`);
+    parts.push(`RESUMEN DEL MATERIAL DE ESTUDIO:\n${kit.studyGuideMarkdown.slice(0, 2800)}`);
   } else if (kit.studyGuideMarkdown && parts.length <= 1) {
-    parts.push(`RESUMEN DEL MATERIAL DE ESTUDIO:\n${kit.studyGuideMarkdown.slice(0, 3500)}`);
+    parts.push(`RESUMEN DEL MATERIAL DE ESTUDIO:\n${kit.studyGuideMarkdown.slice(0, 1800)}`);
   }
 
   return parts.join('\n\n---\n\n');
@@ -6298,12 +6349,15 @@ DIRECTIVA FUNDAMENTAL DE PROPORCIONALIDAD Y CONCISIÓN (REGLA DE ORO):
 
       const historyLimit = options?.historyWindow ?? (isOralMode ? 12 : 8);
       const recent = history.slice(-historyLimit);
-      for (const msg of recent) {
+      recent.forEach((msg, idx) => {
+        const isOlder = idx < recent.length - 4;
+        const trimmed = msg.text.trim();
+        const compacted = isOlder && trimmed.length > 260 ? `${trimmed.slice(0, 260)}...` : trimmed;
         messages.push({
           role: msg.sender === 'user' ? 'user' : 'assistant',
-          content: msg.text,
+          content: compacted,
         });
-      }
+      });
 
       messages.push({ role: 'user', content: userQuery });
 
@@ -6788,9 +6842,9 @@ export async function generateTargetedPedagogicalQuestions(
 
   let sourceRepresentation = '';
   if (relevantChunks.length > 0) {
-    sourceRepresentation = formatChunksWithinBudget(relevantChunks, 14000);
+    sourceRepresentation = formatChunksWithinBudget(relevantChunks, 9000);
   } else {
-    sourceRepresentation = sampleDocumentBalanced(rawText, 12000);
+    sourceRepresentation = sampleDocumentBalanced(rawText, 8500);
   }
 
   const levelInstructions: Record<number, string> = {
