@@ -590,4 +590,133 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
   console.log('✓ 11. Limpieza de marcadores visuales heredados y guardia anti-alucinación fuera de materia verificadas');
 }
 
+// 12. Auditoría profunda de repairQuestionStructure y filterCompliantQuestions
+{
+  // 12a. Si se elimina una opción comodín antes de correctIndex, remapea el índice exacto y no lo corre a un distractor
+  const shiftSafeQ: Question = {
+    id: 'q-shift-safe',
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: 'Dermatología Pediátrica',
+    question: '¿Cuál es el marcador inmunohistoquímico específico del hemangioma infantil?',
+    options: ['Opción A', 'GLUT-1 positivo', 'Desmina negativa', 'S-100 positivo'],
+    correctIndex: 1,
+    explanation: 'GLUT-1 diferencia hemangiomas de malformaciones.',
+  };
+  const repairedShiftSafe = repairQuestionStructure(shiftSafeQ);
+  assert.equal(repairedShiftSafe.correctIndex, 0, 'Debe remapear correctIndex de 1 -> 0 al eliminar Opción A');
+  assert.equal(repairedShiftSafe.options?.[repairedShiftSafe.correctIndex], 'GLUT-1 positivo');
+
+  // 12b. Si la propia opción correcta era comodín, debe rechazarse en lugar de desplazar la respuesta al distractor
+  const corruptedAnswerQ: Question = {
+    id: 'q-corrupt-correct',
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: 'Dermatología Pediátrica',
+    question: '¿Cuál es el tratamiento inicial de los hemangiomas ulcerados?',
+    options: ['Opción A', 'Observación expectante sin medidas locales', 'Radioterapia superficial', 'Resección radical inmediata'],
+    correctIndex: 0,
+    explanation: 'Error de comodín en respuesta correcta.',
+  };
+  assert.equal(
+    filterCompliantQuestions([corruptedAnswerQ]).length,
+    0,
+    'No debe marcar como correcta una alternativa falsa cuando el índice original apuntaba a un comodín eliminado'
+  );
+
+  // 12c. Preservar viñetas clínicas e instrucciones declarativas sin envolverlas mecánicamente
+  const vignetteQ: Question = {
+    id: 'q-vignette-preserve',
+    type: 'multiple-choice',
+    difficulty: 'hard',
+    topic: 'Cardiopatía Isquémica',
+    question: 'Un paciente de 54 años acude a urgencias con dolor torácico opresivo irradiado a mandíbula y elevación del ST en derivaciones anteriores. Señala la conducta prioritaria.',
+    options: [
+      'Reperfusión coronaria inmediata mediante angioplastia primaria',
+      'Alta hospitalaria con seguimiento ambulatorio en 3 meses',
+      'Administración aislada de vitaminas orales',
+      'Reposo sin monitorización electrocardiográfica',
+    ],
+    correctIndex: 0,
+    explanation: 'SCACEST requiere reperfusión urgente.',
+  };
+  const repairedVignette = repairQuestionStructure(vignetteQ);
+  assert.ok(
+    !repairedVignette.question.startsWith('¿Cuál de las siguientes opciones describe con mayor precisión a'),
+    `No debe deformar viñetas largas con plantilla automática: ${repairedVignette.question}`
+  );
+
+  // 12d. Rechazo de ruido/meta-trivia en otros formatos (drag-drop, matching, short-answer, options) y errores lógicos
+  const metaDragDrop: Question = {
+    id: 'q-meta-dd',
+    type: 'drag-drop',
+    difficulty: 'medium',
+    topic: 'Anomalías Vasculares',
+    question: 'Completa los espacios en blanco del siguiente enunciado:',
+    templateSentence: 'Los gráficos visuales de la {0} muestran el tamaño según la {1}.',
+    blanksCorrect: ['sección 10', 'infancia'],
+    wordBank: ['sección 10', 'infancia', 'adolescencia', 'pubertad'],
+    options: [],
+    correctIndex: 0,
+    explanation: 'Referencia visual en plantilla drag-drop.',
+  };
+  const missingBankDragDrop: Question = {
+    id: 'q-missing-bank-dd',
+    type: 'drag-drop',
+    difficulty: 'easy',
+    topic: 'Fisiología Renal',
+    question: 'Completa los espacios sobre la nefrona:',
+    templateSentence: 'La unidad funcional del riñón es la {0} que filtra plasma en el {1}.',
+    blanksCorrect: ['nefrona', 'glomérulo'],
+    wordBank: ['nefrona', 'uréter', 'vejiga'],
+    options: [],
+    correctIndex: 0,
+    explanation: 'Falta glomérulo en wordBank.',
+  };
+  const badMultiSelect: Question = {
+    id: 'q-bad-ms',
+    type: 'multi-select',
+    difficulty: 'medium',
+    topic: 'Farmacología',
+    question: '¿Cuáles dos fármacos inhiben la enzima convertidora de angiotensina en el manejo de la hipertensión arterial?',
+    options: ['Enalapril', 'Lisinopril', 'Propranolol', 'Furosemida'],
+    correctIndex: 0,
+    correctIndices: [0, 9],
+    explanation: 'Índice fuera de rango.',
+  };
+  const mathDefectQ: Question = {
+    id: 'q-math-defect',
+    type: 'multiple-choice',
+    difficulty: 'hard',
+    topic: 'Criterios de Light',
+    question: 'Paciente con derrame pleural con proteínas pleurales de 4.5 g/dL, proteínas séricas de 7.0 g/dL, LDH pleural de 280 U/L y LDH sérica de 300 U/L. ¿Cuál es la clasificación correcta?',
+    options: [
+      'Trasudado secundario a sobrecarga hídrica benigna',
+      'Exudado por cumplir criterio proteico > 0.5 y LDH elevada',
+      'Quilotórax idiopático sin alteración proteica',
+      'Empiema estéril con trasudado puro',
+    ],
+    correctIndex: 0,
+    explanation: 'Inconsistencia matemática directa marcada como respuesta 0.',
+  };
+  const validDm2TF: Question = {
+    id: 'q-valid-dm2',
+    type: 'true-false',
+    difficulty: 'easy',
+    topic: 'Endocrinología',
+    question: 'En la diabetes tipo 2 la resistencia periférica a la insulina suele preceder al deterioro progresivo de la secreción de las células beta pancreáticas.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 0,
+    explanation: 'Fisiopatología de la DM2.',
+  };
+
+  const auditedPool = filterCompliantQuestions([metaDragDrop, missingBankDragDrop, badMultiSelect, mathDefectQ, validDm2TF]);
+  assert.equal(auditedPool.length, 1, `Solo debe sobrevivir la pregunta válida de diabetes tipo 2 (sobrevivieron ${auditedPool.length})`);
+  assert.equal(auditedPool[0].id, 'q-valid-dm2');
+  assert.equal(isQuestionCompliantWithStandard(metaDragDrop), false);
+  assert.equal(isQuestionCompliantWithStandard(missingBankDragDrop), false);
+  assert.equal(isQuestionCompliantWithStandard(badMultiSelect), false);
+  console.log('✓ 12. Auditoría completa: remapeo seguro de índices, viñetas intactas, validación multi-campo y filtro lógico verificados');
+}
+
 console.log('ALL SMART STUDY & ORAL DIVERSITY TESTS PASSED');

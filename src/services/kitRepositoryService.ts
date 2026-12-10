@@ -406,7 +406,7 @@ export const kitRepositoryService = {
                         Boolean((q as any).imageHotspots) ||
                         Boolean((q as any).etiquetas_diagrama) ||
                         Boolean((q as any).diagramTitle) ||
-                        /cuadro de texto del banco|punto correspondiente del esquema|etapas del algoritmo|diabetes tipo 2/i.test(q.question || '');
+                        /cuadro de texto del banco|punto correspondiente del esquema|ubica las etapas del algoritmo terap[eé]utico para la diabetes tipo 2|esquema de terapia escalonada dm2/i.test(q.question || '');
                       if (isBadDiagram) {
                         const { imageHotspots, diagramTitle, imageWordBank, sourceAsset, etiquetas_diagrama, ...restQ } = q as any;
                         const hotspots = imageHotspots || etiquetas_diagrama;

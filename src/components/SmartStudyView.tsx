@@ -89,7 +89,14 @@ import {
   ShortAnswerRenderer,
 } from './smart-study';
 import { synthesizeAzureEdgeSpeech } from '../services/azureEdgeTtsService';
-import { explainQuestionNonCompliance, filterCompliantQuestions, isPlaceholderMatchingValue, isQuestionCompliantWithStandard, repairQuestionStructure } from '../utils/questionValidator';
+import {
+  explainQuestionNonCompliance,
+  explainStrictGeneratedQuestionLogicalDefect,
+  filterCompliantQuestions,
+  isPlaceholderMatchingValue,
+  isQuestionCompliantWithStandard,
+  repairQuestionStructure,
+} from '../utils/questionValidator';
 import { syncBrowserHierarchicalUrl } from '../utils/hierarchicalLink';
 
 // ── Indicador Minimalista de Nivel de Dominio (Apple / Linear Studio) ──
@@ -303,7 +310,7 @@ export function sanitizeQuestionStructure(q: Question, allKitQuestions?: Questio
     Boolean((q as any).etiquetas_diagrama) ||
     Boolean((q as any).imageWordBank) ||
     Boolean((q as any).diagramTitle) ||
-    /cuadro de texto del banco|punto correspondiente del esquema|etapas del algoritmo|diabetes tipo 2|esquema de terapia/i.test(q.question || '');
+    /cuadro de texto del banco|punto correspondiente del esquema|ubica las etapas del algoritmo terap[eé]utico para la diabetes tipo 2|esquema de terapia escalonada dm2/i.test(q.question || '');
 
   let baseQ: Question = { ...q };
 
@@ -395,11 +402,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       Boolean((q as any).diagramTitle)
     );
     if (needsConversion) {
-      const converted = kit.questions.map(q => sanitizeQuestionStructure(q, kit.questions));
-      const changed = converted.some((q, idx) => {
-        const orig = kit.questions[idx];
-        return q.type !== orig.type || q.question !== orig.question;
-      });
+      const converted = filterCompliantQuestions(
+        kit.questions.map(q => sanitizeQuestionStructure(q, kit.questions))
+      );
+      const changed =
+        converted.length !== kit.questions.length ||
+        converted.some((q, idx) => {
+          const orig = kit.questions[idx];
+          return !orig || q.type !== orig.type || q.question !== orig.question;
+        });
       if (changed && onUpdateKit) {
         onUpdateKit({
           ...kit,
@@ -1434,34 +1445,38 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
     if (readyReviewIndex !== -1) {
       const reviewItem = scheduledErrorReviewsRef.current[readyReviewIndex];
-      const rCandidate = reviewItem.question;
-      const rSubtopic = deriveGranularSubtopic(rCandidate, kit.title);
-      const rStemTokens = extractQuestionStemTokens(rCandidate, kit.title);
-      const rAllTokens = extractQuestionSemanticTokens(rCandidate, kit.title);
-
-      // Comprobar que no coincida con el tema inmediato anterior (mínimo 1-2 preguntas de amortiguación)
-      const isTooRecent = isQuestionThematicallyRecent(
-        rCandidate,
-        rStemTokens,
-        rAllTokens,
-        rSubtopic,
-        recentSignaturesRef.current,
-        2
-      );
-      if (!isTooRecent && rCandidate.id !== excludeQuestionId) {
+      const rCandidate = sanitizeQuestionStructure(reviewItem.question, kit.questions);
+      if (explainStrictGeneratedQuestionLogicalDefect(rCandidate) !== null) {
         scheduledErrorReviewsRef.current.splice(readyReviewIndex, 1);
-        lastErrorReviewTriggerIndexRef.current = targetIndex;
-
-        // Reescalonar todas las demás preguntas erróneas pendientes en la cola
-        // para garantizar que la siguiente no aparezca antes de 2 a 3 preguntas adicionales (offset de al menos +3)
-        scheduledErrorReviewsRef.current.forEach((item, idx) => {
-          item.targetIndex = Math.max(item.targetIndex, targetIndex + 3 + idx * 3);
-        });
-
-        return finalizeQuestionSelection(rCandidate);
       } else {
-        // Postergar 2 turnos para permitir que otro tema intervenga
-        reviewItem.targetIndex = targetIndex + 2;
+        const rSubtopic = deriveGranularSubtopic(rCandidate, kit.title);
+        const rStemTokens = extractQuestionStemTokens(rCandidate, kit.title);
+        const rAllTokens = extractQuestionSemanticTokens(rCandidate, kit.title);
+
+        // Comprobar que no coincida con el tema inmediato anterior (mínimo 1-2 preguntas de amortiguación)
+        const isTooRecent = isQuestionThematicallyRecent(
+          rCandidate,
+          rStemTokens,
+          rAllTokens,
+          rSubtopic,
+          recentSignaturesRef.current,
+          2
+        );
+        if (!isTooRecent && rCandidate.id !== excludeQuestionId) {
+          scheduledErrorReviewsRef.current.splice(readyReviewIndex, 1);
+          lastErrorReviewTriggerIndexRef.current = targetIndex;
+
+          // Reescalonar todas las demás preguntas erróneas pendientes en la cola
+          // para garantizar que la siguiente no aparezca antes de 2 a 3 preguntas adicionales (offset de al menos +3)
+          scheduledErrorReviewsRef.current.forEach((item, idx) => {
+            item.targetIndex = Math.max(item.targetIndex, targetIndex + 3 + idx * 3);
+          });
+
+          return finalizeQuestionSelection(rCandidate);
+        } else {
+          // Postergar 2 turnos para permitir que otro tema intervenga
+          reviewItem.targetIndex = targetIndex + 2;
+        }
       }
     }
 
@@ -1481,10 +1496,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       socraticTarget &&
       socraticTarget.reformulatedQuestion &&
       socraticTarget.reformulatedQuestion.id !== excludeQuestionId &&
-      !completedSocraticIdsRef.current.has(socraticTarget.reformulatedQuestion.id)
+      !completedSocraticIdsRef.current.has(socraticTarget.reformulatedQuestion.id) &&
+      explainStrictGeneratedQuestionLogicalDefect(
+        sanitizeQuestionStructure(socraticTarget.reformulatedQuestion, kit.questions)
+      ) === null
     ) {
       lastSocraticTriggerIndexRef.current = targetIndex;
-      return finalizeQuestionSelection(socraticTarget.reformulatedQuestion);
+      return finalizeQuestionSelection(sanitizeQuestionStructure(socraticTarget.reformulatedQuestion, kit.questions));
     }
 
     // Distribución aleatoria inteligente (shuffle no repetitivo) entre los formatos activos (tuerca)
@@ -1892,19 +1910,31 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
   // Auto-reemplazar cualquier pregunta activa inválida heredada de caché antigua
   useEffect(() => {
-    if (
-      currentQuestion &&
-      currentQuestion.id !== 'thea-placeholder-loading' &&
-      explainQuestionNonCompliance(currentQuestion) !== null &&
-      filterCompliantQuestions(kit.questions).length > 0
-    ) {
+    if (!currentQuestion || currentQuestion.id === 'thea-placeholder-loading') return;
+    if (explainStrictGeneratedQuestionLogicalDefect(currentQuestion) === null) return;
+
+    const compliantCount = filterCompliantQuestions(kit.questions).length;
+    if (compliantCount > 0) {
       const replacement = resolveNextQuestion(activePracticeLevel, currentIndex, false, [], currentQuestion.id);
       if (replacement && replacement.id !== currentQuestion.id) {
         skipNextQuestionResetRef.current = true;
         setCurrentQuestion(replacement);
       }
+    } else {
+      skipNextQuestionResetRef.current = true;
+      setCurrentQuestion({
+        id: 'thea-placeholder-loading',
+        question: 'Cargando preguntas limpias y verificadas...',
+        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+        correctIndex: 0,
+        explanation: 'Preparando el kit de estudio.',
+        difficulty: 'easy',
+        topic: 'General',
+        type: 'multiple-choice',
+      });
+      void checkAndPrefetchQuestions(activePracticeLevel, 0, false);
     }
-  }, [currentQuestion, kit.questions, activePracticeLevel, currentIndex, resolveNextQuestion]);
+  }, [currentQuestion, kit.questions, activePracticeLevel, currentIndex, resolveNextQuestion, checkAndPrefetchQuestions]);
 
   // Hidratar pregunta activa si el kit llega asíncronamente con preguntas completas
   useEffect(() => {
@@ -1946,11 +1976,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           return;
         }
 
+        const compliantHydratedPool = filterCompliantQuestions(kit.questions);
+        if (compliantHydratedPool.length === 0) return;
+
         const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
-        const pool = kit.questions.filter(q => q.type !== 'image-labeling' && (q.difficulty || 'easy') === targetDiff);
-        const finalPool = pool.length > 0 ? pool : kit.questions.filter(q => q.type !== 'image-labeling');
+        const pool = compliantHydratedPool.filter(q => (q.difficulty || 'easy') === targetDiff);
+        const finalPool = pool.length > 0 ? pool : compliantHydratedPool;
         const unans = finalPool.find(q => !isQuestionAnswered(q.id));
-        const first = unans || finalPool[0] || kit.questions[0];
+        const first = unans || finalPool[0];
         if (first) {
           setCurrentQuestion(sanitizeQuestionStructure(first, kit.questions));
         }
@@ -1967,7 +2000,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         Boolean((currentQuestion as any).etiquetas_diagrama) ||
         Boolean((currentQuestion as any).imageWordBank) ||
         Boolean((currentQuestion as any).diagramTitle) ||
-        /cuadro de texto del banco|punto correspondiente del esquema|etapas del algoritmo|diabetes tipo 2|esquema de terapia/i.test(currentQuestion.question || '') ||
+        /cuadro de texto del banco|punto correspondiente del esquema|ubica las etapas del algoritmo terap[eé]utico para la diabetes tipo 2|esquema de terapia escalonada dm2/i.test(currentQuestion.question || '') ||
         Boolean(currentQuestion.sourceAsset && (
           (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('capítulo') ||
           (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('capitulo') ||
@@ -2471,7 +2504,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         setTargetLevel(rActiveLevel);
         setErrorQueue(rErrorQ);
         if (Array.isArray(idbSession.scheduledErrorReviews) && scheduledErrorReviewsRef.current.length === 0) {
-          scheduledErrorReviewsRef.current = idbSession.scheduledErrorReviews;
+          scheduledErrorReviewsRef.current = idbSession.scheduledErrorReviews.filter(
+            item => item?.question && isQuestionCompliantWithStandard(sanitizeQuestionStructure(item.question, kit.questions))
+          );
         }
         if (typeof idbSession.lastErrorReviewTriggerIndex === 'number' && lastErrorReviewTriggerIndexRef.current === -999) {
           lastErrorReviewTriggerIndexRef.current = idbSession.lastErrorReviewTriggerIndex;

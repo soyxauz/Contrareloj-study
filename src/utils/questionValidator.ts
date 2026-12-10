@@ -185,8 +185,26 @@ export function explainQuestionNonCompliance(q: any): string | null {
   }
   if (
     Array.isArray(q.options) &&
-    q.options.some((opt: unknown) => typeof opt === 'string' && META_TRIVIA_SLIDE_REGEX.test(normalizeValidatorText(opt)))
+    q.options.some((opt: unknown) => typeof opt === 'string' && isNonAcademicMetaTrivia(opt, null, hasAttachedVisual))
   ) {
+    return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
+  }
+  const tpl = q.templateSentence || q.oracion_plantilla;
+  if (typeof tpl === 'string' && isNonAcademicMetaTrivia(tpl, null, hasAttachedVisual)) {
+    return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
+  }
+  const rawPairsCheck = q.matchingPairs || q.pares_emparejamiento;
+  if (
+    Array.isArray(rawPairsCheck) &&
+    rawPairsCheck.some(
+      (p: any) =>
+        isNonAcademicMetaTrivia(String(p?.term || p?.termino || ''), null, hasAttachedVisual) ||
+        isNonAcademicMetaTrivia(String(p?.definition || p?.definicion || ''), null, hasAttachedVisual)
+    )
+  ) {
+    return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
+  }
+  if (typeof q.idealAnswer === 'string' && isNonAcademicMetaTrivia(q.idealAnswer, null, hasAttachedVisual)) {
     return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
   }
   if (!isValidQuestionStem(q.question, q.topic, hasAttachedVisual)) {
@@ -237,6 +255,15 @@ export function explainQuestionNonCompliance(q: any): string | null {
     if (correct.length === 0) {
       return 'Pregunta multi-select sin ningún índice correcto configurado';
     }
+    const invalidIdx = correct.some(
+      (idx: unknown) => typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx >= opts.length
+    );
+    if (invalidIdx) {
+      return 'Pregunta multi-select con índices correctos fuera de rango';
+    }
+    if (new Set(correct).size !== correct.length) {
+      return 'Pregunta multi-select con índices correctos duplicados';
+    }
     return null;
   }
 
@@ -286,9 +313,17 @@ export function explainQuestionNonCompliance(q: any): string | null {
     if (!Array.isArray(blanks) || blanks.length === 0) {
       return 'Pregunta drag-drop sin palabras correctas para los huecos';
     }
+    if (blanks.some((b: unknown) => typeof b !== 'string' || !b.trim() || isPlaceholderOption(b))) {
+      return 'Pregunta drag-drop con huecos vacíos o marcadores de posición';
+    }
     const bank = q.wordBank || q.banco_palabras;
     if (!Array.isArray(bank) || bank.length < blanks.length) {
       return 'Banco de palabras insuficiente para drag-drop';
+    }
+    const bankNormSet = new Set(bank.map((w: unknown) => String(w || '').trim().toLowerCase()).filter(Boolean));
+    const missingFromBank = blanks.some((b: string) => !bankNormSet.has(b.trim().toLowerCase()));
+    if (missingFromBank) {
+      return 'Pregunta drag-drop con respuesta correcta ausente del banco de palabras';
     }
     return null;
   }
@@ -508,12 +543,17 @@ export function repairQuestionStructure(q: Question): Question {
     .replace(/\s*conforme al (?:texto|documento)\??/gi, '')
     .trim();
 
-  // 2. Normalización y limpieza de opciones
-  let cleanOptions: string[] = [];
+  // 2. Normalización y limpieza de opciones preservando mapeo exacto de índices
+  const cleanOptions: string[] = [];
+  const optionIndexMap = new Map<number, number>();
   if (Array.isArray(q.options)) {
-    cleanOptions = q.options
-      .map(sanitizeOptionText)
-      .filter(o => o.length > 0 && !isPlaceholderOption(o));
+    q.options.forEach((rawOpt, origIdx) => {
+      const sanitized = sanitizeOptionText(rawOpt);
+      if (sanitized.length > 0 && !isPlaceholderOption(sanitized)) {
+        optionIndexMap.set(origIdx, cleanOptions.length);
+        cleanOptions.push(sanitized);
+      }
+    });
   }
 
   // Detección de si es Verdadero / Falso
@@ -575,19 +615,55 @@ export function repairQuestionStructure(q: Question): Question {
     };
   }
 
-  // 3. Si tiene opciones de multiple-choice (al menos 2 opciones sustantivas)
+  // 3. Si tiene opciones de multiple-choice / multi-select (al menos 2 opciones sustantivas)
   if (cleanOptions.length >= 2) {
-    if (!promptText.includes('?') && !/^(identifica|selecciona|indica|señala|determina|empareja|ordena|completa|cuál|qué|cómo|dónde|por qué|cuándo|en qué|de qué|a qué)\b/i.test(promptText)) {
-      if (promptText.length > 0) {
-        promptText = `¿Cuál de las siguientes opciones describe con mayor precisión a ${promptText}?`;
-      } else {
+    const stemWords = promptText.split(/\s+/).filter(Boolean);
+    const endsWithSentencePunctuation = /[.!?:]\s*$/.test(promptText);
+    const startsWithDirectiveOrQuestion =
+      /^(identifica|identifique|selecciona|seleccione|indica|indique|señala|señale|determina|determine|marca|marque|elige|elija|empareja|ordena|completa|explica|explique|menciona|mencione|describe|describa|compara|compare|analiza|analice|evalúa|evalua|cuál|cual|qué|que|cómo|como|dónde|donde|por qué|por que|cuándo|cuando|en qué|de qué|a qué|respecto|acerca|sobre|en relación|con relación)\b/i.test(
+        promptText
+      );
+    if (!promptText.includes('?')) {
+      if (promptText.length === 0) {
         promptText = q.topic ? `¿Cuáles son las características principales de ${q.topic}?` : '¿Cuál de las siguientes opciones es la correcta?';
+      } else if (stemWords.length <= 9 && !endsWithSentencePunctuation && !startsWithDirectiveOrQuestion) {
+        promptText = `¿Cuál de las siguientes opciones describe con mayor precisión a ${promptText}?`;
       }
     }
 
-    let cIndex = typeof q.correctIndex === 'number' ? q.correctIndex : 0;
-    if (cIndex < 0 || cIndex >= cleanOptions.length) {
+    if (currentType === 'multi-select') {
+      const rawCorrectIndices = Array.isArray(q.correctIndices)
+        ? q.correctIndices
+        : Array.isArray((q as any).indices_correctos)
+        ? (q as any).indices_correctos
+        : [];
+      const remappedIndices: number[] = [];
+      let lostCorrectIndex = false;
+      for (const origIdx of rawCorrectIndices) {
+        if (typeof origIdx === 'number' && optionIndexMap.has(origIdx)) {
+          remappedIndices.push(optionIndexMap.get(origIdx)!);
+        } else {
+          lostCorrectIndex = true;
+        }
+      }
+      const uniqueRemapped = Array.from(new Set(remappedIndices));
+      return {
+        ...q,
+        type: 'multi-select',
+        question: promptText,
+        options: cleanOptions,
+        correctIndices: lostCorrectIndex || uniqueRemapped.length === 0 ? [-1] : uniqueRemapped,
+      };
+    }
+
+    let cIndex: number;
+    if (typeof q.correctIndex !== 'number') {
       cIndex = 0;
+    } else if (optionIndexMap.has(q.correctIndex)) {
+      cIndex = optionIndexMap.get(q.correctIndex)!;
+    } else {
+      // Si la opción originalmente correcta fue descartada como comodín o era inválida, invalidar el índice
+      cIndex = -1;
     }
 
     return {
@@ -687,10 +763,10 @@ export function filterCompliantQuestions(questions: Question[] | null | undefine
     .map(q => repairQuestionStructure(q))
     .filter((q): q is Question => {
       const qCandidate = q as unknown;
-      const isValid = isQuestionCompliantWithStandard(qCandidate);
+      const reason = explainStrictGeneratedQuestionLogicalDefect(qCandidate);
+      const isValid = reason === null;
       if (!isValid) {
         const qAny = q as any;
-        const reason = explainQuestionNonCompliance(qAny);
         console.warn(`[QuestionStandard] Pregunta descartada (${qAny?.id || 'sin-id'}): ${reason}`);
       }
       return isValid;

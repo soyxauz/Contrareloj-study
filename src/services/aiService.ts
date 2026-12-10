@@ -8,7 +8,6 @@ import {
   explainStrictGeneratedQuestionLogicalDefect,
   filterCompliantQuestions,
   isPlaceholderMatchingValue,
-  isQuestionCompliantWithStandard,
   repairQuestionStructure,
   sanitizeGeneratedQuestionDirectness,
   stripMetaDocumentReferences,
@@ -6999,11 +6998,19 @@ export async function generateTargetedPedagogicalQuestions(
     }
   }
 
+  const cleanedRawText = stripNonAcademicSlideNoise(rawText);
   let sourceRepresentation = '';
   if (relevantChunks.length > 0) {
     sourceRepresentation = formatChunksWithinBudget(relevantChunks, 9000);
   } else {
-    sourceRepresentation = sampleDocumentBalanced(rawText, 8500);
+    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 8500);
+  }
+
+  const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
+    .replace(/\[FRAGMENTO[^\]]*\]/g, '')
+    .replace(/[^a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ]/g, '');
+  if (effectiveSourceAlpha.length < 60) {
+    return [];
   }
 
   const levelInstructions: Record<number, string> = {
@@ -7437,8 +7444,15 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
             chunks
           );
 
-          if (isQuestionCompliantWithStandard(repairedQ)) {
-            collectedQuestions.push(repairedQ);
+          const auditedSingle = auditAndFilterGeneratedQuestions([repairedQ]).valid;
+          const groundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}`;
+          if (auditedSingle.length > 0) {
+            const candidateValid = auditedSingle[0];
+            if (isQuestionGroundedInSourceText(candidateValid, groundingSource)) {
+              collectedQuestions.push(candidateValid);
+            } else {
+              console.warn(`[generateTargetedPedagogicalQuestions] Pregunta descartada por falta de anclaje con la materia (${candidateValid.id}): ${candidateValid.question}`);
+            }
           }
         }
       }
@@ -8187,13 +8201,17 @@ export async function generateSpecializedExamQuestions(
     relevantChunks = chunks.slice(0, Math.min(chunks.length, 12));
   }
 
+  const cleanedRawText = stripNonAcademicSlideNoise(rawText);
   let sourceRepresentation = '';
   if (relevantChunks.length > 0) {
     sourceRepresentation = relevantChunks
-      .map(c => `[SECCIÓN ACADÉMICA: ${c.heading || 'Documento'} | Pág: ${c.pageOrSlide || 1}]\n${c.text}`)
+      .map(c => ({ ...c, cleanText: stripNonAcademicSlideNoise(c.text) }))
+      .filter(c => c.cleanText.replace(/[^a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ]/g, '').length >= 25)
+      .map(c => `[SECCIÓN ACADÉMICA: ${c.heading || 'Documento'} | Pág: ${c.pageOrSlide || 1}]\n${c.cleanText}`)
       .join('\n\n---\n\n');
-  } else {
-    sourceRepresentation = rawText.slice(0, 9000);
+  }
+  if (!sourceRepresentation) {
+    sourceRepresentation = cleanedRawText.slice(0, 9000);
   }
 
   const formatInstruction =
@@ -8301,7 +8319,16 @@ Redacta las ${count} preguntas en formato JSON estricto:`;
             acceptableAnswers: Array.isArray(p.respuestas_aceptables) ? p.respuestas_aceptables.map(String) : undefined,
           });
         });
-        return await auditAndSelfCorrectQuestionsWithSameAI(mappedQuestions, sourceRepresentation, 'hard');
+        const auditedExam = await auditAndSelfCorrectQuestionsWithSameAI(mappedQuestions, sourceRepresentation, 'hard', chunks);
+        const groundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}`;
+        const groundedExam = auditedExam.filter(q => {
+          const ok = isQuestionGroundedInSourceText(q, groundingSource);
+          if (!ok) {
+            console.warn(`[generateSpecializedExamQuestions] Pregunta descartada por falta de anclaje con la materia (${q.id}): ${q.question}`);
+          }
+          return ok;
+        });
+        return filterCompliantQuestions(groundedExam);
       }
   } catch (err) {
     console.warn('[generateSpecializedExamQuestions] Fallback a preguntas adaptadas:', err);
