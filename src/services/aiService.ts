@@ -1,4 +1,4 @@
-import type { StudyKit, Question, Flashcard, PodcastEpisode, DocumentChunk, ShortAnswerEvaluation, PodcastFormat, PodcastDuration, PodcastGenerationOptions, GuessWhoCase, StudyGuideDepth, GoogleOverview } from '../types';
+import type { StudyKit, Question, Flashcard, PodcastEpisode, DocumentChunk, ShortAnswerEvaluation, PodcastFormat, PodcastDuration, PodcastGenerationOptions, GuessWhoCase, StudyGuideDepth, GoogleOverview, SmartStudyTypeFilters } from '../types';
 import { detectDocumentLanguage, getSpanishTranslationDirective } from './languageService';
 import { safeLocalStorageSetItem } from './storageService';
 import { isLocalHostUrl } from '../utils/urlSafety';
@@ -21,6 +21,11 @@ import {
 } from '../engine/topicInterleaving';
 import { isSameOrRelatedTopic } from '../engine/socraticEngine';
 import { resolveQuestionRagEvidences } from '../engine/ragExcerptExtractor';
+import {
+  DEFAULT_SMART_STUDY_TYPE_FILTERS,
+  filterQuestionsByTypeFilters,
+  isNoisyOrGenericSectionTitle,
+} from '../engine/smartStudyPlanner';
 import {
   computePodcastLengthPlan,
   buildPodcastActPrompts,
@@ -2508,10 +2513,11 @@ async function executeGroqAwareCompletion(
     let response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
     lastErrorText = '';
 
-    // Si Groq rechaza strict response_format (p. ej. json_validate_failed por LaTeX/saltos), reintentar dejando que safeParseAIJSON parsee el JSON
-    if (response.status === 400 && jsonMode && isGroqEndpoint) {
+    // Si Groq rechaza strict response_format o reasoning_effort, reintentar sin esos parámetros
+    if (response.status === 400 && isGroqEndpoint) {
       const relaxedBody: Record<string, unknown> = { ...currentBody };
       delete relaxedBody['response_format'];
+      delete relaxedBody['reasoning_effort'];
       currentBody = relaxedBody;
       response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
     }
@@ -2836,6 +2842,9 @@ export async function queryAICompletion(
 
   if (jsonMode) {
     body['response_format'] = { type: 'json_object' };
+    if (isGroqEndpoint && (/qwen3/i.test(targetModel) || /gpt-oss/i.test(targetModel))) {
+      body['reasoning_effort'] = 'low';
+    }
   }
 
   const firstAttempt = await executeGroqAwareCompletion(
@@ -3540,6 +3549,59 @@ export function partitionDocumentIntoSections(
   rawText: string = '',
   desiredSections?: number
 ): DocumentSection[] {
+  const normalizeHeadingKey = (raw?: string): string =>
+    (raw || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const cleanHeadingCandidate = (raw?: string): string =>
+    (raw || '')
+      .replace(/^#+\s*/, '')
+      .replace(/^[•●▪▫‣\-–—*]+\s*/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const usedSectionTitles = new Set<string>();
+  const ensureUniqueSectionTitle = (
+    candidateTitle: string,
+    distinctiveKws: string[],
+    idx: number
+  ): string => {
+    const cleanCandidate = cleanHeadingCandidate(candidateTitle).slice(0, 56);
+    const candKey = normalizeHeadingKey(cleanCandidate);
+    if (
+      cleanCandidate.length >= 4 &&
+      candKey &&
+      !isNoisyOrGenericSectionTitle(cleanCandidate) &&
+      !usedSectionTitles.has(candKey)
+    ) {
+      usedSectionTitles.add(candKey);
+      return cleanCandidate;
+    }
+    const unusedKws = distinctiveKws.filter(k => !usedSectionTitles.has(normalizeHeadingKey(k)));
+    const kwPool = unusedKws.length > 0 ? unusedKws : distinctiveKws;
+    if (kwPool.length > 0) {
+      const kwTitle = kwPool
+        .slice(0, 3)
+        .map(k => k.charAt(0).toUpperCase() + k.slice(1))
+        .join(', ')
+        .slice(0, 52);
+      const kwKey = normalizeHeadingKey(kwTitle);
+      if (kwKey && !usedSectionTitles.has(kwKey)) {
+        usedSectionTitles.add(kwKey);
+        return kwTitle;
+      }
+    }
+    const base = cleanCandidate || `Bloque ${idx + 1}`;
+    const numbered = `${base.slice(0, 42)} (${idx + 1})`;
+    usedSectionTitles.add(normalizeHeadingKey(numbered));
+    return numbered;
+  };
+
   if (chunks && chunks.length > 0) {
     const academicChunks = chunks.filter(c => !isNonAcademicBoilerplateChunk(c));
     const effectiveChunks = academicChunks.length > 0 ? academicChunks : chunks;
@@ -3549,6 +3611,25 @@ export function partitionDocumentIntoSections(
       typeof desiredSections === 'number'
         ? Math.min(12, Math.max(3, Math.min(totalChunks, desiredSections)))
         : Math.min(totalChunks, autoTarget);
+
+    // Detectar encabezados globales repetidos (ej. título del PDF "HUMERO" en todas las diapositivas)
+    const headingChunkFreq = new Map<string, number>();
+    for (const c of effectiveChunks) {
+      const hKey = normalizeHeadingKey(c.heading);
+      if (hKey) headingChunkFreq.set(hKey, (headingChunkFreq.get(hKey) || 0) + 1);
+    }
+    const globalHeaderKeys = new Set<string>();
+    const globalHeaderWords = new Set<string>();
+    const globalThreshold = Math.max(2, Math.ceil(totalChunks * 0.4));
+    for (const [hKey, freq] of headingChunkFreq.entries()) {
+      if (freq >= globalThreshold) {
+        globalHeaderKeys.add(hKey);
+        for (const w of hKey.split(' ')) {
+          if (w.length >= 3) globalHeaderWords.add(w);
+        }
+      }
+    }
+
     const sections: DocumentSection[] = [];
     const chunkSize = Math.ceil(totalChunks / Math.max(1, sectionCount));
 
@@ -3559,27 +3640,54 @@ export function partitionDocumentIntoSections(
       if (secChunks.length === 0) continue;
 
       const secFullText = secChunks.map(c => c.text).join(' ');
-      const secKeywords = extractSectionKeywords(secFullText, 6);
+      const rawSecKeywords = extractSectionKeywords(secFullText, 10);
+      const distinctiveKws = rawSecKeywords.filter(k => {
+        const normK = normalizeHeadingKey(k);
+        return normK.length >= 3 && !globalHeaderWords.has(normK);
+      });
+      const secKeywords = (distinctiveKws.length >= 2 ? distinctiveKws : rawSecKeywords).slice(0, 6);
 
-      const headings = secChunks.map(c => c.heading).filter(Boolean);
+      const headings = secChunks
+        .map(c => cleanHeadingCandidate(c.heading))
+        .filter(h => {
+          const hKey = normalizeHeadingKey(h);
+          return hKey.length >= 3 && !globalHeaderKeys.has(hKey) && !isNoisyOrGenericSectionTitle(h);
+        });
       const uniqueHeadings = Array.from(new Set(headings));
-      let title = uniqueHeadings.slice(0, 2).join(' / ');
-      if (!title) {
-        if (secKeywords.length > 0) {
-          title = `Parte ${i + 1}: ${secKeywords.slice(0, 3).map(k => k.charAt(0).toUpperCase() + k.slice(1)).join(', ')}`;
+      let rawTitle = uniqueHeadings.slice(0, 2).join(' / ');
+      if (!rawTitle) {
+        const lineCandidates = secChunks
+          .flatMap(c => (c.text || '').split(/\n+/))
+          .map(l => cleanHeadingCandidate(l))
+          .filter(l => {
+            const k = normalizeHeadingKey(l);
+            return (
+              l.length >= 5 &&
+              l.length <= 58 &&
+              !/[.?!:]$/.test(l) &&
+              !globalHeaderKeys.has(k) &&
+              !usedSectionTitles.has(k) &&
+              !isNoisyOrGenericSectionTitle(l)
+            );
+          });
+        if (lineCandidates.length > 0) {
+          rawTitle = lineCandidates[0];
+        } else if (distinctiveKws.length > 0) {
+          rawTitle = distinctiveKws.slice(0, 3).map(k => k.charAt(0).toUpperCase() + k.slice(1)).join(', ');
         } else if (i === 0) {
-          title = 'Fundamentos, Definiciones e Introducción';
+          rawTitle = 'Fundamentos e Introducción';
         } else if (i === sectionCount - 1) {
-          title = 'Complicaciones, Aplicaciones Prácticas y Cierre';
+          rawTitle = 'Aplicaciones y Cierre';
         } else if (i === 1) {
-          title = 'Fisiopatología, Vías y Mecanismos de Acción';
+          rawTitle = 'Mecanismos y Estructuras';
         } else if (i === 2) {
-          title = 'Criterios Diagnósticos, Signos y Laboratorio';
+          rawTitle = 'Criterios y Evaluación';
         } else {
-          title = `Parte ${i + 1}: Desarrollo y Aplicaciones Clave`;
+          rawTitle = `Desarrollo Temático ${i + 1}`;
         }
       }
 
+      const title = ensureUniqueSectionTitle(rawTitle, distinctiveKws, i);
       const startPage = secChunks[0]?.pageOrSlide;
       const endPage = secChunks[secChunks.length - 1]?.pageOrSlide;
       const text = formatChunksWithinBudget(secChunks, 9000);
@@ -4726,141 +4834,97 @@ export async function generateAIPedagogicalQuestions(
   const langDetection = detectDocumentLanguage(rawText);
   const translationDirective = getSpanishTranslationDirective(langDetection.detectedLanguage);
 
-  const systemPrompt = `Eres el motor de inteligencia pedagógica de ContraReloj Study, una plataforma de estudio adaptativo de alta exigencia académica. Tu objetivo es recibir un texto de estudio (apuntes, artículos, libros o guías), comprender profundamente de qué trata, extraer sus núcleos conceptuales más importantes y transformarlos en preguntas de evaluación variadas, atractivas y de alto impacto memorístico.
+  const allowed = customOptions?.allowedTypes;
+  const allowMC = !allowed || allowed.multipleChoice !== false;
+  const allowTF = !allowed || allowed.trueFalse !== false;
+  const allowPractical = !allowed || allowed.practical !== false;
+  const allowSA = Boolean(allowed?.shortAnswer); // Por defecto false salvo activación explícita
+
+  const formatSpecs: string[] = [];
+  if (allowMC) {
+    formatSpecs.push('   - "multiple-choice": 4 opciones A-D paralelas (~45% del lote; ~80% comprensión/deducción y ~20% falsa/EXCEPTO).');
+  }
+  if (allowTF) {
+    formatSpecs.push('   - "true-false": afirmación declarativa directa ("opciones": {"A":"Verdadero","B":"Falso"}, "respuesta_correcta":"A"|"B").');
+  }
+  if (allowPractical) {
+    formatSpecs.push('   - "matching": 3-4 pares {"termino": "1-4 palabras", "definicion": "frase 5-20 palabras"}.');
+    formatSpecs.push('   - "ordering": 3-5 pasos cronológicos/causales en "elementos_ordenados" (orden real inicio->fin, sin números) + "pista_orden".');
+    formatSpecs.push('   - "drag-drop": "oracion_plantilla" con {0}, {1} separados por texto real, "huecos_correctos" y "banco_palabras" con distractores.');
+    formatSpecs.push('   - "multi-select": "opciones_multiples" (4-5 afirmaciones) e "indices_correctos" (2 correctas).');
+  }
+  if (allowSA) {
+    formatSpecs.push('   - "short-answer": respuesta abierta breve con "respuesta_modelo" (1-3 frases) y "puntos_clave" (2-4 conceptos).');
+  }
+  if (formatSpecs.length === 0) {
+    formatSpecs.push('   - "multiple-choice": 4 opciones A-D completas y equilibradas.');
+  }
+
+  const allowedList: string[] = [];
+  if (allowMC) allowedList.push('"multiple-choice"');
+  if (allowTF) allowedList.push('"true-false"');
+  if (allowPractical) allowedList.push('"matching"', '"ordering"', '"drag-drop"', '"multi-select"');
+  if (allowSA) allowedList.push('"short-answer"');
+  const activeTypeNames = allowedList.length > 0 ? allowedList.join(' | ').replace(/"/g, '') : 'multiple-choice';
+
+  const systemPrompt = `Eres el motor pedagógico de ContraReloj Study. Analiza el texto fuente y genera preguntas académicas precisas, variadas y fieles al material.
 
 ${translationDirective}
 
-FASE 1: ANÁLISIS DEL TEXTO Y DETECCIÓN CONCEPTUAL
-1. Limpieza de ruido y cero inventos fuera de materia: Ignora encabezados, pies de página, bibliografías, números de página, portadas, índices, diapositivas de cierre o agradecimiento ("Muchas gracias", "¿Preguntas?") o ejemplos anecdóticos sin peso académico. QUEDA PROHIBIDO generar preguntas sobre la posición, número, orden o título formal de diapositivas/secciones, sobre secciones numeradas ("en la sección 9/10"), o sobre gráficos/figuras visuales ("los gráficos visuales 9 y 10", "la figura 2"). QUEDA TERMINANTEMENTE PROHIBIDO inventar analogías, escenarios o ejemplos de otra asignatura o disciplina ajena al documento, o inventar gráficos ficticios con ejes X/Y y curvas que no están descritos textualmente.
-2. Detección disciplinar: Identifica la rama (Ciencias Médicas, Derecho, Ingeniería, Historia, etc.) y los núcleos esenciales.
-3. Fidelidad (Anclaje): Toda pregunta debe sustentarse estrictamente en la lógica y contenido del texto. Si un fragmento no contiene datos conceptuales suficientes, NO inventes preguntas sobre su formato ni sobre gráficos no leídos.
-4. Directriz de dificultad: ${difficultyDirectives[difficulty]}
+REGLAS NUCLEARES:
+1. Fidelidad e integridad: ignora portadas, índices, bibliografía, agradecimientos ("Gracias"), números de diapositiva o gráficos/figuras no descritos en texto. Todo caso clínico o práctico debe ser autosuficiente (edad, síntomas, datos) ANTES del signo "¿?".
+2. Dificultad: ${difficultyDirectives[difficulty]}
+3. Formatos activos permitidos (PROHIBIDO usar otros formatos):
+${formatSpecs.join('\n')}
+4. Diversidad: asigna un "chunk_id_origen", "concepto_evaluado" granular y "angulo_cognitivo" distinto por pregunta (definicion, mecanismo, caso_practico, comparacion, dato_exacto, excepcion, secuencia).
+5. Cero muletillas y enunciados limpios: PROHIBIDO escribir "según el texto", "en el material", "en las diapositivas", poner opciones A/B/C/D dentro de "pregunta", usar comillas «», placeholders ("Opción A") ni títulos sueltos sin verbo/interrogación.
+6. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+7. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${
+    kitContext?.title || kitContext?.category
+      ? `\n8. Contexto disciplinar: "${kitContext?.title || 'Material de Estudio'}" (${kitContext?.category || 'General'}).`
+      : ''
+  }
 
-FASE 2: DISTRIBUCIÓN EQUILIBRADA Y VARIEDAD DE FORMATOS (~45% OPCIÓN MÚLTIPLE / ~55% FORMATOS INTERACTIVOS VARIADOS)
-Para una experiencia pedagógica estimulante, sólida y variada, DEBES respetar rigurosamente la siguiente proporción:
-1. "multiple-choice" (OPCIÓN MÚLTIPLE CLÁSICA A, B, C, D): Representa aproximadamente el 45% del lote con 4 opciones equilibradas de alta calidad académica:
-   - Preguntas afirmativas de comprensión directa, principios clave y deducción en casos prácticos (~80% de las de opción múltiple).
-   - Preguntas de detección de concepto equivocado, afirmación falsa o elemento impostor (~15%-20% del total de opción múltiple: ej. '¿Cuál de los siguientes enunciados es FALSO respecto a...', 'Señala el concepto EQUIVOCADO sobre...', 'Todas las siguientes afirmaciones son correctas, EXCEPTO:').
-2. El 55% restante DEBE rotar de forma equilibrada entre los otros 6 formatos interactivos:
-   - "true-false": Afirmación conceptual declarativa directa para juzgar Verdadero o Falso ("opciones": { "A": "Verdadero", "B": "Falso" }, "respuesta_correcta": "A" o "B"). Prohibido redactarlo como selección múltiple ("¿Cuál de las siguientes...").
-   - "matching": Emparejar conceptos (3 o 4 pares de "termino" breve <-> "definicion" exacta del texto).
-   - "ordering": Ordenar cronológica, causal o secuencialmente entre 3 y 5 pasos o fases del documento ("elementos_ordenados": ["Primer paso...", "Segundo paso...", "Tercer paso..."], EN EL ORDEN CORRECTO DE PRINCIPIO A FIN y sin prefijos numéricos, opcionalmente con "pista_orden"). Úsala cuando existan etapas, algoritmos, cascadas o jerarquías.
-   - "drag-drop": Completar espacios en blanco ("oracion_plantilla" con {0}, {1}, "huecos_correctos" y "banco_palabras" con distractores).
-   - "multi-select": Selección múltiple sobre una lista de 4 o 5 afirmaciones donde exactamente 2 son correctas ("opciones_multiples" e "indices_correctos").
-   - "short-answer": Pregunta abierta de respuesta corta que exige formular o explicar brevemente una causa, criterio, cifra o mecanismo clave, incluyendo "respuesta_modelo" (1 a 3 frases claras) y "puntos_clave" (lista de 2 a 4 conceptos imprescindibles).
-
-FASE 2B: MATRIZ DE DIVERSIDAD COGNITIVA Y COBERTURA EXHAUSTIVA DE DATOS
-- ROTA OBLIGATORIAMENTE EL ÁNGULO COGNITIVO entre las preguntas del lote (decláralo en "angulo_cognitivo"):
-  1) Definición operativa / concepto nuclear
-  2) Mecanismo fisiopatológico / técnico / relación causa-efecto
-  3) Caso práctico / viñeta aplicada / supuesto de hecho
-  4) Comparación / diagnóstico diferencial / contraste entre conceptos cercanos
-  5) Cifra exacta, criterio clasificatorio, tabla, dosis, umbral o dato puntual del documento
-  6) Excepción, contraindicación o trampa conceptual frecuente
-  7) Secuencia de pasos, etapas o jerarquía de manejo
-- DISTRIBUCIÓN ENTRE FRAGMENTOS: Si hay varios fragmentos en la entrada (especialmente los marcados [FRAGMENTO PRIORITARIO SIN EVALUAR]), distribuye las preguntas entre DISTINTOS fragmentos ("chunk_id_origen" distinto en cada pregunta cuando sea posible) para barrer todos los temas y datos de la sección sin concentrarte en el primer párrafo.
-
-FASE 3: INTEGRIDAD Y AUTOSUFICIENCIA DE ENUNCIADOS (CASOS CLÍNICOS Y SUPUESTOS DE HECHO)
-- AUTOSUFICIENCIA ABSOLUTA DEL CONTEXTO: Si formulas una pregunta que hace referencia a un paciente, caso clínico, supuesto de hecho jurídico o escenario específico (ej. '¿Cuál es el diagnóstico de este paciente?', '¿Qué indemnización corresponde a dicho trabajador?'), ES TERMINANTEMENTE OBLIGATORIO que el campo "pregunta" contenga el caso completo y autosuficiente (edad, antecedentes, síntomas clave, analítica de laboratorio o hechos fácticos) ANTES del signo de interrogación. Queda TERMINANTEMENTE PROHIBIDO formular preguntas referidas a "este paciente" o "el caso descrito" sin haber expuesto previamente todos sus datos y síntomas en ese mismo enunciado.
-- CONSERVACIÓN ÍNTEGRA: No amputes ni resumas datos clínicos o fácticos cruciales; el estudiante debe contar con toda la información necesaria para responder con rigor.
-- PREGUNTAS CONCEPTUALES DIRECTAS: Para preguntas de conceptos puros, definiciones o mecanismos generales, formula el enunciado de manera directa y concisa sin preámbulos inflados.
-- PROHIBICIÓN ABSOLUTA DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS):
-  * Queda TERMINANTEMENTE PROHIBIDO incluir frases o muletillas meta-documentales en "pregunta", "contexto_o_enunciado" u "opciones", tales como: "descritas en el material", "descritas en el texto", "citadas en el texto", "expuesto en el documento", "mencionado en el material", "según el texto", "conforme al documento", "en la lectura", "en los apuntes" o "en las diapositivas".
-  * Formula SIEMPRE preguntas directas sobre la disciplina (ej.: "¿Cuál es el esquema estandarizado de la OMS para tuberculosis sensible?", o "Según las recomendaciones de la OMS, el esquema...", NUNCA "Según las recomendaciones de la OMS citadas en el texto..." ni "¿Cuáles son las causas descritas en el material?"). Las autoridades, normas o guías reales (OMS, ADA, etc.) SÍ deben conservarse, pero eliminando cualquier mención "al texto/material".
-- ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
-- ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${
-  kitContext?.title || kitContext?.category
-    ? `\n- ANCLA DISCIPLINAR DEL KIT: Este estudio pertenece a "${kitContext?.title || 'Material de Estudio'}" (Disciplina: ${kitContext?.category || 'General'}). Todo ejemplo práctico o inferencia debe respetar estrictamente esta materia y la tesis de este archivo.`
-    : ''
-}
-
-FORMATO DE SALIDA (JSON ESTRICTO):
-Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:
-
+JSON ESTRICTO (sin texto fuera del JSON):
 {
-  "analisis_del_documento": {
-    "disciplina_detectada": "Rama detectada",
-    "tema_central": "Resumen de 1 línea",
-    "conceptos_clave_extraidos": ["Concepto 1", "Concepto 2"]
-  },
+  "analisis_del_documento": { "disciplina_detectada": "...", "tema_central": "..." },
   "preguntas": [
     {
       "id": 1,
-      "chunk_id_origen": "ID del fragmento origen (ej: chk-0-abc)",
+      "chunk_id_origen": "chk-0-abc",
       "dificultad": "easy | medium | hard",
       "angulo_cognitivo": "definicion | mecanismo | caso_practico | comparacion | dato_exacto | excepcion | secuencia",
-      "tipo": "multiple-choice | matching | ordering | drag-drop | multi-select | true-false | short-answer",
-      "longitud_enunciado": "corto (75% del lote) | extenso_caso (25% del lote)",
-      "concepto_evaluado": "Subtema granular específico y distintivo (ej: Fisiopatología Celular, Criterios Diagnósticos, Mecanismo de Biguanidas, Secretagogos, Factores de Riesgo). NUNCA repitas el mismo concepto para todas las preguntas ni uses el título general del kit.",
-      "pregunta": "Enunciado completo de la pregunta. Si es un caso clínico o supuesto práctico, incluye primero el caso con todos sus datos y síntomas antes del signo de interrogación final (resalta con **...** la parte nuclear de la pregunta)",
-      "opciones": {
-        "A": "Texto completo y explicativo de la alternativa A",
-        "B": "Texto completo y explicativo de la alternativa B",
-        "C": "Texto completo y explicativo de la alternativa C",
-        "D": "Texto completo y explicativo de la alternativa D"
-      },
+      "tipo": "${activeTypeNames}",
+      "concepto_evaluado": "Subtema específico y distinto",
+      "pregunta": "Enunciado completo con **término clave** resaltado",
+      "opciones": { "A": "Texto A", "B": "Texto B", "C": "Texto C", "D": "Texto D" },
       "respuesta_correcta": "A",
-      "opciones_multiples": [
-        "Texto sustantivo de la primera opción",
-        "Texto sustantivo de la segunda opción",
-        "Texto sustantivo de la tercera opción",
-        "Texto sustantivo de la cuarta opción"
-      ],
+      "opciones_multiples": ["Afirmación 1", "Afirmación 2", "Afirmación 3", "Afirmación 4"],
       "indices_correctos": [0, 2],
-      "pares_emparejamiento": [
-        { "termino": "Concepto 1", "definicion": "Definición exacta 1" },
-        { "termino": "Concepto 2", "definicion": "Definición exacta 2" },
-        { "termino": "Concepto 3", "definicion": "Definición exacta 3" }
-      ],
-      "oracion_plantilla": "El proceso de {0} se lleva a cabo en {1}.",
+      "pares_emparejamiento": [{ "termino": "Término", "definicion": "Definición completa" }],
+      "oracion_plantilla": "El {0} actúa sobre {1}.",
       "huecos_correctos": ["término 1", "término 2"],
-      "banco_palabras": ["término 1", "término 2", "distractor 1", "distractor 2"],
-      "respuesta_modelo": "Respuesta modelo concisa de 1 a 3 frases (obligatoria si tipo es short-answer).",
-      "puntos_clave": ["Punto clave 1", "Punto clave 2"],
-      "elementos_ordenados": ["Paso 1 correcto", "Paso 2 correcto", "Paso 3 correcto", "Paso 4 correcto"],
-      "pista_orden": "Criterio breve de ordenamiento (obligatorio si tipo es ordering).",
-      "cita_textual_exacta": "Oración o pasaje textual exacto y específico del documento (copiado verbatim) que fundamenta y responde directamente esta pregunta.",
-      "verificacion_fidelidad": "Confirmación breve de qué afirma el documento y por qué la respuesta marcada coincide sin contradicción.",
+      "banco_palabras": ["término 1", "término 2", "distractor 1", "distractor 2"],${
+        allowSA ? '\n      "respuesta_modelo": "1-3 frases claras.",\n      "puntos_clave": ["Punto 1", "Punto 2"],' : ''
+      }
+      "elementos_ordenados": ["Paso 1", "Paso 2", "Paso 3"],
+      "pista_orden": "Criterio breve de orden",
+      "cita_textual_exacta": "Oración literal exacta del documento que sustenta esta pregunta.",
+      "verificacion_fidelidad": "Confirmación breve de coincidencia y polaridad.",
       "retroalimentacion": {
         "busqueda_google": {
-          "consulta": "Búsqueda textual exacta y natural en Google/Wikipedia para verificar la respuesta (ej: mecanismo de accion de la furosemida en el asa de henle)",
+          "consulta": "Consulta factual natural sobre el concepto",
           "tres_vinetas": [
-            "Afirmación directa y nuclear que confirma con precisión científica la respuesta correcta.",
-            "Principio causal, proceso fisiológico o fundamentación analítica demostrada que la sustenta.",
-            "Diferenciación distintiva de por qué fallan los distractores o errores comunes."
+            "Confirmación científica directa de la respuesta.",
+            "Principio causal o mecanismo que la sustenta.",
+            "Por qué fallan los distractores o errores comunes."
           ],
-          "termino_imagen": "Palabras clave concisas para buscar diagrama explicativo en la web (ej: cotransportador Na K 2Cl asa de henle)"
+          "termino_imagen": "palabras clave diagrama web"
         }
       }
     }
   ]
-}
-
-REGLA ESTRICTA DE CITAS RAG TEXTUALES Y ESPECÍFICAS:
-- En cada pregunta, el campo "cita_textual_exacta" DEBE contener la oración o pasaje textual literal del fragmento del documento donde se explica concretamente la respuesta y el concepto evaluado. Queda TERMINANTEMENTE PROHIBIDO poner frases genéricas o inventadas.
-
-REGLA ESTRICTA DE ENUNCIADOS LIMPIOS (SIN OPCIONES EN EL TALLO):
-- Queda TERMINANTEMENTE PROHIBIDO incluir las opciones A), B), C), D) o 1), 2), 3), 4) dentro del campo "pregunta" o "contexto_o_enunciado".
-- El campo "pregunta" debe contener única y exclusivamente el escenario o caso clínico y la interrogante directa. Las alternativas van exclusivamente en el objeto o arreglo de opciones.
-
-REGLA ESTRICTA DE CALIDAD DE OPCIONES (PROHIBIDO PLACEHOLDERS Y ETIQUETAS):
-- Queda TERMINANTEMENTE PROHIBIDO generar opciones como 'Opción A', 'Opción B', 'Opción C', 'Opción D', 'Opción 1', 'Literal A', 'Alternativa 1' o una sola letra.
-- Queda PROHIBIDO incluir prefijos como "A)", "B)", "Literal C)" dentro del texto de las opciones. Cada opción debe contener únicamente el texto sustantivo.
-- Cada opción DEBE contener el texto explicativo completo, sustantivo y técnicamente riguroso de la alternativa.
-- Si formulas una pregunta tipo 'multi-select', el arreglo 'opciones_multiples' DEBE contener afirmaciones completas y detalladas, NUNCA marcadores de posición.
-
-REGLA ESTRICTA DE ENUNCIADOS COMPLETOS (CERO TÍTULOS SUELTOS):
-- El campo "pregunta" NUNCA debe ser un título de diapositiva o frase nominal huérfana (ej: 'lesión cutánea elemental...', 'fisiopatología de la diabetes...'). Debe ser SIEMPRE una oración interrogativa gramaticalmente completa con signos de interrogación ¿?, o una viñeta clínica/caso práctico con contexto y pregunta final.
-
-REGLA ESTRICTA DE EMPAREJAMIENTO (MATCHING):
-- En "pares_emparejamiento", el campo "termino" debe ser el concepto o término breve (1 a 4 palabras) y el campo "definicion" debe ser la explicación descriptiva (oración o frase completa de 5 a 20 palabras). NUNCA invertirlos.
-
-REGLA ESTRICTA DE DIVERSIDAD DE SUBTEMAS (INTERLEAVING TEMÁTICO):
-- Cada pregunta DEBE poseer un "concepto_evaluado" específico, granular y diferente del resto (ej. 'Mecanismo de Biguanidas', 'Fisiopatología de Resistencia a la Insulina', 'Factores de Riesgo', 'Criterios de Laboratorio HbA1c'). Queda TERMINANTEMENTE PROHIBIDO poner el mismo tema general a todas las preguntas.
-
-REGLA ESTRICTA DE RETROALIMENTACIÓN (BÚSQUEDA FACTUAL EXTERNA):
-- NO cites fragmentos, diapositivas, títulos de páginas ni uses la frase 'Referencia en el texto'.
-- La justificación DEBE formularse como una búsqueda enciclopédica externa en Google/Wikipedia con exactamente 3 viñetas completas, gramaticalmente perfectas y con rigor científico universal.`;
+}`;
 
   const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
   const effectiveCount = hasSlotPlan ? slotPlan!.slots.length : count;
@@ -4894,14 +4958,11 @@ REGLA ESTRICTA DE RETROALIMENTACIÓN (BÚSQUEDA FACTUAL EXTERNA):
     : '';
 
   const exclusionDirective = excludedTopics && excludedTopics.length > 0
-    ? `\n- CONCEPTOS Y TEMAS YA EVALUADOS (PROHIBIDO REPETIR):
-  * ${excludedTopics.slice(-50).join(', ')}
-  * NO formules ninguna pregunta sobre estos conceptos ya cubiertos. Escoge subtemas, cifras, mecanismos o fragmentos aún intactos.`
+    ? `\n- CONCEPTOS YA EVALUADOS (PROHIBIDO REPETIR): ${excludedTopics.slice(-20).join(', ')}`
     : '';
 
   const stemsDirective = existingQuestionStems && existingQuestionStems.length > 0
-    ? `\n- ENUNCIADOS YA EVALUADOS (PROHIBIDO REFORMULAR O REPETIR DATOS):
-  * ${existingQuestionStems.slice(-30).map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, 95)}"`).join(' | ')}`
+    ? `\n- ENUNCIADOS RECIENTES (PROHIBIDO REFORMULAR): ${existingQuestionStems.slice(-12).map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, 75)}"`).join(' | ')}`
     : '';
 
   const slotPlanDirective = hasSlotPlan ? slotPlan!.promptDirective : '';
@@ -4909,34 +4970,16 @@ REGLA ESTRICTA DE RETROALIMENTACIÓN (BÚSQUEDA FACTUAL EXTERNA):
     customOptions?.customDirections,
     customOptions?.revisitRound
   );
-  const allowedList: string[] = [];
-  if (customOptions?.allowedTypes) {
-    if (customOptions.allowedTypes.multipleChoice !== false) allowedList.push('"multiple-choice"');
-    if (customOptions.allowedTypes.trueFalse !== false) allowedList.push('"true-false"');
-    if (customOptions.allowedTypes.practical !== false) allowedList.push('"matching"', '"ordering"', '"drag-drop"', '"multi-select"');
-    if (customOptions.allowedTypes.shortAnswer !== false) allowedList.push('"short-answer"');
-  }
-  const allowedTypesDirective = allowedList.length > 0
-    ? `\n- FORMATOS PERMITIDOS POR EL ESTUDIANTE: Genera preguntas ÚNICAMENTE usando estos tipos: ${allowedList.join(', ')}.`
-    : '';
+  const allowedTypesDirective = `\n- FORMATOS PERMITIDOS EXCLUSIVAMENTE (en español, cero meta-referencias): ${allowedList.length > 0 ? allowedList.join(', ') : '"multiple-choice"'}.`;
 
-  const userPrompt = `PARÁMETROS DE ENTRADA:
-- Texto fuente a analizar (cobertura integral de diapositivas y páginas):
+  const userPrompt = `MATERIAL DE ESTUDIO:
 ${sourceRepresentation}
 
-- Cantidad exacta de preguntas a generar: ${effectiveCount}
-- Nivel de exigencia: ${difficulty.toUpperCase()}${sectionDirective}${slotPlanDirective}${customDirectionsDirective}${allowedTypesDirective}${exclusionDirective}${stemsDirective}
-- DIVERSIDAD CONCEPTUAL E INTERNA ESTRICTA: Cada pregunta del lote DEBE evaluar un concepto, dato, tabla o mecanismo DIFERENTE y un "angulo_cognitivo" distinto al de las demás. Asigna un "chunk_id_origen" diferente por pregunta siempre que haya varios fragmentos.
-- COBERTURA COMPLETA OBLIGATORIA: Distribuye las preguntas de manera equilibrada a lo largo de TODOS los fragmentos presentados (desde el inicio, pasando por el desarrollo intermedio, hasta el cierre), dando máxima prioridad a los fragmentos [FRAGMENTO PRIORITARIO SIN EVALUAR].
-- PROPORCIÓN Y VARIEDAD BALANCEADA:
-  * Aproximadamente el 45% del lote DEBE ser "multiple-choice" con 4 opciones (A, B, C, D), priorizando preguntas afirmativas de comprensión directa y deducción, con presencia moderada (~15%-20%) de preguntas de afirmación falsa o concepto equivocado.
-  * El 55% restante DEBE ser una rotación variada y balanceada entre "matching", "ordering", "true-false", "multi-select", "drag-drop" y "short-answer" (en "short-answer" incluye siempre "respuesta_modelo" y "puntos_clave"; en "ordering" incluye "elementos_ordenados" en orden correcto de principio a fin).
-- AUTOSUFICIENCIA Y CONTEXTO COMPLETO: Todo caso clínico, supuesto de hecho o viñeta analítica DEBE incluir la descripción completa y autosuficiente con todos sus datos y síntomas en el campo "pregunta" ANTES del signo de interrogación. Queda TERMINANTEMENTE PROHIBIDO formular preguntas sobre "este paciente", "dicha paciente" o "el caso anterior" sin haber descrito al paciente o los hechos completos en el propio enunciado.
-- REGLA ESTRICTA PARA "drag-drop": La propiedad "pregunta" DEBE ser una instrucción ("Completa los espacios en blanco del siguiente enunciado:" o "Completa los espacios en blanco sobre **[concepto]**:"). NUNCA pongas {0} o {1} en "pregunta". La oración con los huecos {0}, {1} DEBE ir en "oracion_plantilla", las palabras correctas en orden en "huecos_correctos" y todas las palabras con 2-3 distractores en "banco_palabras". OBLIGATORIO: Cada espacio en blanco {0}, {1} DEBE estar separado por al menos 2 o 3 palabras descriptivas del texto; NUNCA coloques dos o tres espacios consecutivos ({0} {1} {2}) juntos.
-- TRADUCCIÓN OBLIGATORIA A ESPAÑOL: Si el texto fuente está en inglés u otro idioma, formula y responde TODAS las preguntas, opciones, alternativas y justificaciones 100% EN ESPAÑOL académico.
-- PREGUNTAS DIRECTAS (CERO REFERENCIAS AL TEXTO/MATERIAL): Prohibido escribir "descritas en el material", "citadas en el texto", "expuesto en el documento", "según el texto", "en la lectura" o similares. Pregunta directamente sobre los conceptos, patologías o guías científicas reales (ej. "Según la OMS..." sin añadir "citadas en el texto").
+PARÁMETROS:
+- Cantidad exacta: ${effectiveCount} preguntas | Nivel: ${difficulty.toUpperCase()}${sectionDirective}${slotPlanDirective}${customDirectionsDirective}${allowedTypesDirective}${exclusionDirective}${stemsDirective}
+- Distribuye las preguntas entre todos los fragmentos sin concentrarte en el inicio. Usa español académico 100% directo sobre la disciplina.
 
-Genera el JSON completo respetando la estructura exigida:`;
+Genera el JSON estricto:`;
 
   try {
     const rawResponse = await queryAICompletion(
@@ -4949,13 +4992,22 @@ Genera el JSON completo respetando la estructura exigida:`;
 
     // Extracción tolerante y robusta de JSON unificada
     const parsed = safeParseAIJSON<any>(rawResponse);
-    if (!parsed || !Array.isArray(parsed.preguntas) || parsed.preguntas.length === 0) {
+    const parsedQuestions: any[] | null = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.preguntas)
+        ? parsed.preguntas
+        : Array.isArray(parsed?.questions)
+          ? parsed.questions
+          : Array.isArray(parsed?.items)
+            ? parsed.items
+            : null;
+    if (!parsedQuestions || parsedQuestions.length === 0) {
       throw new Error('El modelo de IA devolvió un JSON sin lista de preguntas.');
     }
 
-    const topicFallback = parsed.analisis_del_documento?.tema_central || 'Conceptos Fundamentales';
+    const topicFallback = parsed?.analisis_del_documento?.tema_central || 'Conceptos Fundamentales';
 
-    const mappedQuestions: Question[] = parsed.preguntas.map((p: any, idx: number) => {
+    const mappedQuestions: Question[] = parsedQuestions.map((p: any, idx: number) => {
       const assignedSlot = hasSlotPlan ? slotPlan!.slots[idx] : undefined;
       const detectedType = (p.tipo || p.type || '').toLowerCase();
       const hasExplicitValidDiff = typeof (p.dificultad ?? p.difficulty) === 'string' && String(p.dificultad ?? p.difficulty).trim().length > 0;
@@ -5283,12 +5335,16 @@ Genera el JSON completo respetando la estructura exigida:`;
       }
     }
 
-    const auditedQuestions = await auditAndSelfCorrectQuestionsWithSameAI(
-      mappedQuestions,
-      sourceRepresentation,
-      difficulty === 'mixed' ? 'medium' : difficulty,
-      effectiveChunks
-    );
+    // Auditoría determinista instantánea; solo invocar 2.ª pasada LLM si quedaron < 2 válidas
+    const preAudit = auditAndFilterGeneratedQuestions(mappedQuestions);
+    const auditedQuestions = preAudit.valid.length >= Math.min(2, effectiveCount)
+      ? preAudit.valid
+      : await auditAndSelfCorrectQuestionsWithSameAI(
+          mappedQuestions,
+          sourceRepresentation,
+          difficulty === 'mixed' ? 'medium' : difficulty,
+          effectiveChunks
+        );
     const groundingSource = `${sourceRepresentation}\n${(effectiveChunks || []).map(c => c.text).join('\n')}`;
     const groundedQuestions = auditedQuestions.filter(q => {
       const ok = isQuestionGroundedInSourceText(q, groundingSource);
@@ -5298,8 +5354,12 @@ Genera el JSON completo respetando la estructura exigida:`;
       return ok;
     });
     const compliantQuestions = filterCompliantQuestions(groundedQuestions);
+    const typeFiltered = customOptions?.allowedTypes
+      ? filterQuestionsByTypeFilters(compliantQuestions, customOptions.allowedTypes)
+      : compliantQuestions;
+    const poolToReturn = typeFiltered.length > 0 ? typeFiltered : compliantQuestions;
     const maxPerChunkInBatch = (effectiveChunks?.length || 0) >= effectiveCount ? 1 : 2;
-    return deduplicateAndDiversifyQuestions(compliantQuestions, [], {
+    return deduplicateAndDiversifyQuestions(poolToReturn, [], {
       kitTitle: kitContext?.title,
       maxPerChunk: maxPerChunkInBatch,
     });
@@ -5433,7 +5493,7 @@ export async function generateCompleteAIPedagogicalBatch(
 
   for (let stepIdx = 0; stepIdx < executionOrder.length; stepIdx++) {
     if (stepIdx > 0) {
-      await new Promise(resolve => setTimeout(resolve, 1100));
+      await new Promise(resolve => setTimeout(resolve, 600));
     }
     const sec = sections[executionOrder[stepIdx]];
     const secAcademicCount = sec.chunks.filter(c => !isNonAcademicBoilerplateChunk(c)).length || sec.chunks.length;
@@ -5571,6 +5631,194 @@ export async function generateCompleteAIPedagogicalBatch(
   onProgress?.(`Catálogo surtido generado con éxito: ${boundedQuestions.length} preguntas diversificadas de las ${totalSections} secciones del documento.`);
 
   return boundedQuestions;
+}
+
+/**
+ * Arranque rápido estilo Thea.study: genera en UNA sola llamada un primer lote de 5-6 preguntas
+ * distribuidas 1-a-1 desde el inicio, centro y final del documento para abrir Smart Study en ~5-8s.
+ */
+export async function generateInitialFastKitBatch(
+  rawText: string,
+  chunks?: DocumentChunk[],
+  onProgress?: (step: string) => void,
+  kitContext?: {
+    title?: string;
+    category?: string;
+  },
+  allowedTypes: SmartStudyTypeFilters = DEFAULT_SMART_STUDY_TYPE_FILTERS
+): Promise<{
+  questions: Question[];
+  sections: DocumentSection[];
+  coveredChunkIds: string[];
+}> {
+  const settings = getAISettings();
+  if (!settings.enabled) {
+    throw new Error('La integración de IA está desactivada. Actívala en el menú de Configuración de IA.');
+  }
+
+  const sections = partitionDocumentIntoSections(chunks, rawText);
+  const academicChunks = (chunks || []).filter(c => !isNonAcademicBoilerplateChunk(c));
+  const poolChunks = academicChunks.length > 0 ? academicChunks : (chunks || []);
+
+  const initialCount = poolChunks.length > 0
+    ? Math.min(6, Math.max(4, poolChunks.length))
+    : 5;
+
+  onProgress?.('Generando primer bloque equilibrado para entrar de inmediato a Smart Study...');
+
+  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
+  const slotPlan = poolChunks.length > 0
+    ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 5400)
+    : undefined;
+
+  const generated = await generateAIPedagogicalQuestions(
+    slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 7500),
+    slotPlan && slotPlan.slots.length > 0 ? slotPlan.slots.length : initialCount,
+    'mixed',
+    slotPlan && slotPlan.selectedChunks.length > 0 ? slotPlan.selectedChunks : chunks,
+    undefined,
+    [],
+    [],
+    kitContext,
+    slotPlan,
+    { allowedTypes }
+  );
+
+  const filtered = filterQuestionsByTypeFilters(generated, allowedTypes);
+  const safeInitial = deduplicateAndDiversifyQuestions(
+    filtered.length > 0 ? filtered : generated,
+    [],
+    {
+      kitTitle: kitContext?.title,
+      maxPerChunk: poolChunks.length >= 12 ? 1 : 2,
+    }
+  );
+
+  const coveredChunkIds = safeInitial
+    .map(q => q.sourceChunkId)
+    .filter((id): id is string => Boolean(id));
+
+  return {
+    questions: safeInitial,
+    sections,
+    coveredChunkIds,
+  };
+}
+
+/**
+ * Hidrata progresivamente las secciones restantes en segundo plano mientras el usuario ya practica,
+ * evitando bloquear la apertura del kit y evitando duplicados con planificación 1-a-1 por fragmento.
+ */
+export async function hydrateRemainingKitSections(params: {
+  rawText: string;
+  chunks?: DocumentChunk[];
+  existingQuestions: Question[];
+  kitContext?: { title?: string; category?: string };
+  allowedTypes?: SmartStudyTypeFilters;
+  onSectionBatch: (freshQuestions: Question[], step: number, totalSteps: number) => void;
+  signal?: AbortSignal;
+}): Promise<Question[]> {
+  const {
+    rawText,
+    chunks,
+    existingQuestions,
+    kitContext,
+    allowedTypes = DEFAULT_SMART_STUDY_TYPE_FILTERS,
+    onSectionBatch,
+    signal,
+  } = params;
+
+  const settings = getAISettings();
+  if (!settings.enabled || signal?.aborted) return [];
+
+  const fullSections = partitionDocumentIntoSections(chunks, rawText);
+  const sections = mergeSectionsForInitialBatch(fullSections, 6);
+  const executionOrder = computeSpreadSectionOrder(sections.length);
+  const totalAcademicChunks = (chunks || []).filter(c => !isNonAcademicBoilerplateChunk(c)).length || (chunks?.length || 0);
+  const maxPerChunkPolicy = totalAcademicChunks >= 12 ? 1 : 2;
+
+  const collected: Question[] = [...(existingQuestions || [])];
+  const addedAll: Question[] = [];
+  const coveredChunkIds = new Set<string>(
+    collected.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
+  );
+  const accumulatedTopics: string[] = collected.map(q => q.topic).filter(Boolean);
+  const accumulatedStems: string[] = collected.map(q => q.question.slice(0, 80)).filter(Boolean);
+  const diffBase: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
+
+  for (let stepIdx = 0; stepIdx < executionOrder.length; stepIdx++) {
+    if (signal?.aborted) break;
+    if (collected.length >= 28) break;
+
+    if (stepIdx > 0) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    if (signal?.aborted) break;
+
+    const sec = sections[executionOrder[stepIdx]];
+    const uncoveredInSec = sec.chunks.filter(c => !coveredChunkIds.has(c.id));
+    if (sec.chunks.length > 0 && uncoveredInSec.length === 0) {
+      continue;
+    }
+
+    const quota = Math.min(4, Math.max(2, uncoveredInSec.length || 3));
+    const offset = Math.max(0, sec.index - 1) % 3;
+    const schedule: Array<'easy' | 'medium' | 'hard'> = [
+      diffBase[offset % 3],
+      diffBase[(offset + 1) % 3],
+      diffBase[(offset + 2) % 3],
+    ];
+    const slotPlan = sec.chunks.length > 0
+      ? buildPerQuestionChunkPlan(sec.chunks, quota, coveredChunkIds, schedule, 5200)
+      : undefined;
+
+    try {
+      const batch = await generateAIPedagogicalQuestions(
+        sec.text,
+        slotPlan && slotPlan.slots.length > 0 ? slotPlan.slots.length : quota,
+        'mixed',
+        slotPlan && slotPlan.selectedChunks.length > 0 ? slotPlan.selectedChunks : sec.chunks,
+        {
+          sectionIndex: sec.index,
+          totalSections: sec.total,
+          sectionTitle: sec.title,
+          keyConcepts: sec.keywords,
+          pageRange: sec.startPage && sec.endPage ? `${sec.startPage} - ${sec.endPage}` : undefined,
+        },
+        accumulatedTopics.slice(-20),
+        accumulatedStems.slice(-12),
+        kitContext,
+        slotPlan,
+        { allowedTypes }
+      );
+      if (signal?.aborted) break;
+
+      const filteredBatch = filterQuestionsByTypeFilters(batch, allowedTypes);
+      const uniqueFresh = deduplicateAndDiversifyQuestions(
+        filteredBatch.length > 0 ? filteredBatch : batch,
+        collected,
+        {
+          kitTitle: kitContext?.title,
+          maxPerChunk: maxPerChunkPolicy,
+        }
+      );
+
+      if (uniqueFresh.length > 0) {
+        for (const q of uniqueFresh) {
+          if (q.sourceChunkId) coveredChunkIds.add(q.sourceChunkId);
+          if (q.topic) accumulatedTopics.push(q.topic);
+          if (q.question) accumulatedStems.push(q.question.slice(0, 80));
+          collected.push(q);
+          addedAll.push(q);
+        }
+        onSectionBatch(uniqueFresh, stepIdx + 1, executionOrder.length);
+      }
+    } catch (err) {
+      console.warn(`[hydrateRemainingKitSections] Sección ${sec.index} omitida en segundo plano:`, err);
+    }
+  }
+
+  return addedAll;
 }
 
 /**
@@ -7877,9 +8125,18 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
       );
 
       const parsed = safeParseAIJSON<any>(rawResponse);
-      if (parsed && Array.isArray(parsed.preguntas) && parsed.preguntas.length > 0) {
-        for (let pIdx = 0; pIdx < parsed.preguntas.length; pIdx++) {
-          const p = parsed.preguntas[pIdx];
+      const parsedQuestions: any[] | null = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.preguntas)
+          ? parsed.preguntas
+          : Array.isArray(parsed?.questions)
+            ? parsed.questions
+            : Array.isArray(parsed?.items)
+              ? parsed.items
+              : null;
+      if (parsedQuestions && parsedQuestions.length > 0) {
+        for (let pIdx = 0; pIdx < parsedQuestions.length; pIdx++) {
+          const p = parsedQuestions[pIdx];
           const detectedType = (p.tipo || p.type || '').toLowerCase();
           const { idealAnswer: idealAnswerRaw, keyPoints: keyPointsRaw } = parseShortAnswerPayload(p);
           let templateSentence = p.oracion_plantilla || p.templateSentence || undefined;
@@ -8192,20 +8449,40 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
     throw new Error('El modelo de IA no devolvió preguntas válidas en el formato esperado.');
   }
 
-  const auditedBatch = await auditAndSelfCorrectQuestionsWithSameAI(
+  const targetTypes = filterQuestionsByTypeFilters(
     collectedQuestions,
-    sourceRepresentation,
-    difficultyMap[level],
-    chunks
+    {
+      multipleChoice: options?.allowMultipleChoice !== false,
+      trueFalse: options?.allowTrueFalse !== false,
+      practical: options?.allowPractical !== false,
+      shortAnswer: options?.allowShortAnswer === true,
+    }
   );
+  const candidatesForAudit = targetTypes.length > 0 ? targetTypes : collectedQuestions;
+
+  const auditedBatch = candidatesForAudit.length >= Math.min(3, targetTotal)
+    ? auditAndFilterGeneratedQuestions(candidatesForAudit).valid
+    : await auditAndSelfCorrectQuestionsWithSameAI(
+        candidatesForAudit,
+        sourceRepresentation,
+        difficultyMap[level],
+        chunks
+      );
   const finalInspiredAnchor =
     !hasDirectMatch && topicQuery.trim()
       ? `\n${topicQuery.trim()} ${options?.kitTitle || ''} ${options?.kitCategory || ''}`
       : '';
   const finalGroundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}${finalInspiredAnchor}`;
-  return filterCompliantQuestions(
+  const finalValid = filterCompliantQuestions(
     auditedBatch.filter(q => isQuestionGroundedInSourceText(q, finalGroundingSource))
   );
+  const finalTyped = filterQuestionsByTypeFilters(finalValid, {
+    multipleChoice: options?.allowMultipleChoice !== false,
+    trueFalse: options?.allowTrueFalse !== false,
+    practical: options?.allowPractical !== false,
+    shortAnswer: options?.allowShortAnswer === true,
+  });
+  return finalTyped.length > 0 ? finalTyped : finalValid;
 }
 
 export interface DocumentClassification {
@@ -8217,6 +8494,7 @@ export interface DocumentClassification {
   color: string;
   detectedLanguage?: string;
   isForeign?: boolean;
+  sectionTitles?: Record<number, string>;
 }
 
 export const VALID_CONTENT_ICONS = [
@@ -8617,10 +8895,35 @@ const MAX_CLASSIFICATION_CACHE = 40;
  */
 export async function classifyDocumentWithAI(
   rawText: string,
-  chunks?: DocumentChunk[]
+  chunks?: DocumentChunk[],
+  sections?: DocumentSection[]
 ): Promise<DocumentClassification> {
   const settings = getAISettings();
   const langDetection = detectDocumentLanguage(rawText);
+  const sanitizeSectionTitleMap = (
+    rawMap: unknown,
+    secs?: DocumentSection[],
+    mainTitle?: string
+  ): Record<number, string> | undefined => {
+    if (!secs || secs.length <= 1) return undefined;
+    const out: Record<number, string> = {};
+    const used = new Set<string>();
+    const mainNorm = (mainTitle || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    const recordObj = rawMap && typeof rawMap === 'object' ? (rawMap as Record<string, unknown>) : {};
+    for (const s of secs) {
+      const candidate = String(recordObj[String(s.index)] ?? '').replace(/\s+/g, ' ').trim().slice(0, 48);
+      const norm = candidate.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9\s]/g, '').trim();
+      if (candidate.length >= 3 && norm && norm !== mainNorm && !used.has(norm)) {
+        out[s.index] = candidate;
+        used.add(norm);
+      } else {
+        const fallback = (s.title || `Sección ${s.index}`).slice(0, 48);
+        out[s.index] = fallback;
+        used.add(fallback.toLowerCase());
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
 
   if (!settings.enabled) {
     const fallbackMateria = 'General';
@@ -8635,6 +8938,7 @@ export async function classifyDocumentWithAI(
       color: visuals.color,
       detectedLanguage: langDetection.detectedLanguage,
       isForeign: langDetection.isForeign,
+      sectionTitles: sanitizeSectionTitleMap({}, sections, fallbackTema),
     };
   }
 
@@ -8645,7 +8949,8 @@ export async function classifyDocumentWithAI(
     sampleText = rawText.slice(0, 5000);
   }
 
-  const cacheKey = `${sampleText.length}:${sampleText.slice(0, 120)}:${sampleText.slice(-120)}`;
+  const secCount = sections?.length || 0;
+  const cacheKey = `${sampleText.length}:${sampleText.slice(0, 120)}:${sampleText.slice(-120)}:sec${secCount}`;
   const cached = classificationCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -8697,11 +9002,23 @@ FORMATO DE SALIDA (EXCLUSIVAMENTE OBJETO JSON VÁLIDO):
   "materia": "Materia o disciplina académica específica en español",
   "descripcion": "Descripción concisa en 1-2 líneas del contenido educativo en español.",
   "palabras_clave": ["concepto1", "concepto2", "concepto3"],
-  "icono_sugerido": "Lungs"
+  "icono_sugerido": "Lungs"${
+    sections && sections.length > 1
+      ? ',\n  "titulos_secciones": { "1": "Título corto único 1 (2-5 palabras)", "2": "Título corto único 2 (2-5 palabras)" }'
+      : ''
+  }
 }`;
 
+  const sectionsPreview =
+    sections && sections.length > 1
+      ? `\n\nBLOQUES DEL DOCUMENTO (asigna en "titulos_secciones" un título corto único de 2 a 5 palabras en español para cada número SIN repetir el título general ni repetir palabras genéricas entre bloques):\n${sections
+          .slice(0, 12)
+          .map(s => `${s.index}: ${(s.text || '').replace(/\s+/g, ' ').trim().slice(0, 180)}`)
+          .join('\n')}`
+      : '';
+
   const userPrompt = `Analiza este fragmento del documento y clasifícalo en formato JSON (100% en español):
-${sampleText}`;
+${sampleText}${sectionsPreview}`;
 
   try {
     const rawResponse = await queryAICompletion(
@@ -8723,6 +9040,7 @@ ${sampleText}`;
     const palabrasClave = Array.isArray(parsed.palabras_clave) ? parsed.palabras_clave.map(String) : [];
     const aiSuggestedIcon = typeof parsed.icono_sugerido === 'string' ? parsed.icono_sugerido.trim() : undefined;
     const visuals = inferContentVisuals(tema, sampleText, palabrasClave, materia, aiSuggestedIcon);
+    const sectionTitles = sanitizeSectionTitleMap(parsed.titulos_secciones, sections, tema);
 
     const result: DocumentClassification = {
       tema,
@@ -8733,6 +9051,7 @@ ${sampleText}`;
       color: visuals.color,
       detectedLanguage: langDetection.detectedLanguage,
       isForeign: langDetection.isForeign,
+      sectionTitles,
     };
 
     if (classificationCache.size >= MAX_CLASSIFICATION_CACHE) {
@@ -8756,7 +9075,97 @@ ${sampleText}`;
       color: visuals.color,
       detectedLanguage: langDetection.detectedLanguage,
       isForeign: langDetection.isForeign,
+      sectionTitles: sanitizeSectionTitleMap({}, sections, fallbackTema),
     };
+  }
+}
+
+/**
+ * Genera retroactivamente títulos cortos y únicos por sección para kits ya guardados
+ * cuyos encabezados eran repetitivos (ej. título de archivo repetido en todas las diapositivas).
+ */
+export async function generateSectionTitlesWithAI(
+  sections: DocumentSection[],
+  kitTitle?: string
+): Promise<Record<number, string>> {
+  const settings = getAISettings();
+  if (!settings.enabled || sections.length <= 1) {
+    return {};
+  }
+
+  const systemPrompt = `Asigna un título corto, descriptivo y ÚNICO en español (2 a 5 palabras) para cada bloque del documento.
+PROHIBIDO usar nombres de archivo (.pdf), marcadores como [Página 4], encabezados "MATERIAL DE ESTUDIO" o repetir "${kitTitle || 'Material de Estudio'}".
+Responde ÚNICAMENTE con JSON válido:
+{ "titulos": { "1": "...", "2": "..." } }`;
+
+  const userPrompt = sections
+    .slice(0, 12)
+    .map(s => {
+      const cleanedSnippet = (s.text || '')
+        .replace(/===\s*MATERIAL\s+DE\s+ESTUDIO[^=\n]*===/gi, ' ')
+        .replace(/\[?\s*(?:P[aá]gina|Page|P[aá]g\.?|Diapositiva|Slide)\s*\d+\s*\]?/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 240);
+      return `${s.index}: ${cleanedSnippet}`;
+    })
+    .join('\n');
+
+  try {
+    const raw = await queryAICompletion(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      true,
+      undefined,
+      { max_tokens: 450 }
+    );
+    const parsed = safeParseAIJSON<any>(raw);
+    const mapObj: Record<string, unknown> | null =
+      parsed?.titulos && typeof parsed.titulos === 'object'
+        ? parsed.titulos
+        : parsed?.titles && typeof parsed.titles === 'object'
+          ? parsed.titles
+          : parsed?.secciones && typeof parsed.secciones === 'object'
+            ? parsed.secciones
+            : parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? parsed
+              : null;
+    if (!mapObj) return {};
+
+    const out: Record<number, string> = {};
+    const used = new Set<string>();
+    let validAiCount = 0;
+
+    for (const s of sections) {
+      const rawTitle = String(mapObj[String(s.index)] ?? '')
+        .replace(/^[•●▪▫‣\-–—*"']+\s*/, '')
+        .replace(/["']+$/, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 48);
+      const norm = rawTitle.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+      if (rawTitle.length >= 3 && !isNoisyOrGenericSectionTitle(rawTitle) && norm && !used.has(norm)) {
+        out[s.index] = rawTitle;
+        used.add(norm);
+        validAiCount++;
+      } else if (!isNoisyOrGenericSectionTitle(s.title)) {
+        const cleanSec = s.title.replace(/^[•●▪▫‣\-–—*]+\s*/, '').trim().slice(0, 48);
+        const secNorm = cleanSec.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+        if (cleanSec.length >= 3 && secNorm && !used.has(secNorm)) {
+          out[s.index] = cleanSec;
+          used.add(secNorm);
+        }
+      }
+    }
+
+    if (validAiCount < Math.ceil(sections.length / 2)) {
+      return {};
+    }
+    return out;
+  } catch {
+    return {};
   }
 }
 

@@ -21,7 +21,10 @@ import { recoverAndPurgeCorruptedKeys } from './utils/storageKeys';
 import { revokeAllAzureAudioUrls } from './services/azureEdgeTtsService';
 import { revokeAllPodcastAudioUrls, savePodcastSettings } from './services/geminiAudioService';
 import { googleDriveService } from './services/googleDriveService';
-import { resetAISettingsToDefault, saveAISettings } from './services/aiService';
+import { hydrateRemainingKitSections, resetAISettingsToDefault, saveAISettings } from './services/aiService';
+import { attachQuestionRagMetadata } from './engine/contentProcessor';
+import { deduplicateAndDiversifyQuestions } from './engine/topicInterleaving';
+import { DEFAULT_SMART_STUDY_TYPE_FILTERS } from './engine/smartStudyPlanner';
 import type { InputTab } from './components/CreateStudyKitView';
 import { restoreCustomMateriasAsync } from './services/materiaService';
 import { initUltraLightSmoothScroll, resetUltraLightSmoothScroll } from './utils/smoothScroll';
@@ -198,6 +201,16 @@ export const App: React.FC = () => {
   const isStartupHydrationRef = useRef(true);
   const modeCleanupTimerRef = useRef<any>(null);
   const activeImportKeyRef = useRef<string | null>(null);
+  const [hydratingKitIds, setHydratingKitIds] = useState<Set<string>>(() => new Set());
+  const hydrationControllersRef = useRef<Map<string, AbortController>>(new Map());
+
+  useEffect(() => {
+    const controllers = hydrationControllersRef.current;
+    return () => {
+      controllers.forEach(ctrl => ctrl.abort());
+      controllers.clear();
+    };
+  }, []);
 
   useEffect(() => {
     const unsubscribe = googleDriveService.subscribe((state) => {
@@ -392,6 +405,9 @@ export const App: React.FC = () => {
     }
     return initialKits;
   });
+
+  const kitsRef = useRef<StudyKit[]>(kits);
+  kitsRef.current = kits;
 
   // Selección inicial del kit activo (soporta detección de ID en rutas jerárquicas /study/:id y /smartStudy/:id)
   const [currentKit, setCurrentKit] = useState<StudyKit | null>(() => {
@@ -1228,6 +1244,115 @@ export const App: React.FC = () => {
       });
     }
     handleSelectMode('smart-study', true);
+
+    // Hidratar en segundo plano las secciones restantes si el documento tiene más fragmentos por cubrir
+    const chunkCount = kitWithTime.chunks?.length || 0;
+    const qCount = kitWithTime.questions?.length || 0;
+    if (chunkCount > qCount && qCount < 20 && (kitWithTime.sourceText?.length || 0) > 120) {
+      const kitId = kitWithTime.id;
+      const userId = currentUser ? currentUser.id : null;
+      hydrationControllersRef.current.get(kitId)?.abort();
+      const controller = new AbortController();
+      hydrationControllersRef.current.set(kitId, controller);
+
+      setHydratingKitIds(prev => {
+        const next = new Set(prev);
+        next.add(kitId);
+        return next;
+      });
+
+      let allowedForHydration = DEFAULT_SMART_STUDY_TYPE_FILTERS;
+      try {
+        const rawFilter = localStorage.getItem(`thea_study_type_filters_${kitId}`);
+        if (rawFilter) {
+          const parsed = JSON.parse(rawFilter);
+          allowedForHydration = {
+            multipleChoice: parsed.multipleChoice !== false,
+            trueFalse: parsed.trueFalse !== false,
+            practical: parsed.practical !== false,
+            shortAnswer: parsed.shortAnswer === true,
+          };
+        }
+      } catch {}
+
+      let addedQuestionsCount = 0;
+      const rawSource = kitWithTime.sourceText || kitWithTime.description;
+      const sourceChunks = kitWithTime.chunks || [];
+      const sourceAssets = kitWithTime.assets || [];
+
+      void hydrateRemainingKitSections({
+        rawText: rawSource,
+        chunks: sourceChunks,
+        existingQuestions: kitWithTime.questions || [],
+        kitContext: { title: kitWithTime.title, category: kitWithTime.category },
+        allowedTypes: allowedForHydration,
+        signal: controller.signal,
+        onSectionBatch: (freshBatch) => {
+          if (controller.signal.aborted || !freshBatch || freshBatch.length === 0) return;
+          for (const q of freshBatch) {
+            attachQuestionRagMetadata(q, sourceChunks, sourceAssets);
+          }
+
+          setKits(prevKits => {
+            const target = prevKits.find(k => k.id === kitId);
+            if (!target) return prevKits;
+            const freshUnique = deduplicateAndDiversifyQuestions(freshBatch, target.questions || [], {
+              kitTitle: target.title,
+              maxPerChunk: sourceChunks.length >= 12 ? 1 : 2,
+            });
+            if (freshUnique.length === 0) return prevKits;
+            addedQuestionsCount += freshUnique.length;
+            const updatedTarget: StudyKit = {
+              ...target,
+              questions: [...(target.questions || []), ...freshUnique],
+              updatedAt: Date.now(),
+            };
+            const strippedTarget = stripAssetDataUrlsFromKit(updatedTarget, true);
+            const nextList = prevKits.map(k => (k.id === kitId ? strippedTarget : k));
+            kitsRef.current = nextList;
+            return nextList;
+          });
+
+          setCurrentKit(prevCurr => {
+            if (!prevCurr || prevCurr.id !== kitId) return prevCurr;
+            const freshUnique = deduplicateAndDiversifyQuestions(freshBatch, prevCurr.questions || [], {
+              kitTitle: prevCurr.title,
+              maxPerChunk: sourceChunks.length >= 12 ? 1 : 2,
+            });
+            if (freshUnique.length === 0) return prevCurr;
+            return stripAssetDataUrlsFromKit(
+              {
+                ...prevCurr,
+                questions: [...(prevCurr.questions || []), ...freshUnique],
+                updatedAt: Date.now(),
+              },
+              true
+            );
+          });
+
+          setTimeout(() => {
+            if (controller.signal.aborted) return;
+            try {
+              authService.saveUserKits(userId, kitsRef.current);
+              authService.saveUserKitsAsync(userId, kitsRef.current).catch(() => {});
+            } catch {}
+          }, 60);
+        },
+      })
+        .catch(() => {})
+        .finally(() => {
+          hydrationControllersRef.current.delete(kitId);
+          setHydratingKitIds(prev => {
+            if (!prev.has(kitId)) return prev;
+            const next = new Set(prev);
+            next.delete(kitId);
+            return next;
+          });
+          if (userId && addedQuestionsCount > 0 && !controller.signal.aborted) {
+            googleDriveService.scheduleAutoSync(userId, kitsRef.current, 1200);
+          }
+        });
+    }
   };
 
   const handleUpdateKit = (updatedKit: StudyKit) => {
@@ -1280,6 +1405,8 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteKit = (kitId: string) => {
+    hydrationControllersRef.current.get(kitId)?.abort();
+    hydrationControllersRef.current.delete(kitId);
     const targetKit = kits.find(k => k.id === kitId);
     recordDeletedKitId(kitId, targetKit?.updatedAt);
     authService.removeFlashcardProgress(currentUser ? currentUser.id : null, kitId);
@@ -1514,6 +1641,7 @@ export const App: React.FC = () => {
                 key={currentKit.id}
                 kit={currentKit}
                 userId={currentUser?.id || authService.getCurrentUser()?.id || null}
+                isHydratingQuestions={hydratingKitIds.has(currentKit.id)}
                 onUpdateKit={handleUpdateKit}
                 onNavigate={handleNavigate}
                 onShareKit={(k) => setKitToShare({ kit: k })}

@@ -214,20 +214,17 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         }
       } else if (activeTab === 'text') {
         setProcessStep('Procesando apuntes y notas...');
-        await delay(300);
         if (!textInput.trim()) throw new Error('Escribe o pega tu material de estudio en el campo de texto.');
         rawText = textInput;
         if (!autoTitle) autoTitle = textInput.split('\n')[0].slice(0, 60) || 'Mi Material de Estudio';
       } else if (activeTab === 'youtube') {
         setProcessStep('Extrayendo transcripción del video...');
-        await delay(300);
         if (!youtubeURL.trim()) throw new Error('Pega la URL del video de YouTube.');
         const yt = await extractFromYouTube(youtubeURL);
         rawText = yt.text;
         if (!autoTitle) autoTitle = yt.title;
       } else if (activeTab === 'file') {
         setProcessStep('Extrayendo y unificando contenido de los materiales subidos...');
-        await delay(300);
         if (uploadedMaterials.length === 0) throw new Error('Selecciona al menos un archivo para subir a este kit.');
         
         rawText = uploadedMaterials
@@ -266,7 +263,6 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         }
       } else if (activeTab === 'link') {
         setProcessStep('Rastreando y leyendo página web con Jina AI...');
-        await delay(300);
         if (!linkURL.trim()) throw new Error('Pega la URL de la página web.');
         const urlData = await extractFromURL(linkURL);
         rawText = urlData.text;
@@ -274,8 +270,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       }
 
       // Step 2: Generate questions
-      setProcessStep('Analizando núcleos pedagógicos y formulando preguntas con sentido...');
-      await delay(500);
+      setProcessStep('Analizando núcleos pedagógicos y formulando el bloque inicial...');
 
       // Process questions with AI Pedagogical Engine, Multimodal RAG and AI Classification
       const processed = await processContentAsync(
@@ -1145,8 +1140,3 @@ const FeatureItem: React.FC<{ icon: React.ReactNode; text: string }> = ({ icon, 
     <span>{text}</span>
   </div>
 );
-
-// Utility
-function delay(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}

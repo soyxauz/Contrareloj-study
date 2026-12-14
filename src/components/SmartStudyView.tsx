@@ -57,6 +57,7 @@ import { useTheme } from '../services/themeService';
 import {
   buildPerQuestionChunkPlan,
   generateAIPedagogicalQuestions,
+  generateSectionTitlesWithAI,
   generateSocraticReformulatedQuestion,
   generateTargetedPedagogicalQuestions,
   mergeRecalibratedLevelQuestions,
@@ -96,7 +97,11 @@ import {
   LearnMoreAccordion,
 } from './smart-study';
 import {
+  DEFAULT_SMART_STUDY_TYPE_FILTERS,
   computeDynamicChunkCap,
+  filterQuestionsByTypeFilters,
+  hasDuplicateOrGenericSectionTitles,
+  isQuestionAllowedByFilters,
   scoreMatchingAttempt,
   scoreMultiSelectAttempt,
   scoreOrderingAttempt,
@@ -303,6 +308,7 @@ function resolveHistoryQuestionForModal(item: StudyHistoryItem, kitQuestions: Qu
 interface SmartStudyViewProps {
   kit: StudyKit;
   userId?: string | null;
+  isHydratingQuestions?: boolean;
   onUpdateKit?: (updatedKit: StudyKit) => void;
   onNavigate?: (mode: StudyMode) => void;
   onShareKit?: (kit: StudyKit) => void;
@@ -448,7 +454,7 @@ export function sanitizeQuestionStructure(q: Question, allKitQuestions?: Questio
 
 const normalizeQId = (id: string): string => (!id ? '' : id.replace(/^(?:tf-|sa-|mc-|dd-|drag-drop-)/, ''));
 
-export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onUpdateKit, onNavigate, onShareKit }) => {
+export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydratingQuestions = false, onUpdateKit, onNavigate, onShareKit }) => {
   // Conversion automatica de preguntas obsoletas de tipo 'image-labeling' a formato conceptual
   useEffect(() => {
     const needsConversion = kit?.questions?.some(q =>
@@ -867,19 +873,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     return Math.min(3, Math.max(1, Number(raw) || 1)) as 1 | 2 | 3;
   });
   const [targetLevel, setTargetLevel] = useState<1 | 2 | 3>(() => activePracticeLevel);
-  const [targetTopic, setTargetTopic] = useState<string>(() => {
-    return kit?.targetTopic || (savedSession as any)?.targetTopic || (typeof localStorage !== 'undefined' ? localStorage.getItem(`thea_study_target_topic_${kit?.id}`) : null) || '';
-  });
-
-  // Mantener sincronizado el tema activo del kit
-  useEffect(() => {
-    if (kit?.id) {
-      const persisted = kit.targetTopic || (typeof localStorage !== 'undefined' ? localStorage.getItem(`thea_study_target_topic_${kit.id}`) : null) || '';
-      if (persisted) {
-        setTargetTopic(persisted);
-      }
-    }
-  }, [kit?.id, kit?.targetTopic]);
   const targetCount = 10;
   const [isGeneratingTargeted, setIsGeneratingTargeted] = useState(false);
   const [targetSuccessNotice, setTargetSuccessNotice] = useState('');
@@ -895,20 +888,20 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           multipleChoice: parsed.multipleChoice !== false,
           trueFalse: parsed.trueFalse !== false,
           practical: parsed.practical !== false,
-          shortAnswer: parsed.shortAnswer !== false,
+          shortAnswer: parsed.shortAnswer === true,
         };
         if (restored.multipleChoice || restored.trueFalse || restored.practical || restored.shortAnswer) {
           return restored;
         }
       }
     } catch {}
-    return {
-      multipleChoice: true,
-      shortAnswer: true,
-      trueFalse: true,
-      practical: true,
-    };
+    return { ...DEFAULT_SMART_STUDY_TYPE_FILTERS };
   });
+
+  const isCategoryAllowed = useCallback(
+    (q: Question) => isQuestionAllowedByFilters(q, typeFilters),
+    [typeFilters]
+  );
 
   const toggleTypeFilter = (key: keyof SmartStudyTypeFilters) => {
     setTypeFilters(prev => {
@@ -1268,9 +1261,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
               .join('\n\n')
           : '';
 
-      const generated = await generateTargetedPedagogicalQuestions(
+      const rawTargeted = await generateTargetedPedagogicalQuestions(
         focusedSourceText || kit.sourceText || kit.description,
-        targetTopic,
+        '',
         effectiveCalibratedLevel,
         targetCount,
         targetChunksPool,
@@ -1285,6 +1278,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           customDirections: customDirections.trim() || undefined,
         }
       );
+      const generated = filterQuestionsByTypeFilters(rawTargeted, typeFilters);
 
       if (generated && generated.length > 0) {
         // Se adopta la dificultad seleccionada para la práctica
@@ -1335,16 +1329,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         seenQuestionIdsRef.current = new Set([firstTargetedQ.id]);
         answeredQuestionIdsRef.current = preservedAnswered;
 
-        const cleanTopic = targetTopic.trim();
-        if (cleanTopic) {
-          try {
-            localStorage.setItem(`thea_study_target_topic_${kit.id}`, cleanTopic);
-          } catch {}
-        } else {
-          try {
-            localStorage.removeItem(`thea_study_target_topic_${kit.id}`);
-          } catch {}
-        }
+        try {
+          localStorage.removeItem(`thea_study_target_topic_${kit.id}`);
+        } catch {}
 
         // Reemplazar solo las preguntas pendientes del nivel/enfoque seleccionado, preservando los demás niveles y las ya dominadas
         const updatedQuestions = mergeRecalibratedLevelQuestions(
@@ -1356,7 +1343,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         if (onUpdateKit) {
           onUpdateKit({
             ...kit,
-            targetTopic: cleanTopic || undefined,
+            targetTopic: undefined,
             questions: updatedQuestions,
           });
         }
@@ -1366,7 +1353,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           currentIndex: 0,
           level,
           activePracticeLevel: effectiveCalibratedLevel,
-          targetTopic: cleanTopic || undefined,
+          targetTopic: undefined,
           difficultyMode,
           selectedSectionIndices,
           customDirections: customDirections.trim() || undefined,
@@ -1405,7 +1392,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         });
 
         setTargetSuccessNotice(
-          `Se generaron ${generated.length} preguntas de Nivel ${effectiveCalibratedLevel} ${targetTopic.trim() ? `sobre "${targetTopic.trim()}"` : ''} listas para responder.`
+          `Se generaron ${generated.length} preguntas de Nivel ${effectiveCalibratedLevel} listas para responder.`
         );
 
         setTimeout(() => {
@@ -1427,10 +1414,45 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   const lastPrefetchAtRef = useRef<number>(0);
   const recentPrefetchedSectionsRef = useRef<number[]>([]);
 
-  const documentSections = React.useMemo(
+  const rawDocumentSections = React.useMemo(
     () => partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description),
     [kit.id, kit.chunks, kit.sourceText, kit.description]
   );
+
+  const documentSections = React.useMemo(
+    () =>
+      rawDocumentSections.map(sec => {
+        const aiTitle = kit.sectionTitles?.[sec.index];
+        return aiTitle && aiTitle.trim().length >= 3
+          ? { ...sec, title: aiTitle.trim() }
+          : sec;
+      }),
+    [rawDocumentSections, kit.sectionTitles]
+  );
+
+  const sectionTitlesRequestedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!kit?.id || !onUpdateKit || rawDocumentSections.length <= 1) return;
+    if (!hasDuplicateOrGenericSectionTitles(rawDocumentSections, kit.sectionTitles)) return;
+    if (sectionTitlesRequestedRef.current.has(kit.id)) return;
+    sectionTitlesRequestedRef.current.add(kit.id);
+    let cancelled = false;
+    void generateSectionTitlesWithAI(rawDocumentSections, kit.title)
+      .then(titles => {
+        if (cancelled || !titles || Object.keys(titles).length === 0) return;
+        onUpdateKit({
+          ...kit,
+          sectionTitles: {
+            ...(kit.sectionTitles || {}),
+            ...titles,
+          },
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [kit?.id, kit?.title, kit?.sectionTitles, rawDocumentSections, onUpdateKit]);
 
   const getQuestionSectionIndex = useCallback((q: Question): number => {
     for (const s of documentSections) {
@@ -1463,7 +1485,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     const targetDiff = activeLevel === level && difficultyMode !== 'auto'
       ? adaptiveDiff
       : (activeLevel === 1 ? 'easy' : activeLevel === 2 ? 'medium' : 'hard');
-    const resolvedPracticeLvl: 1 | 2 | 3 = targetDiff === 'easy' ? 1 : targetDiff === 'medium' ? 2 : 3;
     const eligibleSections =
       selectedSectionIndices.length > 0
         ? documentSections.filter(s => selectedSectionIndices.includes(s.index))
@@ -1476,7 +1497,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       false
     );
 
-    const currentPool = compliantQuestions.filter(q => (q.difficulty || 'easy') === targetDiff);
+    const currentPool = compliantQuestions.filter(
+      q => (q.difficulty || 'easy') === targetDiff && isQuestionAllowedByFilters(q, typeFilters)
+    );
     const unmasteredInPool = currentPool.filter(q => !isQuestionCorrectlyAnswered(q.id));
     const unseenInPool = currentPool.filter(q => !isQuestionAnswered(q.id) && !isQuestionCorrectlyAnswered(q.id));
     const remainingAhead = unmasteredInPool.length - (activeIndex + 1);
@@ -1524,63 +1547,41 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             : undefined,
         };
 
-        const activeTopic = targetTopic.trim() || kit.targetTopic?.trim();
         const sectionChunks = selection.prioritizedChunks.length > 0
           ? selection.prioritizedChunks
           : (targetSection.chunks.length > 0 ? targetSection.chunks : kit.chunks);
-        let generated: Question[] = [];
 
-        if (activeTopic) {
-          generated = await generateTargetedPedagogicalQuestions(
-            selection.prioritizedText || targetSection.text || kit.sourceText || kit.description,
-            activeTopic,
-            resolvedPracticeLvl,
-            5,
-            sectionChunks,
-            existingSubtopics,
-            {
-              kitTitle: kit.title,
-              kitCategory: kit.category,
-              allowShortAnswer: typeFilters.shortAnswer,
-              allowMultipleChoice: typeFilters.multipleChoice,
-              allowTrueFalse: typeFilters.trueFalse,
-              allowPractical: typeFilters.practical,
-              customDirections: customDirections.trim() || undefined,
-              revisitRound: dynamicCap,
-            }
-          );
-        } else {
-          const levelCoveredChunkIds = new Set(
-            currentPool.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
-          );
-          const prefetchSlotPlan = sectionChunks && sectionChunks.length > 0
-            ? buildPerQuestionChunkPlan(
-                sectionChunks,
-                5,
-                levelCoveredChunkIds,
-                [targetDiff, targetDiff, targetDiff, targetDiff, targetDiff],
-                5400
-              )
-            : undefined;
-          generated = await generateAIPedagogicalQuestions(
-            prefetchSlotPlan && prefetchSlotPlan.compactSourceText
-              ? prefetchSlotPlan.compactSourceText
-              : (selection.prioritizedText || targetSection.text),
-            prefetchSlotPlan && prefetchSlotPlan.slots.length > 0 ? prefetchSlotPlan.slots.length : 5,
-            targetDiff,
-            prefetchSlotPlan && prefetchSlotPlan.selectedChunks.length > 0 ? prefetchSlotPlan.selectedChunks : sectionChunks,
-            sectionMeta,
-            existingSubtopics,
-            existingStems,
-            { title: kit.title, category: kit.category },
-            prefetchSlotPlan,
-            {
-              customDirections: customDirections.trim() || undefined,
-              revisitRound: dynamicCap,
-              allowedTypes: typeFilters,
-            }
-          );
-        }
+        const levelCoveredChunkIds = new Set(
+          currentPool.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
+        );
+        const prefetchSlotPlan = sectionChunks && sectionChunks.length > 0
+          ? buildPerQuestionChunkPlan(
+              sectionChunks,
+              5,
+              levelCoveredChunkIds,
+              [targetDiff, targetDiff, targetDiff, targetDiff, targetDiff],
+              5400
+            )
+          : undefined;
+        const rawGenerated = await generateAIPedagogicalQuestions(
+          prefetchSlotPlan && prefetchSlotPlan.compactSourceText
+            ? prefetchSlotPlan.compactSourceText
+            : (selection.prioritizedText || targetSection.text),
+          prefetchSlotPlan && prefetchSlotPlan.slots.length > 0 ? prefetchSlotPlan.slots.length : 5,
+          targetDiff,
+          prefetchSlotPlan && prefetchSlotPlan.selectedChunks.length > 0 ? prefetchSlotPlan.selectedChunks : sectionChunks,
+          sectionMeta,
+          existingSubtopics,
+          existingStems,
+          { title: kit.title, category: kit.category },
+          prefetchSlotPlan,
+          {
+            customDirections: customDirections.trim() || undefined,
+            revisitRound: dynamicCap,
+            allowedTypes: typeFilters,
+          }
+        );
+        const generated = filterQuestionsByTypeFilters(rawGenerated, typeFilters);
 
         if (generated.length > 0 && onUpdateKit) {
           const fresh = deduplicateAndDiversifyQuestions(generated, compliantQuestions, {
@@ -1590,7 +1591,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           if (fresh.length > 0) {
             onUpdateKit({
               ...kit,
-              targetTopic: activeTopic || kit.targetTopic,
+              targetTopic: undefined,
               questions: [...compliantQuestions, ...fresh],
             });
           }
@@ -1601,7 +1602,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         isAutoGeneratingRef.current = false;
       }
     }
-  }, [kit, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, targetTopic, typeFilters, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+  }, [kit, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, typeFilters, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Disparar verificación y generación continua al cambiar de nivel o avanzar índice
   useEffect(() => {
@@ -1649,7 +1650,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     excludeQuestionId?: string
   ): Question => {
     if (inReinforcement && queue.length > 0) {
-      return queue[0];
+      const allowedErrQueue = queue.filter(q => isCategoryAllowed(sanitizeQuestionStructure(q, kit.questions)));
+      if (allowedErrQueue.length > 0) {
+        return allowedErrQueue[0];
+      }
     }
 
     // Helper interno para sellar y registrar la firma de la pregunta elegida (Intercalado Thea Engine)
@@ -1686,7 +1690,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     const canTriggerErrorReview = (targetIndex - lastErrorReviewTriggerIndexRef.current) >= 3;
 
     const readyReviewIndex = canTriggerErrorReview
-      ? scheduledErrorReviewsRef.current.findIndex(r => r.targetIndex <= targetIndex)
+      ? scheduledErrorReviewsRef.current.findIndex(
+          r => r.targetIndex <= targetIndex && isCategoryAllowed(sanitizeQuestionStructure(r.question, kit.questions))
+        )
       : -1;
 
     if (readyReviewIndex !== -1) {
@@ -1748,6 +1754,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       socraticTarget.reformulatedQuestion &&
       socraticTarget.reformulatedQuestion.id !== excludeQuestionId &&
       !completedSocraticIdsRef.current.has(socraticTarget.reformulatedQuestion.id) &&
+      isCategoryAllowed(sanitizeQuestionStructure(socraticTarget.reformulatedQuestion, kit.questions)) &&
       explainStrictGeneratedQuestionLogicalDefect(
         sanitizeQuestionStructure(socraticTarget.reformulatedQuestion, kit.questions)
       ) === null
@@ -1966,14 +1973,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       }
     }
 
-    // Prioridad 2b: Buscar cualquier no respondida ni dominada del nivel
+    // Prioridad 2b: Buscar cualquier no respondida ni dominada del nivel que cumpla el filtro activo
     for (const i of shuffledIndices) {
       const candidate = pool[i];
       if (
         candidate.id !== excludeQuestionId &&
         !skippedQuestionIdsRef.current.has(candidate.id) &&
         !isQuestionAnswered(candidate.id) &&
-        !isConceptOrQuestionMastered(candidate)
+        !isConceptOrQuestionMastered(candidate) &&
+        isCategoryAllowed(candidate)
       ) {
         return finalizeQuestionSelection(candidate);
       }
@@ -1981,7 +1989,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
     // Prioridad 3: Si ya se respondieron/dominaron todas las de este nivel, activar prefetch IA y buscar en OTROS niveles preguntas no dominadas
     checkAndPrefetchQuestions(targetLevel, targetIndex);
-    const unmasteredAnywhere = compliantKit.filter(q => q.id !== excludeQuestionId && !isConceptOrQuestionMastered(q));
+    const unmasteredAnywhere = compliantKit.filter(
+      q => q.id !== excludeQuestionId && !isConceptOrQuestionMastered(q) && isCategoryAllowed(q)
+    );
     if (unmasteredAnywhere.length > 0) {
       unmasteredAnywhere.sort((a, b) => {
         const penA = calculateInterleavingPenalty(
@@ -2019,8 +2029,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     // REGLA DEL USUARIO: Cero repetición de conceptos dominados.
     // Únicamente se permite repetición a través del Método Socrático:
     // 4.1. Repaso espaciado de preguntas que fueron falladas y aún requieren refuerzo
-    if (scheduledErrorReviewsRef.current.length > 0 && canTriggerErrorReview) {
-      const pendingReview = scheduledErrorReviewsRef.current.shift()!;
+    const allowedScheduledIdx = scheduledErrorReviewsRef.current.findIndex(
+      r => isCategoryAllowed(sanitizeQuestionStructure(r.question, kit.questions))
+    );
+    if (allowedScheduledIdx !== -1 && canTriggerErrorReview) {
+      const [pendingReview] = scheduledErrorReviewsRef.current.splice(allowedScheduledIdx, 1);
       lastErrorReviewTriggerIndexRef.current = targetIndex;
       scheduledErrorReviewsRef.current.forEach((item, idx) => {
         item.targetIndex = Math.max(item.targetIndex, targetIndex + 3 + idx * 3);
@@ -2028,7 +2041,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       return finalizeQuestionSelection(pendingReview.question);
     }
 
-    const failedUnmastered = pool.filter(q => q.id !== excludeQuestionId && !isQuestionCorrectlyAnswered(q.id));
+    const failedUnmastered = pool.filter(
+      q => q.id !== excludeQuestionId && !isQuestionCorrectlyAnswered(q.id) && isCategoryAllowed(q)
+    );
     if (failedUnmastered.length > 0) {
       failedUnmastered.sort((a, b) => {
         const penA = calculateInterleavingPenalty(
@@ -2065,19 +2080,34 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     // 4.2. Si absolutamente todas las preguntas del kit fueron respondidas correctamente y no hay errores pendientes:
     // El estudiante ha dominado la totalidad del catálogo disponible.
     // Disparar inmediatamente generación de nuevas preguntas para expandir el banco por partes del documento:
-    checkAndPrefetchQuestions(targetLevel, targetIndex);
+    const allowedInPool = pool.filter(isCategoryAllowed);
+    const allowedInKit = compliantKit.filter(isCategoryAllowed);
+    const fallbackPool = allowedInPool.length > 0 ? allowedInPool : allowedInKit;
+    if (fallbackPool.length === 0) {
+      checkAndPrefetchQuestions(targetLevel, targetIndex, true);
+      return {
+        id: 'thea-placeholder-loading',
+        question: 'Generando preguntas del tipo seleccionado...',
+        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+        correctIndex: 0,
+        explanation: 'Preparando preguntas filtradas.',
+        difficulty: 'easy',
+        topic: 'General',
+        type: 'multiple-choice',
+      };
+    }
 
-    // Evitar loop infinito de repetición: mostrar hito de nivel completado o felicitación
-    setShowLevelCompleteModal(true);
+    // Disparar recarga en segundo plano sin abrir el modal de "Nivel Superado" hasta cumplir el objetivo real del nivel
+    checkAndPrefetchQuestions(targetLevel, targetIndex, true);
 
     // Retorno seguro con la pregunta menos reciente solo para mantener el render mientras carga el nuevo lote
     const recentHistoryQIds = (historyRef.current || [])
       .map((h: any) => h?.questionId)
       .filter(Boolean);
 
-    let bestCandidate = pool[0];
+    let bestCandidate = fallbackPool[0];
     let maxDistance = -1;
-    for (const candidate of pool) {
+    for (const candidate of fallbackPool) {
       if (candidate.id === excludeQuestionId) continue;
       const lastIndexInHistory = recentHistoryQIds.lastIndexOf(candidate.id);
       const distance = lastIndexInHistory === -1 ? 9999 : (recentHistoryQIds.length - 1 - lastIndexInHistory);
@@ -2088,13 +2118,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     }
 
     return finalizeQuestionSelection(bestCandidate);
-  }, [kit.questions, kit.title, socraticProfile, typeFilters, selectedSectionIndices, getCategoryForQuestion, getQuestionSectionIndex, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+  }, [kit.questions, kit.title, socraticProfile, typeFilters, selectedSectionIndices, isCategoryAllowed, getCategoryForQuestion, getQuestionSectionIndex, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Pregunta activa fijada en estado: NUNCA cambia por efectos secundarios en segundo plano
   const [currentQuestion, setCurrentQuestion] = useState<Question>(() => {
     if (savedSession?.errorQueue && savedSession.errorQueue.length > 0 && savedSession.isReinforcementMode) {
       const sanitizedErrQ = sanitizeQuestionStructure(savedSession.errorQueue[0], kit.questions);
-      if (isQuestionCompliantWithStandard(sanitizedErrQ)) {
+      if (isQuestionCompliantWithStandard(sanitizedErrQ) && isQuestionAllowedByFilters(sanitizedErrQ, typeFilters)) {
         return sanitizedErrQ;
       }
     }
@@ -2110,7 +2140,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         const rawId = normalizeQId(currQ.id);
         const found = kit.questions?.find(q => q.id === currQ.id) || kit.questions?.find(q => q.id === rawId);
         const sanitizedFound = sanitizeQuestionStructure(found || currQ, kit.questions);
-        if (isQuestionCompliantWithStandard(sanitizedFound)) {
+        if (isQuestionCompliantWithStandard(sanitizedFound) && isQuestionAllowedByFilters(sanitizedFound, typeFilters)) {
           return sanitizedFound;
         }
       }
@@ -2119,7 +2149,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         const found = kit.questions.find(q => q.id === savedSession.currentQuestionId) || kit.questions.find(q => q.id === rawId);
         if (found) {
           const sanitizedFound = sanitizeQuestionStructure(found, kit.questions);
-          if (isQuestionCompliantWithStandard(sanitizedFound)) {
+          if (isQuestionCompliantWithStandard(sanitizedFound) && isQuestionAllowedByFilters(sanitizedFound, typeFilters)) {
             return sanitizedFound;
           }
         }
@@ -2149,15 +2179,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       [],
       prevQId
     );
-    if (nextQ && nextQ.id !== 'thea-placeholder-loading' && isQuestionCompliantWithStandard(nextQ)) {
+    if (nextQ && nextQ.id !== 'thea-placeholder-loading' && isQuestionCompliantWithStandard(nextQ) && isQuestionAllowedByFilters(nextQ, typeFilters)) {
       return sanitizeQuestionStructure(nextQ, kit.questions);
     }
 
-    const compliantAll = filterCompliantQuestions(kit.questions);
+    const compliantAll = filterQuestionsByTypeFilters(filterCompliantQuestions(kit.questions), typeFilters);
     if (compliantAll.length === 0) {
       return {
         id: 'thea-placeholder-loading',
-        question: 'Cargando preguntas limpias y verificadas...',
+        question: kit.questions?.length ? 'Generando preguntas del tipo seleccionado...' : 'Cargando preguntas limpias y verificadas...',
         options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
         correctIndex: 0,
         explanation: 'Preparando el kit de estudio.',
@@ -2243,7 +2273,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             const rawId = normalizeQId(currQ.id);
             const matched = kit.questions.find(q => q.id === currQ.id) || kit.questions.find(q => q.id === rawId) || currQ;
             const sanitizedMatched = sanitizeQuestionStructure(matched, kit.questions);
-            if (isQuestionCompliantWithStandard(sanitizedMatched)) {
+            if (isQuestionCompliantWithStandard(sanitizedMatched) && isQuestionAllowedByFilters(sanitizedMatched, typeFilters)) {
               skipNextQuestionResetRef.current = true;
               setCurrentQuestion(sanitizedMatched);
               return;
@@ -2254,7 +2284,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             const found = kit.questions.find(q => q.id === savedSession.currentQuestionId) || kit.questions.find(q => q.id === rawId);
             if (found) {
               const sanitizedFound = sanitizeQuestionStructure(found, kit.questions);
-              if (isQuestionCompliantWithStandard(sanitizedFound)) {
+              if (isQuestionCompliantWithStandard(sanitizedFound) && isQuestionAllowedByFilters(sanitizedFound, typeFilters)) {
                 skipNextQuestionResetRef.current = true;
                 setCurrentQuestion(sanitizedFound);
                 return;
@@ -2265,12 +2295,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
         const practiceLevel = activePracticeLevel || level || 1;
         const nextQ = resolveNextQuestion(practiceLevel, currentIndex, false, [], prevQId);
-        if (nextQ && nextQ.id !== 'thea-placeholder-loading') {
+        if (nextQ && nextQ.id !== 'thea-placeholder-loading' && isQuestionAllowedByFilters(nextQ, typeFilters)) {
           setCurrentQuestion(sanitizeQuestionStructure(nextQ, kit.questions));
           return;
         }
 
-        const compliantHydratedPool = filterCompliantQuestions(kit.questions);
+        const compliantHydratedPool = filterQuestionsByTypeFilters(filterCompliantQuestions(kit.questions), typeFilters);
         if (compliantHydratedPool.length === 0) return;
 
         const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
@@ -2283,7 +2313,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         }
       }
     }
-  }, [kit.questions, currentQuestion?.id, activePracticeLevel, level]);
+  }, [kit.questions, currentQuestion?.id, activePracticeLevel, level, typeFilters]);
 
   // Si la pregunta actual restaurada o cargada era de tipo image-labeling o esquema con etiquetas, sanitizar de inmediato
   useEffect(() => {
@@ -2316,6 +2346,58 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   const currentQ: Question = useMemo(() => {
     return sanitizeQuestionStructure(currentQuestion, kit.questions);
   }, [currentQuestion, kit.questions]);
+
+  // Si el usuario desactiva el modo de la pregunta actual en el Drawer, reemplazarla de inmediato y generar del formato activo
+  useEffect(() => {
+    if (!currentQ) return;
+    const compliantAllowed = filterQuestionsByTypeFilters(filterCompliantQuestions(kit.questions), typeFilters);
+
+    if (currentQ.id === 'thea-placeholder-loading') {
+      if (compliantAllowed.length > 0) {
+        const nextQ = resolveNextQuestion(activePracticeLevel, currentIndex, false, []);
+        if (nextQ && nextQ.id !== 'thea-placeholder-loading' && isQuestionAllowedByFilters(nextQ, typeFilters)) {
+          skipNextQuestionResetRef.current = true;
+          setCurrentQuestion(nextQ);
+          resetQuestionAnswerState(nextQ);
+        }
+      } else if (!showConfigDrawer && !isGeneratingTargeted && kit.questions && kit.questions.length > 0) {
+        void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
+      }
+      return;
+    }
+
+    if (isAnswered || isQuestionAllowedByFilters(currentQ, typeFilters)) return;
+
+    const alt = resolveNextQuestion(activePracticeLevel, currentIndex, false, [], currentQ.id);
+    if (alt && alt.id !== 'thea-placeholder-loading' && alt.id !== currentQ.id && isQuestionAllowedByFilters(alt, typeFilters)) {
+      skipNextQuestionResetRef.current = true;
+      setCurrentQuestion(alt);
+      resetQuestionAnswerState(alt);
+    } else if (compliantAllowed.length > 0) {
+      const candidate = compliantAllowed.find(q => q.id !== currentQ.id && !isQuestionAnswered(q.id)) || compliantAllowed[0];
+      if (candidate) {
+        const sanitized = sanitizeQuestionStructure(candidate, kit.questions);
+        skipNextQuestionResetRef.current = true;
+        setCurrentQuestion(sanitized);
+        resetQuestionAnswerState(sanitized);
+      }
+    } else {
+      skipNextQuestionResetRef.current = true;
+      setCurrentQuestion({
+        id: 'thea-placeholder-loading',
+        question: 'Generando preguntas del tipo seleccionado...',
+        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+        correctIndex: 0,
+        explanation: 'Preparando preguntas filtradas.',
+        difficulty: 'easy',
+        topic: 'General',
+        type: 'multiple-choice',
+      });
+      if (!showConfigDrawer && !isGeneratingTargeted) {
+        void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
+      }
+    }
+  }, [typeFilters, showConfigDrawer, isGeneratingTargeted, currentQ, isAnswered, kit.questions, activePracticeLevel, currentIndex, resolveNextQuestion, checkAndPrefetchQuestions, isQuestionAnswered]);
 
   // Carga bajo demanda ultra-ligera de imagen especifica si la pregunta actual la requiere (cero consumo de RAM en kits)
   const [activeAssetDataUrl, setActiveAssetDataUrl] = useState<string | null>(null);
@@ -2885,7 +2967,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             const found = kit.questions.find(q => q.id === idbQId) || kit.questions.find(q => q.id === rawId);
             if (found) resolvedQ = sanitizeQuestionStructure(found, kit.questions);
           }
-          if (resolvedQ && explainQuestionNonCompliance(resolvedQ) !== null) {
+          if (resolvedQ && (explainQuestionNonCompliance(resolvedQ) !== null || !isQuestionAllowedByFilters(resolvedQ, typeFilters))) {
             resolvedQ = null;
             wasIdbQRejected = true;
           }
@@ -2952,7 +3034,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             resolveNextQuestion(rActiveLevel, nextIdx, rReinforce, rErrorQ, idbQId),
             kit.questions
           );
-          if (nextUnans && nextUnans.id !== 'thea-placeholder-loading') {
+          if (nextUnans && nextUnans.id !== 'thea-placeholder-loading' && isQuestionAllowedByFilters(nextUnans, typeFilters)) {
             skipNextQuestionResetRef.current = true;
             setCurrentQuestion(nextUnans);
             lastQId.current = nextUnans.id;
@@ -3952,8 +4034,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     setCurrentIndex(nextIdx);
     let nextQ = resolveNextQuestion(activePracticeLevel, nextIdx, isReinforcementMode, errorQueue, currentQ.id);
     if (nextQ && nextQ.id === currentQ.id && kit.questions.length > 1) {
-      const alt = kit.questions.find(q => q.id !== currentQ.id && !skippedQuestionIdsRef.current.has(q.id))
-        || kit.questions.find(q => q.id !== currentQ.id);
+      const alt = kit.questions.find(q => q.id !== currentQ.id && isCategoryAllowed(q) && !skippedQuestionIdsRef.current.has(q.id))
+        || kit.questions.find(q => q.id !== currentQ.id && isCategoryAllowed(q));
       if (alt) nextQ = alt;
     }
 
@@ -4143,25 +4225,33 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         if (isCurrentCorrect) {
           // Remueve la pregunta superada de la cola de refuerzo
           const remainingQueue = errorQueue.slice(1);
+          const allowedRemaining = remainingQueue.filter(q =>
+            isCategoryAllowed(sanitizeQuestionStructure(q, kit.questions))
+          );
           nextSavedErrorQueue = remainingQueue;
           setErrorQueue(remainingQueue);
-          if (remainingQueue.length === 0) {
-            nextSavedReinforcement = false;
+          if (remainingQueue.length === 0 || allowedRemaining.length === 0) {
+            nextSavedReinforcement = remainingQueue.length > 0;
             const nextIdx = currentIndex + 1;
             nextSavedIndex = nextIdx;
-            setIsReinforcementMode(false);
+            if (remainingQueue.length === 0) setIsReinforcementMode(false);
             setCurrentIndex(nextIdx);
             nextQ = resolveNextQuestion(activePracticeLevel, nextIdx, false, [], currentQ.id);
             checkAndPrefetchQuestions(activePracticeLevel, nextIdx);
           } else {
-            nextQ = remainingQueue[0];
+            nextQ = allowedRemaining[0];
           }
         } else {
           // Si falló en refuerzo, rotar la pregunta al final de la cola para volver a intentarla
           const rotated = [...errorQueue.slice(1), errorQueue[0]];
+          const allowedRotated = rotated.filter(q =>
+            isCategoryAllowed(sanitizeQuestionStructure(q, kit.questions))
+          );
           nextSavedErrorQueue = rotated;
           setErrorQueue(rotated);
-          nextQ = rotated[0];
+          nextQ = allowedRotated.length > 0
+            ? allowedRotated[0]
+            : resolveNextQuestion(activePracticeLevel, currentIndex + 1, false, [], currentQ.id);
         }
       } else {
         // Avance normal a la siguiente pregunta del nivel actual
@@ -4174,8 +4264,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
     // Salvaguarda final: NUNCA permitir que nextQ sea la misma pregunta actual si el kit tiene más preguntas
     if (nextQ && nextQ.id === currentQ.id && kit.questions.length > 1) {
-      const alt = kit.questions.find(q => q.id !== currentQ.id && !isQuestionAnswered(q.id))
-        || kit.questions.find(q => q.id !== currentQ.id);
+      const alt = kit.questions.find(q => q.id !== currentQ.id && isCategoryAllowed(q) && !isQuestionAnswered(q.id))
+        || kit.questions.find(q => q.id !== currentQ.id && isCategoryAllowed(q));
       if (alt) {
         nextQ = alt;
       }
@@ -4727,7 +4817,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   }
 
   // Salvaguarda: si el kit aún no tiene preguntas disponibles o se están cargando
-  if (!kit.questions || kit.questions.length === 0 || !currentQ || currentQ.id === 'thea-placeholder-loading') {
+  if (!kit.questions || kit.questions.length === 0 || !currentQ) {
     const handleManualGenerate = () => {
       setIsAutoGeneratingQuestions(true);
       setTimeout(() => {
@@ -4948,9 +5038,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 <div
                   key={item.id}
                   className={`p-6 rounded-3xl border transition-all ${
-                    item.isCorrect
-                      ? 'bg-thea-surface border-emerald-500/30 hover:border-emerald-500/50'
-                      : 'bg-thea-surface border-rose-500/30 hover:border-rose-500/50'
+                    item.actionType === 'skip'
+                      ? 'bg-thea-surface border-slate-600/35 hover:border-slate-500/50'
+                      : item.isCorrect
+                        ? 'bg-thea-surface border-emerald-500/30 hover:border-emerald-500/50'
+                        : 'bg-thea-surface border-rose-500/30 hover:border-rose-500/50'
                   }`}
                 >
                   {/* Fila superior de metadatos */}
@@ -4958,12 +5050,18 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                     <div className="flex items-center gap-2">
                       <span
                         className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-extrabold ${
-                          item.isCorrect
-                            ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
-                            : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
+                          item.actionType === 'skip'
+                            ? 'bg-slate-700/40 text-slate-300 border border-slate-500/40'
+                            : item.isCorrect
+                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
+                              : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
                         }`}
                       >
-                        {item.isCorrect ? <Check className="w-4 h-4" /> : <X className="w-4 h-4" />}
+                        {item.actionType === 'skip'
+                          ? <SkipForward className="w-3.5 h-3.5" />
+                          : item.isCorrect
+                            ? <Check className="w-4 h-4" />
+                            : <X className="w-4 h-4" />}
                       </span>
                       <span className="text-xs font-bold text-white tabular-nums">
                         Pregunta #{item.attemptNumber ?? Math.max(1, (questionsAnsweredTotal || filteredHistory.length) - idx)}
@@ -5230,8 +5328,24 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
               </div>
             </div>
 
-            {/* Right: Share + LevelIndicator + Settings Gear */}
+            {/* Right: Hydrating Badge + Share + LevelIndicator + Settings Gear */}
             <div className="flex items-center gap-1 sm:gap-2.5 shrink-0">
+
+              {isHydratingQuestions && (
+                <span
+                  title="Completando preguntas de las demás secciones en segundo plano"
+                  className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border tabular-nums ${
+                    theme === 'light'
+                      ? 'bg-slate-100/90 border-slate-300/80 text-slate-600'
+                      : theme === 'kitty'
+                      ? 'bg-pink-100/90 border-pink-300 text-pink-700'
+                      : 'bg-white/[0.04] border-white/10 text-slate-300'
+                  }`}
+                >
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>Completando...</span>
+                </span>
+              )}
 
               {onShareKit && (
                 <button
@@ -5345,7 +5459,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           )}
 
           {/* ── ANIMACIÓN DE CARGA REDONDA LIGERA MIENTRAS SE GENERAN NUEVAS PREGUNTAS (120 FPS / ZERO JANK) ── */}
-          {isGeneratingTargeted ? (
+          {isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading' ? (
             <div
               className={`w-full min-h-[380px] sm:min-h-[440px] flex flex-col items-center justify-center p-8 rounded-3xl border select-none my-4 animate-fadeIn ${
                 theme === 'light'
@@ -5442,9 +5556,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                   theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-800/70' : 'text-slate-400'
                 }`}
               >
-                {targetTopic.trim()
-                  ? `Calibrando preguntas específicas sobre "${targetTopic.trim()}" (Nivel ${targetLevel})`
-                  : `Preparando lote pedagógico adaptado a Nivel ${targetLevel}`}
+                {`Preparando lote pedagógico adaptado a Nivel ${targetLevel}`}
               </p>
             </div>
           ) : (
@@ -6572,31 +6684,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 </div>
               </div>
             )}
-
-            {/* 3. Cuadro de Texto de Tema Concreto */}
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
-                  Tema Concreto del Documento
-                </label>
-                <span className="text-[11px] text-slate-500">Opcional</span>
-              </div>
-              <div className="relative">
-                <input
-                  type="text"
-                  value={targetTopic}
-                  onChange={e => setTargetTopic(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleGenerateTargetedQuestions();
-                    }
-                  }}
-                  placeholder="Ej: Mecanismo de acción, Diagnóstico diferencial..."
-                  className="w-full px-4 py-2.5 rounded-2xl bg-thea-surfaceLight border border-thea-border text-base md:text-sm text-white placeholder-slate-500 focus:outline-hidden focus:border-amber-500/80 transition-colors"
-                />
-              </div>
-            </div>
 
             {/* 4. Indicaciones Personalizadas (Steerable Directions) */}
             <div>

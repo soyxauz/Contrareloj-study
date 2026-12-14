@@ -1,5 +1,79 @@
-import type { Question } from '../types';
+import type { Question, SmartStudyTypeFilters } from '../types';
 import { normalizeTopicKey } from './socraticEngine';
+
+export const DEFAULT_SMART_STUDY_TYPE_FILTERS: SmartStudyTypeFilters = {
+  multipleChoice: true,
+  trueFalse: true,
+  practical: true,
+  shortAnswer: false,
+};
+
+export function getQuestionFilterCategory(q: Pick<Question, 'type'>): keyof SmartStudyTypeFilters {
+  const t = q?.type || 'multiple-choice';
+  if (t === 'short-answer') return 'shortAnswer';
+  if (t === 'true-false') return 'trueFalse';
+  if (
+    t === 'matching' ||
+    t === 'ordering' ||
+    t === 'drag-drop' ||
+    t === 'multi-select' ||
+    t === 'image-labeling'
+  ) {
+    return 'practical';
+  }
+  return 'multipleChoice';
+}
+
+export function isQuestionAllowedByFilters(
+  q: Pick<Question, 'type'>,
+  filters?: Partial<SmartStudyTypeFilters>
+): boolean {
+  if (!filters) return true;
+  const cat = getQuestionFilterCategory(q);
+  return filters[cat] !== false;
+}
+
+export function filterQuestionsByTypeFilters(
+  questions: Question[],
+  filters?: Partial<SmartStudyTypeFilters>
+): Question[] {
+  if (!filters || !Array.isArray(questions)) return questions || [];
+  return questions.filter(q => isQuestionAllowedByFilters(q, filters));
+}
+
+export function isNoisyOrGenericSectionTitle(title?: string): boolean {
+  const clean = (title || '').replace(/\s+/g, ' ').trim();
+  if (clean.length < 3) return true;
+  if (/===/i.test(clean) || /\bMATERIAL\s+DE\s+ESTUDIO\b/i.test(clean)) return true;
+  if (/\.(pdf|pptx?|docx?|txt)\b/i.test(clean)) return true;
+  if (/^\[?\s*(?:p[aá]gina|page|p[aá]g\.?|diapositiva|slide|secci[oó]n|bloque|parte)\s*\d+\s*\]?$/i.test(clean)) {
+    return true;
+  }
+  if (/^[•●▪▫‣\-–—*]+\s*/.test(clean)) return true;
+  return false;
+}
+
+export function hasDuplicateOrGenericSectionTitles(
+  sections: Array<{ index: number; title: string }>,
+  persistedTitles?: Record<number, string>
+): boolean {
+  if (!Array.isArray(sections) || sections.length <= 1) return false;
+  if (!persistedTitles) return true;
+
+  const seen = new Set<string>();
+  for (const sec of sections) {
+    const raw = persistedTitles[sec.index];
+    if (!raw || typeof raw !== 'string' || isNoisyOrGenericSectionTitle(raw)) {
+      return true;
+    }
+    const norm = normalizeTopicKey(raw);
+    if (!norm || seen.has(norm)) {
+      return true;
+    }
+    seen.add(norm);
+  }
+  return false;
+}
 
 export type AnswerGradeStatus = 'correct' | 'partial' | 'incorrect';
 

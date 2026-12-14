@@ -1,9 +1,11 @@
 import type { StudyKit, Question, Flashcard, PodcastEpisode, DocumentAsset, GoogleOverview } from '../types';
 import {
-  generateCompleteAIPedagogicalBatch,
   classifyDocumentWithAI,
+  generateInitialFastKitBatch,
   inferContentVisuals,
+  partitionDocumentIntoSections,
 } from '../services/aiService';
+import { DEFAULT_SMART_STUDY_TYPE_FILTERS } from './smartStudyPlanner';
 import { detectDocumentLanguage } from '../services/languageService';
 import { chunkDocument } from './chunker';
 import { LocalVectorStore } from './vectorStore';
@@ -1059,7 +1061,7 @@ export interface ProcessedContent {
  * Enlaza cada pregunta (de cualquier formato: MC, V/F, matching, drag-drop, multi-select, abierta)
  * con sus párrafos específicos, página exacta y activos multimodales pertinentes.
  */
-function attachQuestionRagMetadata(
+export function attachQuestionRagMetadata(
   q: Question,
   chunks: import('../types').DocumentChunk[],
   assets: DocumentAsset[] = []
@@ -1209,17 +1211,37 @@ export async function processContentAsync(
     onProgress?.(`Documento en ${langDetection.detectedLanguage} detectado. Activando traducción automática al español...`);
   }
 
-  // Generar chunks semánticos e indexar en el almacén vectorial local
+  // Generar chunks semánticos, partición inicial e indexar en el almacén vectorial local
   const chunks = chunkDocument(cleanText, assets);
   const vectorStore = new LocalVectorStore(chunks);
+  const initialSections = partitionDocumentIntoSections(chunks, cleanText);
 
-  // Clasificación de materia y decisión de tema con IA en base al contenido
+  // Clasificación + títulos de sección en paralelo con el 1.er bloque rápido de Smart Study
   onProgress?.(
     langDetection.isForeign
-      ? `Traduciendo y clasificando materia y tema al español con IA (${langDetection.detectedLanguage})...`
-      : 'Analizando contenido para clasificar materia y tema con IA...'
+      ? `Traduciendo, clasificando y preparando el bloque inicial (${langDetection.detectedLanguage})...`
+      : 'Clasificando materia y preparando preguntas iniciales...'
   );
-  const aiClassification = await classifyDocumentWithAI(cleanText, chunks);
+
+  const preliminaryTitle =
+    title &&
+    title !== 'Mi Material de Estudio' &&
+    title !== 'Página Web' &&
+    title !== 'Documento' &&
+    !/\.(pdf|docx|pptx|xml|txt|md|csv|json)$/i.test(title.trim())
+      ? title
+      : undefined;
+
+  const [aiClassification, fastBatchResult] = await Promise.all([
+    classifyDocumentWithAI(cleanText, chunks, initialSections),
+    generateInitialFastKitBatch(
+      cleanText,
+      chunks,
+      onProgress,
+      { title: preliminaryTitle },
+      DEFAULT_SMART_STUDY_TYPE_FILTERS
+    ),
+  ]);
 
   // Decisión de título (Tema):
   // Si el usuario no lo editó manualmente o si es un nombre de archivo/genérico, la IA decide el tema.
@@ -1242,20 +1264,10 @@ export async function processContentAsync(
   const finalIcon = finalVisuals.icon;
   const finalColor = finalVisuals.color;
 
-  // Generar embeddings densos de Ollama en segundo plano sin bloquear la UI
+  // Generar embeddings densos en segundo plano sin bloquear la UI
   vectorStore.generateDenseEmbeddings().catch(() => {});
 
-  // Generar lote de preguntas pedagógicas EXCLUSIVAMENTE generadas por IA
-  // Sin mezclas mecánicas ni plantillas sintéticas de relleno
-  onProgress?.(
-    langDetection.isForeign
-      ? `Generando lote de preguntas pedagógicas traducidas y adaptadas al español...`
-      : 'Generando el lote de preguntas pedagógicas...'
-  );
-  const aiQuestions = await generateCompleteAIPedagogicalBatch(cleanText, chunks, onProgress, {
-    title: finalTitle,
-    category: finalCategory,
-  });
+  const aiQuestions = fastBatchResult.questions;
 
   if (!aiQuestions || aiQuestions.length === 0) {
     throw new Error(
@@ -1302,6 +1314,7 @@ export async function processContentAsync(
     chunks,
     assets,
     sourceLanguage: langDetection.detectedLanguage,
+    sectionTitles: aiClassification.sectionTitles,
   };
 
   return {
@@ -1792,12 +1805,12 @@ async function extractContentFromPDF(
               pageOps = null;
             }
 
-            // Si la página es escaneada o híbrida (poco texto digital + imagen/captura embebida), aplicar OCR local
+            // Si la página es escaneada o híbrida con texto digital muy escaso, aplicar OCR local selectivo
             const meaningfulCharCount = pageStr.replace(/\s+/g, '').length;
-            if (enableOcr && (meaningfulCharCount < 80 || (hasRasterImageOp && meaningfulCharCount < 280))) {
+            if (enableOcr && (meaningfulCharCount < 60 || (hasRasterImageOp && meaningfulCharCount < 140))) {
               let ocrCanvas: HTMLCanvasElement | null = null;
               try {
-                ocrCanvas = await renderPdfPageForOcr(page);
+                ocrCanvas = await renderPdfPageForOcr(page, totalPages > 12 ? 1500 : 1800);
                 if (ocrCanvas) {
                   const ocrResult = await recognizeImageWithOcr(ocrCanvas, {
                     fileName: file.name,

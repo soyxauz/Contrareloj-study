@@ -39,6 +39,7 @@ import {
   shouldInvertForDarkSlide,
 } from '../src/services/ocrService';
 import {
+  DEFAULT_SMART_STUDY_TYPE_FILTERS,
   computeDynamicChunkCap,
   scoreMatchingAttempt,
   scoreMultiSelectAttempt,
@@ -47,6 +48,10 @@ import {
   createDeterministicDerangedOrder,
   computeLevelProgressSummary,
   resolveAdaptiveDifficultyForMode,
+  getQuestionFilterCategory,
+  isQuestionAllowedByFilters,
+  filterQuestionsByTypeFilters,
+  hasDuplicateOrGenericSectionTitles,
 } from '../src/engine/smartStudyPlanner';
 
 function makeChunks(count: number, bodySize: number = 420): DocumentChunk[] {
@@ -1289,6 +1294,257 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
   assert.equal(resolveAdaptiveDifficultyForMode('easy', 4, 3), 'easy', 'Modo explícito debe respetarse');
 
   console.log('✓ 16. Motor tipo Thea (Ordering, cupo dinámico, puntuación parcial, skip real, resumen y Nivel 4+) verificado');
+}
+
+// 17. Filtros estrictos de formato (Respuesta Corta OFF por defecto), títulos únicos sin encabezados repetidos
+{
+  // 17a. partitionDocumentIntoSections debe eliminar encabezados repetidos ("HUMERO") y producir títulos distintos
+  const repeatedHeaderChunks: DocumentChunk[] = [
+    {
+      id: 'hum-1',
+      chunkIndex: 0,
+      heading: 'HUMERO',
+      text: 'HUMERO\nEpífisis proximal y cabeza humeral articulan con la cavidad glenoidea escapular.',
+      tokenCount: 40,
+      pageOrSlide: 1,
+    },
+    {
+      id: 'hum-2',
+      chunkIndex: 1,
+      heading: 'HUMERO',
+      text: 'HUMERO\nTubérculo mayor y menor se separan por el surco intertubercular del tendón bicipital.',
+      tokenCount: 40,
+      pageOrSlide: 2,
+    },
+    {
+      id: 'hum-3',
+      chunkIndex: 2,
+      heading: 'HUMERO',
+      text: 'HUMERO\nDiáfisis humeral contiene la tuberosidad deltoidea y el surco del nervio radial.',
+      tokenCount: 40,
+      pageOrSlide: 3,
+    },
+    {
+      id: 'hum-4',
+      chunkIndex: 3,
+      heading: 'HUMERO',
+      text: 'HUMERO\nEpífisis distal comprende tróclea medial, cóndilo lateral y fosa olecraniana posterior.',
+      tokenCount: 40,
+      pageOrSlide: 4,
+    },
+    {
+      id: 'hum-5',
+      chunkIndex: 4,
+      heading: 'HUMERO',
+      text: 'HUMERO\nLesiones del cuello quirúrgico afectan frecuentemente al nervio axilar y arteria circunfleja.',
+      tokenCount: 40,
+      pageOrSlide: 5,
+    },
+    {
+      id: 'hum-6',
+      chunkIndex: 5,
+      heading: 'HUMERO',
+      text: 'HUMERO\nFracturas supracondíleas infantiles comprometen la arteria braquial y el nervio mediano.',
+      tokenCount: 40,
+      pageOrSlide: 6,
+    },
+  ];
+  const partitioned = partitionDocumentIntoSections(repeatedHeaderChunks, '', 6);
+  assert.equal(partitioned.length, 6, 'Debe generar 6 secciones');
+  const normalizedTitles = partitioned.map(s => s.title.toLowerCase().trim());
+  const uniqueTitleSet = new Set(normalizedTitles);
+  assert.equal(uniqueTitleSet.size, partitioned.length, `Los títulos de sección deben ser únicos: ${JSON.stringify(partitioned.map(s => s.title))}`);
+  assert.equal(
+    normalizedTitles.filter(t => t === 'humero' || t === 'húmero').length,
+    0,
+    'El encabezado repetido "HUMERO" no debe aparecer como título de múltiples secciones'
+  );
+
+  // 17b. Detección de títulos duplicados o genéricos para regeneración retroactiva con IA
+  assert.equal(
+    hasDuplicateOrGenericSectionTitles(
+      [
+        { index: 1, title: 'HUMERO' },
+        { index: 2, title: 'HUMERO' },
+        { index: 3, title: 'HUMERO' },
+      ]
+    ),
+    true,
+    'Debe detectar títulos repetidos como inválidos para exigir nombres únicos IA'
+  );
+  assert.equal(
+    hasDuplicateOrGenericSectionTitles(
+      [
+        { index: 1, title: 'Sección 1' },
+        { index: 2, title: 'Sección 2' },
+      ]
+    ),
+    true,
+    'Debe detectar títulos genéricos "Sección N"'
+  );
+  assert.equal(
+    hasDuplicateOrGenericSectionTitles(
+      [
+        { index: 1, title: 'HUMERO' },
+        { index: 2, title: 'HUMERO' },
+      ],
+      { 1: 'Epífisis proximal humeral', 2: 'Diáfisis y surco radial' }
+    ),
+    false,
+    'Con sectionTitles únicos de IA no debe solicitar regeneración'
+  );
+
+  // 17c. Default de filtros: Respuesta Corta desactivada por defecto
+  assert.equal(DEFAULT_SMART_STUDY_TYPE_FILTERS.shortAnswer, false, 'shortAnswer debe estar desactivado por defecto');
+  assert.equal(DEFAULT_SMART_STUDY_TYPE_FILTERS.multipleChoice, true);
+  assert.equal(DEFAULT_SMART_STUDY_TYPE_FILTERS.trueFalse, true);
+  assert.equal(DEFAULT_SMART_STUDY_TYPE_FILTERS.practical, true);
+
+  // 17d. Bloqueo estricto en los 4 modos sin filtración
+  const mcQ: Question = {
+    id: 'filt-mc',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Húmero',
+    question: '¿Qué nervio discurre por el surco posterior de la diáfisis?',
+    options: ['Nervio radial', 'Nervio cubital', 'Nervio mediano', 'Nervio axilar'],
+    correctIndex: 0,
+    explanation: 'Surco radial.',
+  };
+  const tfQ: Question = {
+    id: 'filt-tf',
+    type: 'true-false',
+    difficulty: 'easy',
+    topic: 'Húmero',
+    question: 'La tróclea se sitúa medial respecto al capítulo humeral.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 0,
+    explanation: 'Anatomía distal.',
+  };
+  const matchQ: Question = {
+    id: 'filt-match',
+    type: 'matching',
+    difficulty: 'medium',
+    topic: 'Húmero',
+    question: 'Relaciona cada región del húmero con su estructura:',
+    options: [],
+    correctIndex: 0,
+    matchingPairs: [
+      { left: 'Cuello quirúrgico', right: 'Nervio axilar' },
+      { left: 'Diáfisis', right: 'Nervio radial' },
+    ],
+    explanation: 'Relación anatómica.',
+  };
+  const orderQ: Question = {
+    id: 'filt-order',
+    type: 'ordering',
+    difficulty: 'medium',
+    topic: 'Húmero',
+    question: 'Ordena de proximal a distal:',
+    options: [],
+    correctIndex: 0,
+    orderingItems: ['Cabeza humeral', 'Tuberosidad deltoidea', 'Tróclea'],
+    explanation: 'Secuencia proximal-distal.',
+  };
+  const saQ: Question = {
+    id: 'filt-sa',
+    type: 'short-answer',
+    difficulty: 'hard',
+    topic: 'Húmero',
+    question: 'Describe el riesgo vascular de la fractura supracondílea.',
+    options: [],
+    correctIndex: 0,
+    idealAnswer: 'Compresión o lesión de la arteria braquial.',
+    explanation: 'Vascularización.',
+  };
+
+  assert.equal(getQuestionFilterCategory(mcQ), 'multipleChoice');
+  assert.equal(getQuestionFilterCategory(tfQ), 'trueFalse');
+  assert.equal(getQuestionFilterCategory(matchQ), 'practical');
+  assert.equal(getQuestionFilterCategory(orderQ), 'practical');
+  assert.equal(getQuestionFilterCategory(saQ), 'shortAnswer');
+
+  const mixedPool = [mcQ, tfQ, matchQ, orderQ, saQ];
+  const defaultFiltered = filterQuestionsByTypeFilters(mixedPool, DEFAULT_SMART_STUDY_TYPE_FILTERS);
+  assert.deepEqual(
+    defaultFiltered.map(q => q.id),
+    ['filt-mc', 'filt-tf', 'filt-match', 'filt-order'],
+    'Con filtros por defecto, short-answer debe quedar excluida'
+  );
+  assert.deepEqual(
+    filterQuestionsByTypeFilters(mixedPool, { multipleChoice: true, trueFalse: false, practical: false, shortAnswer: false }).map(q => q.id),
+    ['filt-mc']
+  );
+  assert.deepEqual(
+    filterQuestionsByTypeFilters(mixedPool, { multipleChoice: false, trueFalse: true, practical: false, shortAnswer: false }).map(q => q.id),
+    ['filt-tf']
+  );
+  assert.deepEqual(
+    filterQuestionsByTypeFilters(mixedPool, { multipleChoice: false, trueFalse: false, practical: true, shortAnswer: false }).map(q => q.id),
+    ['filt-match', 'filt-order']
+  );
+  assert.deepEqual(
+    filterQuestionsByTypeFilters(mixedPool, { multipleChoice: false, trueFalse: false, practical: false, shortAnswer: true }).map(q => q.id),
+    ['filt-sa']
+  );
+  assert.equal(isQuestionAllowedByFilters(saQ, DEFAULT_SMART_STUDY_TYPE_FILTERS), false);
+
+  assert.equal(
+    hasDuplicateOrGenericSectionTitles(
+      [
+        { index: 1, title: 'Epífisis proximal' },
+        { index: 2, title: 'Diáfisis radial' },
+      ],
+      { 1: '=== MATERIAL DE ESTUDIO 1: HUMERO (HUMERO.pdf) ===', 2: '[Página 4]' }
+    ),
+    true,
+    'Debe detectar marcadores de página o banners .pdf en persistedTitles'
+  );
+  assert.equal(
+    hasDuplicateOrGenericSectionTitles(
+      [
+        { index: 1, title: 'Epífisis proximal' },
+        { index: 2, title: 'Diáfisis radial' },
+      ],
+      { 1: 'Epífisis proximal', 2: '• Mal unión' }
+    ),
+    true,
+    'Debe detectar fragmentos con viñeta inicial "• " en persistedTitles'
+  );
+
+  // 17e. partitionDocumentIntoSections limpia ruido tipo === MATERIAL DE ESTUDIO ===, [Página N] y viñetas
+  const noisyChunks: DocumentChunk[] = [
+    {
+      id: 'noise-1',
+      chunkIndex: 0,
+      heading: '=== MATERIAL DE ESTUDIO 1: HUMERO (HUMERO.pdf) ===',
+      text: '=== MATERIAL DE ESTUDIO 1: HUMERO (HUMERO.pdf) ===\nClasificación de Neer en cuatro segmentos anatómicos.',
+      tokenCount: 40,
+      pageOrSlide: 1,
+    },
+    {
+      id: 'noise-2',
+      chunkIndex: 1,
+      heading: '[Página 4]',
+      text: '[Página 4]\n• Criterios de Hertel para isquemia cefálica.',
+      tokenCount: 40,
+      pageOrSlide: 4,
+    },
+    {
+      id: 'noise-3',
+      chunkIndex: 2,
+      text: '[Página 5]\n• Mal unión\nConsolidación viciosa tras fractura del troquíter.',
+      tokenCount: 40,
+      pageOrSlide: 5,
+    },
+  ];
+  const cleanSections = partitionDocumentIntoSections(noisyChunks, '', 3);
+  assert.ok(cleanSections.length >= 2, `Debe generar al menos 2 secciones (obtuvo ${cleanSections.length})`);
+  for (const s of cleanSections) {
+    assert.equal(/===|MATERIAL DE ESTUDIO|\.pdf|\[?P[aá]gina\s+\d+\]?|^[•\-*]/i.test(s.title), false, `Título ruidoso no limpiado: ${s.title}`);
+  }
+
+  console.log('✓ 17. Filtros estrictos (Respuesta Corta OFF por defecto), títulos únicos sin repetición ni ruido verificados');
 }
 
 console.log('ALL SMART STUDY & ORAL DIVERSITY TESTS PASSED');

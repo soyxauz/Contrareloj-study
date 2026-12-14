@@ -222,6 +222,7 @@ export interface StudyKit {
   archivedFlashcards?: Flashcard[];
   sourceLanguage?: string;
   targetTopic?: string;
+  sectionTitles?: Record<number, string>;
   updatedAt?: number;
   isImported?: boolean;
 }
