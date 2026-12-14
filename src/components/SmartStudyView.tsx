@@ -53,6 +53,7 @@ import { TheaExplanationView } from './TheaExplanationView';
 import { triggerThemeAwareConfetti as confetti } from '../utils/kittyConfetti';
 import { useTheme } from '../services/themeService';
 import {
+  buildPerQuestionChunkPlan,
   generateAIPedagogicalQuestions,
   generateSocraticReformulatedQuestion,
   generateTargetedPedagogicalQuestions,
@@ -77,6 +78,7 @@ import {
   extractQuestionSemanticTokens,
   calculateInterleavingPenalty,
   isQuestionThematicallyRecent,
+  deduplicateAndDiversifyQuestions,
   type QuestionSignature,
 } from '../engine/topicInterleaving';
 import { FormattedText } from './FormattedText';
@@ -1376,21 +1378,38 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             }
           );
         } else {
+          const levelCoveredChunkIds = new Set(
+            currentPool.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
+          );
+          const prefetchSlotPlan = sectionChunks && sectionChunks.length > 0
+            ? buildPerQuestionChunkPlan(
+                sectionChunks,
+                5,
+                levelCoveredChunkIds,
+                [targetDiff, targetDiff, targetDiff, targetDiff, targetDiff],
+                5400
+              )
+            : undefined;
           generated = await generateAIPedagogicalQuestions(
-            selection.prioritizedText || targetSection.text,
-            5,
+            prefetchSlotPlan && prefetchSlotPlan.compactSourceText
+              ? prefetchSlotPlan.compactSourceText
+              : (selection.prioritizedText || targetSection.text),
+            prefetchSlotPlan && prefetchSlotPlan.slots.length > 0 ? prefetchSlotPlan.slots.length : 5,
             targetDiff,
-            sectionChunks,
+            prefetchSlotPlan && prefetchSlotPlan.selectedChunks.length > 0 ? prefetchSlotPlan.selectedChunks : sectionChunks,
             sectionMeta,
             existingSubtopics,
             existingStems,
-            { title: kit.title, category: kit.category }
+            { title: kit.title, category: kit.category },
+            prefetchSlotPlan
           );
         }
 
         if (generated.length > 0 && onUpdateKit) {
-          const existingIds = new Set(compliantQuestions.map(q => q.id));
-          const fresh = generated.filter(q => !existingIds.has(q.id));
+          const fresh = deduplicateAndDiversifyQuestions(generated, compliantQuestions, {
+            kitTitle: kit.title,
+            maxPerChunk: (kit.chunks?.length || 0) >= 10 ? 2 : 3,
+          });
           if (fresh.length > 0) {
             onUpdateKit({
               ...kit,
@@ -1471,6 +1490,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           subtopic,
           stemTokens,
           allTokens,
+          sourceChunkId: sanitized.sourceChunkId,
+          sectionIndex: getQuestionSectionIndex(sanitized),
+          pageOrSlide: sanitized.sourcePageOrSlide,
         }
       ];
 
@@ -1507,7 +1529,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           rAllTokens,
           rSubtopic,
           recentSignaturesRef.current,
-          2
+          2,
+          {
+            sourceChunkId: rCandidate.sourceChunkId,
+            sectionIndex: getQuestionSectionIndex(rCandidate),
+            pageOrSlide: rCandidate.sourcePageOrSlide,
+          }
         );
         if (!isTooRecent && rCandidate.id !== excludeQuestionId) {
           scheduledErrorReviewsRef.current.splice(readyReviewIndex, 1);
@@ -1648,7 +1675,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         sigA.allTokens,
         sigA.subtopic,
         recentSignaturesRef.current,
-        5
+        5,
+        {
+          sourceChunkId: sigA.candidate.sourceChunkId,
+          sectionIndex: sigA.sectionIdx,
+          pageOrSlide: sigA.candidate.sourcePageOrSlide,
+        }
       ) + (sigA.sectionIdx > 0 ? (sectionLoadMap.get(sigA.sectionIdx) || 0) * 4.0 : 0);
       const penaltyB = calculateInterleavingPenalty(
         sigB.candidate,
@@ -1656,7 +1688,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         sigB.allTokens,
         sigB.subtopic,
         recentSignaturesRef.current,
-        5
+        5,
+        {
+          sourceChunkId: sigB.candidate.sourceChunkId,
+          sectionIndex: sigB.sectionIdx,
+          pageOrSlide: sigB.candidate.sourcePageOrSlide,
+        }
       ) + (sigB.sectionIdx > 0 ? (sectionLoadMap.get(sigB.sectionIdx) || 0) * 4.0 : 0);
       if (Math.abs(penaltyA - penaltyB) > 0.5) {
         return penaltyA - penaltyB;
@@ -1763,7 +1800,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           extractQuestionSemanticTokens(a, kit.title),
           deriveGranularSubtopic(a, kit.title),
           recentSignaturesRef.current,
-          5
+          5,
+          {
+            sourceChunkId: a.sourceChunkId,
+            sectionIndex: getQuestionSectionIndex(a),
+            pageOrSlide: a.sourcePageOrSlide,
+          }
         );
         const penB = calculateInterleavingPenalty(
           b,
@@ -1771,7 +1813,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           extractQuestionSemanticTokens(b, kit.title),
           deriveGranularSubtopic(b, kit.title),
           recentSignaturesRef.current,
-          5
+          5,
+          {
+            sourceChunkId: b.sourceChunkId,
+            sectionIndex: getQuestionSectionIndex(b),
+            pageOrSlide: b.sourcePageOrSlide,
+          }
         );
         return penA - penB;
       });
@@ -1800,7 +1847,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           extractQuestionSemanticTokens(a, kit.title),
           deriveGranularSubtopic(a, kit.title),
           recentSignaturesRef.current,
-          4
+          4,
+          {
+            sourceChunkId: a.sourceChunkId,
+            sectionIndex: getQuestionSectionIndex(a),
+            pageOrSlide: a.sourcePageOrSlide,
+          }
         );
         const penB = calculateInterleavingPenalty(
           b,
@@ -1808,7 +1860,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           extractQuestionSemanticTokens(b, kit.title),
           deriveGranularSubtopic(b, kit.title),
           recentSignaturesRef.current,
-          4
+          4,
+          {
+            sourceChunkId: b.sourceChunkId,
+            sectionIndex: getQuestionSectionIndex(b),
+            pageOrSlide: b.sourcePageOrSlide,
+          }
         );
         return penA - penB;
       });

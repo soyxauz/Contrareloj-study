@@ -12,7 +12,12 @@ import {
   sanitizeGeneratedQuestionDirectness,
   stripMetaDocumentReferences,
 } from '../utils/questionValidator';
-import { extractCleanTokens } from '../engine/topicInterleaving';
+import {
+  areQuestionsSemanticallyDuplicate,
+  deduplicateAndDiversifyQuestions,
+  extractCleanTokens,
+  interleaveQuestionsBySectionAndChunk,
+} from '../engine/topicInterleaving';
 import { isSameOrRelatedTopic } from '../engine/socraticEngine';
 import { resolveQuestionRagEvidences } from '../engine/ragExcerptExtractor';
 import {
@@ -3702,6 +3707,192 @@ export function mergeSectionsForInitialBatch(
   return merged;
 }
 
+export interface QuestionSlotAssignment {
+  slotNumber: number;
+  chunk: DocumentChunk;
+  difficulty: 'easy' | 'medium' | 'hard';
+}
+
+export interface PerQuestionChunkPlan {
+  slots: QuestionSlotAssignment[];
+  compactSourceText: string;
+  promptDirective: string;
+  selectedChunks: DocumentChunk[];
+}
+
+/**
+ * Calcula un orden estratificado de índices de sección para cubrir Inicio, Centro y Final primero,
+ * resistiendo cortes parciales por límites TPM/RPM y evitando recorrer el documento linealmente.
+ */
+export function computeSpreadSectionOrder(count: number): number[] {
+  if (count <= 0) return [];
+  if (count === 1) return [0];
+  if (count === 2) return [0, 1];
+
+  const anchors = [0, Math.floor(count / 2), count - 1];
+  const seen = new Set<number>();
+  const order: number[] = [];
+
+  for (const idx of anchors) {
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      order.push(idx);
+    }
+  }
+
+  const remaining: number[] = [];
+  for (let i = 0; i < count; i++) {
+    if (!seen.has(i)) remaining.push(i);
+  }
+
+  let left = 0;
+  let right = remaining.length - 1;
+  let pickLeft = true;
+  while (left <= right) {
+    if (pickLeft) {
+      order.push(remaining[left++]);
+    } else {
+      order.push(remaining[right--]);
+    }
+    pickLeft = !pickLeft;
+  }
+
+  return order;
+}
+
+/**
+ * Construye una asignación 1-a-1 de fragmentos distintos y dificultades balanceadas
+ * para un lote de preguntas, manteniendo el texto compacto para proteger cuota TPM.
+ */
+export function buildPerQuestionChunkPlan(
+  sectionChunks: DocumentChunk[],
+  desiredCount: number,
+  coveredChunkIds: Set<string> = new Set(),
+  difficultySchedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'],
+  maxTotalChars: number = 5400
+): PerQuestionChunkPlan {
+  if (!sectionChunks || sectionChunks.length === 0 || desiredCount <= 0) {
+    return {
+      slots: [],
+      compactSourceText: '',
+      promptDirective: '',
+      selectedChunks: [],
+    };
+  }
+
+  const academic = sectionChunks.filter(c => !isNonAcademicBoilerplateChunk(c));
+  const pool = academic.length > 0 ? academic : sectionChunks;
+  const uncovered = pool.filter(c => !coveredChunkIds.has(c.id));
+  const alreadyCovered = pool.filter(c => coveredChunkIds.has(c.id));
+
+  const sampleUniform = (source: DocumentChunk[], target: number): DocumentChunk[] => {
+    if (source.length === 0 || target <= 0) return [];
+    if (source.length <= target) return [...source];
+    if (target === 1) return [source[0]];
+    const picked: DocumentChunk[] = [];
+    const chosen = new Set<number>();
+    const step = (source.length - 1) / Math.max(1, target - 1);
+    for (let i = 0; i < target; i++) {
+      const idx = Math.min(source.length - 1, Math.round(i * step));
+      if (!chosen.has(idx)) {
+        chosen.add(idx);
+        picked.push(source[idx]);
+      }
+    }
+    for (let i = 0; i < source.length && picked.length < target; i++) {
+      if (!chosen.has(i)) {
+        chosen.add(i);
+        picked.push(source[i]);
+      }
+    }
+    return picked;
+  };
+
+  // Garantizar máximo 1 pregunta por chunk cuando hay suficientes; en docs muy cortos máx 2 por chunk
+  const maxAllowedSlots = Math.min(desiredCount, pool.length * 2);
+  let assignedChunks: DocumentChunk[] = [];
+
+  if (uncovered.length >= desiredCount) {
+    assignedChunks = sampleUniform(uncovered, desiredCount);
+  } else {
+    assignedChunks = [...uncovered];
+    if (assignedChunks.length < maxAllowedSlots && alreadyCovered.length > 0) {
+      const needed = maxAllowedSlots - assignedChunks.length;
+      assignedChunks.push(...sampleUniform(alreadyCovered, needed));
+    }
+    // Solo reciclar chunks (máx 2 veces en total) si el documento/sección tiene menos chunks que maxAllowedSlots
+    if (assignedChunks.length < maxAllowedSlots) {
+      const counts = new Map<string, number>();
+      for (const c of assignedChunks) {
+        counts.set(c.id, (counts.get(c.id) || 0) + 1);
+      }
+      for (const c of pool) {
+        if (assignedChunks.length >= maxAllowedSlots) break;
+        const used = counts.get(c.id) || 0;
+        if (used < 2) {
+          assignedChunks.push(c);
+          counts.set(c.id, used + 1);
+        }
+      }
+    }
+  }
+
+  const safeSchedule: Array<'easy' | 'medium' | 'hard'> =
+    difficultySchedule.length > 0 ? difficultySchedule : ['easy', 'medium', 'hard'];
+
+  const slots: QuestionSlotAssignment[] = assignedChunks.map((chunk, idx) => ({
+    slotNumber: idx + 1,
+    chunk,
+    difficulty: safeSchedule[idx % safeSchedule.length],
+  }));
+
+  const uniqueMap = new Map<string, DocumentChunk>();
+  for (const s of slots) {
+    if (!uniqueMap.has(s.chunk.id)) {
+      uniqueMap.set(s.chunk.id, s.chunk);
+    }
+  }
+  const selectedChunks = Array.from(uniqueMap.values()).sort((a, b) => a.chunkIndex - b.chunkIndex);
+
+  const overheadPerBlock = 135;
+  const separatorOverhead = Math.max(0, selectedChunks.length - 1) * 7;
+  const usableChars = Math.max(600, maxTotalChars - separatorOverhead - selectedChunks.length * overheadPerBlock);
+  const perChunkBudget = Math.max(260, Math.min(1500, Math.floor(usableChars / Math.max(1, selectedChunks.length))));
+
+  const formattedBlocks = selectedChunks.map(c => {
+    const cleanBody = stripNonAcademicSlideNoise(c.text || '').trim();
+    let body = cleanBody || (c.text || '').trim();
+    if (body.length > perChunkBudget) {
+      const headLen = Math.floor(perChunkBudget * 0.65);
+      const tailLen = Math.max(0, perChunkBudget - headLen - 7);
+      body = tailLen > 70
+        ? `${body.slice(0, headLen)}\n...\n${body.slice(-tailLen)}`
+        : `${body.slice(0, perChunkBudget - 3)}...`;
+    }
+    const headingLabel = (c.heading || 'Contenido Académico').replace(/[\r\n]+/g, ' ').slice(0, 70);
+    return `[FRAGMENTO ASIGNADO | ID: ${c.id} | Pág/Diap: ${c.pageOrSlide ?? 1} | Tema: ${headingLabel}]\n${body}`;
+  });
+
+  const compactSourceText = formattedBlocks.join('\n\n---\n\n').slice(0, maxTotalChars);
+
+  const slotLines = slots.map(s => {
+    const headingLabel = (s.chunk.heading || 'Contenido').replace(/[\r\n]+/g, ' ').slice(0, 50);
+    return `  * Pregunta #${s.slotNumber} -> Extraer SOLO del FRAGMENTO [ID: ${s.chunk.id}] ("${headingLabel}") | "chunk_id_origen": "${s.chunk.id}" | "dificultad": "${s.difficulty}"`;
+  });
+
+  const promptDirective = `\n- ASIGNACIÓN OBLIGATORIA 1-A-1 POR PREGUNTA (INCUMPLIRLA INVALIDA EL LOTE):
+  Debes generar EXACTAMENTE ${slots.length} preguntas siguiendo estrictamente esta tabla uno a uno:
+${slotLines.join('\n')}
+  PROHIBIDO sacar 2 preguntas del mismo fragmento cuando tienen IDs asignados distintos. PROHIBIDO concentrarse en el primer fragmento. Respeta exactamente el "chunk_id_origen" y la "dificultad" asignada a cada pregunta.`;
+
+  return {
+    slots,
+    compactSourceText,
+    promptDirective,
+    selectedChunks,
+  };
+}
+
 /**
  * Selecciona la sección y fragmentos menos evaluados en el nivel actual y a lo largo de todo el documento,
  * priorizando los fragmentos aún sin preguntas para maximizar la cobertura real de temas y datos.
@@ -3903,26 +4094,38 @@ export function mergeRecalibratedLevelQuestions(
   isCorrectlyAnswered: (questionId: string) => boolean
 ): Question[] {
   const compliantExisting = filterCompliantQuestions(existingQuestions || []);
-  const preserved = compliantExisting.filter(q => {
+  const preservedRaw = compliantExisting.filter(q => {
     const diff = q.difficulty || 'easy';
     if (diff !== targetDiff) return true;
     return isCorrectlyAnswered(q.id);
   });
 
-  const cleanGenerated = filterCompliantQuestions(generatedQuestions || []);
   const seenIds = new Set<string>();
   const seenStems = new Set<string>();
-  const merged: Question[] = [];
-
-  for (const q of [...cleanGenerated, ...preserved]) {
+  const preserved: Question[] = [];
+  for (const q of preservedRaw) {
     const normStem = normalizeSearchAccentless(q.question || '');
     if (seenIds.has(q.id) || (normStem.length >= 16 && seenStems.has(normStem))) continue;
     seenIds.add(q.id);
     if (normStem.length >= 16) seenStems.add(normStem);
-    merged.push(q);
+    preserved.push(q);
   }
 
-  return merged;
+  const cleanGenerated = filterCompliantQuestions(generatedQuestions || []);
+  const dedupedGenerated = deduplicateAndDiversifyQuestions(
+    cleanGenerated.filter(q => !seenIds.has(q.id)),
+    preserved
+  );
+
+  // Conservar preguntas recién calibradas primero y añadir las preservadas no duplicadas
+  const finalGenerated: Question[] = [];
+  for (const q of dedupedGenerated) {
+    if (!preserved.some(p => areQuestionsSemanticallyDuplicate(q, p))) {
+      finalGenerated.push(q);
+    }
+  }
+
+  return [...finalGenerated, ...preserved];
 }
 
 /**
@@ -4021,8 +4224,34 @@ function bindQuestionRagMetadata(q: Question, chunks?: DocumentChunk[]): Questio
     chunks,
   });
 
-  if (evidences.length === 0) return repaired;
+  if (evidences.length === 0) {
+    if (repaired.sourceChunkId) {
+      const assignedChunk = chunks.find(c => c.id === repaired.sourceChunkId);
+      if (assignedChunk) {
+        return {
+          ...repaired,
+          sourceChunkText: repaired.sourceChunkText || assignedChunk.text,
+          sourcePageOrSlide: repaired.sourcePageOrSlide || assignedChunk.pageOrSlide,
+        };
+      }
+    }
+    return repaired;
+  }
+
   const primary = evidences[0];
+  if (repaired.sourceChunkId && primary.matchQuality === 'low') {
+    const assignedChunk = chunks.find(c => c.id === repaired.sourceChunkId);
+    if (assignedChunk) {
+      return {
+        ...repaired,
+        ragEvidences: evidences,
+        sourceChunkId: assignedChunk.id,
+        sourceChunkText: repaired.sourceChunkText || assignedChunk.text,
+        sourcePageOrSlide: repaired.sourcePageOrSlide || assignedChunk.pageOrSlide,
+      };
+    }
+  }
+
   return {
     ...repaired,
     ragEvidences: evidences,
@@ -4411,7 +4640,8 @@ export async function generateAIPedagogicalQuestions(
   kitContext?: {
     title?: string;
     category?: string;
-  }
+  },
+  slotPlan?: PerQuestionChunkPlan
 ): Promise<Question[]> {
   const settings = getAISettings();
   if (!settings.enabled) {
@@ -4561,13 +4791,19 @@ REGLA ESTRICTA DE RETROALIMENTACIÓN (BÚSQUEDA FACTUAL EXTERNA):
 - NO cites fragmentos, diapositivas, títulos de páginas ni uses la frase 'Referencia en el texto'.
 - La justificación DEBE formularse como una búsqueda enciclopédica externa en Google/Wikipedia con exactamente 3 viñetas completas, gramaticalmente perfectas y con rigor científico universal.`;
 
+  const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
+  const effectiveCount = hasSlotPlan ? slotPlan!.slots.length : count;
+  const effectiveChunks = hasSlotPlan && slotPlan!.selectedChunks.length > 0 ? slotPlan!.selectedChunks : chunks;
+
   const cleanedRawText = stripNonAcademicSlideNoise(rawText);
   let sourceRepresentation = '';
-  if (sectionMeta && cleanedRawText) {
+  if (hasSlotPlan) {
+    sourceRepresentation = slotPlan!.compactSourceText;
+  } else if (sectionMeta && cleanedRawText) {
     // Usar el texto representativo estratificado de la sección acotado al presupuesto TPM (<= 9000 caracteres)
     sourceRepresentation = cleanedRawText.slice(0, 9000);
-  } else if (chunks && chunks.length > 0) {
-    sourceRepresentation = formatChunksWithinBudget(chunks, 11000);
+  } else if (effectiveChunks && effectiveChunks.length > 0) {
+    sourceRepresentation = formatChunksWithinBudget(effectiveChunks, 11000);
   } else {
     sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 11000);
   }
@@ -4594,15 +4830,17 @@ REGLA ESTRICTA DE RETROALIMENTACIÓN (BÚSQUEDA FACTUAL EXTERNA):
 
   const stemsDirective = existingQuestionStems && existingQuestionStems.length > 0
     ? `\n- ENUNCIADOS YA EVALUADOS (PROHIBIDO REFORMULAR O REPETIR DATOS):
-  * ${existingQuestionStems.slice(-20).map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, 95)}"`).join(' | ')}`
+  * ${existingQuestionStems.slice(-30).map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, 95)}"`).join(' | ')}`
     : '';
+
+  const slotPlanDirective = hasSlotPlan ? slotPlan!.promptDirective : '';
 
   const userPrompt = `PARÁMETROS DE ENTRADA:
 - Texto fuente a analizar (cobertura integral de diapositivas y páginas):
 ${sourceRepresentation}
 
-- Cantidad exacta de preguntas a generar: ${count}
-- Nivel de exigencia: ${difficulty.toUpperCase()}${sectionDirective}${exclusionDirective}${stemsDirective}
+- Cantidad exacta de preguntas a generar: ${effectiveCount}
+- Nivel de exigencia: ${difficulty.toUpperCase()}${sectionDirective}${slotPlanDirective}${exclusionDirective}${stemsDirective}
 - DIVERSIDAD CONCEPTUAL E INTERNA ESTRICTA: Cada pregunta del lote DEBE evaluar un concepto, dato, tabla o mecanismo DIFERENTE y un "angulo_cognitivo" distinto al de las demás. Asigna un "chunk_id_origen" diferente por pregunta siempre que haya varios fragmentos.
 - COBERTURA COMPLETA OBLIGATORIA: Distribuye las preguntas de manera equilibrada a lo largo de TODOS los fragmentos presentados (desde el inicio, pasando por el desarrollo intermedio, hasta el cierre), dando máxima prioridad a los fragmentos [FRAGMENTO PRIORITARIO SIN EVALUAR].
 - PROPORCIÓN Y VARIEDAD BALANCEADA:
@@ -4633,8 +4871,12 @@ Genera el JSON completo respetando la estructura exigida:`;
     const topicFallback = parsed.analisis_del_documento?.tema_central || 'Conceptos Fundamentales';
 
     const mappedQuestions: Question[] = parsed.preguntas.map((p: any, idx: number) => {
+      const assignedSlot = hasSlotPlan ? slotPlan!.slots[idx] : undefined;
       const detectedType = (p.tipo || p.type || '').toLowerCase();
-      const questionDifficulty = resolveQuestionDifficulty(p.dificultad ?? p.difficulty, difficulty, idx);
+      const hasExplicitValidDiff = typeof (p.dificultad ?? p.difficulty) === 'string' && String(p.dificultad ?? p.difficulty).trim().length > 0;
+      const questionDifficulty = difficulty === 'mixed' && assignedSlot && !hasExplicitValidDiff
+        ? assignedSlot.difficulty
+        : resolveQuestionDifficulty(p.dificultad ?? p.difficulty, difficulty, idx);
       const { idealAnswer: idealAnswerRaw, keyPoints: keyPointsRaw } = parseShortAnswerPayload(p);
       let templateSentence = p.oracion_plantilla || p.templateSentence || undefined;
       let blanksCorrect: string[] | undefined = Array.isArray(p.huecos_correctos)
@@ -4915,26 +5157,33 @@ Genera el JSON completo respetando la estructura exigida:`;
           keyPoints: qType === 'short-answer' && keyPointsRaw.length > 0 ? keyPointsRaw : undefined,
           explanation,
           googleOverview,
-          sourceChunkId: p.chunk_id_origen || undefined,
+          sourceChunkId: p.chunk_id_origen || assignedSlot?.chunk.id || undefined,
           sourceExcerpt,
         },
-        chunks
+        effectiveChunks
       );
     });
 
-    // Barajado aleatorio (Fisher-Yates) para que el orden de generación de la IA sea impredecible y no comience siempre igual
-    for (let i = mappedQuestions.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [mappedQuestions[i], mappedQuestions[j]] = [mappedQuestions[j], mappedQuestions[i]];
+    // Garantizar que un lote mixto con plan de slots no quede monocorde en una sola dificultad
+    if (difficulty === 'mixed' && hasSlotPlan && mappedQuestions.length >= 3) {
+      const distinctDiffs = new Set(mappedQuestions.map(q => q.difficulty));
+      if (distinctDiffs.size < 2) {
+        mappedQuestions.forEach((q, idx) => {
+          const fallbackSlot = slotPlan!.slots[idx % slotPlan!.slots.length];
+          if (fallbackSlot) {
+            q.difficulty = fallbackSlot.difficulty;
+          }
+        });
+      }
     }
 
     const auditedQuestions = await auditAndSelfCorrectQuestionsWithSameAI(
       mappedQuestions,
       sourceRepresentation,
       difficulty === 'mixed' ? 'medium' : difficulty,
-      chunks
+      effectiveChunks
     );
-    const groundingSource = `${sourceRepresentation}\n${(chunks || []).map(c => c.text).join('\n')}`;
+    const groundingSource = `${sourceRepresentation}\n${(effectiveChunks || []).map(c => c.text).join('\n')}`;
     const groundedQuestions = auditedQuestions.filter(q => {
       const ok = isQuestionGroundedInSourceText(q, groundingSource);
       if (!ok) {
@@ -4942,7 +5191,12 @@ Genera el JSON completo respetando la estructura exigida:`;
       }
       return ok;
     });
-    return filterCompliantQuestions(groundedQuestions);
+    const compliantQuestions = filterCompliantQuestions(groundedQuestions);
+    const maxPerChunkInBatch = (effectiveChunks?.length || 0) >= effectiveCount ? 1 : 2;
+    return deduplicateAndDiversifyQuestions(compliantQuestions, [], {
+      kitTitle: kitContext?.title,
+      maxPerChunk: maxPerChunkInBatch,
+    });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[ContraReloj Study AI Engine] Error generando preguntas (${difficulty}):`, msg);
@@ -4981,79 +5235,183 @@ export async function generateCompleteAIPedagogicalBatch(
 
   onProgress?.(`Analizando ${fullSections.length} temas en ${totalSections} bloques equilibrados para abarcar todo el documento...`);
 
-  // 3. Ejecutar las llamadas de generación de manera secuencial con pausa breve anti-ráfaga 429
-  // y acumulación continua de temas y enunciados excluidos para impedir repeticiones
+  const sectionByChunkId = new Map<string, number>();
+  const academicChunkMap = new Map<string, DocumentChunk>();
+  for (const sec of sections) {
+    for (const c of sec.chunks) {
+      sectionByChunkId.set(c.id, sec.index);
+      if (!isNonAcademicBoilerplateChunk(c) && !academicChunkMap.has(c.id)) {
+        academicChunkMap.set(c.id, c);
+      }
+    }
+  }
+  const allAcademicChunks = Array.from(academicChunkMap.values());
+  const totalAcademicChunks = allAcademicChunks.length;
+  const maxPerChunkPolicy = totalAcademicChunks >= 12 ? 1 : 2;
+  const targetTotal = totalAcademicChunks > 0
+    ? Math.min(28, Math.max(4, totalAcademicChunks * 2))
+    : 24;
+
+  // 2. Ejecutar secciones en orden espaciado (Inicio -> Centro -> Final) con asignación 1-a-1 por chunk y pausa anti-429
+  const executionOrder = computeSpreadSectionOrder(totalSections);
   const collectedQuestions: Question[] = [];
   const accumulatedTopics: string[] = [];
   const accumulatedStems: string[] = [];
+  const coveredChunkIds = new Set<string>();
+  const failedSections: DocumentSection[] = [];
 
-  for (let sIdx = 0; sIdx < sections.length; sIdx++) {
-    if (sIdx > 0) {
-      await new Promise(resolve => setTimeout(resolve, 650));
+  const diffBase: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
+  const buildSectionDifficultySchedule = (sectionIndex: number): Array<'easy' | 'medium' | 'hard'> => {
+    const offset = Math.max(0, sectionIndex - 1) % 3;
+    return [
+      diffBase[offset % 3],
+      diffBase[(offset + 1) % 3],
+      diffBase[(offset + 2) % 3],
+    ];
+  };
+
+  const runSectionGeneration = async (sec: DocumentSection, qCount: number): Promise<void> => {
+    const sectionMeta = {
+      sectionIndex: sec.index,
+      totalSections: sec.total,
+      sectionTitle: sec.title,
+      keyConcepts: sec.keywords,
+      pageRange: sec.startPage && sec.endPage
+        ? `${sec.startPage} - ${sec.endPage}`
+        : undefined,
+    };
+
+    const schedule = buildSectionDifficultySchedule(sec.index);
+    const slotPlan = sec.chunks.length > 0
+      ? buildPerQuestionChunkPlan(sec.chunks, qCount, coveredChunkIds, schedule, 5400)
+      : undefined;
+
+    const sectionQuestions = await generateAIPedagogicalQuestions(
+      sec.text,
+      slotPlan && slotPlan.slots.length > 0 ? slotPlan.slots.length : qCount,
+      'mixed',
+      slotPlan && slotPlan.selectedChunks.length > 0
+        ? slotPlan.selectedChunks
+        : (sec.chunks.length > 0 ? sec.chunks : undefined),
+      sectionMeta,
+      [...accumulatedTopics],
+      [...accumulatedStems],
+      kitContext,
+      slotPlan
+    );
+
+    const uniqueFresh = deduplicateAndDiversifyQuestions(sectionQuestions, collectedQuestions, {
+      kitTitle: kitContext?.title,
+      maxPerChunk: maxPerChunkPolicy,
+    });
+
+    for (const q of uniqueFresh) {
+      if (q.sourceChunkId) {
+        coveredChunkIds.add(q.sourceChunkId);
+      }
+      const t = q.topic || (q as any).subtema || (q as any).concepto_evaluado;
+      if (t && typeof t === 'string' && t.trim().length > 0) {
+        accumulatedTopics.push(t.trim());
+      }
+      if (q.question && typeof q.question === 'string' && q.question.trim().length > 10) {
+        accumulatedStems.push(q.question.replace(/\s+/g, ' ').trim().slice(0, 110));
+      }
+      if (q.matchingPairs && Array.isArray(q.matchingPairs)) {
+        for (const pair of q.matchingPairs) {
+          if (pair.term) accumulatedTopics.push(pair.term.trim());
+        }
+      }
+      collectedQuestions.push(q);
     }
-    const sec = sections[sIdx];
-    const qCount = totalSections <= 4 ? 6 : 5;
+  };
 
-    onProgress?.(`Analizando sección ${sIdx + 1}/${totalSections} (${Math.round(((sIdx + 1) / totalSections) * 100)}%): "${sec.title.slice(0, 40)}"...`);
+  for (let stepIdx = 0; stepIdx < executionOrder.length; stepIdx++) {
+    if (stepIdx > 0) {
+      await new Promise(resolve => setTimeout(resolve, 1100));
+    }
+    const sec = sections[executionOrder[stepIdx]];
+    const secAcademicCount = sec.chunks.filter(c => !isNonAcademicBoilerplateChunk(c)).length || sec.chunks.length;
+    const baseQuota = totalSections <= 4 ? 6 : (stepIdx < 4 ? 5 : 4);
+    const qCount = secAcademicCount > 0
+      ? (totalAcademicChunks < 10
+          ? Math.min(baseQuota, Math.max(2, secAcademicCount * 2))
+          : Math.min(baseQuota, Math.max(2, secAcademicCount)))
+      : baseQuota;
+
+    onProgress?.(`Analizando sección ${stepIdx + 1}/${totalSections} (${Math.round(((stepIdx + 1) / totalSections) * 100)}%): "${sec.title.slice(0, 40)}"...`);
 
     try {
-      const sectionMeta = {
-        sectionIndex: sec.index,
-        totalSections: sec.total,
-        sectionTitle: sec.title,
-        keyConcepts: sec.keywords,
-        pageRange: sec.startPage && sec.endPage
-          ? `${sec.startPage} - ${sec.endPage}`
-          : undefined,
-      };
-
-      const sectionQuestions = await generateAIPedagogicalQuestions(
-        sec.text,
-        qCount,
-        'mixed',
-        sec.chunks.length > 0 ? sec.chunks : undefined,
-        sectionMeta,
-        [...accumulatedTopics],
-        [...accumulatedStems],
-        kitContext
-      );
-
-      for (const q of sectionQuestions) {
-        // Registrar conceptos y enunciados cubiertos para alimentar las exclusiones de siguientes secciones
-        const t = q.topic || (q as any).subtema || (q as any).concepto_evaluado;
-        if (t && typeof t === 'string' && t.trim().length > 0) {
-          accumulatedTopics.push(t.trim());
-        }
-        if (q.question && typeof q.question === 'string' && q.question.trim().length > 10) {
-          accumulatedStems.push(q.question.replace(/\s+/g, ' ').trim().slice(0, 110));
-        }
-        if (q.matchingPairs && Array.isArray(q.matchingPairs)) {
-          for (const pair of q.matchingPairs) {
-            if (pair.term) accumulatedTopics.push(pair.term.trim());
-          }
-        }
-        collectedQuestions.push(q);
-      }
+      await runSectionGeneration(sec, qCount);
     } catch (err) {
-      console.warn(`[Batch Section ${sec.index}] Falló generación de sección:`, err);
+      console.warn(`[Batch Section ${sec.index}] Falló generación de sección, programando reintento:`, err);
+      failedSections.push(sec);
     }
   }
 
-  // Si fallaron varias secciones y se obtuvieron muy pocas (< 8), recurrir a un lote de respaldo de amplio espectro
-  if (collectedQuestions.length < 8) {
-    onProgress?.('Reforzando catálogo con escaneo integral de respaldo...');
+  // Reintento único sobre secciones fallidas (p. ej. 429 transitorio) tras backoff breve
+  if (failedSections.length > 0) {
+    await new Promise(resolve => setTimeout(resolve, 2200));
+    for (let rIdx = 0; rIdx < failedSections.length; rIdx++) {
+      if (rIdx > 0) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+      const sec = failedSections[rIdx];
+      const secAcademicCount = sec.chunks.filter(c => !isNonAcademicBoilerplateChunk(c)).length || sec.chunks.length;
+      const baseQuota = totalSections <= 4 ? 5 : 4;
+      const qCount = secAcademicCount > 0
+        ? Math.min(baseQuota, Math.max(2, totalAcademicChunks < 10 ? secAcademicCount * 2 : secAcademicCount))
+        : baseQuota;
+      try {
+        onProgress?.(`Reintentando sección "${sec.title.slice(0, 35)}" para completar cobertura...`);
+        await runSectionGeneration(sec, qCount);
+      } catch (retryErr) {
+        console.warn(`[Batch Section ${sec.index}] Falló definitivamente en reintento:`, retryErr);
+      }
+    }
+  }
+
+  // Si fallaron secciones y quedaron menos preguntas del mínimo objetivo, reforzar SOLO con chunks aún no cubiertos
+  const minHealthyCatalog = Math.min(10, targetTotal);
+  if (collectedQuestions.length < minHealthyCatalog) {
+    onProgress?.('Reforzando cobertura con fragmentos aún sin evaluar...');
     try {
-      const fallback = await generateAIPedagogicalQuestions(
-        rawText,
-        12,
-        'mixed',
-        chunks,
-        undefined,
-        accumulatedTopics,
-        accumulatedStems,
-        kitContext
-      );
-      collectedQuestions.push(...fallback);
+      const uncoveredPool = allAcademicChunks.filter(c => !coveredChunkIds.has(c.id));
+      const desiredFallback = Math.min(8, Math.max(2, minHealthyCatalog - collectedQuestions.length));
+      if (uncoveredPool.length > 0) {
+        const fallbackPlan = buildPerQuestionChunkPlan(uncoveredPool, desiredFallback, coveredChunkIds, diffBase, 5600);
+        const fallback = await generateAIPedagogicalQuestions(
+          fallbackPlan.compactSourceText,
+          fallbackPlan.slots.length,
+          'mixed',
+          fallbackPlan.selectedChunks,
+          undefined,
+          accumulatedTopics,
+          accumulatedStems,
+          kitContext,
+          fallbackPlan
+        );
+        const freshFallback = deduplicateAndDiversifyQuestions(fallback, collectedQuestions, {
+          kitTitle: kitContext?.title,
+          maxPerChunk: maxPerChunkPolicy,
+        });
+        collectedQuestions.push(...freshFallback);
+      } else if (collectedQuestions.length === 0) {
+        const fallback = await generateAIPedagogicalQuestions(
+          rawText,
+          desiredFallback,
+          'mixed',
+          chunks,
+          undefined,
+          accumulatedTopics,
+          accumulatedStems,
+          kitContext
+        );
+        const freshFallback = deduplicateAndDiversifyQuestions(fallback, collectedQuestions, {
+          kitTitle: kitContext?.title,
+          maxPerChunk: maxPerChunkPolicy,
+        });
+        collectedQuestions.push(...freshFallback);
+      }
     } catch (fallbackErr) {
       console.warn('[Batch Fallback Error]', fallbackErr);
     }
@@ -5066,26 +5424,47 @@ export async function generateCompleteAIPedagogicalBatch(
     );
   }
 
-  // Balancear dificultades si alguna quedó con 0
-  const easyCount = collectedQuestions.filter(q => q.difficulty === 'easy').length;
-  const mediumCount = collectedQuestions.filter(q => q.difficulty === 'medium').length;
-  const hardCount = collectedQuestions.filter(q => q.difficulty === 'hard').length;
+  // Deduplicación global final de seguridad
+  const finalUniqueQuestions = deduplicateAndDiversifyQuestions(collectedQuestions, [], {
+    kitTitle: kitContext?.title,
+    maxPerChunk: maxPerChunkPolicy,
+  });
 
-  if (easyCount === 0 || mediumCount === 0 || hardCount === 0) {
-    collectedQuestions.forEach((q, i) => {
-      if (!q.difficulty) {
-        q.difficulty = i % 3 === 0 ? 'easy' : i % 3 === 1 ? 'medium' : 'hard';
-      }
+  // Garantizar cobertura equilibrada en los 3 niveles (evita que Nivel 1 quede atrapado en 1 sola sección)
+  if (finalUniqueQuestions.length >= 6) {
+    const levels: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
+    const countByLevel = () => ({
+      easy: finalUniqueQuestions.filter(q => (q.difficulty || 'easy') === 'easy').length,
+      medium: finalUniqueQuestions.filter(q => q.difficulty === 'medium').length,
+      hard: finalUniqueQuestions.filter(q => q.difficulty === 'hard').length,
     });
+    const minPerLevel = Math.min(2, Math.floor(finalUniqueQuestions.length / 3));
+    for (const missingLevel of levels) {
+      while (countByLevel()[missingLevel] < minPerLevel) {
+        const counts = countByLevel();
+        const donorLevel = levels.reduce((a, b) => (counts[a] >= counts[b] ? a : b));
+        if (counts[donorLevel] <= minPerLevel) break;
+        const donorIdx = finalUniqueQuestions.findIndex(q => (q.difficulty || 'easy') === donorLevel);
+        if (donorIdx === -1) break;
+        finalUniqueQuestions[donorIdx].difficulty = missingLevel;
+      }
+    }
   }
 
-  // Intercalar preguntas de diferentes secciones para que la experiencia de estudio
-  // sea estimulante y no monocorde desde la primera pregunta
-  const shuffledQuestions = [...collectedQuestions].sort(() => Math.random() - 0.5);
+  // Intercalado determinista por sección y fragmento (0 consecutivas del mismo segmento)
+  const interleavedQuestions = interleaveQuestionsBySectionAndChunk(
+    finalUniqueQuestions,
+    (q) => sectionByChunkId.get(q.sourceChunkId || '') ?? q.sourcePageOrSlide ?? q.topic ?? 'general',
+    { randomizeBucketOrder: true }
+  );
 
-  onProgress?.(`Catálogo surtido generado con éxito: ${shuffledQuestions.length} preguntas de las ${totalSections} secciones del documento.`);
+  const boundedQuestions = interleavedQuestions.length > 28
+    ? interleavedQuestions.slice(0, 28)
+    : interleavedQuestions;
 
-  return shuffledQuestions;
+  onProgress?.(`Catálogo surtido generado con éxito: ${boundedQuestions.length} preguntas diversificadas de las ${totalSections} secciones del documento.`);
+
+  return boundedQuestions;
 }
 
 /**

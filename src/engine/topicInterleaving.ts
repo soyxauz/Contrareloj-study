@@ -29,6 +29,9 @@ export interface QuestionSignature {
   subtopic: string;
   stemTokens: Set<string>;
   allTokens: Set<string>;
+  sourceChunkId?: string;
+  sectionIndex?: number;
+  pageOrSlide?: number;
 }
 
 /**
@@ -224,23 +227,43 @@ export function countSharedTokens(tokensA: Set<string>, tokensB: Set<string>): n
  * 
  * Un puntaje de 0 significa que la pregunta candidata pertenece a un subtema y concepto 100% fresco.
  */
+export interface CandidateInterleavingMeta {
+  sourceChunkId?: string;
+  sectionIndex?: number;
+  pageOrSlide?: number;
+}
+
 export function calculateInterleavingPenalty(
   _candidate: Question,
   candidateStemTokens: Set<string>,
   candidateAllTokens: Set<string>,
   candidateSubtopic: string,
   recentHistory: QuestionSignature[],
-  windowSize: number = 5
+  windowSize: number = 5,
+  candidateMeta?: CandidateInterleavingMeta
 ): number {
   if (!recentHistory || recentHistory.length === 0) return 0;
 
   let totalPenalty = 0;
   const recentWindow = recentHistory.slice(-windowSize).reverse(); // Orden: [última pregunta, penúltima, ...]
   const normCandidateSubtopic = normalizeTopicKey(candidateSubtopic);
+  const candChunkId = candidateMeta?.sourceChunkId ?? _candidate.sourceChunkId;
+  const candSectionIdx = candidateMeta?.sectionIndex;
+  const candPage = candidateMeta?.pageOrSlide ?? _candidate.sourcePageOrSlide;
 
   recentWindow.forEach((recent, index) => {
     const distance = index + 1; // 1 = pregunta anterior, 2 = hace dos preguntas, etc.
     const recencyWeight = Math.max(0.2, 1.2 - (distance * 0.2));
+
+    // 0. Penalización fuerte por repetir fragmento (chunk), sección o página reciente
+    if (candChunkId && recent.sourceChunkId && candChunkId === recent.sourceChunkId) {
+      totalPenalty += 35.0 * recencyWeight;
+    } else if (typeof candPage === 'number' && candPage > 0 && recent.pageOrSlide === candPage) {
+      totalPenalty += 10.0 * recencyWeight;
+    }
+    if (typeof candSectionIdx === 'number' && candSectionIdx > 0 && recent.sectionIndex === candSectionIdx) {
+      totalPenalty += 16.0 * recencyWeight;
+    }
 
     // 1. Penalización estricta por mismo subtema derivado
     const normRecentSubtopic = normalizeTopicKey(recent.subtopic || recent.topic);
@@ -284,7 +307,8 @@ export function isQuestionThematicallyRecent(
   candidateAllTokens: Set<string>,
   candidateSubtopic: string,
   recentHistory: QuestionSignature[],
-  minDistance: number = 4
+  minDistance: number = 4,
+  candidateMeta?: CandidateInterleavingMeta
 ): boolean {
   if (!recentHistory || recentHistory.length === 0) return false;
   const penalty = calculateInterleavingPenalty(
@@ -293,8 +317,242 @@ export function isQuestionThematicallyRecent(
     candidateAllTokens,
     candidateSubtopic,
     recentHistory,
-    minDistance
+    minDistance,
+    candidateMeta
   );
   // Un penalty >= 10.0 indica que pertenece al mismo subtema o tiene alta concentración temática
   return penalty >= 10.0;
+}
+
+function getEffectiveQuestionTextForDedup(q: Question): string {
+  if (q.type === 'drag-drop' && q.templateSentence) {
+    return `${q.templateSentence.replace(/\{\d+\}/g, ' ')} ${(q.blanksCorrect || []).join(' ')}`.trim();
+  }
+  if (q.type === 'matching' && Array.isArray(q.matchingPairs) && q.matchingPairs.length > 0) {
+    return q.matchingPairs.map(p => `${p.term} ${p.definition}`).join(' ').trim();
+  }
+  return (q.question || '').trim();
+}
+
+function extractCoreAndAnswerTokens(q: Question, kitTitle?: string): Set<string> {
+  const kitStopwords = extractKitContextStopwords(kitTitle);
+  const parts: string[] = [getEffectiveQuestionTextForDedup(q)];
+
+  if (q.type === 'multiple-choice' && Array.isArray(q.options) && typeof q.correctIndex === 'number') {
+    const correctOpt = q.options[q.correctIndex];
+    if (correctOpt) parts.push(correctOpt);
+  } else if (q.type === 'multi-select' && Array.isArray(q.options) && Array.isArray(q.correctIndices)) {
+    for (const idx of q.correctIndices) {
+      if (q.options[idx]) parts.push(q.options[idx]);
+    }
+  } else if (q.type === 'short-answer') {
+    if (q.idealAnswer) parts.push(q.idealAnswer);
+    if (Array.isArray(q.keyPoints)) parts.push(q.keyPoints.join(' '));
+  }
+
+  return extractCleanTokens(parts.join(' '), kitStopwords);
+}
+
+/**
+ * Detecta si dos preguntas evalúan esencialmente el mismo concepto o hecho,
+ * incluso cuando cambian de formato (p. ej. opción múltiple vs verdadero/falso vs completar huecos).
+ */
+export function areQuestionsSemanticallyDuplicate(
+  a: Question,
+  b: Question,
+  kitTitle?: string
+): boolean {
+  if (a.id && b.id && a.id === b.id) return true;
+
+  const normStemA = normalizeTopicKey(getEffectiveQuestionTextForDedup(a));
+  const normStemB = normalizeTopicKey(getEffectiveQuestionTextForDedup(b));
+  if (normStemA.length >= 14 && normStemB.length >= 14) {
+    if (normStemA === normStemB) return true;
+    const minLen = Math.min(normStemA.length, normStemB.length);
+    const maxLen = Math.max(normStemA.length, normStemB.length);
+    if (minLen / maxLen >= 0.78 && (normStemA.includes(normStemB) || normStemB.includes(normStemA))) {
+      return true;
+    }
+  }
+
+  const kitStopwords = extractKitContextStopwords(kitTitle);
+  const stemTokensA = extractCleanTokens(`${a.topic || ''} ${getEffectiveQuestionTextForDedup(a)}`, kitStopwords);
+  const stemTokensB = extractCleanTokens(`${b.topic || ''} ${getEffectiveQuestionTextForDedup(b)}`, kitStopwords);
+  const sharedStem = countSharedTokens(stemTokensA, stemTokensB);
+  const stemJaccard = computeSemanticSimilarity(stemTokensA, stemTokensB);
+  const minStem = Math.min(stemTokensA.size, stemTokensB.size);
+  const stemOverlapMin = minStem > 0 ? sharedStem / minStem : 0;
+
+  if (stemJaccard >= 0.50) return true;
+  if (sharedStem >= 3 && stemOverlapMin >= 0.62) return true;
+
+  const coreA = extractCoreAndAnswerTokens(a, kitTitle);
+  const coreB = extractCoreAndAnswerTokens(b, kitTitle);
+  const sharedCore = countSharedTokens(coreA, coreB);
+  const coreJaccard = computeSemanticSimilarity(coreA, coreB);
+  const minCore = Math.min(coreA.size, coreB.size);
+  const coreOverlapMin = minCore > 0 ? sharedCore / minCore : 0;
+
+  if (coreJaccard >= 0.48) return true;
+  if (sharedCore >= 4 && coreOverlapMin >= 0.65) return true;
+
+  // Regla reforzada cuando ambas preguntas provienen del mismo fragmento (chunk)
+  if (a.sourceChunkId && b.sourceChunkId && a.sourceChunkId === b.sourceChunkId) {
+    const subA = normalizeTopicKey(deriveGranularSubtopic(a, kitTitle));
+    const subB = normalizeTopicKey(deriveGranularSubtopic(b, kitTitle));
+    if (subA.length >= 4 && subA === subB && sharedCore >= 2) return true;
+    if (coreJaccard >= 0.34) return true;
+    if (sharedStem >= 2 && stemOverlapMin >= 0.50) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Filtra candidatos eliminando duplicados semánticos (contra `existing` y entre sí)
+ * y aplicando cupo estricto por fragmento (`maxPerChunk`) y por subtema (`maxPerSubtopic`).
+ */
+export function deduplicateAndDiversifyQuestions(
+  candidates: Question[],
+  existing: Question[] = [],
+  options?: {
+    kitTitle?: string;
+    maxPerChunk?: number;
+    maxPerSubtopic?: number;
+  }
+): Question[] {
+  if (!candidates || candidates.length === 0) return [];
+
+  const chunkCounts = new Map<string, number>();
+  const subtopicCounts = new Map<string, number>();
+  const comparisonPool: Question[] = [...existing];
+
+  for (const q of existing) {
+    if (q.sourceChunkId) {
+      chunkCounts.set(q.sourceChunkId, (chunkCounts.get(q.sourceChunkId) || 0) + 1);
+    }
+    const subKey = normalizeTopicKey(deriveGranularSubtopic(q, options?.kitTitle));
+    if (subKey.length >= 4) {
+      subtopicCounts.set(subKey, (subtopicCounts.get(subKey) || 0) + 1);
+    }
+  }
+
+  const accepted: Question[] = [];
+  for (const candidate of candidates) {
+    if (comparisonPool.some(prev => areQuestionsSemanticallyDuplicate(candidate, prev, options?.kitTitle))) {
+      continue;
+    }
+
+    if (options?.maxPerChunk && options.maxPerChunk > 0 && candidate.sourceChunkId) {
+      if ((chunkCounts.get(candidate.sourceChunkId) || 0) >= options.maxPerChunk) {
+        continue;
+      }
+    }
+
+    const subKey = normalizeTopicKey(deriveGranularSubtopic(candidate, options?.kitTitle));
+    if (options?.maxPerSubtopic && options.maxPerSubtopic > 0 && subKey.length >= 4) {
+      if ((subtopicCounts.get(subKey) || 0) >= options.maxPerSubtopic) {
+        continue;
+      }
+    }
+
+    accepted.push(candidate);
+    comparisonPool.push(candidate);
+
+    if (candidate.sourceChunkId) {
+      chunkCounts.set(candidate.sourceChunkId, (chunkCounts.get(candidate.sourceChunkId) || 0) + 1);
+    }
+    if (subKey.length >= 4) {
+      subtopicCounts.set(subKey, (subtopicCounts.get(subKey) || 0) + 1);
+    }
+  }
+
+  return accepted;
+}
+
+/**
+ * Intercala preguntas mediante round-robin determinista por sección y fragmento,
+ * evitando preguntas consecutivas del mismo segmento o chunk siempre que existan alternativas.
+ */
+export function interleaveQuestionsBySectionAndChunk(
+  questions: Question[],
+  getSectionKey?: (q: Question) => string | number,
+  options?: { randomizeBucketOrder?: boolean }
+): Question[] {
+  if (!questions || questions.length <= 2) return questions ? [...questions] : [];
+
+  const bucketsMap = new Map<string, Question[]>();
+  for (const q of questions) {
+    const rawKey = getSectionKey
+      ? getSectionKey(q)
+      : (q.sourcePageOrSlide ?? q.sourceChunkId ?? q.topic ?? 'default');
+    const key = String(rawKey);
+    const arr = bucketsMap.get(key);
+    if (arr) {
+      arr.push(q);
+    } else {
+      bucketsMap.set(key, [q]);
+    }
+  }
+
+  const buckets = Array.from(bucketsMap.entries()).map(([key, items]) => {
+    const ordered = [...items];
+    if (options?.randomizeBucketOrder && ordered.length > 1) {
+      const shift = Math.floor(Math.random() * ordered.length);
+      ordered.push(...ordered.splice(0, shift));
+    }
+    return { key, items: ordered };
+  });
+
+  if (options?.randomizeBucketOrder && buckets.length > 1) {
+    const shift = Math.floor(Math.random() * buckets.length);
+    buckets.push(...buckets.splice(0, shift));
+  }
+
+  const result: Question[] = [];
+  let lastBucketKey = '';
+  let lastChunkId = '';
+  let secondLastChunkId = '';
+  let lastDifficulty = '';
+
+  while (result.length < questions.length) {
+    const nonEmpty = buckets.filter(b => b.items.length > 0);
+    if (nonEmpty.length === 0) break;
+
+    let bestBucket = nonEmpty[0];
+    let bestPickIdx = 0;
+    let bestScore = -Infinity;
+
+    for (const bucket of nonEmpty) {
+      // Evaluar hasta las primeras 3 preguntas pendientes dentro del bucket para evitar repetir chunk o dificultad
+      const lookahead = Math.min(bucket.items.length, 3);
+      for (let idx = 0; idx < lookahead; idx++) {
+        const cand = bucket.items[idx];
+        const candChunk = cand.sourceChunkId || '';
+        const candDiff = cand.difficulty || 'easy';
+        let score = bucket.items.length * 10;
+
+        if (bucket.key !== lastBucketKey) score += 1000;
+        if (!candChunk || candChunk !== lastChunkId) score += 500;
+        if (!candChunk || candChunk !== secondLastChunkId) score += 120;
+        if (candDiff !== lastDifficulty) score += 40;
+        score -= idx * 2;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestBucket = bucket;
+          bestPickIdx = idx;
+        }
+      }
+    }
+
+    const [picked] = bestBucket.items.splice(bestPickIdx, 1);
+    result.push(picked);
+    lastBucketKey = bestBucket.key;
+    secondLastChunkId = lastChunkId;
+    lastChunkId = picked.sourceChunkId || '';
+    lastDifficulty = picked.difficulty || 'easy';
+  }
+
+  return result;
 }

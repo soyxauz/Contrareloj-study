@@ -8,6 +8,7 @@ import { detectDocumentLanguage } from '../services/languageService';
 import { chunkDocument } from './chunker';
 import { LocalVectorStore } from './vectorStore';
 import { resolveQuestionRagEvidences } from './ragExcerptExtractor';
+import { interleaveQuestionsBySectionAndChunk } from './topicInterleaving';
 import { analyzeCanvasContent, IMAGE_FILTER_CONFIG } from '../utils/imageClassifier';
 import { auditAndFilterGeneratedQuestions, sanitizeGeneratedQuestionDirectness } from '../utils/questionValidator';
 import { recognizeImageWithOcr } from '../services/ocrService';
@@ -1074,15 +1075,27 @@ function attachQuestionRagMetadata(
   if (evidences.length > 0) {
     const primary = evidences[0];
     q.ragEvidences = evidences;
-    q.sourceChunkId = primary.chunkId;
-    q.sourceChunkText = primary.text;
-    q.sourcePageOrSlide = primary.pageOrSlide;
-    if (!q.sourceExcerpt || primary.matchQuality === 'high') {
-      q.sourceExcerpt = primary.excerpt;
+
+    const assignedChunk = q.sourceChunkId && primary.matchQuality === 'low'
+      ? chunks.find(c => c.id === q.sourceChunkId)
+      : undefined;
+
+    if (assignedChunk) {
+      q.sourceChunkId = assignedChunk.id;
+      q.sourceChunkText = q.sourceChunkText || assignedChunk.text;
+      q.sourcePageOrSlide = q.sourcePageOrSlide || assignedChunk.pageOrSlide;
+    } else {
+      q.sourceChunkId = primary.chunkId;
+      q.sourceChunkText = primary.text;
+      q.sourcePageOrSlide = primary.pageOrSlide;
+      if (!q.sourceExcerpt || primary.matchQuality === 'high') {
+        q.sourceExcerpt = primary.excerpt;
+      }
     }
 
-    if (!q.sourceAsset && assets.length > 0 && primary.chunkId) {
-      const targetChunk = chunks.find(c => c.id === primary.chunkId);
+    const activeChunkId = q.sourceChunkId || primary.chunkId;
+    if (!q.sourceAsset && assets.length > 0 && activeChunkId) {
+      const targetChunk = chunks.find(c => c.id === activeChunkId);
       if (targetChunk?.assetIds && targetChunk.assetIds.length > 0) {
         const needsVisual = /\b(seg[uú]n el esquema|en la figura|observa la imagen|en el gr[aá]fico|diagrama adjunto|tabla adjunta|en la tabla|en la imagen|como se muestra en la figura|ilustrado en el esquema)\b/i.test(
           (q.question || '') + ' ' + (q.explanation || '')
@@ -1256,12 +1269,23 @@ export async function processContentAsync(
     attachQuestionRagMetadata(aiQuestions[idx], chunks, assets);
   }
 
-  // Barajado aleatorio para garantizar variedad impredecible desde la primera pregunta
-  const shuffledAiQuestions = [...aiQuestions];
-  for (let i = shuffledAiQuestions.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [shuffledAiQuestions[i], shuffledAiQuestions[j]] = [shuffledAiQuestions[j], shuffledAiQuestions[i]];
-  }
+  // Intercalado determinista por sección y fragmento para mantener rotación real sin agrupar segmentos
+  const chunkToBucket = new Map<string, number>();
+  const totalChunksCount = Math.max(1, chunks.length);
+  chunks.forEach((c, idx) => {
+    chunkToBucket.set(c.id, Math.min(5, Math.floor((idx * 6) / totalChunksCount)));
+  });
+
+  const interleavedAiQuestions = interleaveQuestionsBySectionAndChunk(
+    aiQuestions,
+    (q) => {
+      if (q.sourceChunkId && chunkToBucket.has(q.sourceChunkId)) {
+        return `sec-${chunkToBucket.get(q.sourceChunkId)}`;
+      }
+      return q.sourcePageOrSlide ? `page-${q.sourcePageOrSlide}` : (q.topic || 'general');
+    },
+    { randomizeBucketOrder: true }
+  );
 
   const kit: StudyKit = {
     id: `kit-${uid()}`,
@@ -1270,7 +1294,7 @@ export async function processContentAsync(
     description: finalDescription,
     icon: finalIcon,
     color: finalColor,
-    questions: shuffledAiQuestions,
+    questions: interleavedAiQuestions,
     flashcards: [], // Solo preguntas al inicio; las demás secciones se crean bajo demanda
     studyGuideMarkdown: '',
     podcast: null,

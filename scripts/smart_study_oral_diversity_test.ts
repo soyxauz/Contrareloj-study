@@ -10,7 +10,18 @@ import {
   parseCorrectIndex,
   selectTargetedDocumentChunks,
   mergeRecalibratedLevelQuestions,
+  computeSpreadSectionOrder,
+  buildPerQuestionChunkPlan,
 } from '../src/services/aiService';
+import {
+  areQuestionsSemanticallyDuplicate,
+  deduplicateAndDiversifyQuestions,
+  interleaveQuestionsBySectionAndChunk,
+  calculateInterleavingPenalty,
+  deriveGranularSubtopic,
+  extractQuestionStemTokens,
+  extractQuestionSemanticTokens,
+} from '../src/engine/topicInterleaving';
 import {
   isQuestionCompliantWithStandard,
   filterCompliantQuestions,
@@ -918,6 +929,216 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
   assert.ok(mergedIds.includes('q-lvl3-keep'), 'Debe conservar preguntas del nivel 3');
   assert.ok(!mergedIds.includes('q-lvl2-pending'), 'Debe reemplazar únicamente las pendientes del nivel recalibrado');
   console.log('✓ 14. Búsqueda tolerante a tildes y recalibración no destructiva por nivel verificadas');
+}
+
+// 15. Diversificación inicial 1-a-1 por fragmento, orden espaciado, deduplicación semántica e intercalado
+{
+  // 15a. Orden espaciado de secciones (Inicio, Centro, Final en primeros 3 turnos; permutación exacta)
+  for (const count of [3, 4, 5, 6]) {
+    const order = computeSpreadSectionOrder(count);
+    assert.equal(order.length, count, `computeSpreadSectionOrder(${count}) debe devolver ${count} índices`);
+    assert.equal(new Set(order).size, count, `computeSpreadSectionOrder(${count}) no debe tener repetidos`);
+    const top3 = new Set(order.slice(0, 3));
+    assert.ok(top3.has(0), `(${count}) debe cubrir el inicio (0) en los primeros 3 turnos`);
+    assert.ok(top3.has(Math.floor(count / 2)), `(${count}) debe cubrir el centro en los primeros 3 turnos`);
+    assert.ok(top3.has(count - 1), `(${count}) debe cubrir el final (${count - 1}) en los primeros 3 turnos`);
+  }
+
+  // 15b. Planificación 1-a-1 por fragmento con exclusión de ya cubiertos, balance easy/medium/hard y tope TPM
+  const secChunks = makeChunks(8, 900);
+  const covered = new Set(['chk-0', 'chk-3']);
+  const plan = buildPerQuestionChunkPlan(secChunks, 5, covered, ['easy', 'medium', 'hard'], 5400);
+  assert.equal(plan.slots.length, 5);
+  const assignedIds = plan.slots.map(s => s.chunk.id);
+  assert.equal(new Set(assignedIds).size, 5, 'Cada slot debe asignar un chunk estrictamente distinto');
+  assert.ok(!assignedIds.includes('chk-0') && !assignedIds.includes('chk-3'), 'No debe reasignar chunks ya cubiertos');
+  assert.equal(assignedIds[0], 'chk-1', 'Debe iniciar desde el primer chunk libre disponible');
+  assert.equal(assignedIds[assignedIds.length - 1], 'chk-7', 'Debe abarcar hasta el último chunk de la sección');
+  const planDiffs = new Set(plan.slots.map(s => s.difficulty));
+  assert.ok(planDiffs.has('easy') && planDiffs.has('medium') && planDiffs.has('hard'), 'La sección debe incluir easy, medium y hard');
+  assert.ok(plan.compactSourceText.length <= 5400, `Compact source text excedió presupuesto (${plan.compactSourceText.length})`);
+  for (const slot of plan.slots) {
+    assert.ok(plan.promptDirective.includes(slot.chunk.id), `Prompt debe exigir chunk_id_origen ${slot.chunk.id}`);
+  }
+
+  // Documento muy corto (1 único chunk): tope máximo 2 preguntas, jamás 6 del mismo fragmento
+  const singleChunkPlan = buildPerQuestionChunkPlan(makeChunks(1, 500), 6, new Set(), ['easy', 'medium', 'hard']);
+  assert.equal(singleChunkPlan.slots.length, 2, 'Documento de 1 chunk no debe pedir 6 preguntas repetidas');
+
+  // 15c. Deduplicación semántica (bloquea exactos, paráfrasis MC <-> V/F y exceso de cupo por chunk)
+  const qBaseMc: Question = {
+    id: 'dedup-1',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Criterios diagnósticos',
+    sourceChunkId: 'chk-10',
+    question: '¿Cuál es el nivel de hemoglobina glicosilada HbA1c que establece el diagnóstico de diabetes mellitus en adultos?',
+    options: [
+      'HbA1c mayor o igual a 6.5% confirmada',
+      'HbA1c menor a 5.0% en ayunas',
+      'HbA1c entre 4.0% y 4.5%',
+      'HbA1c únicamente mayor a 11.0%',
+    ],
+    correctIndex: 0,
+    explanation: 'Umbral diagnóstico estándar ADA >= 6.5%.',
+  };
+  const qParaphraseTf: Question = {
+    id: 'dedup-2',
+    type: 'true-false',
+    difficulty: 'medium',
+    topic: 'Umbral de HbA1c',
+    sourceChunkId: 'chk-11',
+    question: 'El diagnóstico de diabetes mellitus en adultos se establece cuando la hemoglobina glicosilada HbA1c alcanza un valor mayor o igual a 6.5%.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 0,
+    explanation: 'Criterio HbA1c >= 6.5%.',
+  };
+  const qSameChunkDiffConcept: Question = {
+    id: 'dedup-3',
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: 'Efectos adversos de metformina',
+    sourceChunkId: 'chk-10',
+    question: '¿Qué complicación metabólica rara contraindica el uso de metformina cuando la tasa de filtración glomerular cae por debajo de 30 mL/min?',
+    options: [
+      'Acidosis láctica asociada a acumulación del fármaco',
+      'Hipercalcemia aguda severa con nefrocalcinosis',
+      'Agranulocitosis autoinmune reversible',
+      'Hipopotasemia grave por pérdida tubular',
+    ],
+    correctIndex: 0,
+    explanation: 'Riesgo de acidosis láctica en insuficiencia renal avanzada.',
+  };
+  const qFreshChunkDiffConcept: Question = {
+    id: 'dedup-4',
+    type: 'multiple-choice',
+    difficulty: 'hard',
+    topic: 'Inhibidores SGLT-2',
+    sourceChunkId: 'chk-12',
+    question: '¿Por qué mecanismos los inhibidores de SGLT-2 como la empagliflozina ofrecen nefroprotección en nefropatía diabética?',
+    options: [
+      'Restauración de la retroalimentación túbulo-glomerular con reducción de la hiperfiltración',
+      'Estimulación directa de la secreción de aldosterona suprarrenal',
+      'Bloqueo irreversible de los receptores beta-2 bronquiales',
+      'Incremento sostenido de la reabsorción proximal de glucosa',
+    ],
+    correctIndex: 0,
+    explanation: 'Reducción de la presión intraglomerular.',
+  };
+
+  assert.equal(
+    areQuestionsSemanticallyDuplicate(qBaseMc, qParaphraseTf, 'Diabetes Mellitus Tipo 2'),
+    true,
+    'Debe detectar paráfrasis cruzada entre Opción Múltiple y Verdadero/Falso sobre el mismo dato'
+  );
+  assert.equal(
+    areQuestionsSemanticallyDuplicate(qBaseMc, qFreshChunkDiffConcept, 'Diabetes Mellitus Tipo 2'),
+    false,
+    'No debe bloquear preguntas legítimamente distintas dentro del mismo kit'
+  );
+  const filteredStrict = deduplicateAndDiversifyQuestions(
+    [qBaseMc, qParaphraseTf, qSameChunkDiffConcept, qFreshChunkDiffConcept],
+    [],
+    { kitTitle: 'Diabetes Mellitus Tipo 2', maxPerChunk: 1 }
+  );
+  assert.deepEqual(
+    filteredStrict.map(q => q.id),
+    ['dedup-1', 'dedup-4'],
+    'Debe rechazar la paráfrasis (dedup-2) y la segunda pregunta del mismo chunk (dedup-3 con maxPerChunk=1)'
+  );
+
+  // 15d. Intercalado determinista por sección y chunk (0 consecutivas en el mismo segmento)
+  const groupedQuestions: Question[] = [];
+  for (let sec = 1; sec <= 6; sec++) {
+    for (let item = 1; item <= 3; item++) {
+      const diff: 'easy' | 'medium' | 'hard' = item === 1 ? 'easy' : item === 2 ? 'medium' : 'hard';
+      groupedQuestions.push(
+        makeQuestion(`g-s${sec}-${item}`, `chk-s${sec}-c${item}`, diff, `Tema sección ${sec}.${item}`)
+      );
+    }
+  }
+  const interleaved = interleaveQuestionsBySectionAndChunk(
+    groupedQuestions,
+    (q) => (q.sourceChunkId || '').split('-')[1] || '0',
+    { randomizeBucketOrder: false }
+  );
+  assert.equal(interleaved.length, 18);
+  for (let i = 1; i < interleaved.length; i++) {
+    const prevSec = (interleaved[i - 1].sourceChunkId || '').split('-')[1];
+    const currSec = (interleaved[i].sourceChunkId || '').split('-')[1];
+    assert.notEqual(currSec, prevSec, `No debe haber 2 preguntas seguidas de la misma sección (${prevSec} en pos ${i - 1} y ${i})`);
+    assert.notEqual(interleaved[i].sourceChunkId, interleaved[i - 1].sourceChunkId);
+  }
+
+  // 15e. calculateInterleavingPenalty penaliza fuertemente mismo sourceChunkId y misma sección aunque cambie la etiqueta topic
+  const prevQ: Question = {
+    id: 'pen-prev',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Clasificación pleural inicial',
+    sourceChunkId: 'chk-same',
+    sourcePageOrSlide: 5,
+    question: '¿Qué cociente proteico distingue un exudado pleural según los criterios bioquímicos clásicos?',
+    options: ['Proteínas pleurales entre séricas mayor a 0.5', 'Glucosa arterial menor a 20 mg/dL', 'pH venoso mayor a 7.9', 'Sodio sérico menor a 110 mEq/L'],
+    correctIndex: 0,
+    explanation: 'Relación proteica superior a 0.5 sugiere exudado.',
+  };
+  const sameChunkDiffLabelQ: Question = {
+    id: 'pen-same-chk',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Antibioticoterapia absceso',
+    sourceChunkId: 'chk-same',
+    sourcePageOrSlide: 5,
+    question: '¿Cuál antibiótico cubre anaerobios y cocos grampositivos en un absceso pulmonar adquirido en la comunidad?',
+    options: ['Ampicilina-sulbactam endovenosa combinada', 'Vancomicina oral ambulatoria', 'Aciclovir intravenoso en bolo', 'Fluconazol tópico nasal'],
+    correctIndex: 0,
+    explanation: 'Cobertura empírica anaerobia en supuración parenquimatosa.',
+  };
+  const freshChunkQ: Question = {
+    id: 'pen-fresh-chk',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Antibioticoterapia absceso',
+    sourceChunkId: 'chk-other',
+    sourcePageOrSlide: 12,
+    question: '¿Cuál antibiótico cubre anaerobios y cocos grampositivos en un absceso pulmonar adquirido en la comunidad?',
+    options: ['Ampicilina-sulbactam endovenosa combinada', 'Vancomicina oral ambulatoria', 'Aciclovir intravenoso en bolo', 'Fluconazol tópico nasal'],
+    correctIndex: 0,
+    explanation: 'Cobertura empírica anaerobia en supuración parenquimatosa.',
+  };
+  const history = [{
+    id: prevQ.id,
+    topic: prevQ.topic,
+    subtopic: deriveGranularSubtopic(prevQ, 'Medicina Interna'),
+    stemTokens: extractQuestionStemTokens(prevQ, 'Medicina Interna'),
+    allTokens: extractQuestionSemanticTokens(prevQ, 'Medicina Interna'),
+    sourceChunkId: 'chk-same',
+    sectionIndex: 2,
+    pageOrSlide: 5,
+  }];
+  const sameChunkPenalty = calculateInterleavingPenalty(
+    sameChunkDiffLabelQ,
+    extractQuestionStemTokens(sameChunkDiffLabelQ, 'Medicina Interna'),
+    extractQuestionSemanticTokens(sameChunkDiffLabelQ, 'Medicina Interna'),
+    deriveGranularSubtopic(sameChunkDiffLabelQ, 'Medicina Interna'),
+    history,
+    5,
+    { sourceChunkId: 'chk-same', sectionIndex: 2, pageOrSlide: 5 }
+  );
+  const freshChunkPenalty = calculateInterleavingPenalty(
+    freshChunkQ,
+    extractQuestionStemTokens(freshChunkQ, 'Medicina Interna'),
+    extractQuestionSemanticTokens(freshChunkQ, 'Medicina Interna'),
+    deriveGranularSubtopic(freshChunkQ, 'Medicina Interna'),
+    history,
+    5,
+    { sourceChunkId: 'chk-other', sectionIndex: 4, pageOrSlide: 12 }
+  );
+  assert.ok(sameChunkPenalty >= 50, `Mismo chunk y sección debe penalizarse fuertemente (${sameChunkPenalty})`);
+  assert.equal(freshChunkPenalty, 0, 'Chunk y sección completamente distintos deben tener penalización 0');
+
+  console.log('✓ 15. Planificación 1-a-1 por fragmento, orden espaciado, deduplicación semántica, intercalado y penalización por segmento verificados');
 }
 
 console.log('ALL SMART STUDY & ORAL DIVERSITY TESTS PASSED');
