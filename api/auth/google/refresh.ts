@@ -7,6 +7,15 @@ const getBuiltInClientId = (): string => {
 };
 
 const REFRESH_COOKIE_NAME = 'thea_gdrive_rt';
+const REFRESH_COOKIE_MAX_AGE = 15552000;
+
+const buildRefreshCookieHeader = (token: string, isSecure: boolean): string => {
+  const expiresAt = new Date(Date.now() + REFRESH_COOKIE_MAX_AGE * 1000).toUTCString();
+  return `${REFRESH_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/api/auth/google; Max-Age=${REFRESH_COOKIE_MAX_AGE}; Expires=${expiresAt}; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+};
+
+const buildClearRefreshCookieHeader = (isSecure: boolean): string =>
+  `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`;
 
 const parseCookie = (cookieHeader: string, name: string): string => {
   for (const part of cookieHeader.split(';')) {
@@ -129,16 +138,36 @@ export default async function handler(req: any, res: any) {
 
     if (!googleRes.ok || data.error) {
       const errorMsg = data.error_description || data.error || 'Error renovando access_token con Google OAuth.';
-      res.status(googleRes.status || 400).json({ success: false, error: errorMsg });
+      const googleError = String(data.error || '').toLowerCase();
+      const isRevoked =
+        googleError === 'invalid_grant' ||
+        googleError === 'unauthorized_client' ||
+        googleRes.status === 401;
+
+      if (isRevoked) {
+        res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecure));
+        res.status(401).json({
+          success: false,
+          code: 'REFRESH_TOKEN_REVOKED',
+          google_error: googleError,
+          error: errorMsg,
+        });
+        return;
+      }
+
+      const transientStatus = googleRes.status >= 500 ? 503 : (googleRes.status || 503);
+      res.status(transientStatus).json({
+        success: false,
+        code: 'TRANSIENT_REFRESH_ERROR',
+        google_error: googleError,
+        error: errorMsg,
+      });
       return;
     }
 
-    if (data.refresh_token || (!cookieToken && refreshToken)) {
-      const nextRt = String(data.refresh_token || refreshToken);
-      res.setHeader(
-        'Set-Cookie',
-        `${REFRESH_COOKIE_NAME}=${encodeURIComponent(nextRt)}; HttpOnly; Path=/api/auth/google; Max-Age=15552000; SameSite=Lax${isSecure ? '; Secure' : ''}`
-      );
+    const nextRt = String(data.refresh_token || refreshToken).trim();
+    if (nextRt) {
+      res.setHeader('Set-Cookie', buildRefreshCookieHeader(nextRt, isSecure));
     }
 
     res.status(200).json({
@@ -151,6 +180,10 @@ export default async function handler(req: any, res: any) {
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ success: false, error: message });
+    res.status(503).json({
+      success: false,
+      code: 'TRANSIENT_REFRESH_ERROR',
+      error: message,
+    });
   }
 }

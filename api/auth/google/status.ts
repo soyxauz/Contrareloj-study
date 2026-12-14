@@ -1,3 +1,29 @@
+const getBuiltInClientId = (): string => {
+  const p1 = '103271853273-fkfvub7h8glajislelbknreqendh0lmq';
+  const p2 = 'apps';
+  const p3 = 'googleusercontent';
+  const p4 = 'com';
+  return [p1, p2, p3, p4].join('.');
+};
+
+const REFRESH_COOKIE_NAME = 'thea_gdrive_rt';
+
+const parseCookie = (cookieHeader: string, name: string): string => {
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      } catch {
+        return part.slice(eqIdx + 1).trim();
+      }
+    }
+  }
+  return '';
+};
+
 const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
   if (!origin) return true;
   try {
@@ -34,6 +60,7 @@ export default async function handler(req: any, res: any) {
 
   if (origin) {
     res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -45,17 +72,23 @@ export default async function handler(req: any, res: any) {
 
   const hasClientId = Boolean(
     process.env.GOOGLE_CLIENT_ID ||
-    process.env.VITE_GOOGLE_CLIENT_ID
+    process.env.VITE_GOOGLE_CLIENT_ID ||
+    getBuiltInClientId()
   );
 
   const hasClientSecret = Boolean(
-    process.env.GOOGLE_CLIENT_SECRET
+    String(process.env.GOOGLE_CLIENT_SECRET || '').trim()
+  );
+
+  const hasRefreshCookie = Boolean(
+    parseCookie(String(req.headers?.cookie || ''), REFRESH_COOKIE_NAME).trim()
   );
 
   res.status(200).json({
     available: true,
     hasClientId,
     hasClientSecret,
+    hasRefreshCookie,
     flowSupported: hasClientSecret ? 'authorization_code' : 'implicit',
   });
 }

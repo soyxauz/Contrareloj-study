@@ -100,10 +100,8 @@ export const GoogleDriveAuthGate: React.FC<GoogleDriveAuthGateProps> = ({
     setIsProcessing(true);
     setErrorMessage(null);
     try {
-      // 1. Lanzar el popup nativo de Google GIS
-      await googleDriveService.launchDirectAuthPopup();
-      // 2. Iniciar sesión y sincronizar perfil y kits
-      const res = await googleDriveService.loginAndSync(undefined, true);
+      // Inicia sesión usando Authorization Code Flow (cookie HttpOnly 6 meses) o flujo implícito si no hay secreto de servidor
+      const res = await googleDriveService.loginAndSync(undefined, false);
       if (res.user) {
         onAuthSuccess(res.user, res.kits);
       }

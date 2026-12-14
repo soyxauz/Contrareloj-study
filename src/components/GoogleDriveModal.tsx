@@ -47,10 +47,15 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
     return unsubscribe;
   }, []);
 
-  // Pre-cargar el cliente de Google Identity Services de forma preventiva para que los popups nunca se demoren
+  // Pre-cargar GIS y validar estado real de la cookie HttpOnly (6 meses) al abrir el modal
   useEffect(() => {
     if (isOpen) {
       googleDriveService.preloadGsi().catch(() => {});
+      googleDriveService.checkServerlessStatus(true).then((st) => {
+        if (st.hasClientSecret && st.hasRefreshCookie && !googleDriveService.getValidAccessToken()) {
+          googleDriveService.attemptSilentTokenRefresh().catch(() => {});
+        }
+      }).catch(() => {});
     }
   }, [isOpen]);
 
@@ -60,8 +65,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
     setIsProcessing(true);
     setNoticeMessage(null);
     try {
-      await googleDriveService.launchDirectAuthPopup();
-      const res = await googleDriveService.loginAndSync(undefined, true);
+      const res = await googleDriveService.loginAndSync(undefined, false);
       if (res.user && onAuthSuccess) {
         onAuthSuccess(res.user);
       }
@@ -83,7 +87,8 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
     setIsProcessing(true);
     setNoticeMessage(null);
     try {
-      const res = await googleDriveService.loginAndSync(undefined, true);
+      const shouldForcePopup = syncState.status === 'needs_reauth' || !syncState.hasRefreshToken;
+      const res = await googleDriveService.loginAndSync(undefined, shouldForcePopup);
       if (res.user && onAuthSuccess) {
         onAuthSuccess(res.user);
       }
@@ -103,11 +108,25 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
 
   const hasToken = Boolean(googleDriveService.getValidAccessToken());
   const isConnected = !!syncState.userEmail;
-  const isExpired = isConnected && (!hasToken || syncState.status === 'needs_reauth');
+  const isExpired = isConnected && (syncState.status === 'needs_reauth' || (!hasToken && !syncState.hasRefreshToken));
 
   const handleManualSync = async () => {
-    // Si el token expiro o se requiere reautenticacion, iniciar flujo OAuth de Google directamente
-    if (!googleDriveService.getValidAccessToken() || syncState.status === 'needs_reauth') {
+    if (!googleDriveService.getValidAccessToken()) {
+      if (syncState.hasRefreshToken && syncState.status !== 'needs_reauth') {
+        const refreshed = await googleDriveService.attemptSilentTokenRefresh();
+        if (!refreshed) {
+          if (googleDriveService.getLastSilentRefreshOutcome() === 'transient_error') {
+            setNoticeMessage(null);
+            return;
+          }
+          await handleConnect();
+          return;
+        }
+      } else {
+        await handleConnect();
+        return;
+      }
+    } else if (syncState.status === 'needs_reauth') {
       await handleConnect();
       return;
     }
@@ -293,11 +312,15 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
                 {syncState.hasRefreshToken ? (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/[0.06] text-zinc-200 border border-white/10">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Permanente (Refresh Token)</span>
+                    <span>Permanente (6 meses · auto-renovable)</span>
+                  </span>
+                ) : syncState.isServerlessConfigured === false ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/25">
+                    <span>Temporal (1 hora · falta GOOGLE_CLIENT_SECRET)</span>
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/[0.04] text-slate-400 border border-white/[0.08]">
-                    <span>Estándar (1 hora)</span>
+                    <span>Estándar (1 hora · reconecta para activar 6 meses)</span>
                   </span>
                 )}
               </div>

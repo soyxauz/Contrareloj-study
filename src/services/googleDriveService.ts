@@ -89,7 +89,25 @@ let inMemoryAccessTokenExp: number = 0;
 let inMemoryRefreshToken: string | null = null;
 
 let proactiveRefreshTimer: any = null;
-let cachedServerlessStatus: { available: boolean; hasClientId: boolean; hasClientSecret: boolean } | null = null;
+type ServerlessStatus = {
+  available: boolean;
+  hasClientId: boolean;
+  hasClientSecret: boolean;
+  hasRefreshCookie: boolean;
+};
+type SilentRefreshOutcome =
+  | 'ok'
+  | 'transient_error'
+  | 'no_refresh_session'
+  | 'revoked'
+  | 'server_unconfigured';
+
+let cachedServerlessStatus: ServerlessStatus | null = null;
+let pendingServerlessStatusPromise: Promise<ServerlessStatus> | null = null;
+let pendingSilentRefreshPromise: Promise<string | null> | null = null;
+let pendingServerSessionRestorePromise: Promise<User | null> | null = null;
+let lastSilentRefreshOutcome: SilentRefreshOutcome = 'ok';
+let lastWakeupRefreshCheckTime = 0;
 let lastOAuthAttemptTime = 0;
 let pendingOAuthPromise: Promise<string> | null = null;
 
@@ -115,9 +133,9 @@ try {
     currentState.userEmail = prof.email || null;
     currentState.userName = prof.name || null;
     currentState.avatarUrl = prof.avatarUrl || null;
-    const hasRefresh = Boolean(refreshToken || hasRefreshFlag || authType === 'serverless_refresh');
+    const hasRefresh = Boolean(refreshToken || hasRefreshFlag);
     currentState.hasRefreshToken = hasRefresh;
-    currentState.authType = authType || (hasRefresh ? 'serverless_refresh' : 'client_implicit');
+    currentState.authType = hasRefresh ? 'serverless_refresh' : (authType || 'client_implicit');
 
     if (hasRefresh) {
       currentState.status = 'synced';
@@ -125,7 +143,7 @@ try {
     } else if (token && expStr) {
       const exp = parseInt(expStr, 10);
       if (Date.now() > exp - 60000) {
-        currentState.status = 'synced';
+        currentState.status = 'idle';
       } else {
         currentState.status = 'synced';
       }
@@ -160,13 +178,14 @@ function updateState(partial: Partial<DriveSyncState>): void {
  */
 async function restoreDriveStateFromIndexedDB(): Promise<void> {
   try {
-    const [id, secret, prof, token, exp, rToken, aType, lastSync] = await Promise.all([
+    const [id, secret, prof, token, exp, rToken, hasRefreshIdb, aType, lastSync] = await Promise.all([
       getSessionItem<string>(STORAGE_CLIENT_ID_KEY),
       getSessionItem<string>(STORAGE_CLIENT_SECRET_KEY),
       getSessionItem<any>(STORAGE_PROFILE_KEY),
       getSessionItem<string>(STORAGE_TOKEN_KEY),
       getSessionItem<string>(STORAGE_TOKEN_EXP_KEY),
       getSessionItem<string>(STORAGE_REFRESH_TOKEN_KEY),
+      getSessionItem<string>(STORAGE_HAS_REFRESH_KEY),
       getSessionItem<'serverless_refresh' | 'client_implicit'>(STORAGE_AUTH_TYPE_KEY),
       getSessionItem<string>(STORAGE_LAST_SYNC_KEY),
     ]);
@@ -203,6 +222,11 @@ async function restoreDriveStateFromIndexedDB(): Promise<void> {
       currentState.hasRefreshToken = true;
       changed = true;
     }
+    if (hasRefreshIdb === '1' && !localStorage.getItem(STORAGE_HAS_REFRESH_KEY)) {
+      safeLocalStorageSetItem(STORAGE_HAS_REFRESH_KEY, '1');
+      currentState.hasRefreshToken = true;
+      changed = true;
+    }
     if (aType && !localStorage.getItem(STORAGE_AUTH_TYPE_KEY)) {
       safeLocalStorageSetItem(STORAGE_AUTH_TYPE_KEY, aType);
       currentState.authType = aType;
@@ -216,9 +240,9 @@ async function restoreDriveStateFromIndexedDB(): Promise<void> {
 
     const hasRefresh = Boolean(
       rToken ||
+      hasRefreshIdb === '1' ||
       localStorage.getItem(STORAGE_REFRESH_TOKEN_KEY) ||
-      localStorage.getItem(STORAGE_HAS_REFRESH_KEY) === '1' ||
-      localStorage.getItem(STORAGE_AUTH_TYPE_KEY) === 'serverless_refresh'
+      localStorage.getItem(STORAGE_HAS_REFRESH_KEY) === '1'
     );
     if (hasRefresh) {
       currentState.hasRefreshToken = true;
@@ -227,14 +251,14 @@ async function restoreDriveStateFromIndexedDB(): Promise<void> {
       currentState.errorMessage = null;
       notifyState();
 
-      const currentToken = localStorage.getItem(STORAGE_TOKEN_KEY);
+      const currentToken = inMemoryAccessToken || localStorage.getItem(STORAGE_TOKEN_KEY);
       const currentExpStr = localStorage.getItem(STORAGE_TOKEN_EXP_KEY);
-      const expTime = currentExpStr ? parseInt(currentExpStr, 10) : 0;
+      const expTime = inMemoryAccessTokenExp || (currentExpStr ? parseInt(currentExpStr, 10) : 0);
       if (!currentToken || Date.now() > expTime - 60000) {
         googleDriveService.attemptSilentTokenRefresh().catch(() => {});
       }
     } else if (changed) {
-      const currentToken = localStorage.getItem(STORAGE_TOKEN_KEY);
+      const currentToken = inMemoryAccessToken || localStorage.getItem(STORAGE_TOKEN_KEY);
       const currentExpStr = localStorage.getItem(STORAGE_TOKEN_EXP_KEY);
       if (currentToken && currentExpStr) {
         const expTime = parseInt(currentExpStr, 10);
@@ -265,34 +289,62 @@ if (typeof window !== 'undefined') {
   });
 }
 
+function markNeedsReauthIfPermanent(errorMessage: string): void {
+  if (!googleDriveService.isLinked()) return;
+  if (lastSilentRefreshOutcome === 'transient_error') return;
+  updateState({
+    status: 'needs_reauth',
+    errorMessage,
+  });
+}
+
+function triggerProactiveRefreshIfNeeded(bypassDebounce = false): void {
+  try {
+    if (!googleDriveService.isLinked()) return;
+    if (!googleDriveService.hasRefreshSession() && !cachedServerlessStatus?.hasRefreshCookie) return;
+
+    const now = Date.now();
+    if (!bypassDebounce && now - lastWakeupRefreshCheckTime < 10000) return;
+    lastWakeupRefreshCheckTime = now;
+
+    const expStr = localStorage.getItem(STORAGE_TOKEN_EXP_KEY);
+    const token = inMemoryAccessToken || localStorage.getItem(STORAGE_TOKEN_KEY);
+    const expTime = inMemoryAccessTokenExp || (expStr ? parseInt(expStr, 10) : 0);
+    const needsRefresh = !token || !expTime || (expTime - now < 15 * 60 * 1000);
+
+    if (needsRefresh) {
+      googleDriveService.attemptSilentTokenRefresh().catch((err) => {
+        console.warn('[GoogleDriveService] Renovación silenciosa diferida:', err);
+      });
+    }
+  } catch (e) {
+    console.warn('[GoogleDriveService] Error evaluando renovación proactiva:', e);
+  }
+}
+
 /**
  * Monitor en segundo plano que renueva proactivamente el token de Google
- * cada 5 minutos si está a menos de 15 minutos de expirar, manteniendo la sesión indefinida.
+ * cada 5 minutos y al reactivarse la pestaña/conexión si está a menos de 15 minutos de expirar.
  */
 function startProactiveTokenRefresher(): void {
   if (typeof window === 'undefined') return;
   if (proactiveRefreshTimer) return;
 
   proactiveRefreshTimer = setInterval(() => {
-    try {
-      if (!googleDriveService.isLinked()) return;
-
-      const expStr = localStorage.getItem(STORAGE_TOKEN_EXP_KEY);
-      const token = localStorage.getItem(STORAGE_TOKEN_KEY);
-
-      const now = Date.now();
-      const expTime = expStr ? parseInt(expStr, 10) : 0;
-      const needsRefresh = !token || !expTime || (expTime - now < 15 * 60 * 1000);
-
-      if (needsRefresh) {
-        googleDriveService.attemptSilentTokenRefresh().catch((err) => {
-          console.warn('[GoogleDriveService] Renovación silenciosa en background diferida:', err);
-        });
-      }
-    } catch (e) {
-      console.warn('[GoogleDriveService] Error en ciclo de renovación proactiva:', e);
-    }
+    triggerProactiveRefreshIfNeeded(true);
   }, 5 * 60 * 1000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      triggerProactiveRefreshIfNeeded(false);
+    }
+  });
+  window.addEventListener('focus', () => {
+    triggerProactiveRefreshIfNeeded(false);
+  });
+  window.addEventListener('online', () => {
+    triggerProactiveRefreshIfNeeded(true);
+  });
 }
 
 if (typeof window !== 'undefined') {
@@ -1008,35 +1060,76 @@ export const googleDriveService = {
   },
 
   /**
-   * Verifica la disponibilidad del backend serverless de autenticación (/api/auth/google/status).
+   * Verifica la disponibilidad del backend serverless de autenticación (/api/auth/google/status),
+   * incluyendo si el navegador mantiene una cookie HttpOnly de sesión persistente (6 meses).
    */
-  async checkServerlessStatus(): Promise<{ available: boolean; hasClientId: boolean; hasClientSecret: boolean }> {
-    try {
-      const res = await fetch('/api/auth/google/status', { method: 'GET', credentials: 'same-origin' });
-      if (res.ok) {
-        const data = await res.json();
-        const hasSecret = Boolean(data.hasClientSecret);
-        const isReady = Boolean(data.available && hasSecret);
-        updateState({ isServerlessConfigured: isReady });
-        const result = {
-          available: Boolean(data.available),
-          hasClientId: Boolean(data.hasClientId || this.hasClientId()),
-          hasClientSecret: hasSecret,
-        };
-        cachedServerlessStatus = result;
-        return result;
-      }
-    } catch {
-      // Backend serverless no alcanzable
+  async checkServerlessStatus(force = false): Promise<ServerlessStatus> {
+    if (!force && cachedServerlessStatus) {
+      return cachedServerlessStatus;
     }
-    updateState({ isServerlessConfigured: false });
-    const fallbackResult = {
-      available: false,
-      hasClientId: this.hasClientId(),
-      hasClientSecret: false,
-    };
-    cachedServerlessStatus = fallbackResult;
-    return fallbackResult;
+    if (pendingServerlessStatusPromise) {
+      return pendingServerlessStatusPromise;
+    }
+
+    pendingServerlessStatusPromise = (async (): Promise<ServerlessStatus> => {
+      try {
+        const res = await fetch('/api/auth/google/status', {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const hasSecret = Boolean(data.hasClientSecret);
+          const hasCookie = Boolean(data.hasRefreshCookie);
+          const isReady = Boolean(data.available && hasSecret);
+          updateState({ isServerlessConfigured: isReady });
+
+          const result: ServerlessStatus = {
+            available: Boolean(data.available),
+            hasClientId: Boolean(data.hasClientId || this.hasClientId()),
+            hasClientSecret: hasSecret,
+            hasRefreshCookie: hasCookie,
+          };
+          cachedServerlessStatus = result;
+
+          if (hasSecret && hasCookie) {
+            this.setHasRefreshSession(true);
+            if (currentState.status === 'needs_reauth') {
+              updateState({ status: 'synced', errorMessage: null });
+            }
+          } else if (hasSecret && !hasCookie && !this.getRefreshToken()) {
+            this.setHasRefreshSession(false);
+            updateState({ authType: 'client_implicit' });
+          } else if (!hasSecret) {
+            updateState({ isServerlessConfigured: false, hasRefreshToken: false });
+          }
+
+          return result;
+        }
+      } catch {
+        // Backend serverless temporalmente no alcanzable (offline/suspensión)
+      }
+
+      const fallbackResult: ServerlessStatus = {
+        available: false,
+        hasClientId: this.hasClientId(),
+        hasClientSecret: Boolean(cachedServerlessStatus?.hasClientSecret),
+        hasRefreshCookie: Boolean(cachedServerlessStatus?.hasRefreshCookie),
+      };
+      return fallbackResult;
+    })().finally(() => {
+      pendingServerlessStatusPromise = null;
+    });
+
+    return pendingServerlessStatusPromise;
+  },
+
+  /**
+   * Indica el resultado de la última tentativa de renovación silenciosa.
+   */
+  getLastSilentRefreshOutcome(): SilentRefreshOutcome {
+    return lastSilentRefreshOutcome;
   },
 
   /**
@@ -1083,61 +1176,155 @@ export const googleDriveService = {
   },
 
   /**
-   * Intenta renovar el token de acceso de Google de forma silenciosa sin interrumpir al usuario.
-   * Prioridad 1: Vía backend serverless con refresh_token permanente (servidor a servidor).
-   * Prioridad 2: Fallback vía Google Identity Services (GIS) en el cliente.
+   * Intenta renovar el token de acceso de Google de forma silenciosa y deduplicada sin interrumpir al usuario.
+   * Utiliza el endpoint serverless respaldado por cookie HttpOnly de 6 meses (deslizante en cada refresco).
    */
   async attemptSilentTokenRefresh(): Promise<string | null> {
-    const clientId = this.getClientId();
-    if (!clientId) return null;
+    if (pendingSilentRefreshPromise) {
+      return pendingSilentRefreshPromise;
+    }
 
-    // 1. Canje transparente vía Backend Serverless usando cookie HttpOnly o token heredado
-    const legacyRefreshToken = this.getRefreshToken();
-    if (this.hasRefreshSession()) {
-      const serverlessStatus = cachedServerlessStatus || await this.checkServerlessStatus();
-      if (!serverlessStatus.available || !serverlessStatus.hasClientSecret) {
+    pendingSilentRefreshPromise = (async (): Promise<string | null> => {
+      const clientId = this.getClientId();
+      if (!clientId) {
+        lastSilentRefreshOutcome = 'no_refresh_session';
         return null;
       }
+
+      const serverlessStatus = cachedServerlessStatus || await this.checkServerlessStatus();
+      if (!serverlessStatus.available) {
+        lastSilentRefreshOutcome = 'transient_error';
+        return null;
+      }
+      if (!serverlessStatus.hasClientSecret) {
+        lastSilentRefreshOutcome = 'server_unconfigured';
+        updateState({ isServerlessConfigured: false, hasRefreshToken: false });
+        return null;
+      }
+
+      const legacyRefreshToken = this.getRefreshToken();
+      if (!this.hasRefreshSession() && !serverlessStatus.hasRefreshCookie && !legacyRefreshToken) {
+        lastSilentRefreshOutcome = 'no_refresh_session';
+        return null;
+      }
+
       try {
         const res = await fetch('/api/auth/google/refresh', {
           method: 'POST',
           credentials: 'same-origin',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(legacyRefreshToken ? { refresh_token: legacyRefreshToken } : {}),
         });
 
-        if (res.ok) {
-          const data = await res.json();
-          if (data.success && data.access_token) {
-            const expiresIn = data.expires_in ? parseInt(data.expires_in, 10) : 3600;
-            this.setAccessToken(data.access_token, expiresIn);
-            // Eliminar cualquier refresh token heredado en texto claro tras migrar a cookie HttpOnly
-            if (legacyRefreshToken) {
-              inMemoryRefreshToken = null;
-              try { localStorage.removeItem(STORAGE_REFRESH_TOKEN_KEY); } catch {}
-              removeSessionItem(STORAGE_REFRESH_TOKEN_KEY).catch(() => {});
-            }
-            this.setHasRefreshSession(true);
+        const data = await res.json().catch(() => ({} as any));
+
+        if (res.ok && data?.success && data?.access_token) {
+          const expiresIn = data.expires_in ? parseInt(data.expires_in, 10) : 3600;
+          this.setAccessToken(data.access_token, expiresIn);
+          if (legacyRefreshToken) {
+            inMemoryRefreshToken = null;
+            try { localStorage.removeItem(STORAGE_REFRESH_TOKEN_KEY); } catch {}
+            removeSessionItem(STORAGE_REFRESH_TOKEN_KEY).catch(() => {});
+          }
+          this.setHasRefreshSession(true);
+          if (cachedServerlessStatus) {
+            cachedServerlessStatus = { ...cachedServerlessStatus, hasRefreshCookie: true };
+          }
+          lastSilentRefreshOutcome = 'ok';
+          updateState({
+            status: 'synced',
+            errorMessage: null,
+            hasRefreshToken: true,
+            authType: 'serverless_refresh',
+            isServerlessConfigured: true,
+          });
+          return data.access_token;
+        }
+
+        if (
+          res.status === 401 ||
+          data?.code === 'REFRESH_TOKEN_REVOKED' ||
+          data?.code === 'MISSING_REFRESH_TOKEN'
+        ) {
+          lastSilentRefreshOutcome = data?.code === 'REFRESH_TOKEN_REVOKED' ? 'revoked' : 'no_refresh_session';
+          if (cachedServerlessStatus) {
+            cachedServerlessStatus = { ...cachedServerlessStatus, hasRefreshCookie: false };
+          }
+          this.setRefreshToken('');
+          return null;
+        }
+
+        if (res.status === 503 && data?.code === 'SERVER_OAUTH_UNCONFIGURED') {
+          lastSilentRefreshOutcome = 'server_unconfigured';
+          updateState({ isServerlessConfigured: false, hasRefreshToken: false });
+          return null;
+        }
+
+        lastSilentRefreshOutcome = 'transient_error';
+        return null;
+      } catch (err) {
+        lastSilentRefreshOutcome = 'transient_error';
+        console.warn('[GoogleDriveService] Renovación serverless temporalmente no disponible:', err);
+        return null;
+      }
+    })().finally(() => {
+      pendingSilentRefreshPromise = null;
+    });
+
+    return pendingSilentRefreshPromise;
+  },
+
+  /**
+   * Restaura una sesión activa desde la cookie HttpOnly del servidor (6 meses)
+   * aunque el navegador haya limpiado localStorage / IndexedDB entre sesiones.
+   */
+  async restoreSessionFromServerCookie(): Promise<User | null> {
+    if (pendingServerSessionRestorePromise) {
+      return pendingServerSessionRestorePromise;
+    }
+
+    pendingServerSessionRestorePromise = (async (): Promise<User | null> => {
+      try {
+        const status = await this.checkServerlessStatus(true);
+        if (!status.available || !status.hasClientSecret || !status.hasRefreshCookie) {
+          return null;
+        }
+
+        let token = this.getValidAccessToken();
+        if (!token) {
+          token = await this.attemptSilentTokenRefresh();
+        }
+        if (!token) {
+          return null;
+        }
+
+        const existingUser = authService.getCurrentUser();
+        if (!this.isLinked() || !existingUser) {
+          const profile = await this.fetchUserProfile(token);
+          const authRes = await authService.loginWithGoogle(profile);
+          if (authRes.success && authRes.user) {
             updateState({
               status: 'synced',
               errorMessage: null,
               hasRefreshToken: true,
               authType: 'serverless_refresh',
+              isServerlessConfigured: true,
             });
-            return data.access_token;
+            return authRes.user;
           }
-        } else if (res.status === 401) {
-          this.setRefreshToken('');
         }
-      } catch (err) {
-        console.warn('[GoogleDriveService] Renovación serverless no disponible:', err);
-      }
-    }
 
-    // Si no hay refresh_token o el canje serverless no tuvo éxito, retornar null inmediatamente.
-    // Se elimina el intento de iframe silencioso en el navegador con prompt: '', ya que los navegadores
-    // modernos lo bloquean como popup no solicitado produciendo "Failed to open popup window".
-    return null;
+        return existingUser;
+      } catch (err) {
+        console.warn('[GoogleDriveService] Error restaurando sesión desde cookie HttpOnly:', err);
+        return null;
+      }
+    })().finally(() => {
+      pendingServerSessionRestorePromise = null;
+    });
+
+    return pendingServerSessionRestorePromise;
   },
 
   /**
@@ -1167,7 +1354,11 @@ export const googleDriveService = {
    * Verifica de forma silenciosa y ligera (1 consulta de metadatos modifiedTime) si otro dispositivo subió cambios a Drive.
    * No muestra el indicador "Sincronizando" salvo si de verdad existen cambios remotos que descargar.
    */
-  async syncRemoteChangesIfNeeded(userId: string, forceCheck: boolean = false): Promise<StudyKit[] | null> {
+  async syncRemoteChangesIfNeeded(
+    userId: string,
+    forceCheck: boolean = false,
+    retryOn401: boolean = true
+  ): Promise<StudyKit[] | null> {
     if (!userId || userId === 'guest') return null;
 
     const now = Date.now();
@@ -1182,12 +1373,7 @@ export const googleDriveService = {
     }
 
     if (!token) {
-      if (this.isLinked() && !this.hasRefreshSession()) {
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-        });
-      }
+      markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
       return null;
     }
 
@@ -1267,14 +1453,13 @@ export const googleDriveService = {
       const is401 = err?.message?.includes('401') || err?.message?.includes('TOKEN_EXPIRED') || err?.status === 401;
       if (is401) {
         this.clearAccessToken();
-        const refreshed = await this.attemptSilentTokenRefresh();
-        if (refreshed) {
-          return this.syncRemoteChangesIfNeeded(userId, true);
+        if (retryOn401) {
+          const refreshed = await this.attemptSilentTokenRefresh();
+          if (refreshed) {
+            return this.syncRemoteChangesIfNeeded(userId, true, false);
+          }
         }
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-        });
+        markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
       } else if (err?.message?.includes('Failed to fetch') || err?.name === 'TypeError') {
         updateState({
           status: 'error',
@@ -1360,6 +1545,10 @@ export const googleDriveService = {
     lastSyncedAIDigest = null;
     lastSyncedPodcastDigest = null;
     lastRemoteCheckTime = 0;
+    lastSilentRefreshOutcome = 'no_refresh_session';
+    if (cachedServerlessStatus) {
+      cachedServerlessStatus = { ...cachedServerlessStatus, hasRefreshCookie: false };
+    }
     resetAISettingsToDefault();
 
     updateState({
@@ -1376,23 +1565,22 @@ export const googleDriveService = {
   },
 
   /**
-   * Pre-carga el script de Google Identity Services en segundo plano.
+   * Pre-carga Google Identity Services y el estado serverless en segundo plano
+   * para conservar el gesto de usuario síncrono al abrir el popup OAuth.
    */
   async preloadGsi(): Promise<void> {
-    return ensureGsiLoaded().catch(() => {});
+    await Promise.all([
+      ensureGsiLoaded().catch(() => {}),
+      this.checkServerlessStatus().catch(() => {}),
+    ]);
   },
 
   /**
-   * Dispara directamente la solicitud de autorización de Google de forma síncrona
-   * dentro del manejador de eventos del usuario (evitando que el navegador lo marque como popup bloqueado).
+   * Dispara la solicitud de autorización de Google respetando el flujo preferido
+   * (Authorization Code con refresh_token de 6 meses si el servidor está configurado).
    */
   async launchDirectAuthPopup(): Promise<string> {
-    const clientId = this.getClientId();
-    if (!clientId) throw new Error('CLIENT_ID_MISSING');
-    if (!(window as any).google?.accounts?.oauth2) {
-      await ensureGsiLoaded();
-    }
-    return this.requestGoogleAccessImplicit(clientId);
+    return this.requestGoogleAccess();
   },
 
   /**
@@ -1502,6 +1690,8 @@ export const googleDriveService = {
                 client_id: clientId,
                 scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email',
                 ux_mode: 'popup',
+                prompt: serverlessStatus.hasRefreshCookie ? 'select_account' : 'select_account consent',
+                include_granted_scopes: true,
                 callback: async (response: any) => {
                   if (isResolved) return;
                   if (response.error) {
@@ -1540,10 +1730,18 @@ export const googleDriveService = {
 
                       const expiresIn = data.expires_in ? parseInt(data.expires_in, 10) : 3600;
                       this.setAccessToken(data.access_token, expiresIn);
-                      if (data.has_refresh_token || data.refresh_token) {
+                      const gotRefresh = Boolean(data.has_refresh_token || data.refresh_token);
+                      if (gotRefresh) {
                         this.setHasRefreshSession(true);
+                        this.setAuthType('serverless_refresh');
+                        lastSilentRefreshOutcome = 'ok';
+                        if (cachedServerlessStatus) {
+                          cachedServerlessStatus = { ...cachedServerlessStatus, hasRefreshCookie: true };
+                        }
+                      } else {
+                        this.setHasRefreshSession(false);
+                        this.setAuthType('client_implicit');
                       }
-                      this.setAuthType('serverless_refresh');
                       isResolved = true;
                       resolve(data.access_token);
                     } catch (exchangeErr: any) {
@@ -2182,7 +2380,7 @@ export const googleDriveService = {
    * Descarga el estado completo guardado en Google Drive y lo restaura localmente con fusión por timestamps
    * y tombstones de eliminaciones para kits y materias.
    */
-  async pullFromDrive(userId: string): Promise<StudyKit[] | null> {
+  async pullFromDrive(userId: string, retryOn401: boolean = true): Promise<StudyKit[] | null> {
     if (isPullFromDriveInFlight && inFlightPullPromise) {
       return inFlightPullPromise;
     }
@@ -2192,13 +2390,7 @@ export const googleDriveService = {
       token = await this.attemptSilentTokenRefresh();
     }
     if (!token) {
-      const hasEmail = Boolean(localStorage.getItem(STORAGE_PROFILE_KEY));
-      if (hasEmail) {
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive ha expirado. Reconecta tu cuenta para sincronizar.',
-        });
-      }
+      markNeedsReauthIfPermanent('Tu sesión de Google Drive ha expirado. Reconecta tu cuenta para sincronizar.');
       return null;
     }
 
@@ -2550,16 +2742,15 @@ export const googleDriveService = {
         const { is401 } = classifyDriveError(err);
         if (is401) {
           this.clearAccessToken();
-          const refreshedToken = await this.attemptSilentTokenRefresh();
-          if (refreshedToken) {
-            isPullFromDriveInFlight = false;
-            inFlightPullPromise = null;
-            return this.pullFromDrive(userId);
+          if (retryOn401) {
+            const refreshedToken = await this.attemptSilentTokenRefresh();
+            if (refreshedToken) {
+              isPullFromDriveInFlight = false;
+              inFlightPullPromise = null;
+              return this.pullFromDrive(userId, false);
+            }
           }
-          updateState({
-            status: 'needs_reauth',
-            errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-          });
+          markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
         } else {
           updateState({ status: 'error', errorMessage: err?.message || 'Error al descargar datos de Drive.' });
         }
@@ -2577,7 +2768,11 @@ export const googleDriveService = {
    * Sube los datos locales actualizados a Google Drive en segundo plano con fusión previa bidireccional
    * de tombstones, progreso, kits y materias para no pisar jamás cambios de otros dispositivos.
    */
-  async pushToDrive(userId: string, kits: StudyKit[], options?: { force?: boolean }): Promise<void> {
+  async pushToDrive(
+    userId: string,
+    kits: StudyKit[],
+    options?: { force?: boolean; retryOn401?: boolean }
+  ): Promise<void> {
     if (!userId || userId === 'guest') {
       console.warn('[GoogleDriveService] Intento de escritura en la nube sin sesión de usuario activa bloqueado.');
       return;
@@ -2632,13 +2827,7 @@ export const googleDriveService = {
       token = await this.attemptSilentTokenRefresh();
     }
     if (!token) {
-      const hasEmail = Boolean(localStorage.getItem(STORAGE_PROFILE_KEY));
-      if (hasEmail) {
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión para sincronizar.',
-        });
-      }
+      markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión para sincronizar.');
       return;
     }
 
@@ -2841,15 +3030,14 @@ export const googleDriveService = {
       const { is401, isNetwork } = classifyDriveError(err);
       if (is401) {
         this.clearAccessToken();
-        const refreshedToken = await this.attemptSilentTokenRefresh();
-        if (refreshedToken) {
-          isPushToDriveInFlight = false;
-          return this.pushToDrive(userId, kits);
+        if (options?.retryOn401 !== false) {
+          const refreshedToken = await this.attemptSilentTokenRefresh();
+          if (refreshedToken) {
+            isPushToDriveInFlight = false;
+            return this.pushToDrive(userId, kits, { ...options, retryOn401: false });
+          }
         }
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-        });
+        markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
       } else {
         updateState({
           status: 'error',
@@ -2876,7 +3064,12 @@ export const googleDriveService = {
    * Sube un kit recién creado y todas sus imágenes asociadas a Google Drive de forma inmediata y ultra rápida,
    * garantizando que la subida nunca se aborte aunque aún no existan sesiones previas de estudio.
    */
-  async pushKitImmediately(userId: string, newKit: StudyKit, allKits: StudyKit[]): Promise<void> {
+  async pushKitImmediately(
+    userId: string,
+    newKit: StudyKit,
+    allKits: StudyKit[],
+    retryOn401: boolean = true
+  ): Promise<void> {
     if (!userId || userId === 'guest') {
       console.warn('[GoogleDriveService] Intento de subir kit a la nube sin sesión activa bloqueado.');
       return;
@@ -3059,14 +3252,13 @@ export const googleDriveService = {
       const { is401, isNetwork } = classifyDriveError(err);
       if (is401) {
         this.clearAccessToken();
-        const refreshedToken = await this.attemptSilentTokenRefresh();
-        if (refreshedToken) {
-          return this.pushKitImmediately(userId, newKit, allKits);
+        if (retryOn401) {
+          const refreshedToken = await this.attemptSilentTokenRefresh();
+          if (refreshedToken) {
+            return this.pushKitImmediately(userId, newKit, allKits, false);
+          }
         }
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-        });
+        markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
       } else {
         updateState({
           status: 'error',
@@ -3081,7 +3273,7 @@ export const googleDriveService = {
   /**
    * Sube inmediatamente la configuración de IA y API propia a Google Drive solo si hubo cambios reales.
    */
-  async syncAISettingsToDrive(overrideSettings?: AISettings): Promise<boolean> {
+  async syncAISettingsToDrive(overrideSettings?: AISettings, retryOn401: boolean = true): Promise<boolean> {
     const aiSettings = overrideSettings || getAISettings();
     const digest = computeAISettingsDigest(aiSettings);
     if (lastSyncedAIDigest && digest === lastSyncedAIDigest) {
@@ -3093,13 +3285,7 @@ export const googleDriveService = {
       token = await this.attemptSilentTokenRefresh();
     }
     if (!token) {
-      const hasEmail = Boolean(localStorage.getItem(STORAGE_PROFILE_KEY));
-      if (hasEmail) {
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-        });
-      }
+      markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
       return false;
     }
 
@@ -3113,14 +3299,13 @@ export const googleDriveService = {
       const is401 = e?.message?.includes('401') || e?.message?.includes('TOKEN_EXPIRED') || e?.status === 401;
       if (is401) {
         this.clearAccessToken();
-        const refreshedToken = await this.attemptSilentTokenRefresh();
-        if (refreshedToken) {
-          return this.syncAISettingsToDrive(overrideSettings);
+        if (retryOn401) {
+          const refreshedToken = await this.attemptSilentTokenRefresh();
+          if (refreshedToken) {
+            return this.syncAISettingsToDrive(overrideSettings, false);
+          }
         }
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-        });
+        markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
       }
       return false;
     }
@@ -3129,7 +3314,7 @@ export const googleDriveService = {
   /**
    * Sube inmediatamente la configuración de Podcast a Google Drive solo si hubo cambios reales.
    */
-  async syncPodcastSettingsToDrive(overrideSettings?: PodcastSettings): Promise<boolean> {
+  async syncPodcastSettingsToDrive(overrideSettings?: PodcastSettings, retryOn401: boolean = true): Promise<boolean> {
     const podcastSettings = normalizePodcastSettings(overrideSettings || getPodcastSettings());
     const digest = computePodcastSettingsDigest(podcastSettings);
     if (lastSyncedPodcastDigest && digest === lastSyncedPodcastDigest) {
@@ -3141,13 +3326,7 @@ export const googleDriveService = {
       token = await this.attemptSilentTokenRefresh();
     }
     if (!token) {
-      const hasEmail = Boolean(localStorage.getItem(STORAGE_PROFILE_KEY));
-      if (hasEmail) {
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-        });
-      }
+      markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
       return false;
     }
 
@@ -3161,14 +3340,13 @@ export const googleDriveService = {
       const is401 = e?.message?.includes('401') || e?.message?.includes('TOKEN_EXPIRED') || e?.status === 401;
       if (is401) {
         this.clearAccessToken();
-        const refreshedToken = await this.attemptSilentTokenRefresh();
-        if (refreshedToken) {
-          return this.syncPodcastSettingsToDrive(overrideSettings);
+        if (retryOn401) {
+          const refreshedToken = await this.attemptSilentTokenRefresh();
+          if (refreshedToken) {
+            return this.syncPodcastSettingsToDrive(overrideSettings, false);
+          }
         }
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-        });
+        markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
       }
       return false;
     }
@@ -3178,7 +3356,7 @@ export const googleDriveService = {
    * Sincroniza el progreso de estudio hacia Google Drive únicamente si difiere del último estado sincronizado,
    * fusionando cambios remotos más recientes antes de subir.
    */
-  async pushProgressToDrive(userId: string): Promise<void> {
+  async pushProgressToDrive(userId: string, retryOn401: boolean = true): Promise<void> {
     if (!userId || userId === 'guest') {
       return;
     }
@@ -3297,15 +3475,14 @@ export const googleDriveService = {
       const { is401, isNetwork } = classifyDriveError(e);
       if (is401) {
         this.clearAccessToken();
-        const refreshedToken = await this.attemptSilentTokenRefresh();
-        if (refreshedToken) {
-          isPushProgressInFlight = false;
-          return this.pushProgressToDrive(userId);
+        if (retryOn401) {
+          const refreshedToken = await this.attemptSilentTokenRefresh();
+          if (refreshedToken) {
+            isPushProgressInFlight = false;
+            return this.pushProgressToDrive(userId, false);
+          }
         }
-        updateState({
-          status: 'needs_reauth',
-          errorMessage: 'Tu sesión de Google Drive requiere reconexión.',
-        });
+        markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
       } else {
         updateState({
           status: 'error',

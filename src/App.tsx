@@ -148,7 +148,7 @@ export const App: React.FC = () => {
             createdAt: new Date().toISOString(),
             email: p.email || '',
             googleId: p.id,
-            avatarUrl: p.picture,
+            avatarUrl: p.avatarUrl || p.picture,
           };
         } catch {}
       }
@@ -508,6 +508,25 @@ export const App: React.FC = () => {
         isStartupHydrationRef.current = false;
       }, 1200);
     });
+
+    // 3. Restauración automática desde cookie HttpOnly de 6 meses si el navegador limpió localStorage/IndexedDB
+    googleDriveService.restoreSessionFromServerCookie().then(async (cookieUser) => {
+      if (isCancelled || !cookieUser) return;
+      setIsDriveLinked(true);
+      setDriveNeedsReauth(false);
+      if (!currentUser || currentUser.id !== cookieUser.id) {
+        setCurrentUser(cookieUser);
+        restoreCustomMateriasAsync(cookieUser.id).catch(() => {});
+        const cookieKits = await authService.restoreUserKitsAsync(cookieUser.id);
+        if (isCancelled) return;
+        const cleanCookieKits = cookieKits.filter(k => !isCorruptedKit(k));
+        if (cleanCookieKits.length > 0) {
+          const savedCookieKitId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
+          setKits(prev => mergeKitsByUpdatedAt(prev, cleanCookieKits.map(k => stripAssetDataUrlsFromKit(k, k.id === savedCookieKitId))));
+        }
+        authService.restoreAllSessionsFromIndexedDB().catch(() => {});
+      }
+    }).catch(() => {});
 
     return () => {
       isCancelled = true;
@@ -1073,19 +1092,20 @@ export const App: React.FC = () => {
 
   const handleReconnectDrive = async () => {
     try {
-      if (googleDriveService.hasRefreshSession()) {
-        const silentToken = await googleDriveService.attemptSilentTokenRefresh();
-        if (silentToken) {
-          setDriveNeedsReauth(false);
-          setIsDriveLinked(true);
-          const res = await googleDriveService.pullFromDrive(currentUser?.id || '');
-          if (res && res.length > 0) {
-            const clean = res.filter(k => !isCorruptedKit(k));
-            const targetActiveId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
-            setKits(prev => mergeKitsByUpdatedAt(prev, clean.map(k => stripAssetDataUrlsFromKit(k, k.id === targetActiveId))));
-          }
-          return;
+      const silentToken = await googleDriveService.attemptSilentTokenRefresh();
+      if (silentToken) {
+        setDriveNeedsReauth(false);
+        setIsDriveLinked(true);
+        const res = await googleDriveService.pullFromDrive(currentUser?.id || '');
+        if (res && res.length > 0) {
+          const clean = res.filter(k => !isCorruptedKit(k));
+          const targetActiveId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
+          setKits(prev => mergeKitsByUpdatedAt(prev, clean.map(k => stripAssetDataUrlsFromKit(k, k.id === targetActiveId))));
         }
+        return;
+      }
+      if (googleDriveService.getLastSilentRefreshOutcome() === 'transient_error') {
+        return;
       }
       const res = await googleDriveService.loginAndSync(undefined, true);
       if (res.kits) {

@@ -7,6 +7,31 @@ const getBuiltInClientId = (): string => {
 };
 
 const REFRESH_COOKIE_NAME = 'thea_gdrive_rt';
+const REFRESH_COOKIE_MAX_AGE = 15552000;
+
+const parseCookie = (cookieHeader: string, name: string): string => {
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      } catch {
+        return part.slice(eqIdx + 1).trim();
+      }
+    }
+  }
+  return '';
+};
+
+const buildRefreshCookieHeader = (token: string, isSecure: boolean): string => {
+  const expiresAt = new Date(Date.now() + REFRESH_COOKIE_MAX_AGE * 1000).toUTCString();
+  return `${REFRESH_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/api/auth/google; Max-Age=${REFRESH_COOKIE_MAX_AGE}; Expires=${expiresAt}; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+};
+
+const buildClearRefreshCookieHeader = (isSecure: boolean): string =>
+  `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`;
 
 const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
   if (!origin) return true;
@@ -66,10 +91,7 @@ export default async function handler(req: any, res: any) {
   }
 
   if (req.method === 'DELETE') {
-    res.setHeader(
-      'Set-Cookie',
-      `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; SameSite=Lax${isSecure ? '; Secure' : ''}`
-    );
+    res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecure));
     res.status(200).json({ success: true });
     return;
   }
@@ -142,12 +164,11 @@ export default async function handler(req: any, res: any) {
       return;
     }
 
-    const hasRefresh = Boolean(data.refresh_token);
-    if (data.refresh_token) {
-      res.setHeader(
-        'Set-Cookie',
-        `${REFRESH_COOKIE_NAME}=${encodeURIComponent(data.refresh_token)}; HttpOnly; Path=/api/auth/google; Max-Age=15552000; SameSite=Lax${isSecure ? '; Secure' : ''}`
-      );
+    const existingCookieRt = parseCookie(String(req.headers?.cookie || ''), REFRESH_COOKIE_NAME).trim();
+    const effectiveRt = String(data.refresh_token || existingCookieRt || '').trim();
+    const hasRefresh = Boolean(effectiveRt);
+    if (effectiveRt) {
+      res.setHeader('Set-Cookie', buildRefreshCookieHeader(effectiveRt, isSecure));
     }
 
     res.status(200).json({

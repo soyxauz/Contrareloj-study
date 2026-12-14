@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useTheme } from '../services/themeService';
 import type { User, StudyKit } from '../types';
@@ -41,6 +41,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
+  useEffect(() => {
+    if (isOpen) {
+      googleDriveService.preloadGsi().catch(() => {});
+    }
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const handleGoogleLogin = async () => {
@@ -60,7 +66,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const res = await googleDriveService.loginAndSync((fastUser, fastKits) => {
         onAuthSuccess(fastUser, fastKits);
         onClose();
-      }, true);
+      }, false);
       if (res.user) {
         onAuthSuccess(res.user, res.kits);
         onClose();

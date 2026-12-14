@@ -14,6 +14,16 @@ const getBuiltInClientId = (): string => {
 };
 
 const REFRESH_COOKIE_NAME = 'thea_gdrive_rt';
+const REFRESH_COOKIE_MAX_AGE = 15552000;
+
+function buildDevRefreshCookieHeader(token: string, isSecure: boolean): string {
+  const expiresAt = new Date(Date.now() + REFRESH_COOKIE_MAX_AGE * 1000).toUTCString();
+  return `${REFRESH_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/api/auth/google; Max-Age=${REFRESH_COOKIE_MAX_AGE}; Expires=${expiresAt}; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+}
+
+function buildDevClearRefreshCookieHeader(isSecure: boolean): string {
+  return `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+}
 const MAX_PROXY_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 200;
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -191,6 +201,8 @@ function googleAuthPlugin(env: Record<string, string>): Plugin {
           return;
         }
 
+        const isSecure = req.headers['x-forwarded-proto'] === 'https';
+
         if (pathname === '/status' || pathname === '') {
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
@@ -198,23 +210,27 @@ function googleAuthPlugin(env: Record<string, string>): Plugin {
             env.GOOGLE_CLIENT_ID ||
             env.VITE_GOOGLE_CLIENT_ID ||
             process.env.GOOGLE_CLIENT_ID ||
-            process.env.VITE_GOOGLE_CLIENT_ID
+            process.env.VITE_GOOGLE_CLIENT_ID ||
+            getBuiltInClientId()
           );
           const hasClientSecret = Boolean(
-            env.GOOGLE_CLIENT_SECRET ||
-            process.env.GOOGLE_CLIENT_SECRET
+            String(env.GOOGLE_CLIENT_SECRET || process.env.GOOGLE_CLIENT_SECRET || '').trim()
+          );
+          const hasRefreshCookie = Boolean(
+            parseCookieValue(String(req.headers.cookie || ''), REFRESH_COOKIE_NAME).trim()
           );
           res.end(JSON.stringify({
             available: true,
             hasClientId,
             hasClientSecret,
+            hasRefreshCookie,
             flowSupported: hasClientSecret ? 'authorization_code' : 'implicit'
           }));
           return;
         }
 
         if (pathname === '/token' && req.method === 'DELETE') {
-          res.setHeader('Set-Cookie', `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; SameSite=Lax`);
+          res.setHeader('Set-Cookie', buildDevClearRefreshCookieHeader(isSecure));
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify({ success: true }));
@@ -308,11 +324,10 @@ function googleAuthPlugin(env: Record<string, string>): Plugin {
               return;
             }
 
-            if (resJson.refresh_token) {
-              res.setHeader(
-                'Set-Cookie',
-                `${REFRESH_COOKIE_NAME}=${encodeURIComponent(resJson.refresh_token)}; HttpOnly; Path=/api/auth/google; Max-Age=15552000; SameSite=Lax`
-              );
+            const existingCookieRt = parseCookieValue(String(req.headers.cookie || ''), REFRESH_COOKIE_NAME).trim();
+            const effectiveRt = String(resJson.refresh_token || existingCookieRt || '').trim();
+            if (effectiveRt) {
+              res.setHeader('Set-Cookie', buildDevRefreshCookieHeader(effectiveRt, isSecure));
             }
 
             res.statusCode = 200;
@@ -320,7 +335,7 @@ function googleAuthPlugin(env: Record<string, string>): Plugin {
             res.end(JSON.stringify({
               success: true,
               access_token: resJson.access_token,
-              has_refresh_token: Boolean(resJson.refresh_token),
+              has_refresh_token: Boolean(effectiveRt),
               expires_in: resJson.expires_in || 3600,
               scope: resJson.scope || '',
               token_type: resJson.token_type || 'Bearer'
@@ -393,21 +408,40 @@ function googleAuthPlugin(env: Record<string, string>): Plugin {
 
             const resJson: any = await googleRes.json();
             if (!googleRes.ok || resJson.error) {
-              res.statusCode = googleRes.status || 400;
+              const errorMsg = resJson.error_description || resJson.error || 'Error renovando access token con Google.';
+              const googleError = String(resJson.error || '').toLowerCase();
+              const isRevoked =
+                googleError === 'invalid_grant' ||
+                googleError === 'unauthorized_client' ||
+                googleRes.status === 401;
+
+              if (isRevoked) {
+                res.setHeader('Set-Cookie', buildDevClearRefreshCookieHeader(isSecure));
+                res.statusCode = 401;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({
+                  success: false,
+                  code: 'REFRESH_TOKEN_REVOKED',
+                  google_error: googleError,
+                  error: errorMsg,
+                }));
+                return;
+              }
+
+              res.statusCode = googleRes.status >= 500 ? 503 : (googleRes.status || 503);
               res.setHeader('Content-Type', 'application/json');
               res.end(JSON.stringify({
                 success: false,
-                error: resJson.error_description || resJson.error || 'Error renovando access token con Google.',
+                code: 'TRANSIENT_REFRESH_ERROR',
+                google_error: googleError,
+                error: errorMsg,
               }));
               return;
             }
 
-            if (resJson.refresh_token || (!cookieToken && refreshToken)) {
-              const nextRt = String(resJson.refresh_token || refreshToken);
-              res.setHeader(
-                'Set-Cookie',
-                `${REFRESH_COOKIE_NAME}=${encodeURIComponent(nextRt)}; HttpOnly; Path=/api/auth/google; Max-Age=15552000; SameSite=Lax`
-              );
+            const nextRt = String(resJson.refresh_token || refreshToken).trim();
+            if (nextRt) {
+              res.setHeader('Set-Cookie', buildDevRefreshCookieHeader(nextRt, isSecure));
             }
 
             res.statusCode = 200;
@@ -422,9 +456,9 @@ function googleAuthPlugin(env: Record<string, string>): Plugin {
             }));
           } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
-            res.statusCode = msg === 'PAYLOAD_TOO_LARGE' ? 413 : 500;
+            res.statusCode = msg === 'PAYLOAD_TOO_LARGE' ? 413 : 503;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ success: false, error: msg }));
+            res.end(JSON.stringify({ success: false, code: 'TRANSIENT_REFRESH_ERROR', error: msg }));
           }
           return;
         }
