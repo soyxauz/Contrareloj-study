@@ -23,6 +23,7 @@ import { isSameOrRelatedTopic } from '../engine/socraticEngine';
 import { resolveQuestionRagEvidences } from '../engine/ragExcerptExtractor';
 import {
   DEFAULT_SMART_STUDY_TYPE_FILTERS,
+  cleanSectionTitleLabel,
   filterQuestionsByTypeFilters,
   isNoisyOrGenericSectionTitle,
 } from '../engine/smartStudyPlanner';
@@ -2381,6 +2382,7 @@ interface QueryCompletionOptions {
   max_tokens?: number;
   frequency_penalty?: number;
   presence_penalty?: number;
+  preferredRole?: GroqKeyRole;
   maxRetryWaitMs?: number;
   onRetryWait?: (waitMs: number, status: number, attempt: number) => void;
 }
@@ -2439,13 +2441,27 @@ function buildBodyWithKeyOutputCap(
     ...baseBody,
     model: targetModel,
   };
-  const keyCap = cleanBase.includes('api.groq.com')
+  const isGroq = cleanBase.includes('api.groq.com');
+  const keyCap = isGroq
     ? getCachedGroqOutputCap(cleanBase, targetModel, activeKey)
     : null;
   if (typeof desiredMaxTokens === 'number') {
     nextBody['max_tokens'] = keyCap !== null ? Math.min(desiredMaxTokens, keyCap) : desiredMaxTokens;
   } else if (keyCap !== null) {
     nextBody['max_tokens'] = keyCap;
+  }
+  if (isGroq) {
+    if (nextBody['response_format']) {
+      if (/qwen3/i.test(targetModel)) {
+        nextBody['reasoning_effort'] = 'none';
+      } else if (/gpt-oss/i.test(targetModel)) {
+        nextBody['reasoning_effort'] = 'low';
+      } else {
+        delete nextBody['reasoning_effort'];
+      }
+    } else {
+      delete nextBody['reasoning_effort'];
+    }
   }
   return nextBody;
 }
@@ -2513,14 +2529,36 @@ async function executeGroqAwareCompletion(
     let response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
     lastErrorText = '';
 
-    // Si Groq rechaza strict response_format o reasoning_effort, reintentar sin esos parámetros
-    if (response.status === 400 && isGroqEndpoint) {
+    const recoverFromGroq400IfNeeded = async () => {
+      if (response.status !== 400 || !isGroqEndpoint) return;
+      const err400Text = await response.clone().text().catch(() => '');
+      lastErrorText = err400Text || lastErrorText;
+      const errLower = err400Text.toLowerCase();
+      const hasResponseFormat = Boolean(currentBody['response_format']);
+      const hasReasoningEffort = currentBody['reasoning_effort'] !== undefined;
+      if (!hasResponseFormat && !hasReasoningEffort) return;
+
+      if (errLower.includes('reasoning_effort') && hasReasoningEffort) {
+        const noEffortBody: Record<string, unknown> = { ...currentBody };
+        delete noEffortBody['reasoning_effort'];
+        currentBody = noEffortBody;
+        response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
+        if (response.status !== 400) return;
+      }
+
       const relaxedBody: Record<string, unknown> = { ...currentBody };
       delete relaxedBody['response_format'];
-      delete relaxedBody['reasoning_effort'];
+      if (!/gpt-oss/i.test(activeModel)) {
+        delete relaxedBody['reasoning_effort'];
+      } else {
+        relaxedBody['reasoning_effort'] = 'low';
+      }
       currentBody = relaxedBody;
       response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
-    }
+    };
+
+    // Si Groq rechaza strict response_format o reasoning_effort, recuperar antes del bucle 413/429
+    await recoverFromGroq400IfNeeded();
 
     if (isGroqEndpoint) {
       for (let sameRouteRetryIdx = 0; sameRouteRetryIdx < 2 && (response.status === 413 || response.status === 429); sameRouteRetryIdx++) {
@@ -2592,6 +2630,8 @@ async function executeGroqAwareCompletion(
         response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
         lastErrorText = '';
       }
+      // Si un reintento 413/429 terminó devolviendo HTTP 400 (ej. Failed to validate JSON), recuperarlo también
+      await recoverFromGroq400IfNeeded();
     }
 
     lastResponse = response;
@@ -2613,6 +2653,15 @@ async function executeGroqAwareCompletion(
         usedKey: activeKey,
         usedModel: activeModel,
       };
+    }
+
+    if (isGroqEndpoint && response.status === 400) {
+      const nextRoute = selectNextGroqRoute(candidateRoutes, triedRouteKeys);
+      if (nextRoute) {
+        console.warn(`[aiService] Cascada Groq (${preferredRole}) Paso ${activeRoute.stage}/${activeRoute.totalStages} (${activeRoute.roleLabel} · ${activeModel}) recibió HTTP 400 persistente; avanzando a Paso ${nextRoute.stage}/${nextRoute.totalStages} (${nextRoute.roleLabel} · ${nextRoute.model}).`);
+        activeRoute = nextRoute;
+        continue;
+      }
     }
 
     if (isGroqEndpoint && (response.status === 429 || response.status === 413 || response.status === 401 || response.status === 402)) {
@@ -2776,7 +2825,7 @@ export async function queryAICompletion(
   }
 
   const isGroqEndpoint = cleanBase.includes('api.groq.com');
-  const preferredRole: GroqKeyRole = 'general';
+  const preferredRole: GroqKeyRole = options?.preferredRole || 'general';
 
   const configuredPrimaryModel = isGroqEndpoint
     ? GROQ_PRIMARY_MODEL
@@ -2842,9 +2891,6 @@ export async function queryAICompletion(
 
   if (jsonMode) {
     body['response_format'] = { type: 'json_object' };
-    if (isGroqEndpoint && (/qwen3/i.test(targetModel) || /gpt-oss/i.test(targetModel))) {
-      body['reasoning_effort'] = 'low';
-    }
   }
 
   const firstAttempt = await executeGroqAwareCompletion(
@@ -3028,7 +3074,11 @@ export function repairTruncatedJSON(str: string): string | null {
 export function safeParseAIJSON<T = any>(raw: string): T | null {
   if (!raw || typeof raw !== 'string') return null;
 
-  const trimmed = raw.trim();
+  const withoutThink = raw
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think\b[^>]*>[\s\S]*$/gi, '')
+    .trim();
+  const trimmed = withoutThink.length > 0 ? withoutThink : raw.trim();
 
   // 1. Intento directo
   try {
@@ -3558,12 +3608,7 @@ export function partitionDocumentIntoSections(
       .replace(/\s+/g, ' ')
       .trim();
 
-  const cleanHeadingCandidate = (raw?: string): string =>
-    (raw || '')
-      .replace(/^#+\s*/, '')
-      .replace(/^[•●▪▫‣\-–—*]+\s*/, '')
-      .replace(/\s+/g, ' ')
-      .trim();
+  const cleanHeadingCandidate = (raw?: string): string => cleanSectionTitleLabel(raw);
 
   const usedSectionTitles = new Set<string>();
   const ensureUniqueSectionTitle = (
@@ -3596,7 +3641,8 @@ export function partitionDocumentIntoSections(
         return kwTitle;
       }
     }
-    const base = cleanCandidate || `Bloque ${idx + 1}`;
+    const safeCandidate = !isNoisyOrGenericSectionTitle(cleanCandidate) ? cleanCandidate : '';
+    const base = safeCandidate || `Bloque ${idx + 1}`;
     const numbered = `${base.slice(0, 42)} (${idx + 1})`;
     usedSectionTitles.add(normalizeHeadingKey(numbered));
     return numbered;
@@ -3647,14 +3693,20 @@ export function partitionDocumentIntoSections(
       });
       const secKeywords = (distinctiveKws.length >= 2 ? distinctiveKws : rawSecKeywords).slice(0, 6);
 
+      const genericSectionWords = new Set(['contenido', 'indice', 'bibliografia', 'referencias', 'objetivos', 'introduccion', 'resumen']);
       const headings = secChunks
         .map(c => cleanHeadingCandidate(c.heading))
         .filter(h => {
           const hKey = normalizeHeadingKey(h);
-          return hKey.length >= 3 && !globalHeaderKeys.has(hKey) && !isNoisyOrGenericSectionTitle(h);
+          return (
+            hKey.length >= 3 &&
+            !genericSectionWords.has(hKey) &&
+            !globalHeaderKeys.has(hKey) &&
+            !isNoisyOrGenericSectionTitle(h)
+          );
         });
       const uniqueHeadings = Array.from(new Set(headings));
-      let rawTitle = uniqueHeadings.slice(0, 2).join(' / ');
+      let rawTitle = uniqueHeadings[0] || '';
       if (!rawTitle) {
         const lineCandidates = secChunks
           .flatMap(c => (c.text || '').split(/\n+/))
@@ -4990,22 +5042,45 @@ Genera el JSON estricto:`;
       true
     );
 
-    // Extracción tolerante y robusta de JSON unificada
+    const extractParsedQuestionsArray = (parsedObj: any): any[] | null => {
+      if (Array.isArray(parsedObj)) return parsedObj.length > 0 ? parsedObj : null;
+      if (Array.isArray(parsedObj?.preguntas) && parsedObj.preguntas.length > 0) return parsedObj.preguntas;
+      if (Array.isArray(parsedObj?.questions) && parsedObj.questions.length > 0) return parsedObj.questions;
+      if (Array.isArray(parsedObj?.items) && parsedObj.items.length > 0) return parsedObj.items;
+      return null;
+    };
+
+    // Extracción tolerante y robusta de JSON unificada + 1 reintento en ruta alterna ante respuesta vacía/no-JSON
     const parsed = safeParseAIJSON<any>(rawResponse);
-    const parsedQuestions: any[] | null = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed?.preguntas)
-        ? parsed.preguntas
-        : Array.isArray(parsed?.questions)
-          ? parsed.questions
-          : Array.isArray(parsed?.items)
-            ? parsed.items
-            : null;
+    let finalParsed = parsed;
+    let parsedQuestions = extractParsedQuestionsArray(parsed);
+
+    if (!parsedQuestions) {
+      const recoveryRaw = await queryAICompletion(
+        [
+          { role: 'system', content: systemPrompt },
+          {
+            role: 'user',
+            content: `${userPrompt}\n\nIMPORTANTE: Responde ÚNICAMENTE con un objeto JSON válido que comience por {"preguntas":[...]} sin texto ni razonamiento previo.`,
+          },
+        ],
+        true,
+        undefined,
+        { preferredRole: 'oral' }
+      ).catch(() => '');
+      const recovered = recoveryRaw ? safeParseAIJSON<any>(recoveryRaw) : null;
+      const recoveredQs = extractParsedQuestionsArray(recovered);
+      if (recoveredQs) {
+        finalParsed = recovered;
+        parsedQuestions = recoveredQs;
+      }
+    }
+
     if (!parsedQuestions || parsedQuestions.length === 0) {
       throw new Error('El modelo de IA devolvió un JSON sin lista de preguntas.');
     }
 
-    const topicFallback = parsed?.analisis_del_documento?.tema_central || 'Conceptos Fundamentales';
+    const topicFallback = finalParsed?.analisis_del_documento?.tema_central || 'Conceptos Fundamentales';
 
     const mappedQuestions: Question[] = parsedQuestions.map((p: any, idx: number) => {
       const assignedSlot = hasSlotPlan ? slotPlan!.slots[idx] : undefined;
@@ -8910,19 +8985,33 @@ export async function classifyDocumentWithAI(
     const used = new Set<string>();
     const mainNorm = (mainTitle || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
     const recordObj = rawMap && typeof rawMap === 'object' ? (rawMap as Record<string, unknown>) : {};
+    let validAiCount = 0;
     for (const s of secs) {
-      const candidate = String(recordObj[String(s.index)] ?? '').replace(/\s+/g, ' ').trim().slice(0, 48);
+      const rawCandidate = String(recordObj[String(s.index)] ?? '').trim();
+      const candidate = cleanSectionTitleLabel(rawCandidate).slice(0, 48);
       const norm = candidate.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9\s]/g, '').trim();
-      if (candidate.length >= 3 && norm && norm !== mainNorm && !used.has(norm)) {
+      if (
+        candidate.length >= 3 &&
+        !isNoisyOrGenericSectionTitle(rawCandidate) &&
+        !isNoisyOrGenericSectionTitle(candidate) &&
+        norm &&
+        norm !== mainNorm &&
+        !used.has(norm)
+      ) {
         out[s.index] = candidate;
         used.add(norm);
+        validAiCount++;
       } else {
-        const fallback = (s.title || `Sección ${s.index}`).slice(0, 48);
-        out[s.index] = fallback;
-        used.add(fallback.toLowerCase());
+        const cleanHeuristic = cleanSectionTitleLabel(s.title).slice(0, 48);
+        const fallback = cleanHeuristic.length >= 3 && !isNoisyOrGenericSectionTitle(cleanHeuristic)
+          ? cleanHeuristic
+          : `Bloque temático ${s.index}`;
+        const fbNorm = fallback.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+        out[s.index] = used.has(fbNorm) ? `${fallback.slice(0, 38)} (${s.index})` : fallback;
+        used.add(out[s.index].toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim());
       }
     }
-    return Object.keys(out).length > 0 ? out : undefined;
+    return validAiCount >= Math.ceil(secs.length / 2) ? out : undefined;
   };
 
   if (!settings.enabled) {
@@ -9011,9 +9100,17 @@ FORMATO DE SALIDA (EXCLUSIVAMENTE OBJETO JSON VÁLIDO):
 
   const sectionsPreview =
     sections && sections.length > 1
-      ? `\n\nBLOQUES DEL DOCUMENTO (asigna en "titulos_secciones" un título corto único de 2 a 5 palabras en español para cada número SIN repetir el título general ni repetir palabras genéricas entre bloques):\n${sections
+      ? `\n\nBLOQUES DEL DOCUMENTO (asigna en "titulos_secciones" un título corto único de 2 a 5 palabras en español para cada número; PROHIBIDO incluir "Diapositiva N", "Página N", "Slide N", nombres de archivo .pdf o repetir el tema general):\n${sections
           .slice(0, 12)
-          .map(s => `${s.index}: ${(s.text || '').replace(/\s+/g, ' ').trim().slice(0, 180)}`)
+          .map(s => {
+            const snippet = (s.text || '')
+              .replace(/===\s*MATERIAL\s+DE\s+ESTUDIO[^=\n]*===/gi, ' ')
+              .replace(/\[?\s*(?:Diapositiva|Slide|P[aá]gina|Page|P[aá]g\.?|L[aá]mina)\s*\d+\s*\]?\s*[:\-–—]?/gi, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 180);
+            return `${s.index}: ${snippet}`;
+          })
           .join('\n')}`
       : '';
 
@@ -9026,7 +9123,9 @@ ${sampleText}${sectionsPreview}`;
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      true
+      true,
+      undefined,
+      { max_tokens: 550, preferredRole: 'oral' }
     );
 
     const parsed = safeParseAIJSON<any>(rawResponse);
@@ -9094,7 +9193,7 @@ export async function generateSectionTitlesWithAI(
   }
 
   const systemPrompt = `Asigna un título corto, descriptivo y ÚNICO en español (2 a 5 palabras) para cada bloque del documento.
-PROHIBIDO usar nombres de archivo (.pdf), marcadores como [Página 4], encabezados "MATERIAL DE ESTUDIO" o repetir "${kitTitle || 'Material de Estudio'}".
+PROHIBIDO incluir "Diapositiva N", "Página N", "Slide N", "Lámina N", nombres de archivo (.pdf), encabezados "MATERIAL DE ESTUDIO" o repetir "${kitTitle || 'Material de Estudio'}".
 Responde ÚNICAMENTE con JSON válido:
 { "titulos": { "1": "...", "2": "..." } }`;
 
@@ -9103,7 +9202,7 @@ Responde ÚNICAMENTE con JSON válido:
     .map(s => {
       const cleanedSnippet = (s.text || '')
         .replace(/===\s*MATERIAL\s+DE\s+ESTUDIO[^=\n]*===/gi, ' ')
-        .replace(/\[?\s*(?:P[aá]gina|Page|P[aá]g\.?|Diapositiva|Slide)\s*\d+\s*\]?/gi, ' ')
+        .replace(/\[?\s*(?:Diapositiva|Slide|P[aá]gina|Page|P[aá]g\.?|L[aá]mina)\s*\d+\s*\]?\s*[:\-–—]?/gi, ' ')
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 240);
@@ -9119,7 +9218,7 @@ Responde ÚNICAMENTE con JSON válido:
       ],
       true,
       undefined,
-      { max_tokens: 450 }
+      { max_tokens: 450, preferredRole: 'oral' }
     );
     const parsed = safeParseAIJSON<any>(raw);
     const mapObj: Record<string, unknown> | null =
@@ -9139,21 +9238,23 @@ Responde ÚNICAMENTE con JSON válido:
     let validAiCount = 0;
 
     for (const s of sections) {
-      const rawTitle = String(mapObj[String(s.index)] ?? '')
-        .replace(/^[•●▪▫‣\-–—*"']+\s*/, '')
-        .replace(/["']+$/, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 48);
+      const rawCandidate = String(mapObj[String(s.index)] ?? '').trim();
+      const rawTitle = cleanSectionTitleLabel(rawCandidate).slice(0, 48);
       const norm = rawTitle.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-      if (rawTitle.length >= 3 && !isNoisyOrGenericSectionTitle(rawTitle) && norm && !used.has(norm)) {
+      if (
+        rawTitle.length >= 3 &&
+        !isNoisyOrGenericSectionTitle(rawCandidate) &&
+        !isNoisyOrGenericSectionTitle(rawTitle) &&
+        norm &&
+        !used.has(norm)
+      ) {
         out[s.index] = rawTitle;
         used.add(norm);
         validAiCount++;
-      } else if (!isNoisyOrGenericSectionTitle(s.title)) {
-        const cleanSec = s.title.replace(/^[•●▪▫‣\-–—*]+\s*/, '').trim().slice(0, 48);
+      } else {
+        const cleanSec = cleanSectionTitleLabel(s.title).slice(0, 48);
         const secNorm = cleanSec.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-        if (cleanSec.length >= 3 && secNorm && !used.has(secNorm)) {
+        if (cleanSec.length >= 3 && !isNoisyOrGenericSectionTitle(cleanSec) && secNorm && !used.has(secNorm)) {
           out[s.index] = cleanSec;
           used.add(secNorm);
         }

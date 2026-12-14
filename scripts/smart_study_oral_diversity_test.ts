@@ -12,6 +12,7 @@ import {
   mergeRecalibratedLevelQuestions,
   computeSpreadSectionOrder,
   buildPerQuestionChunkPlan,
+  safeParseAIJSON,
 } from '../src/services/aiService';
 import {
   areQuestionsSemanticallyDuplicate,
@@ -40,6 +41,7 @@ import {
 } from '../src/services/ocrService';
 import {
   DEFAULT_SMART_STUDY_TYPE_FILTERS,
+  cleanSectionTitleLabel,
   computeDynamicChunkCap,
   scoreMatchingAttempt,
   scoreMultiSelectAttempt,
@@ -1544,7 +1546,97 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
     assert.equal(/===|MATERIAL DE ESTUDIO|\.pdf|\[?P[aá]gina\s+\d+\]?|^[•\-*]/i.test(s.title), false, `Título ruidoso no limpiado: ${s.title}`);
   }
 
-  console.log('✓ 17. Filtros estrictos (Respuesta Corta OFF por defecto), títulos únicos sin repetición ni ruido verificados');
+  // 17f. Limpieza de prefijos "Diapositiva N:", capitalización y rechazo en persistedTitles
+  assert.equal(cleanSectionTitleLabel('Diapositiva 1: Tumores vasculares'), 'Tumores vasculares');
+  assert.equal(cleanSectionTitleLabel('Diapositiva 19: fenómeno de Kasabach-Merritt'), 'Fenómeno de Kasabach-Merritt');
+  assert.equal(cleanSectionTitleLabel('[Página 4] Diapositiva 4 - Clasificación AO'), 'Clasificación AO');
+  assert.equal(
+    hasDuplicateOrGenericSectionTitles(
+      [
+        { index: 1, title: 'Tumores vasculares' },
+        { index: 2, title: 'Clasificación ISSVA' },
+      ],
+      { 1: 'Diapositiva 1: Tumores vasculares', 2: 'Diapositiva 5: Clasificación' }
+    ),
+    true,
+    'Debe exigir regeneración limpia cuando persistedTitles incluye "Diapositiva N:"'
+  );
+  const slideHeadingChunks: DocumentChunk[] = [
+    {
+      id: 'slide-1',
+      chunkIndex: 0,
+      heading: 'Diapositiva 1: Tumores vasculares',
+      text: 'Los hemangiomas infantiles proliferan durante los primeros meses de vida.',
+      tokenCount: 40,
+      pageOrSlide: 1,
+    },
+    {
+      id: 'slide-2',
+      chunkIndex: 1,
+      heading: 'Diapositiva 5: Clasificación ISSVA',
+      text: 'ISSVA divide anomalías vasculares en tumores y malformaciones.',
+      tokenCount: 40,
+      pageOrSlide: 5,
+    },
+    {
+      id: 'slide-3',
+      chunkIndex: 2,
+      heading: 'Diapositiva 19: fenómeno de Kasabach-Merritt',
+      text: 'Coagulopatía por atrapamiento plaquetario en hemangioendotelioma kaposiforme.',
+      tokenCount: 40,
+      pageOrSlide: 19,
+    },
+  ];
+  const slideSections = partitionDocumentIntoSections(slideHeadingChunks, '', 3);
+  assert.ok(slideSections.length >= 2);
+  for (const s of slideSections) {
+    assert.equal(/\b(diapositiva|slide|p[aá]gina)\s+\d+/i.test(s.title), false, `No debe conservar prefijo de diapositiva: ${s.title}`);
+  }
+
+  // 17g. safeParseAIJSON limpia bloques <think>...</think> y partitionDocumentIntoSections evita "A / B" y "Contenido"
+  const thinkWrapped = safeParseAIJSON<{ preguntas: Array<{ id: number }> }>(
+    '<think>Evaluando { "nota": 1 } antes de responder</think>\n{"preguntas":[{"id":1}]}'
+  );
+  assert.equal(thinkWrapped?.preguntas?.length, 1, 'safeParseAIJSON debe ignorar llaves dentro de <think>...</think>');
+
+  const unclosedThinkJson = safeParseAIJSON<{ preguntas: Array<{ id: number }> }>(
+    '<think>Razonamiento parcial sin cierre\n```json\n{"preguntas":[{"id":2}]}\n```'
+  );
+  assert.equal(unclosedThinkJson?.preguntas?.[0]?.id, 2, 'safeParseAIJSON debe rescatar JSON cuando <think> quedó abierto');
+
+  const slashChunks: DocumentChunk[] = [
+    {
+      id: 'sl-1',
+      chunkIndex: 0,
+      heading: 'Tumores vasculares',
+      text: 'Neoplasias endoteliales proliferativas.',
+      tokenCount: 25,
+      pageOrSlide: 1,
+    },
+    {
+      id: 'sl-2',
+      chunkIndex: 1,
+      heading: 'Contenido',
+      text: 'Índice de tumores y malformaciones.',
+      tokenCount: 25,
+      pageOrSlide: 2,
+    },
+    {
+      id: 'sl-3',
+      chunkIndex: 2,
+      heading: 'Clasificación ISSVA',
+      text: 'Tumores benignos vs malignos.',
+      tokenCount: 25,
+      pageOrSlide: 3,
+    },
+  ];
+  const noSlashSections = partitionDocumentIntoSections(slashChunks, '', 3);
+  for (const s of noSlashSections) {
+    assert.equal(s.title.includes(' / '), false, `No debe concatenar encabezados con " / ": ${s.title}`);
+    assert.notEqual(s.title.toLowerCase(), 'contenido', 'No debe conservar encabezado genérico "Contenido"');
+  }
+
+  console.log('✓ 17. Filtros estrictos (Respuesta Corta OFF por defecto), títulos únicos sin repetición, diapositivas, <think> ni ruido verificados');
 }
 
 console.log('ALL SMART STUDY & ORAL DIVERSITY TESTS PASSED');

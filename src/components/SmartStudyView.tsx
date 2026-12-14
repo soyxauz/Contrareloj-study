@@ -98,9 +98,11 @@ import {
 } from './smart-study';
 import {
   DEFAULT_SMART_STUDY_TYPE_FILTERS,
+  cleanSectionTitleLabel,
   computeDynamicChunkCap,
   filterQuestionsByTypeFilters,
   hasDuplicateOrGenericSectionTitles,
+  isNoisyOrGenericSectionTitle,
   isQuestionAllowedByFilters,
   scoreMatchingAttempt,
   scoreMultiSelectAttempt,
@@ -1422,20 +1424,25 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const documentSections = React.useMemo(
     () =>
       rawDocumentSections.map(sec => {
-        const aiTitle = kit.sectionTitles?.[sec.index];
-        return aiTitle && aiTitle.trim().length >= 3
-          ? { ...sec, title: aiTitle.trim() }
-          : sec;
+        const rawAiTitle = kit.sectionTitles?.[sec.index];
+        const cleanAiTitle = cleanSectionTitleLabel(rawAiTitle);
+        if (cleanAiTitle.length >= 3 && !isNoisyOrGenericSectionTitle(cleanAiTitle)) {
+          return { ...sec, title: cleanAiTitle };
+        }
+        const cleanFallback = cleanSectionTitleLabel(sec.title);
+        return cleanFallback.length >= 3 ? { ...sec, title: cleanFallback } : sec;
       }),
     [rawDocumentSections, kit.sectionTitles]
   );
 
-  const sectionTitlesRequestedRef = useRef<Set<string>>(new Set());
+  const lastSectionTitleAttemptRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
     if (!kit?.id || !onUpdateKit || rawDocumentSections.length <= 1) return;
     if (!hasDuplicateOrGenericSectionTitles(rawDocumentSections, kit.sectionTitles)) return;
-    if (sectionTitlesRequestedRef.current.has(kit.id)) return;
-    sectionTitlesRequestedRef.current.add(kit.id);
+    const now = Date.now();
+    const lastAttempt = lastSectionTitleAttemptRef.current.get(kit.id) || 0;
+    if (now - lastAttempt < 25000) return;
+    lastSectionTitleAttemptRef.current.set(kit.id, now);
     let cancelled = false;
     void generateSectionTitlesWithAI(rawDocumentSections, kit.title)
       .then(titles => {
@@ -1452,7 +1459,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     return () => {
       cancelled = true;
     };
-  }, [kit?.id, kit?.title, kit?.sectionTitles, rawDocumentSections, onUpdateKit]);
+  }, [kit?.id, kit?.title, kit?.sectionTitles, rawDocumentSections, showConfigDrawer, onUpdateKit]);
 
   const getQuestionSectionIndex = useCallback((q: Question): number => {
     for (const s of documentSections) {
@@ -6641,28 +6648,25 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             {/* 2. Selector de Secciones del Documento */}
             {documentSections.length > 1 && (
               <div>
-                <div className="flex items-center justify-between mb-2">
+                <div className="flex items-center justify-between gap-2 mb-2.5">
                   <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
                     Secciones del Documento
                   </label>
-                  <span className="text-[11px] text-slate-400 tabular-nums">
-                    {selectedSectionIndices.length === 0
-                      ? 'Todas'
-                      : `${selectedSectionIndices.length} selec.`}
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
                   <button
                     type="button"
                     onClick={() => setSelectedSectionIndices([])}
-                    className={`px-3 py-1 rounded-full text-[11px] font-semibold border transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-[transform,background-color,border-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer tabular-nums ${
                       selectedSectionIndices.length === 0
-                        ? 'bg-rose-600 border-rose-500 text-white'
-                        : 'bg-thea-surfaceLight border-thea-border text-slate-300 hover:text-white'
+                        ? 'bg-rose-600 border-rose-500 text-white shadow-sm'
+                        : 'bg-thea-surfaceLight border-thea-border text-slate-300 hover:text-white hover:border-slate-500'
                     }`}
                   >
-                    Todo
+                    {selectedSectionIndices.length === 0
+                      ? 'Todas'
+                      : `${selectedSectionIndices.length} selec. · Ver todas`}
                   </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2 max-h-60 overflow-y-auto p-0.5 pr-1">
                   {documentSections.map(sec => {
                     const active = selectedSectionIndices.includes(sec.index);
                     return (
@@ -6671,13 +6675,24 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                         type="button"
                         onClick={() => toggleSectionFocus(sec.index)}
                         title={sec.title}
-                        className={`px-3 py-1 rounded-full text-[11px] font-semibold border transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer truncate max-w-[190px] ${
+                        className={`w-full flex items-start gap-2 px-2.5 py-2 rounded-xl border text-left transition-[transform,background-color,border-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
                           active
-                            ? 'bg-rose-600 border-rose-500 text-white'
-                            : 'bg-thea-surfaceLight border-thea-border text-slate-300 hover:text-white'
+                            ? 'bg-rose-950/60 border-rose-400 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] ring-1 ring-rose-400/35'
+                            : 'bg-thea-surfaceLight border-thea-border text-slate-300 hover:text-white hover:border-white/20 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
                         }`}
                       >
-                        {sec.index}. {sec.title}
+                        <span
+                          className={`w-5 h-5 mt-0.5 rounded-md text-[10px] font-bold shrink-0 flex items-center justify-center tabular-nums ${
+                            active
+                              ? 'bg-rose-500 text-white'
+                              : 'bg-white/[0.06] text-slate-400 border border-white/10'
+                          }`}
+                        >
+                          {sec.index}
+                        </span>
+                        <span className="text-[11px] font-semibold leading-snug line-clamp-2 break-words">
+                          {sec.title}
+                        </span>
                       </button>
                     );
                   })}

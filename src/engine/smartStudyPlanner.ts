@@ -41,15 +41,46 @@ export function filterQuestionsByTypeFilters(
   return questions.filter(q => isQuestionAllowedByFilters(q, filters));
 }
 
+export function cleanSectionTitleLabel(title?: string): string {
+  let clean = (title || '')
+    .replace(/===\s*MATERIAL\s+DE\s+ESTUDIO[^=\n]*===/gi, ' ')
+    .replace(/^#+\s*/, '')
+    .replace(/^[•●▪▫‣\-–—*]+\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Quitar prefijos repetitivos tipo "Diapositiva 1:", "[Página 4]", "Slide 5 -", "Lámina 2:", "Sección 3:"
+  clean = clean
+    .replace(
+      /^(?:\[?\s*(?:diapositiva|slide|p[aá]gina|page|p[aá]g\.?|l[aá]mina|ficha|hoja|secci[oó]n|bloque|parte)\s*\d+\s*\]?\s*[:\-–—.|/]?\s*)+/i,
+      ''
+    )
+    .replace(/^["'«»“”]+|["'«»“”]+$/g, '')
+    .replace(/\s*[:\-–—|,;/]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (clean.length > 0) {
+    clean = clean.charAt(0).toUpperCase() + clean.slice(1);
+  }
+  return clean;
+}
+
 export function isNoisyOrGenericSectionTitle(title?: string): boolean {
-  const clean = (title || '').replace(/\s+/g, ' ').trim();
-  if (clean.length < 3) return true;
-  if (/===/i.test(clean) || /\bMATERIAL\s+DE\s+ESTUDIO\b/i.test(clean)) return true;
-  if (/\.(pdf|pptx?|docx?|txt)\b/i.test(clean)) return true;
-  if (/^\[?\s*(?:p[aá]gina|page|p[aá]g\.?|diapositiva|slide|secci[oó]n|bloque|parte)\s*\d+\s*\]?$/i.test(clean)) {
+  const raw = (title || '').replace(/\s+/g, ' ').trim();
+  if (raw.length < 3) return true;
+  if (/===/i.test(raw) || /\bMATERIAL\s+DE\s+ESTUDIO\b/i.test(raw)) return true;
+  if (/\.(pdf|pptx?|docx?|txt)\b/i.test(raw)) return true;
+  if (/\b(?:diapositiva|slide|p[aá]gina|page|p[aá]g\.?|l[aá]mina)\s*\d+\b/i.test(raw)) {
     return true;
   }
-  if (/^[•●▪▫‣\-–—*]+\s*/.test(clean)) return true;
+  if (/^[•●▪▫‣\-–—*]+\s*/.test(raw)) return true;
+
+  const cleaned = cleanSectionTitleLabel(raw);
+  if (cleaned.length < 3) return true;
+  if (/^\[?\s*(?:secci[oó]n|bloque|parte|tema)\s*\d+\s*\]?$/i.test(cleaned)) {
+    return true;
+  }
   return false;
 }
 
