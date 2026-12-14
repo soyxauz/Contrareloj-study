@@ -8,11 +8,14 @@ import {
   Plus,
   Brain,
   BookOpen,
-  Headphones,
   Layers,
-  MessageSquareText,
-  FileCheck2,
   BarChart3,
+  Orbit,
+  Shapes,
+  AudioLines,
+  Layers2,
+  MessageCircle,
+  ListChecks,
   ArrowRight,
   ChevronRight,
   Command,
@@ -170,81 +173,54 @@ const QUICK_ACTIONS: {
   label: string;
   desc: string;
   icon: React.ReactNode;
-  gradient: string;
-  tintDark: string;
-  tintLight: string;
 }[] = [
   {
     id: 'smart-study',
     label: 'Smart Study',
     desc: 'Preguntas adaptativas con IA',
-    icon: <Brain className="w-6 h-6" />,
-    gradient: 'from-violet-600 to-purple-700',
-    tintDark: 'bg-violet-500/[0.12] border-violet-400/[0.18] text-violet-300 group-hover:bg-violet-500/[0.18] group-hover:border-violet-400/30',
-    tintLight: 'bg-violet-500/[0.09] border-violet-500/[0.14] text-violet-600 group-hover:bg-violet-500/[0.14]',
+    icon: <Orbit className="w-[19px] h-[19px]" strokeWidth={1.5} />,
   },
   {
     id: 'study-guide',
     label: 'Guía de Estudio',
     desc: 'Resúmenes inteligentes',
-    icon: <BookOpen className="w-6 h-6" />,
-    gradient: 'from-blue-600 to-indigo-700',
-    tintDark: 'bg-sky-500/[0.12] border-sky-400/[0.18] text-sky-300 group-hover:bg-sky-500/[0.18] group-hover:border-sky-400/30',
-    tintLight: 'bg-sky-500/[0.09] border-sky-500/[0.14] text-sky-600 group-hover:bg-sky-500/[0.14]',
+    icon: <BookOpen className="w-[19px] h-[19px]" strokeWidth={1.5} />,
   },
   {
     id: 'images',
     label: 'Imágenes',
     desc: 'Figuras, tablas y diagramas',
-    icon: <ImageIcon className="w-6 h-6" />,
-    gradient: 'from-fuchsia-600 to-pink-700',
-    tintDark: 'bg-fuchsia-500/[0.12] border-fuchsia-400/[0.18] text-fuchsia-300 group-hover:bg-fuchsia-500/[0.18] group-hover:border-fuchsia-400/30',
-    tintLight: 'bg-fuchsia-500/[0.09] border-fuchsia-500/[0.14] text-fuchsia-600 group-hover:bg-fuchsia-500/[0.14]',
+    icon: <Shapes className="w-[19px] h-[19px]" strokeWidth={1.5} />,
   },
   {
     id: 'podcast',
     label: 'Review Podcast',
     desc: 'Repaso en audio con 2 hosts',
-    icon: <Headphones className="w-6 h-6" />,
-    gradient: 'from-rose-600 to-pink-700',
-    tintDark: 'bg-rose-500/[0.12] border-rose-400/[0.18] text-rose-300 group-hover:bg-rose-500/[0.18] group-hover:border-rose-400/30',
-    tintLight: 'bg-rose-500/[0.09] border-rose-500/[0.14] text-rose-600 group-hover:bg-rose-500/[0.14]',
+    icon: <AudioLines className="w-[19px] h-[19px]" strokeWidth={1.5} />,
   },
   {
     id: 'flashcards',
     label: 'Flashcards',
     desc: 'Memorización con repetición espaciada',
-    icon: <Layers className="w-6 h-6" />,
-    gradient: 'from-amber-500 to-orange-600',
-    tintDark: 'bg-amber-500/[0.12] border-amber-400/[0.18] text-amber-300 group-hover:bg-amber-500/[0.18] group-hover:border-amber-400/30',
-    tintLight: 'bg-amber-500/[0.10] border-amber-500/[0.16] text-amber-600 group-hover:bg-amber-500/[0.15]',
+    icon: <Layers2 className="w-[19px] h-[19px]" strokeWidth={1.5} />,
   },
   {
     id: 'ask-thea',
     label: 'Chat Tutor',
     desc: 'Consultas y dudas por escrito',
-    icon: <MessageSquareText className="w-6 h-6" />,
-    gradient: 'from-cyan-500 to-teal-600',
-    tintDark: 'bg-teal-500/[0.12] border-teal-400/[0.18] text-teal-300 group-hover:bg-teal-500/[0.18] group-hover:border-teal-400/30',
-    tintLight: 'bg-teal-500/[0.09] border-teal-500/[0.14] text-teal-600 group-hover:bg-teal-500/[0.14]',
+    icon: <MessageCircle className="w-[19px] h-[19px]" strokeWidth={1.5} />,
   },
   {
     id: 'oral-lesson',
     label: 'Lección Oral',
     desc: 'Práctica oral interactiva con Groq (Voz)',
-    icon: <Mic className="w-6 h-6" />,
-    gradient: 'from-violet-600 to-indigo-600',
-    tintDark: 'bg-indigo-500/[0.12] border-indigo-400/[0.18] text-indigo-300 group-hover:bg-indigo-500/[0.18] group-hover:border-indigo-400/30',
-    tintLight: 'bg-indigo-500/[0.09] border-indigo-500/[0.14] text-indigo-600 group-hover:bg-indigo-500/[0.14]',
+    icon: <Mic className="w-[19px] h-[19px]" strokeWidth={1.5} />,
   },
   {
     id: 'tests',
     label: 'Exámenes',
     desc: 'Tests cronometrados personalizables',
-    icon: <FileCheck2 className="w-6 h-6" />,
-    gradient: 'from-emerald-600 to-green-700',
-    tintDark: 'bg-emerald-500/[0.12] border-emerald-400/[0.18] text-emerald-300 group-hover:bg-emerald-500/[0.18] group-hover:border-emerald-400/30',
-    tintLight: 'bg-emerald-500/[0.09] border-emerald-500/[0.14] text-emerald-600 group-hover:bg-emerald-500/[0.14]',
+    icon: <ListChecks className="w-[19px] h-[19px]" strokeWidth={1.5} />,
   },
 ];
 
@@ -389,7 +365,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
     label: string;
     desc: string;
     icon: React.ReactNode;
-    gradient: string;
   } | null>(null);
 
   // Cerrar menu desplegable de tarjeta al presionar Escape o hacer clic fuera
@@ -1044,7 +1019,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                 key={action.id}
                 type="button"
                 onClick={() => setSelectedActionForKit(action)}
-                className={`group relative flex items-center gap-3.5 px-3.5 py-3 rounded-[16px] text-left border border-transparent transform-gpu cursor-pointer select-none transition-[transform,background-color,border-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 ${
+                className={`group relative flex items-center gap-3 px-3.5 py-3 rounded-[16px] text-left border border-transparent transform-gpu cursor-pointer select-none transition-[transform,background-color,border-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 ${
                   theme === 'dark'
                     ? 'hover:bg-white/[0.055] active:bg-white/[0.08] hover:border-white/[0.07] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] focus-visible:ring-white/30'
                     : theme === 'kitty'
@@ -1052,15 +1027,18 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                     : 'hover:bg-slate-900/[0.035] active:bg-slate-900/[0.06] hover:border-slate-200/70 hover:shadow-[0_1px_3px_rgba(15,23,42,0.04),inset_0_1px_0_rgba(255,255,255,0.9)] focus-visible:ring-slate-400/50'
                 }`}
               >
-                <div
-                  className={`w-9 h-9 rounded-[11px] border flex items-center justify-center shrink-0 [&>svg]:w-[18px] [&>svg]:h-[18px] [&>svg]:stroke-[1.85] transform-gpu transition-[transform,background-color,border-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:scale-105 ${
+                <span
+                  aria-hidden="true"
+                  className={`w-6 h-6 flex items-center justify-center shrink-0 [&>svg]:w-[19px] [&>svg]:h-[19px] transform-gpu transition-[transform,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:scale-[1.06] ${
                     theme === 'dark'
-                      ? `${action.tintDark} shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]`
-                      : `${action.tintLight} shadow-[inset_0_1px_0_rgba(255,255,255,0.85)]`
+                      ? 'text-white/55 group-hover:text-white/95'
+                      : theme === 'kitty'
+                      ? 'text-pink-600/65 group-hover:text-pink-700'
+                      : 'text-zinc-900/55 group-hover:text-zinc-950'
                   }`}
                 >
                   {action.icon}
-                </div>
+                </span>
 
                 <div className="min-w-0 flex-1">
                   <h3
@@ -1121,7 +1099,15 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                 : 'border-slate-200/70 bg-white/40'
             }`}>
               <div className="flex items-center gap-3">
-                <div className={`w-10 h-10 rounded-xl bg-gradient-to-br ${selectedActionForKit.gradient} flex items-center justify-center text-white shrink-0`}>
+                <div
+                  className={`w-9 h-9 rounded-[11px] border flex items-center justify-center shrink-0 [&>svg]:w-[18px] [&>svg]:h-[18px] ${
+                    theme === 'dark'
+                      ? 'bg-white/[0.04] border-white/[0.09] text-white/85 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
+                      : theme === 'kitty'
+                      ? 'bg-pink-500/[0.08] border-pink-400/[0.20] text-pink-600 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]'
+                      : 'bg-zinc-900/[0.04] border-zinc-200/80 text-zinc-800 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]'
+                  }`}
+                >
                   {selectedActionForKit.icon}
                 </div>
                 <div>
