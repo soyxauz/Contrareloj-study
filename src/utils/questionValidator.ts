@@ -1174,6 +1174,123 @@ export function detectClinicalMathDefect(q: any): string | null {
   return null;
 }
 
+const POLARITY_EXCLUDED_TOKENS = new Set([
+  'nunca', 'jamas', 'ninguno', 'ninguna', 'ausencia', 'carece',
+  'aumenta', 'aumentan', 'incrementa', 'incrementan', 'eleva', 'elevan', 'ascenso',
+  'disminuye', 'disminuyen', 'reduce', 'reducen', 'baja', 'bajan', 'descenso',
+  'indicado', 'indicada', 'indicados', 'indicadas', 'primera', 'linea', 'eleccion',
+  'recomendado', 'recomendada', 'contraindicado', 'contraindicada', 'proscrito',
+  'proscrita', 'evitar', 'inadecuado', 'inadecuada', 'positivo', 'positiva',
+  'negativo', 'negativa', 'presente', 'ausente', 'activo', 'activa', 'inactivo',
+  'inactiva', 'estimula', 'inhibe', 'benigno', 'benigna', 'maligno', 'maligna',
+  'favorable', 'desfavorable', 'reversible', 'irreversible',
+]);
+
+const POLARITY_ANTONYM_PAIRS: Array<[RegExp, RegExp]> = [
+  [/\b(?:aumenta[n]?|incrementa[n]?|eleva[n]?|ascenso)\b/, /\b(?:disminuye[n]?|reduce[n]?|baja[n]?|descenso)\b/],
+  [/\b(?:indicad[oa]s?|primera\s+linea|de\s+eleccion|recomendad[oa]s?)\b/, /\b(?:contraindicad[oa]s?|proscrit[oa]s?|inadecuad[oa]s?)\b/],
+  [/\b(?:positiv[oa]s?|presente[s]?|activ[oa]s?|estimula[n]?)\b/, /\b(?:negativ[oa]s?|ausente[s]?|inactiv[oa]s?|inhibe[n]?)\b/],
+  [/\b(?:benign[oa]s?|favorable[s]?|reversible[s]?)\b/, /\b(?:malign[oa]s?|desfavorable[s]?|irreversible[s]?)\b/],
+];
+
+function extractPolarityCompareTokens(text: string): Set<string> {
+  const norm = normalizeLogicText(text).replace(/[^a-z0-9\s]/g, ' ');
+  const tokens = new Set<string>();
+  for (const w of norm.split(/\s+/)) {
+    if (w.length >= 4 && !LOGIC_STOPWORDS.has(w) && !POLARITY_EXCLUDED_TOKENS.has(w)) {
+      tokens.add(w);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Detecta contradicciones directas entre la clave correcta marcada, la explicación
+ * generada y la cita textual del documento (por ejemplo, invertir Verdadero/Falso o
+ * marcar como correcta una afirmación que la propia explicación o cita contradicen).
+ */
+export function detectAnswerExplanationContradiction(q: any): string | null {
+  if (!q || typeof q !== 'object') return null;
+  const type: QuestionType = q.type || 'multiple-choice';
+  const rawStem = String(q.question || '').replace(/^["'“«\s]+|["'”»\s]+$/g, '').trim();
+  const stem = normalizeLogicText(rawStem);
+  const explHead = normalizeLogicText(
+    `${String(q.explanation || '').slice(0, 280)} ${String(q.googleOverview?.bullets?.[0] || '').slice(0, 220)}`
+  );
+
+  if (type === 'true-false') {
+    const claimsFalse =
+      /\b(?:la\s+afirmacion|el\s+enunciado|la\s+proposicion|esta\s+afirmacion|esta\s+premisa)\s+(?:es|resulta)\s+(?:falsa|incorrecta|erronea|equivocada)\b|\b(?:en\s+realidad\s+es\s+fals[oa]|es\s+falso\s+(?:que|afirmar)|es\s+incorrecto\s+afirmar|incurre\s+en\s+error)\b|^\s*(?:falso|falsa|incorrecto|incorrecta|error\s+conceptual)\b(?:\s*[:.\-,])/i.test(
+        explHead
+      );
+    const claimsTrue =
+      /\b(?:la\s+afirmacion|el\s+enunciado|la\s+proposicion|esta\s+afirmacion|esta\s+premisa)\s+(?:es|resulta)\s+(?:verdadera|correcta|cierta|veridica|exacta)\b|\b(?:aseveracion\s+veridica|es\s+correcto\s+(?:que|afirmar)|es\s+cierto\s+que|afirmacion\s+veridica|resulta\s+verdadero\s+que)\b|^\s*(?:verdadero|verdadera|correcto|correcta)\b(?:\s*[:.\-,])/i.test(
+        explHead
+      );
+
+    if (q.correctIndex === 0 && claimsFalse && !claimsTrue) {
+      return 'Contradicción de polaridad en Verdadero/Falso: la clave marca Verdadero pero la explicación indica que la afirmación es Falsa';
+    }
+    if (q.correctIndex === 1 && claimsTrue && !claimsFalse) {
+      return 'Contradicción de polaridad en Verdadero/Falso: la clave marca Falso pero la explicación indica que la afirmación es Verdadera';
+    }
+
+    if (typeof q.sourceExcerpt === 'string' && q.sourceExcerpt.trim().length >= 25) {
+      const excerpt = normalizeLogicText(q.sourceExcerpt);
+      const stemTokens = extractPolarityCompareTokens(stem);
+      const excerptTokens = extractPolarityCompareTokens(excerpt);
+      if (stemTokens.size >= 4 && excerptTokens.size >= 4) {
+        let sharedCount = 0;
+        for (const t of stemTokens) {
+          if (excerptTokens.has(t)) sharedCount++;
+        }
+        const sharedRatio = sharedCount / Math.min(stemTokens.size, excerptTokens.size);
+        if (sharedCount >= 4 && sharedRatio >= 0.6) {
+          const countNeg = (s: string) =>
+            (s.match(/\b(?:no|nunca|jamas|ningun[oa]?|ausencia\s+de|carece\s+de|sin\s+efecto)\b/g) || []).length;
+          const negFlipped = countNeg(stem) % 2 !== countNeg(excerpt) % 2;
+
+          let antonymFlipCount = 0;
+          for (const [sideA, sideB] of POLARITY_ANTONYM_PAIRS) {
+            const stemA = sideA.test(stem);
+            const stemB = sideB.test(stem);
+            const excA = sideA.test(excerpt);
+            const excB = sideB.test(excerpt);
+            if ((stemA && !stemB && excB && !excA) || (stemB && !stemA && excA && !excB)) {
+              antonymFlipCount++;
+            }
+          }
+
+          const polarityInverted = negFlipped !== (antonymFlipCount % 2 === 1);
+          if (q.correctIndex === 0 && polarityInverted) {
+            return 'Contradicción directa con la cita del documento: el enunciado invierte la afirmación de la fuente pero está marcado como Verdadero';
+          }
+
+          if (q.correctIndex === 1 && !polarityInverted && sharedRatio >= 0.85) {
+            const stemNums = (stem.match(/\d+(?:[.,]\d+)?/g) || []).join('|');
+            const excNums = (excerpt.match(/\d+(?:[.,]\d+)?/g) || []).join('|');
+            if (stemNums === excNums) {
+              return 'Contradicción directa con la cita del documento: el enunciado coincide fielmente con la fuente pero está marcado como Falso';
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (type === 'multiple-choice' && isNegativeQuestionStem(stem)) {
+    const claimsSelectedIsTrue =
+      /\b(?:la\s+unica\s+opcion\s+verdadera|afirmacion\s+verdadera\s+y\s+correcta|opcion\s+correcta\s+y\s+veridica)\b/i.test(
+        explHead
+      ) && !/\b(?:falsa|incorrecta|erronea|equivocada|excepcion)\b/i.test(explHead);
+    if (claimsSelectedIsTrue) {
+      return 'Posible inversión en pregunta negativa: la explicación trata la alternativa marcada como verdadera en lugar de identificar el enunciado falso';
+    }
+  }
+
+  return null;
+}
+
 /**
  * Audita de forma estricta la calidad lógica, anti-tautología y coherencia matemática
  * de una pregunta RECIÉN GENERADA (sin alterar bancos guardados previos).
@@ -1187,6 +1304,9 @@ export function explainStrictGeneratedQuestionLogicalDefect(q: any): string | nu
 
   const mathErr = detectClinicalMathDefect(q);
   if (mathErr) return mathErr;
+
+  const polarityErr = detectAnswerExplanationContradiction(q);
+  if (polarityErr) return polarityErr;
 
   return null;
 }

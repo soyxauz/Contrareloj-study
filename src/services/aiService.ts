@@ -3120,13 +3120,48 @@ export async function executeStructuredPrompt<T = any>(
 export function parseCorrectIndex(
   rawAnswer: unknown,
   options: string[] = [],
-  _qType: string = 'multiple-choice'
+  qType: string = 'multiple-choice'
 ): number {
-  if (typeof rawAnswer === 'number' && !isNaN(rawAnswer) && rawAnswer >= 0 && (options.length === 0 || rawAnswer < options.length)) {
-    return rawAnswer;
-  }
   const str = String(rawAnswer ?? '').trim();
   const upper = str.toUpperCase();
+
+  if (qType === 'true-false') {
+    if (typeof rawAnswer === 'number' && !isNaN(rawAnswer)) {
+      if (rawAnswer === 0 || rawAnswer === 1) return rawAnswer;
+      return -1;
+    }
+    if (
+      upper === 'A' ||
+      upper.startsWith('A)') ||
+      upper.startsWith('A.') ||
+      upper.startsWith('OPCIÓN A') ||
+      upper.startsWith('OPCION A') ||
+      upper === 'VERDADERO' ||
+      upper === 'TRUE' ||
+      upper === 'V' ||
+      str === '0'
+    ) {
+      return 0;
+    }
+    if (
+      upper === 'B' ||
+      upper.startsWith('B)') ||
+      upper.startsWith('B.') ||
+      upper.startsWith('OPCIÓN B') ||
+      upper.startsWith('OPCION B') ||
+      upper === 'FALSO' ||
+      upper === 'FALSE' ||
+      upper === 'F' ||
+      str === '1'
+    ) {
+      return 1;
+    }
+    return -1;
+  }
+
+  if (typeof rawAnswer === 'number' && !isNaN(rawAnswer) && Number.isInteger(rawAnswer) && rawAnswer >= 0 && (options.length === 0 || rawAnswer < options.length)) {
+    return rawAnswer;
+  }
 
   // Dígito numérico directo "0", "1", "2", "3"
   if (/^[0-3]$/.test(str)) {
@@ -3141,9 +3176,10 @@ export function parseCorrectIndex(
     upper.startsWith('A.') ||
     upper.startsWith('OPCIÓN A') ||
     upper.startsWith('OPCION A') ||
-    upper === 'VERDADERO' ||
-    upper === 'TRUE' ||
-    upper === 'V'
+    upper.startsWith('OPCIÓN 1') ||
+    upper.startsWith('OPCION 1') ||
+    upper.startsWith('1)') ||
+    upper.startsWith('1.')
   ) {
     return 0;
   }
@@ -3153,20 +3189,25 @@ export function parseCorrectIndex(
     upper.startsWith('B.') ||
     upper.startsWith('OPCIÓN B') ||
     upper.startsWith('OPCION B') ||
-    upper === 'FALSO' ||
-    upper === 'FALSE' ||
-    upper === 'F'
+    upper.startsWith('OPCIÓN 2') ||
+    upper.startsWith('OPCION 2') ||
+    upper.startsWith('2)') ||
+    upper.startsWith('2.')
   ) {
-    return 1;
+    return options.length === 0 || 1 < options.length ? 1 : -1;
   }
   if (
     upper === 'C' ||
     upper.startsWith('C)') ||
     upper.startsWith('C.') ||
     upper.startsWith('OPCIÓN C') ||
-    upper.startsWith('OPCION C')
+    upper.startsWith('OPCION C') ||
+    upper.startsWith('OPCIÓN 3') ||
+    upper.startsWith('OPCION 3') ||
+    upper.startsWith('3)') ||
+    upper.startsWith('3.')
   ) {
-    return 2;
+    return options.length === 0 || 2 < options.length ? 2 : -1;
   }
   if (
     upper === 'D' ||
@@ -3180,18 +3221,18 @@ export function parseCorrectIndex(
     upper.startsWith('4.') ||
     upper === '4'
   ) {
-    return 3;
+    return options.length === 0 || 3 < options.length ? 3 : -1;
   }
 
   // Coincidencia exacta o parcial con el texto de las opciones
-  if (options && options.length > 0) {
-    const exactIdx = options.findIndex(o => o.toLowerCase().trim() === str.toLowerCase().trim());
+  if (options && options.length > 0 && str.length > 0) {
+    const exactIdx = options.findIndex(o => o.toLowerCase().trim() === str.toLowerCase());
     if (exactIdx !== -1) return exactIdx;
     const partialIdx = options.findIndex(o => o.toLowerCase().includes(str.toLowerCase()) || str.toLowerCase().includes(o.toLowerCase()));
     if (partialIdx !== -1) return partialIdx;
   }
 
-  return 0;
+  return -1;
 }
 
 /** Normalizador tolerante de índices correctos para preguntas de selección múltiple */
@@ -3223,14 +3264,17 @@ export function shuffleOptionsWithEqualProbability(
   rawCorrectIndex: number
 ): { options: string[]; correctIndex: number } {
   if (!options || options.length <= 1) {
-    return { options: options || [], correctIndex: 0 };
+    return { options: options || [], correctIndex: rawCorrectIndex < 0 ? -1 : 0 };
+  }
+  if (rawCorrectIndex < 0 || rawCorrectIndex >= options.length) {
+    return { options: [...options], correctIndex: -1 };
   }
   const cleanOptions = [...options];
   while (cleanOptions.length < 4) {
     cleanOptions.push(`Alternativa adicional ${cleanOptions.length + 1}`);
   }
 
-  const validCorrectIdx = Math.max(0, Math.min(cleanOptions.length - 1, rawCorrectIndex));
+  const validCorrectIdx = rawCorrectIndex;
   const correctText = cleanOptions[validCorrectIdx];
   const distractors = cleanOptions.filter((_, idx) => idx !== validCorrectIdx);
 
@@ -3762,6 +3806,125 @@ export function selectUncoveredSectionAndChunks(
   };
 }
 
+const TARGETED_QUERY_STOPWORDS = new Set([
+  'para', 'como', 'sobre', 'entre', 'desde', 'hacia', 'este', 'esta', 'estos',
+  'estas', 'los', 'las', 'del', 'una', 'uno', 'unos', 'unas', 'con', 'por', 'que',
+  'cual', 'cuales', 'sobre', 'segun', 'tema', 'temas',
+]);
+
+function normalizeSearchAccentless(text: string): string {
+  return (text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Selecciona fragmentos del documento relevantes para un tema específico tolerando
+ * diferencias de tildes y raíces léxicas; si no hay coincidencia literal directa,
+ * devuelve una muestra uniforme de fragmentos académicos válidos de todo el documento.
+ */
+export function selectTargetedDocumentChunks(
+  chunks: DocumentChunk[] | undefined,
+  topicQuery: string
+): { chunks: DocumentChunk[]; hasDirectMatch: boolean } {
+  if (!chunks || chunks.length === 0) {
+    return { chunks: [], hasDirectMatch: false };
+  }
+
+  const academicChunks = chunks.filter(c => !isNonAcademicBoilerplateChunk(c));
+  const pool = academicChunks.length > 0 ? academicChunks : chunks;
+  const normalizedQuery = normalizeSearchAccentless(topicQuery);
+
+  if (normalizedQuery) {
+    const keywords = normalizedQuery
+      .split(/\s+/)
+      .map(w => w.replace(/[^a-z0-9]/g, ''))
+      .filter(w => w.length > 2 && !TARGETED_QUERY_STOPWORDS.has(w));
+
+    const scored = pool.map(chunk => {
+      const textNorm = normalizeSearchAccentless(stripNonAcademicSlideNoise(chunk.text));
+      const headingNorm = normalizeSearchAccentless(chunk.heading || '');
+      let score = 0;
+
+      if (textNorm.includes(normalizedQuery)) score += 10;
+      if (headingNorm.includes(normalizedQuery)) score += 15;
+
+      for (const kw of keywords) {
+        if (headingNorm.includes(kw)) {
+          score += 4;
+        } else if (kw.length >= 6 && headingNorm.includes(kw.slice(0, 6))) {
+          score += 2;
+        }
+
+        if (textNorm.includes(kw)) {
+          score += 1;
+        } else if (kw.length >= 6 && textNorm.includes(kw.slice(0, 6))) {
+          score += 0.5;
+        }
+      }
+
+      return { chunk, score };
+    });
+
+    const matched = scored.filter(s => s.score > 0).sort((a, b) => b.score - a.score);
+    if (matched.length > 0) {
+      return {
+        chunks: matched.slice(0, 12).map(m => m.chunk),
+        hasDirectMatch: true,
+      };
+    }
+  }
+
+  const maxSlots = Math.min(pool.length, 14);
+  const step = pool.length > 1 ? (pool.length - 1) / Math.max(1, maxSlots - 1) : 1;
+  const chosen = new Set<number>();
+  const sampled: DocumentChunk[] = [];
+  for (let i = 0; i < maxSlots; i++) {
+    const idx = Math.min(pool.length - 1, Math.round(i * step));
+    if (!chosen.has(idx)) {
+      chosen.add(idx);
+      sampled.push(pool[idx]);
+    }
+  }
+  return { chunks: sampled, hasDirectMatch: false };
+}
+
+/**
+ * Integra nuevas preguntas recalibradas para un nivel objetivo conservando intactas
+ * las preguntas válidas de los demás niveles y las ya dominadas del nivel actual.
+ */
+export function mergeRecalibratedLevelQuestions(
+  existingQuestions: Question[],
+  generatedQuestions: Question[],
+  targetDiff: 'easy' | 'medium' | 'hard',
+  isCorrectlyAnswered: (questionId: string) => boolean
+): Question[] {
+  const compliantExisting = filterCompliantQuestions(existingQuestions || []);
+  const preserved = compliantExisting.filter(q => {
+    const diff = q.difficulty || 'easy';
+    if (diff !== targetDiff) return true;
+    return isCorrectlyAnswered(q.id);
+  });
+
+  const cleanGenerated = filterCompliantQuestions(generatedQuestions || []);
+  const seenIds = new Set<string>();
+  const seenStems = new Set<string>();
+  const merged: Question[] = [];
+
+  for (const q of [...cleanGenerated, ...preserved]) {
+    const normStem = normalizeSearchAccentless(q.question || '');
+    if (seenIds.has(q.id) || (normStem.length >= 16 && seenStems.has(normStem))) continue;
+    seenIds.add(q.id);
+    if (normStem.length >= 16) seenStems.add(normStem);
+    merged.push(q);
+  }
+
+  return merged;
+}
+
 /**
  * Construye una síntesis de respuesta correcta representativa para cualquier formato
  * (usada por la ficha explicativa y resumen de búsqueda) y enlaza evidencias RAG por tipo/par.
@@ -3873,6 +4036,13 @@ function bindQuestionRagMetadata(q: Question, chunks?: DocumentChunk[]): Questio
 const STRICT_LOGIC_AND_MATH_DIRECTIVE = `PROHIBICIÓN ABSOLUTA DE TAUTOLOGÍAS Y RIGOR MATEMÁTICO ESTRICTO:
 - CERO TAUTOLOGÍAS CIRCULARES: Jamás redactes afirmaciones de Verdadero/Falso, opciones ni pares donde el predicado repita las palabras del sujeto (PROHIBIDO: "El patrón radiológico de la tuberculosis miliar se describe como un patrón radiológico miliar"). Exige siempre atributos concretos verificables (ej. micronódulos difusos de 1 a 2 mm), mecanismos fisiopatológicos, dosis o criterios exactos.
 - CÁLCULOS CLÍNICOS VERIFICADOS Y SIN VALORES EN LA FRONTERA: Cuando formules un caso con valores de laboratorio, cocientes o fórmulas (p. ej. Criterios de Light, FEV1/FVC, anion gap, SAAG, TFG, dosis), calcula internamente el cociente o diferencia ANTES de redactar la pregunta y sus opciones. Queda TERMINANTEMENTE PROHIBIDO elegir valores límite ambiguos cerca de ±0.03 del umbral (NUNCA uses 3.5/7.0 = 0.50 exacto ni 150/250 = 0.60 exacto en Light; usa márgenes inequívocos como 2.1/7.0 = 0.30 para trasudado o 4.5/6.5 = 0.69 para exudado) y verifica que toda comparación ("menor a", "mayor a") concuerde exactamente con tus números.`;
+
+const SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE = `REGLA INQUEBRANTABLE DE FIDELIDAD DOCUMENTAL Y VERIFICACIÓN DE POLARIDAD:
+- FUENTE DE VERDAD PRIMARIA (PROHIBIDO INVERTIR EL TEXTO): Todo hecho, mecanismo, cifra, criterio diagnóstico, tratamiento de primera línea, contraindicación, relación causa-efecto o postura normativa expuesta en el documento MANDA sobre cualquier suposición previa. Queda TERMINANTEMENTE PROHIBIDO afirmar lo opuesto al texto, invertir direcciones ("aumenta" vs "disminuye", "indicado" vs "contraindicado", "primera línea" vs "segunda línea", "causa" vs "consecuencia") o cambiar valores para hacer trampa en la respuesta correcta.
+- CONTENIDO INSPIRADO FUERA DEL TEXTO LITERAL: Cuando formules viñetas prácticas, ejemplos clínicos/jurídicos o preguntas complementarias inspiradas en un concepto con poca mención literal en el fragmento, debes derivarlos orgánicamente de la misma disciplina, terminología y tesis central del documento, respetando siempre su lógica interna sin contradecir ningún dato del archivo.
+- DOBLE CHEQUEO DE POLARIDAD ANTES DE RESPONDER:
+  1) En "true-false": marca "A" (Verdadero) ÚNICAMENTE cuando la proposición refleja fielmente la idea y dirección del documento y las viñetas confirman por qué es verdadera; marca "B" (Falso) ÚNICAMENTE cuando introduzcas una alteración deliberada respecto al documento y en la explicación aclares expresamente por qué es falsa y cuál es el dato verdadero del tema. NUNCA pongas "A" si tu explicación dice que es falso ni pongas "B" si tu afirmación copia fielmente un hecho verdadero.
+  2) En preguntas negativas ("FALSO", "INCORRECTO", "EXCEPTO", "NO corresponde"): asegúrate de que exactamente 3 alternativas sean verdaderas y fieles al documento, y que la alternativa señalada en "respuesta_correcta" sea la ÚNICA falsa.`;
 
 function extractRepairOptions(p: any): string[] {
   if (Array.isArray(p?.opciones) && p.opciones.length >= 2) {
@@ -4040,6 +4210,7 @@ Tu tarea es REESCRIBIR o REEMPLAZAR cada una usando la misma estructura JSON par
 
 REGLAS ESTRICTAS DE CORRECCIÓN:
 ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}
 - PROHIBIDO incluir referencias meta-documentales ("según el texto", "descritas en el material", "citadas en el texto", etc.).
 - Todo el contenido debe estar 100% en español académico y sustentarse en el material de referencia.
 
@@ -4236,7 +4407,11 @@ export async function generateAIPedagogicalQuestions(
     pageRange?: string;
   },
   excludedTopics?: string[],
-  existingQuestionStems?: string[]
+  existingQuestionStems?: string[],
+  kitContext?: {
+    title?: string;
+    category?: string;
+  }
 ): Promise<Question[]> {
   const settings = getAISettings();
   if (!settings.enabled) {
@@ -4294,6 +4469,11 @@ FASE 3: INTEGRIDAD Y AUTOSUFICIENCIA DE ENUNCIADOS (CASOS CLÍNICOS Y SUPUESTOS 
   * Queda TERMINANTEMENTE PROHIBIDO incluir frases o muletillas meta-documentales en "pregunta", "contexto_o_enunciado" u "opciones", tales como: "descritas en el material", "descritas en el texto", "citadas en el texto", "expuesto en el documento", "mencionado en el material", "según el texto", "conforme al documento", "en la lectura", "en los apuntes" o "en las diapositivas".
   * Formula SIEMPRE preguntas directas sobre la disciplina (ej.: "¿Cuál es el esquema estandarizado de la OMS para tuberculosis sensible?", o "Según las recomendaciones de la OMS, el esquema...", NUNCA "Según las recomendaciones de la OMS citadas en el texto..." ni "¿Cuáles son las causas descritas en el material?"). Las autoridades, normas o guías reales (OMS, ADA, etc.) SÍ deben conservarse, pero eliminando cualquier mención "al texto/material".
 - ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+- ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${
+  kitContext?.title || kitContext?.category
+    ? `\n- ANCLA DISCIPLINAR DEL KIT: Este estudio pertenece a "${kitContext?.title || 'Material de Estudio'}" (Disciplina: ${kitContext?.category || 'General'}). Todo ejemplo práctico o inferencia debe respetar estrictamente esta materia y la tesis de este archivo.`
+    : ''
+}
 
 FORMATO DE SALIDA (JSON ESTRICTO):
 Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:
@@ -4339,6 +4519,7 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:
       "respuesta_modelo": "Respuesta modelo concisa de 1 a 3 frases (obligatoria si tipo es short-answer).",
       "puntos_clave": ["Punto clave 1", "Punto clave 2"],
       "cita_textual_exacta": "Oración o pasaje textual exacto y específico del documento (copiado verbatim) que fundamenta y responde directamente esta pregunta.",
+      "verificacion_fidelidad": "Confirmación breve de qué afirma el documento y por qué la respuesta marcada coincide sin contradicción.",
       "retroalimentacion": {
         "busqueda_google": {
           "consulta": "Búsqueda textual exacta y natural en Google/Wikipedia para verificar la respuesta (ej: mecanismo de accion de la furosemida en el asa de henle)",
@@ -4577,8 +4758,16 @@ Genera el JSON completo respetando la estructura exigida:`;
         if (match && match[1] && match[1].trim().length >= 24 && match[1].trim().split(/\s+/).length >= 5) {
           rawPregunta = `"${match[1].trim()}"`;
         }
-      } else if (qType === 'multiple-choice' && !rawPregunta.includes('?') && !/^(identifica|selecciona|indica|señala|determina|empareja|ordena|completa|cuál|qué|cómo|dónde|por qué|cuándo|en qué|de qué|a qué)\b/i.test(rawPregunta)) {
-        rawPregunta = `¿Cuál de las siguientes opciones describe con mayor precisión a ${rawPregunta}?`;
+      } else if (qType === 'multiple-choice' && !rawPregunta.includes('?')) {
+        const stemWords = rawPregunta.split(/\s+/).filter(Boolean);
+        const endsWithPunct = /[.!?:]\s*$/.test(rawPregunta);
+        const startsWithDirectiveOrQuestion =
+          /^(identifica|identifique|selecciona|seleccione|indica|indique|señala|señale|determina|determine|marca|marque|elige|elija|empareja|ordena|completa|explica|explique|menciona|mencione|describe|describa|compara|compare|analiza|analice|evalúa|evalua|cuál|cual|qué|que|cómo|como|dónde|donde|por qué|por que|cuándo|cuando|en qué|de qué|a qué|respecto|acerca|sobre|en relación|con relación)\b/i.test(
+            rawPregunta
+          );
+        if (stemWords.length <= 9 && !endsWithPunct && !startsWithDirectiveOrQuestion && rawPregunta.length > 0) {
+          rawPregunta = `¿Cuál de las siguientes opciones describe con mayor precisión a ${rawPregunta}?`;
+        }
       }
 
       const contexto = stripMetaDocumentReferences(
@@ -4772,7 +4961,11 @@ Genera el JSON completo respetando la estructura exigida:`;
 export async function generateCompleteAIPedagogicalBatch(
   rawText: string,
   chunks?: DocumentChunk[],
-  onProgress?: (step: string) => void
+  onProgress?: (step: string) => void,
+  kitContext?: {
+    title?: string;
+    category?: string;
+  }
 ): Promise<Question[]> {
   const settings = getAISettings();
   if (!settings.enabled) {
@@ -4821,7 +5014,8 @@ export async function generateCompleteAIPedagogicalBatch(
         sec.chunks.length > 0 ? sec.chunks : undefined,
         sectionMeta,
         [...accumulatedTopics],
-        [...accumulatedStems]
+        [...accumulatedStems],
+        kitContext
       );
 
       for (const q of sectionQuestions) {
@@ -4856,7 +5050,8 @@ export async function generateCompleteAIPedagogicalBatch(
         chunks,
         undefined,
         accumulatedTopics,
-        accumulatedStems
+        accumulatedStems,
+        kitContext
       );
       collectedQuestions.push(...fallback);
     } catch (fallbackErr) {
@@ -6700,7 +6895,8 @@ REGLAS OBLIGATORIAS:
    ## 5. Núcleos de Dominio para Evaluación
    (Los conceptos nucleares que un estudiante debe comprender a fondo)
 
-3. IDIOMA: Responde completamente en español formal académico, fluido y de alto valor pedagógico.`;
+3. IDIOMA: Responde completamente en español formal académico, fluido y de alto valor pedagógico.
+4. FIDELIDAD ESTRICTA AL TEMA Y FUENTES: Respeta rigurosamente la evidencia de las fuentes abiertas entregadas y mantente dentro de "${discoveredTitle}"${focusArea ? ` (${focusArea})` : ''}. Queda prohibido invertir postulados de la fuente o desviarse hacia asignaturas ajenas.`;
 
       const userPrompt = `TEMA INVESTIGADO: ${discoveredTitle}${focusArea ? `\nÁrea o Especialidad: ${focusArea}` : ''}
 
@@ -6937,7 +7133,15 @@ export async function generateTargetedPedagogicalQuestions(
   level: 1 | 2 | 3,
   count: number = 5,
   chunks?: DocumentChunk[],
-  excludedTopics?: string[]
+  excludedTopics?: string[],
+  options?: {
+    kitTitle?: string;
+    kitCategory?: string;
+    allowShortAnswer?: boolean;
+    allowMultipleChoice?: boolean;
+    allowTrueFalse?: boolean;
+    allowPractical?: boolean;
+  }
 ): Promise<Question[]> {
   const settings = getAISettings();
   if (!settings.enabled) {
@@ -6951,52 +7155,8 @@ export async function generateTargetedPedagogicalQuestions(
   };
   const difficulty = difficultyMap[level] || 'hard';
 
-  // RAG Filtrado y Cobertura Estratificada
-  let relevantChunks: DocumentChunk[] = [];
-  const normalizedQuery = topicQuery.trim().toLowerCase();
-
-  if (chunks && chunks.length > 0) {
-    if (normalizedQuery) {
-      const keywords = normalizedQuery
-        .split(/\s+/)
-        .map(w => w.replace(/[^\wáéíóúüñ]/gi, '').toLowerCase())
-        .filter(w => w.length > 2 && !['para', 'como', 'sobre', 'entre', 'desde', 'hacia', 'este', 'esta', 'los', 'las', 'del', 'una', 'con'].includes(w));
-
-      const scored = chunks.map(chunk => {
-        const textLower = chunk.text.toLowerCase();
-        const headingLower = (chunk.heading || '').toLowerCase();
-        let score = 0;
-
-        if (textLower.includes(normalizedQuery)) score += 10;
-        if (headingLower.includes(normalizedQuery)) score += 15;
-
-        for (const kw of keywords) {
-          if (headingLower.includes(kw)) score += 4;
-          if (textLower.includes(kw)) score += 1;
-        }
-
-        return { chunk, score };
-      });
-
-      const matched = scored.filter(s => s.score > 0).sort((a, b) => b.score - a.score);
-      if (matched.length > 0) {
-        relevantChunks = matched.slice(0, 12).map(m => m.chunk);
-      }
-    }
-    // Si no hay tema específico o no hubo coincidencias exactas, muestrear uniformemente todo el documento (inicio -> cierre)
-    if (relevantChunks.length === 0) {
-      const maxSlots = Math.min(chunks.length, 14);
-      const step = chunks.length > 1 ? (chunks.length - 1) / Math.max(1, maxSlots - 1) : 1;
-      const chosen = new Set<number>();
-      for (let i = 0; i < maxSlots; i++) {
-        const idx = Math.min(chunks.length - 1, Math.round(i * step));
-        if (!chosen.has(idx)) {
-          chosen.add(idx);
-          relevantChunks.push(chunks[idx]);
-        }
-      }
-    }
-  }
+  // RAG Filtrado y Cobertura Estratificada tolerante a tildes y raíces léxicas
+  const { chunks: relevantChunks, hasDirectMatch } = selectTargetedDocumentChunks(chunks, topicQuery);
 
   const cleanedRawText = stripNonAcademicSlideNoise(rawText);
   let sourceRepresentation = '';
@@ -7075,6 +7235,18 @@ DIRECTRICES GENERALES DE GENERACIÓN:
 13. CERO PREFIJOS EN OPCIONES:
    - Queda PROHIBIDO incluir prefijos como "A)", "B)", "Literal C)" dentro del texto de las opciones. Cada opción debe contener únicamente el texto sustantivo.
 14. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+15. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}
+16. MODO DE ANCLAJE TEMÁTICO Y DISCIPLINAR:
+${
+  options?.kitTitle || options?.kitCategory
+    ? `   - Contexto del Kit: "${options?.kitTitle || 'Material de Estudio'}" (Disciplina: ${options?.kitCategory || 'General'}).`
+    : ''
+}
+${
+  !topicQuery.trim() || hasDirectMatch
+    ? '   - Cobertura Directa en el Documento: Todos los datos, cifras, criterios y mecanismos evaluados deben ser 100% fieles a la tesis y afirmaciones del material provisto (sin invertirlos ni contradecirlos).'
+    : `   - Expansión Fiel Inspirada en el Tema "${topicQuery.trim()}": El tema solicitado tiene escasa mención literal en el extracto. Formula preguntas y escenarios aplicados inspirados en "${topicQuery.trim()}" manteniendo coherencia absoluta con la disciplina, terminología, principios y postura del documento base, SIN contradecir ninguna afirmación del material ni derivar hacia materias ajenas.`
+}
 
 FORMATO DE SALIDA (JSON ÚNICAMENTE):
 {
@@ -7112,6 +7284,8 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
       "banco_palabras": ["término 1", "término 2", "distractor 1", "distractor 2"],
       "respuesta_modelo": "Respuesta modelo concisa (obligatoria si tipo es short-answer).",
       "puntos_clave": ["Concepto clave 1", "Concepto clave 2"],
+      "cita_textual_exacta": "Oración o pasaje textual exacto del documento que sustenta la respuesta (o principio afín de referencia si el tema es complementario).",
+      "verificacion_fidelidad": "Verificación explícita de que la respuesta marcada coincide con el documento y su polaridad (Verdadero/Falso o negativa) es coherente.",
       "retroalimentacion": {
         "busqueda_google": {
           "consulta": "Ubicación del órgano de Corti y membrana basilar",
@@ -7128,23 +7302,37 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
 }`;
 
   const defaultTopic = topicQuery.trim() || 'Calibración Personalizada';
-  const BATCH_SIZE = 2;
+  const BATCH_SIZE = 5;
   const targetTotal = count || 10;
   const numBatches = Math.ceil(targetTotal / BATCH_SIZE);
   const collectedQuestions: Question[] = [];
+  const accumulatedTopics: string[] = [...(excludedTopics || [])];
+  const accumulatedStems: string[] = [];
 
-  // Planificación determinista de tipos (~45% opción múltiple / ~55% formatos variados incluyendo respuesta corta)
-  const nonMcRotation: Array<Question['type']> = ['true-false', 'matching', 'drag-drop', 'multi-select', 'short-answer'];
+  // Planificación determinista de tipos respetando las preferencias activas (tuerca de Smart Study)
+  const allowMC = options?.allowMultipleChoice !== false;
+  const nonMcRotation: Array<Question['type']> = [];
+  if (options?.allowTrueFalse !== false) nonMcRotation.push('true-false');
+  if (options?.allowPractical !== false) nonMcRotation.push('matching', 'drag-drop', 'multi-select');
+  if (options?.allowShortAnswer !== false) nonMcRotation.push('short-answer');
+
   let nonMcIndex = 0;
   const scheduledTypes: Array<Question['type']> = [];
   for (let i = 0; i < targetTotal; i++) {
-    // Ciclo de 9: 4 multiple-choice (~44%) y 5 formatos interactivos (~56%)
-    const cyclePos = i % 9;
-    if (cyclePos === 0 || cyclePos === 2 || cyclePos === 5 || cyclePos === 7) {
-      scheduledTypes.push('multiple-choice');
-    } else {
+    if (!allowMC && nonMcRotation.length > 0) {
       scheduledTypes.push(nonMcRotation[nonMcIndex % nonMcRotation.length]);
       nonMcIndex++;
+    } else if (nonMcRotation.length === 0) {
+      scheduledTypes.push('multiple-choice');
+    } else {
+      // Ciclo de 9: 4 multiple-choice (~44%) y 5 formatos interactivos (~56%)
+      const cyclePos = i % 9;
+      if (cyclePos === 0 || cyclePos === 2 || cyclePos === 5 || cyclePos === 7) {
+        scheduledTypes.push('multiple-choice');
+      } else {
+        scheduledTypes.push(nonMcRotation[nonMcIndex % nonMcRotation.length]);
+        nonMcIndex++;
+      }
     }
   }
 
@@ -7173,7 +7361,7 @@ ${currentBatchTypes.map((t, idx) => `  * Pregunta ${idx + 1}: DEBE ser tipo '${t
     : t === 'short-answer'
     ? ' (Respuesta corta abierta que incluya "respuesta_modelo" de 1 a 3 frases y "puntos_clave" con 2 a 4 criterios esenciales)'
     : ' (Selección múltiple con "opciones_multiples" de 4 alternativas e "indices_correctos" con exactamente 2 respuestas correctas)'
-}`).join('\n')}${excludedTopics && excludedTopics.length > 0 ? `\n- CONCEPTOS YA EVALUADOS (NO REPETIR): ${excludedTopics.slice(-40).join(', ')}` : ''}
+}`).join('\n')}${accumulatedTopics.length > 0 ? `\n- CONCEPTOS YA EVALUADOS (NO REPETIR): ${accumulatedTopics.slice(-40).join(', ')}` : ''}${accumulatedStems.length > 0 ? `\n- ENUNCIADOS RECIENTES (NO REFORMULAR): ${accumulatedStems.slice(-15).map(s => `"${s}"`).join(' | ')}` : ''}
 - DISTRIBUCIÓN DE EXTENSIÓN (RELACIÓN 1:8 CORTAS vs DENSAS): La gran mayoría (~80%-85%) DEBEN ser enunciados CORTOS Y DIRECTOS (entre 8 y 22 palabras, 1 o 2 líneas sin preámbulos). Máximo 1 de cada 8 preguntas puede ser un caso clínico más extenso (35-50 palabras).
 - PROHIBICIÓN TOTAL DE PREÁMBULOS: CERO preámbulos como "Análisis Crítico:", "Evalúa la rigurosidad...", etc. El enunciado debe nombrar directamente la patología, fármaco o concepto central con su contexto fáctico.
 - CERO TÍTULOS SUELTOS: El enunciado de la pregunta DEBE ser una interrogación gramaticalmente completa con signos de interrogación ¿?, NUNCA un título copiado de diapositiva o frase nominal huérfana.
@@ -7243,20 +7431,30 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
           }
 
           const optsObj = p.opciones || {};
-          let optionsArray: string[] = qType === 'short-answer'
+          const rawOptionsArray: string[] = qType === 'short-answer'
             ? []
             : Array.isArray(p.opciones_multiples) && p.opciones_multiples.length > 0
-              ? p.opciones_multiples.map((o: any) => String(o).trim()).filter(Boolean)
+              ? p.opciones_multiples.map((o: any) => String(o).trim())
               : [
                   String(optsObj.A || optsObj['a'] || '').trim(),
                   String(optsObj.B || optsObj['b'] || '').trim(),
                   String(optsObj.C || optsObj['c'] || '').trim(),
                   String(optsObj.D || optsObj['d'] || '').trim(),
-                ].filter(Boolean);
+                ].filter(o => o.length > 0);
 
-          optionsArray = optionsArray
-            .map(o => o.replace(/«/g, '"').replace(/»/g, '"').trim())
-            .filter(o => !/^(?:las|los)\s+siguientes:?$/i.test(o) && !o.endsWith(':'));
+          const parsedRawCorrectIndex = qType === 'short-answer'
+            ? 0
+            : parseCorrectIndex(p.respuesta_correcta, rawOptionsArray, qType);
+
+          const filteredIndexMap = new Map<number, number>();
+          const optionsArray: string[] = [];
+          rawOptionsArray.forEach((rawOpt, origIdx) => {
+            const cleanedOpt = rawOpt.replace(/«/g, '"').replace(/»/g, '"').trim();
+            if (cleanedOpt && !/^(?:las|los)\s+siguientes:?$/i.test(cleanedOpt) && !cleanedOpt.endsWith(':')) {
+              filteredIndexMap.set(origIdx, optionsArray.length);
+              optionsArray.push(cleanedOpt);
+            }
+          });
 
           const hasMultipleOptions = (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= 3) ||
             Boolean(optsObj.C || optsObj['c'] || optsObj.D || optsObj['d']);
@@ -7271,7 +7469,13 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
             qType = 'true-false';
           }
 
-          const correctIndex = qType === 'short-answer' ? 0 : parseCorrectIndex(p.respuesta_correcta, optionsArray, qType);
+          const correctIndex = qType === 'short-answer'
+            ? 0
+            : qType === 'true-false'
+            ? parseCorrectIndex(p.respuesta_correcta, ['Verdadero', 'Falso'], 'true-false')
+            : parsedRawCorrectIndex >= 0 && filteredIndexMap.has(parsedRawCorrectIndex)
+            ? filteredIndexMap.get(parsedRawCorrectIndex)!
+            : -1;
 
           let finalOptions = optionsArray;
           let finalCorrectIndex = correctIndex;
@@ -7445,11 +7649,19 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
           );
 
           const auditedSingle = auditAndFilterGeneratedQuestions([repairedQ]).valid;
-          const groundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}`;
+          const inspiredExpansionAnchor =
+            !hasDirectMatch && topicQuery.trim()
+              ? `\n${topicQuery.trim()} ${options?.kitTitle || ''} ${options?.kitCategory || ''}`
+              : '';
+          const groundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}${inspiredExpansionAnchor}`;
           if (auditedSingle.length > 0) {
             const candidateValid = auditedSingle[0];
             if (isQuestionGroundedInSourceText(candidateValid, groundingSource)) {
               collectedQuestions.push(candidateValid);
+              if (candidateValid.topic) accumulatedTopics.push(candidateValid.topic);
+              if (candidateValid.question) {
+                accumulatedStems.push(candidateValid.question.replace(/\s+/g, ' ').trim().slice(0, 95));
+              }
             } else {
               console.warn(`[generateTargetedPedagogicalQuestions] Pregunta descartada por falta de anclaje con la materia (${candidateValid.id}): ${candidateValid.question}`);
             }
@@ -7469,11 +7681,19 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
     throw new Error('El modelo de IA no devolvió preguntas válidas en el formato esperado.');
   }
 
-  return await auditAndSelfCorrectQuestionsWithSameAI(
+  const auditedBatch = await auditAndSelfCorrectQuestionsWithSameAI(
     collectedQuestions,
     sourceRepresentation,
     difficultyMap[level],
     chunks
+  );
+  const finalInspiredAnchor =
+    !hasDirectMatch && topicQuery.trim()
+      ? `\n${topicQuery.trim()} ${options?.kitTitle || ''} ${options?.kitCategory || ''}`
+      : '';
+  const finalGroundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}${finalInspiredAnchor}`;
+  return filterCompliantQuestions(
+    auditedBatch.filter(q => isQuestionGroundedInSourceText(q, finalGroundingSource))
   );
 }
 

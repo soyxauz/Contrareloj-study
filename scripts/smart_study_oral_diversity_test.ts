@@ -7,12 +7,16 @@ import {
   buildContextualDocumentBrief,
   stripNonAcademicSlideNoise,
   isQuestionGroundedInSourceText,
+  parseCorrectIndex,
+  selectTargetedDocumentChunks,
+  mergeRecalibratedLevelQuestions,
 } from '../src/services/aiService';
 import {
   isQuestionCompliantWithStandard,
   filterCompliantQuestions,
   repairQuestionStructure,
   isNonAcademicMetaTrivia,
+  detectAnswerExplanationContradiction,
 } from '../src/utils/questionValidator';
 import {
   extractSessionPreferences,
@@ -717,6 +721,203 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
   assert.equal(isQuestionCompliantWithStandard(missingBankDragDrop), false);
   assert.equal(isQuestionCompliantWithStandard(badMultiSelect), false);
   console.log('✓ 12. Auditoría completa: remapeo seguro de índices, viñetas intactas, validación multi-campo y filtro lógico verificados');
+}
+
+// 13. Guardia determinista anti-contradicción (polaridad V/F, cita documental y parseCorrectIndex seguro)
+{
+  // 13a. Contradicción directa explicación ↔ clave en Verdadero/Falso
+  const invertedExplTF: Question = {
+    id: 'q-polarity-expl-1',
+    type: 'true-false',
+    difficulty: 'medium',
+    topic: 'Cardiología',
+    question: 'El propranolol está contraindicado como primera línea en el hemangioma infantil proliferativo.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 0,
+    explanation: 'La afirmación es falsa porque el propranolol oral constituye el tratamiento de primera línea en hemangiomas infantiles problemáticos.',
+  };
+  assert.ok(
+    detectAnswerExplanationContradiction(invertedExplTF),
+    'Debe detectar cuando Verdadero/Falso marca 0 (Verdadero) pero la explicación afirma que es falsa'
+  );
+  assert.equal(filterCompliantQuestions([invertedExplTF]).length, 0);
+
+  // 13b. Enunciado invierte polaridad respecto a sourceExcerpt (aumenta vs disminuye / no) y se marca Verdadero
+  const flippedExcerptTF: Question = {
+    id: 'q-polarity-excerpt-1',
+    type: 'true-false',
+    difficulty: 'medium',
+    topic: 'Fisiología',
+    question: 'La furosemida disminuye la excreción urinaria de sodio y agua en la rama gruesa ascendente del asa de Henle.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 0,
+    sourceExcerpt: 'La furosemida aumenta la excreción urinaria de sodio y agua al inhibir el cotransportador Na-K-2Cl en la rama gruesa ascendente del asa de Henle.',
+    explanation: 'Regulación hidroelectrolítica en el asa de Henle.',
+  };
+  assert.ok(
+    detectAnswerExplanationContradiction(flippedExcerptTF),
+    'Debe bloquear afirmación marcada Verdadero cuando invierte dirección (disminuye vs aumenta) respecto a sourceExcerpt'
+  );
+  assert.equal(filterCompliantQuestions([flippedExcerptTF]).length, 0);
+
+  // 13c. Enunciado fiel a sourceExcerpt marcado erróneamente como Falso
+  const faithfulMarkedFalseTF: Question = {
+    id: 'q-polarity-faithful-false',
+    type: 'true-false',
+    difficulty: 'easy',
+    topic: 'Fisiología',
+    question: 'La furosemida aumenta la excreción urinaria de sodio y agua en la rama gruesa ascendente del asa de Henle.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 1,
+    sourceExcerpt: 'La furosemida aumenta la excreción urinaria de sodio y agua en la rama gruesa ascendente del asa de Henle.',
+    explanation: 'Diurético de asa.',
+  };
+  assert.ok(
+    detectAnswerExplanationContradiction(faithfulMarkedFalseTF),
+    'Debe bloquear afirmación idéntica a la fuente cuando se marca erróneamente como Falso'
+  );
+
+  // 13d. Enunciado legítimo V/F (Verdadero fiel y Falso con contradicción real) DEBE pasar
+  const validTrueTF: Question = {
+    id: 'q-polarity-valid-true',
+    type: 'true-false',
+    difficulty: 'easy',
+    topic: 'Dermatología Pediátrica',
+    question: 'El propranolol oral constituye el tratamiento de primera línea para hemangiomas infantiles en fase proliferativa con riesgo funcional.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 0,
+    sourceExcerpt: 'El propranolol oral es el tratamiento de primera línea para hemangiomas infantiles proliferativos con compromiso funcional.',
+    explanation: 'Aseveración verídica: el propranolol oral es la terapia de elección de primera línea.',
+  };
+  const validFalseTF: Question = {
+    id: 'q-polarity-valid-false',
+    type: 'true-false',
+    difficulty: 'medium',
+    topic: 'Dermatología Pediátrica',
+    question: 'Las malformaciones capilares involucionan espontáneamente antes de los dos años en casi todos los pacientes.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 1,
+    sourceExcerpt: 'A diferencia del hemangioma infantil, las malformaciones capilares crecen proporcionalmente con el niño y no presentan involución espontánea.',
+    explanation: 'La afirmación es falsa porque las malformaciones vasculares persisten durante toda la vida sin regresión espontánea.',
+  };
+  assert.equal(filterCompliantQuestions([validTrueTF, validFalseTF]).length, 2);
+
+  // 13e. parseCorrectIndex no debe devolver 0 por defecto ante entradas corruptas
+  assert.equal(parseCorrectIndex('Z', ['A1', 'B1', 'C1', 'D1'], 'multiple-choice'), -1);
+  assert.equal(parseCorrectIndex('Quizás', ['Verdadero', 'Falso'], 'true-false'), -1);
+  assert.equal(parseCorrectIndex('Falso', ['Verdadero', 'Falso'], 'true-false'), 1);
+  console.log('✓ 13. Guardia anti-contradicción V/F, cita documental y parseCorrectIndex seguro verificados');
+}
+
+// 14. Búsqueda tolerante a tildes y recalibración selectiva por nivel sin destruir progreso
+{
+  const domainChunks: DocumentChunk[] = [
+    {
+      id: 'c-bio-1',
+      chunkIndex: 0,
+      heading: 'Fisiopatología Vascular Infantil',
+      text: 'El hemangioma infantil presenta fase proliferativa rápida en los primeros meses y posterior involución.',
+      tokenCount: 25,
+      pageOrSlide: 1,
+    },
+    {
+      id: 'c-bio-2',
+      chunkIndex: 1,
+      heading: 'Criterios Terapéuticos y Betabloqueantes',
+      text: 'El propranolol a dosis de 2 a 3 mg/kg/día reduce la expresión de VEGF y bFGF endotelial.',
+      tokenCount: 25,
+      pageOrSlide: 2,
+    },
+    {
+      id: 'c-bio-3',
+      chunkIndex: 2,
+      heading: 'Muchas Gracias',
+      text: 'GRACIAS',
+      tokenCount: 2,
+      pageOrSlide: 3,
+    },
+  ];
+
+  // 14a. Búsqueda sin tilde "fisiopatologia" debe encontrar "Fisiopatología Vascular Infantil"
+  const matchedNoAccent = selectTargetedDocumentChunks(domainChunks, 'fisiopatologia');
+  assert.equal(matchedNoAccent.hasDirectMatch, true);
+  assert.equal(matchedNoAccent.chunks[0].id, 'c-bio-1');
+
+  // 14b. Tema ausente ("cirugia laser") devuelve chunks académicos sin boilerplate y hasDirectMatch=false
+  const unmatchedTopic = selectTargetedDocumentChunks(domainChunks, 'cirugia laser');
+  assert.equal(unmatchedTopic.hasDirectMatch, false);
+  assert.ok(!unmatchedTopic.chunks.some(c => c.id === 'c-bio-3'), 'No debe incluir chunk GRACIAS');
+  assert.equal(unmatchedTopic.chunks.length, 2);
+
+  // 14c. Recalibrar nivel 2 reemplaza solo las pendientes de nivel 2, conservando dominadas y niveles 1 y 3
+  const existingBank: Question[] = [
+    {
+      id: 'q-lvl1-keep',
+      type: 'multiple-choice',
+      difficulty: 'easy',
+      topic: 'Nivel 1 base',
+      question: '¿Cuál es el marcador histológico del hemangioma infantil en cualquier fase?',
+      options: ['GLUT-1 positivo', 'CD31 negativo', 'S-100 positivo', 'HMB-45 positivo'],
+      correctIndex: 0,
+      explanation: 'GLUT-1 diferencia hemangioma infantil de otras lesiones vasculares.',
+    },
+    {
+      id: 'q-lvl2-mastered',
+      type: 'multiple-choice',
+      difficulty: 'medium',
+      topic: 'Nivel 2 dominada',
+      question: '¿Cuál es la dosis terapéutica habitual de propranolol oral en hemangiomas infantiles?',
+      options: ['2 a 3 mg/kg/día dividido en dos tomas', '20 mg/kg cada 4 horas', '0.01 mg/kg semanal', '15 mg/kg intravenoso único'],
+      correctIndex: 0,
+      explanation: 'Esquema estándar pediátrico de propranolol.',
+    },
+    {
+      id: 'q-lvl2-pending',
+      type: 'multiple-choice',
+      difficulty: 'medium',
+      topic: 'Nivel 2 pendiente vieja',
+      question: '¿Qué complicación ulcerada es más frecuente en hemangiomas del área del pañal?',
+      options: ['Ulceración dolorosa e infección secundaria', 'Calcificación metastásica masiva', 'Transformación sarcomatosa aguda', 'Tromboembolia pulmonar masiva'],
+      correctIndex: 0,
+      explanation: 'La fricción favorece ulceración.',
+    },
+    {
+      id: 'q-lvl3-keep',
+      type: 'multiple-choice',
+      difficulty: 'hard',
+      topic: 'Nivel 3 avanzada',
+      question: '¿Qué asociación sindrómica se sospecha ante un hemangioma infantil segmentario facial extenso en placa?',
+      options: ['Síndrome PHACE con anomalías arteriales cerebrales', 'Síndrome de Peutz-Jeghers', 'Síndrome de Marfan clásico', 'Síndrome de Guillain-Barré'],
+      correctIndex: 0,
+      explanation: 'Asociación PHACE en hemangiomas segmentarios cervicofaciales.',
+    },
+  ];
+  const freshLvl2: Question[] = [
+    {
+      id: 'q-lvl2-fresh',
+      type: 'multiple-choice',
+      difficulty: 'medium',
+      topic: 'Farmacodinamia nueva',
+      question: '¿Qué factor angiogénico disminuye tras iniciar propranolol oral en un hemangioma proliferativo?',
+      options: ['VEGF y factor básico de crecimiento de fibroblastos', 'Eritropoyetina renal basal', 'Hormona paratiroidea intacta', 'Insulina pancreática portal'],
+      correctIndex: 0,
+      explanation: 'Inhibición de señales proangiogénicas VEGF/bFGF.',
+    },
+  ];
+
+  const merged = mergeRecalibratedLevelQuestions(
+    existingBank,
+    freshLvl2,
+    'medium',
+    (id) => id === 'q-lvl2-mastered'
+  );
+  const mergedIds = merged.map(q => q.id);
+  assert.ok(mergedIds.includes('q-lvl2-fresh'), 'Debe incluir la nueva pregunta calibrada');
+  assert.ok(mergedIds.includes('q-lvl2-mastered'), 'Debe conservar preguntas ya dominadas del mismo nivel');
+  assert.ok(mergedIds.includes('q-lvl1-keep'), 'Debe conservar preguntas del nivel 1');
+  assert.ok(mergedIds.includes('q-lvl3-keep'), 'Debe conservar preguntas del nivel 3');
+  assert.ok(!mergedIds.includes('q-lvl2-pending'), 'Debe reemplazar únicamente las pendientes del nivel recalibrado');
+  console.log('✓ 14. Búsqueda tolerante a tildes y recalibración no destructiva por nivel verificadas');
 }
 
 console.log('ALL SMART STUDY & ORAL DIVERSITY TESTS PASSED');

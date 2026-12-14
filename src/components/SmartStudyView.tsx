@@ -56,6 +56,7 @@ import {
   generateAIPedagogicalQuestions,
   generateSocraticReformulatedQuestion,
   generateTargetedPedagogicalQuestions,
+  mergeRecalibratedLevelQuestions,
   evaluateShortAnswer,
   parseCorrectIndex,
   parseCorrectIndices,
@@ -1120,12 +1121,32 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     setShowConfigDrawer(false);
 
     try {
+      const targetDiff: 'easy' | 'medium' | 'hard' =
+        targetLevel === 1 ? 'easy' : targetLevel === 2 ? 'medium' : 'hard';
+      const masteredTopics = Array.from(
+        new Set(
+          (kit.questions || [])
+            .filter(q => (q.difficulty || 'easy') === targetDiff && isQuestionCorrectlyAnswered(q.id))
+            .map(q => q.topic || deriveGranularSubtopic(q, kit.title))
+            .filter(Boolean)
+        )
+      );
+
       const generated = await generateTargetedPedagogicalQuestions(
         kit.sourceText || kit.description,
         targetTopic,
         targetLevel,
         targetCount,
-        kit.chunks
+        kit.chunks,
+        masteredTopics,
+        {
+          kitTitle: kit.title,
+          kitCategory: kit.category,
+          allowShortAnswer: typeFilters.shortAnswer,
+          allowMultipleChoice: typeFilters.multipleChoice,
+          allowTrueFalse: typeFilters.trueFalse,
+          allowPractical: typeFilters.practical,
+        }
       );
 
       if (generated && generated.length > 0) {
@@ -1148,15 +1169,26 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         setIsCurrentCorrect(null);
         setFeedbackGiven(null);
 
-        // La primera pregunta del nuevo kit generado pasa a ser la pregunta activa
+        // La primera pregunta del nuevo bloque calibrado pasa a ser la pregunta activa
         const firstTargetedQ = generated[0];
         hasUserInteractedRef.current = true;
         setCurrentQuestion(firstTargetedQ);
         lastQId.current = firstTargetedQ.id;
 
-        // Reiniciar las preguntas vistas y respondidas con el nuevo kit limpio
+        // Conservar preguntas ya respondidas de otros niveles y las ya dominadas del nivel actual
+        const preservedAnswered = new Set<string>();
+        answeredQuestionIdsRef.current.forEach(qId => {
+          if (isQuestionCorrectlyAnswered(qId)) {
+            preservedAnswered.add(qId);
+          } else {
+            const existingQ = kit.questions?.find(item => item.id === qId);
+            if (existingQ && (existingQ.difficulty || 'easy') !== targetDiff) {
+              preservedAnswered.add(qId);
+            }
+          }
+        });
         seenQuestionIdsRef.current = new Set([firstTargetedQ.id]);
-        answeredQuestionIdsRef.current = new Set();
+        answeredQuestionIdsRef.current = preservedAnswered;
 
         const cleanTopic = targetTopic.trim();
         if (cleanTopic) {
@@ -1169,8 +1201,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           } catch {}
         }
 
-        // Reemplazar todo el kit por las nuevas preguntas generadas con esta orientación
-        const updatedQuestions = generated;
+        // Reemplazar solo las preguntas pendientes del nivel/enfoque seleccionado, preservando los demás niveles y las ya dominadas
+        const updatedQuestions = mergeRecalibratedLevelQuestions(
+          kit.questions || [],
+          generated,
+          targetDiff,
+          isQuestionCorrectlyAnswered
+        );
         if (onUpdateKit) {
           onUpdateKit({
             ...kit,
@@ -1208,6 +1245,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           totalErrorsReinforced,
           socraticProfile,
           revealedQuestionIds,
+          answeredQuestionIds: Array.from(preservedAnswered),
           seenQuestionIds: [firstTargetedQ.id],
           shuffleSeed: 1,
         });
@@ -1327,7 +1365,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             activeLevel,
             5,
             sectionChunks,
-            existingSubtopics
+            existingSubtopics,
+            {
+              kitTitle: kit.title,
+              kitCategory: kit.category,
+              allowShortAnswer: typeFilters.shortAnswer,
+              allowMultipleChoice: typeFilters.multipleChoice,
+              allowTrueFalse: typeFilters.trueFalse,
+              allowPractical: typeFilters.practical,
+            }
           );
         } else {
           generated = await generateAIPedagogicalQuestions(
@@ -1337,7 +1383,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             sectionChunks,
             sectionMeta,
             existingSubtopics,
-            existingStems
+            existingStems,
+            { title: kit.title, category: kit.category }
           );
         }
 
@@ -1358,7 +1405,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         isAutoGeneratingRef.current = false;
       }
     }
-  }, [kit, documentSections, targetTopic, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+  }, [kit, documentSections, targetTopic, typeFilters, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Disparar verificación y generación continua al cambiar de nivel o avanzar índice
   useEffect(() => {
@@ -2194,7 +2241,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
     if (qType === 'true-false') {
       const opts = ['Verdadero', 'Falso'];
-      const cIdx = parseCorrectIndex(currentQ.correctIndex, opts, 'true-false');
+      const parsedTfIdx = parseCorrectIndex(currentQ.correctIndex, opts, 'true-false');
+      const cIdx = parsedTfIdx >= 0 ? parsedTfIdx : 0;
       return {
         safeOptions: opts,
         safeCorrectIndex: cIdx,
@@ -2216,7 +2264,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     }
 
     // 2. Determinar índice original de respuesta correcta
-    const rawCorrectIdx = parseCorrectIndex(currentQ.correctIndex, baseOptions, qType);
+    const parsedRawIdx = parseCorrectIndex(currentQ.correctIndex, baseOptions, qType);
+    const rawCorrectIdx = parsedRawIdx >= 0 ? parsedRawIdx : 0;
     const rawCorrectIndices = parseCorrectIndices(currentQ.correctIndices, baseOptions);
 
     if (qType === 'multi-select') {

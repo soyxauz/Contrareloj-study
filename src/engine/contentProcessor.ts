@@ -1239,7 +1239,10 @@ export async function processContentAsync(
       ? `Generando lote de preguntas pedagógicas traducidas y adaptadas al español...`
       : 'Generando el lote de preguntas pedagógicas...'
   );
-  const aiQuestions = await generateCompleteAIPedagogicalBatch(cleanText, chunks, onProgress);
+  const aiQuestions = await generateCompleteAIPedagogicalBatch(cleanText, chunks, onProgress, {
+    title: finalTitle,
+    category: finalCategory,
+  });
 
   if (!aiQuestions || aiQuestions.length === 0) {
     throw new Error(
