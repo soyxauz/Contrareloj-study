@@ -1,13 +1,12 @@
 import React, { useState, useRef } from 'react';
 import { useTheme } from '../services/themeService';
-import type { StudyKit, DocumentAsset, StudyGuideDepth } from '../types';
+import type { StudyKit, DocumentAsset } from '../types';
 import {
   ArrowRight,
   FileText,
   Upload,
   Globe,
   Tag,
-  Sliders,
   Loader2,
   CheckCircle2,
   BookOpen,
@@ -105,7 +104,6 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
   const [title, setTitle] = useState('');
   const [isTitleManuallyEdited, setIsTitleManuallyEdited] = useState(false);
   const [description, setDescription] = useState('');
-  const [selectedGuideDepth, setSelectedGuideDepth] = useState<StudyGuideDepth>('ultra');
 
   const [materiaVersion, setMateriaVersion] = useState(0);
 
@@ -302,7 +300,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       if (activeTab === 'topic' && topicFocus) {
         processed.kit.category = topicFocus;
       }
-      processed.kit.studyGuideDepth = selectedGuideDepth;
+      processed.kit.studyGuideDepth = 'ultra';
 
       // Persistir inmediatamente los activos en IndexedDB sin esperar a que el usuario cambie de pantalla
       if (processed.kit.assets && processed.kit.assets.length > 0) {
@@ -1081,69 +1079,6 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
             </span>
           </div>
         )}
-      </div>
-
-
-      {/* Configuración de Extensión de la Guía de Estudio (3 Niveles) */}
-      <div className="bg-[#0e0b16]/95 border border-white/[0.08] rounded-2xl p-6 mb-6 space-y-3.5 shadow-xl">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-zinc-200 flex items-center gap-2">
-            <Sliders className="w-4 h-4 text-zinc-400" />
-            <span>Nivel de Extensión de la Guía de Estudio</span>
-          </h3>
-          <span className="text-[11px] text-zinc-400 font-medium">Sin límite de caracteres</span>
-        </div>
-        <p className="text-xs text-zinc-400 leading-relaxed">
-          Elige la profundidad inicial con la que se generará la guía teórica para este kit:
-        </p>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-          {[
-            {
-              id: 'essential' as const,
-              name: 'Esencial (1x)',
-              badge: 'Concisa',
-              desc: 'Núcleos y definiciones clave para repaso rápido.'
-            },
-            {
-              id: 'complete' as const,
-              name: 'Completa (2x)',
-              badge: '2x Profundidad',
-              desc: 'Desarrollo sistemático por secciones y tablas.'
-            },
-            {
-              id: 'ultra' as const,
-              name: 'Ultra-Exhaustiva (3x)',
-              badge: 'Recomendada',
-              desc: 'Tratado académico sin límites que cubre todo el documento.'
-            }
-          ].map(opt => {
-            const isSelected = selectedGuideDepth === opt.id;
-            return (
-              <div
-                key={opt.id}
-                onClick={() => setSelectedGuideDepth(opt.id)}
-                className={`p-3.5 rounded-xl border transition-all cursor-pointer flex flex-col justify-between active:scale-[0.985] ${
-                  isSelected
-                    ? 'bg-white/[0.06] border-white/40 shadow-sm text-white'
-                    : 'bg-white/[0.025] border-white/[0.08] hover:border-white/20 text-zinc-400'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-1 mb-1.5">
-                    <span className="text-xs font-bold text-white">{opt.name}</span>
-                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
-                      opt.id === 'ultra' ? 'bg-white/10 text-zinc-200 border border-white/15' : 'bg-white/[0.04] text-zinc-400'
-                    }`}>
-                      {opt.badge}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-zinc-400 leading-snug">{opt.desc}</p>
-                </div>
-              </div>
-            );
-          })}
-        </div>
       </div>
 
       {/* Title & Description (collapsible advanced) */}
