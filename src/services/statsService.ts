@@ -191,7 +191,8 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
   const fastSnap = (!session && !hasHydratedQuestions)
     ? getGlobalStatsSnapshot(userId)?.booksMap?.[kit.id]
     : undefined;
-  const level = (session?.level as 1 | 2 | 3) || (fastSnap?.level as 1 | 2 | 3) || 1;
+  const rawSessionLevel = session?.level || fastSnap?.level || 1;
+  const level = Math.min(3, Math.max(1, rawSessionLevel)) as 1 | 2 | 3;
   const levelNames = {
     1: 'Nivel 1: Retención & Fundamentos',
     2: 'Nivel 2: Razonamiento & Análisis',
@@ -199,13 +200,15 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
   };
 
   const levelTarget = 25;
-  const levelCorrectCount = (session?.levelCorrectCounts && typeof session.levelCorrectCounts[level] === 'number')
-    ? session.levelCorrectCounts[level]
+  const levelCorrectCount = (session?.levelCorrectCounts && typeof session.levelCorrectCounts[rawSessionLevel] === 'number')
+    ? session.levelCorrectCounts[rawSessionLevel]
     : (typeof session?.levelCorrectCount === 'number'
         ? session.levelCorrectCount
         : (fastSnap?.levelCorrectCount || 0));
   const smartStudyProgressPercent = fastSnap && !session
     ? fastSnap.smartStudyProgressPercent
+    : rawSessionLevel >= 4
+    ? 100
     : Math.min(100, Math.round((levelCorrectCount / levelTarget) * 100));
 
   const flashcardMap = flashcardProgress?.masteryMap || {};

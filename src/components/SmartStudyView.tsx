@@ -43,6 +43,8 @@ import {
   SkipForward,
   Share2,
   RefreshCw,
+  Eye,
+  Sparkles,
 } from 'lucide-react';
 import { resolveRealPageNumber, resolveQuestionRagEvidences } from '../engine/ragExcerptExtractor';
 import { chunkDocument } from '../engine/chunker';
@@ -90,7 +92,20 @@ import {
   DragDropRenderer,
   TrueFalseRenderer,
   ShortAnswerRenderer,
+  OrderingRenderer,
+  LearnMoreAccordion,
 } from './smart-study';
+import {
+  computeDynamicChunkCap,
+  scoreMatchingAttempt,
+  scoreMultiSelectAttempt,
+  scoreOrderingAttempt,
+  classifyShortAnswerStatus,
+  createDeterministicDerangedOrder,
+  computeLevelProgressSummary,
+  resolveAdaptiveDifficultyForMode,
+  type AnswerGradeStatus,
+} from '../engine/smartStudyPlanner';
 import { synthesizeAzureEdgeSpeech } from '../services/azureEdgeTtsService';
 import {
   explainQuestionNonCompliance,
@@ -108,13 +123,26 @@ const LevelIndicator: React.FC<{ currentLevel: number; onResetClick?: () => void
   onResetClick,
 }) => {
   const { theme } = useTheme();
+  const isMasteryPlus = currentLevel >= 4;
   return (
     <button
       type="button"
       onClick={onResetClick}
-      title={`Nivel ${currentLevel}: ${currentLevel === 1 ? 'Fundamentos' : currentLevel === 2 ? 'Aplicación' : 'Dominio'} (clic para reiniciar progreso)`}
+      title={`Nivel ${currentLevel}: ${
+        currentLevel === 1
+          ? 'Fundamentos'
+          : currentLevel === 2
+          ? 'Aplicación'
+          : currentLevel === 3
+          ? 'Dominio'
+          : 'Maestría Continua'
+      } (clic para reiniciar progreso)`}
       className={`active-press flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-xl transition-colors cursor-pointer select-none text-xs tabular-nums shrink-0 ${
-        theme === 'light'
+        isMasteryPlus
+          ? theme === 'dark'
+            ? 'bg-amber-500/15 border border-amber-400/50 hover:bg-amber-500/25 text-amber-200 shadow-sm'
+            : 'bg-amber-100 border border-amber-300 hover:bg-amber-200/80 text-amber-900 shadow-xs'
+          : theme === 'light'
           ? 'bg-rose-50/90 border border-rose-200/90 hover:bg-rose-100/90 text-rose-950 shadow-xs'
           : theme === 'kitty'
           ? 'bg-pink-100/90 border border-pink-300/80 hover:bg-pink-200/90 text-pink-950 shadow-xs'
@@ -123,17 +151,27 @@ const LevelIndicator: React.FC<{ currentLevel: number; onResetClick?: () => void
     >
       <span
         className={`text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider ${
-          theme === 'light' ? 'text-rose-700' : theme === 'kitty' ? 'text-pink-700' : 'text-slate-400'
+          isMasteryPlus
+            ? theme === 'dark'
+              ? 'text-amber-300'
+              : 'text-amber-900'
+            : theme === 'light'
+            ? 'text-rose-700'
+            : theme === 'kitty'
+            ? 'text-pink-700'
+            : 'text-slate-400'
         }`}
       >
-        Nivel {currentLevel}
+        {isMasteryPlus ? `★ Nivel ${currentLevel}` : `Nivel ${currentLevel}`}
       </span>
       <div className="flex items-center gap-0.5 sm:gap-1">
         {[1, 2, 3].map(lvl => (
           <span
             key={lvl}
             className={`w-2.5 sm:w-3.5 h-1.5 rounded-full transition-colors duration-150 ${
-              currentLevel >= lvl
+              isMasteryPlus
+                ? 'bg-amber-400'
+                : currentLevel >= lvl
                 ? theme === 'kitty'
                   ? 'bg-pink-500'
                   : 'bg-rose-500'
@@ -160,6 +198,9 @@ export interface StudyHistoryItem {
   userAnswer: string;
   correctAnswer: string;
   isCorrect: boolean;
+  score?: number;
+  status?: AnswerGradeStatus;
+  actionType?: 'answer' | 'give-up' | 'skip';
   explanation: string;
   timestamp: string;
   timestampEpoch?: number;
@@ -237,6 +278,19 @@ function resolveHistoryQuestionForModal(item: StudyHistoryItem, kitQuestions: Qu
       templateSentence: cleanedCorrect || item.questionText,
       blanksCorrect: cleanedCorrect ? cleanedCorrect.split(/[,;]/).map(s => s.trim()).filter(Boolean) : [],
     };
+  }
+
+  if (inferredType === 'ordering') {
+    const steps = (item.correctAnswer || '')
+      .split(/\s*→\s*|\s*\n+\s*/)
+      .map(s => s.replace(/^\d+[\.\)\-:]\s*/, '').trim())
+      .filter(Boolean);
+    if (steps.length >= 3) {
+      return {
+        ...baseQ,
+        orderingItems: steps,
+      };
+    }
   }
 
   return {
@@ -521,7 +575,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       attemptNumber: item.attemptNumber || Math.max(1, totalCount - idx),
     }));
   });
-  const [historyFilter, setHistoryFilter] = useState<'all' | 'correct' | 'incorrect'>(savedSession?.historyFilter || 'all');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'correct' | 'incorrect' | 'skipped'>(savedSession?.historyFilter || 'all');
   const [historyLevelFilter, setHistoryLevelFilter] = useState<number | 'all'>(savedSession?.historyLevelFilter || 'all');
   const historyRef = useRef<StudyHistoryItem[]>(history);
   useEffect(() => {
@@ -529,19 +583,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   }, [history]);
   const [shuffleSeed, setShuffleSeed] = useState<number>(savedSession?.lastUpdated ? (savedSession as any).shuffleSeed || 1 : 1);
 
-  // ── Progression State ────────────────────────────────────────────────────
-  const [level, setLevel] = useState<1 | 2 | 3>((savedSession?.level as 1 | 2 | 3) || 1);
-  const [levelCorrectCounts, setLevelCorrectCounts] = useState<Record<1 | 2 | 3, number>>(() => {
-    if ((savedSession as any)?.levelCorrectCounts) {
-      return (savedSession as any).levelCorrectCounts;
+  // ── Progression State (Uncapped Level 4+ Support) ────────────────────────
+  const [level, setLevel] = useState<number>(Math.max(1, savedSession?.level || 1));
+  const [levelCorrectCounts, setLevelCorrectCounts] = useState<Record<number, number>>(() => {
+    const currentLvl = Math.max(1, savedSession?.level || 1);
+    if (savedSession?.levelCorrectCounts && typeof savedSession.levelCorrectCounts === 'object') {
+      return { ...savedSession.levelCorrectCounts };
     }
-    const currentLvl = (savedSession?.level as 1 | 2 | 3) || 1;
     const currentCnt = savedSession?.levelCorrectCount || 0;
-    return {
-      1: currentLvl === 1 ? currentCnt : (currentLvl > 1 ? 25 : 0),
-      2: currentLvl === 2 ? currentCnt : (currentLvl > 2 ? 25 : 0),
-      3: currentLvl === 3 ? currentCnt : 0,
-    };
+    const map: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+    for (let lv = 1; lv <= currentLvl; lv++) {
+      map[lv] = lv < currentLvl ? 25 : currentCnt;
+    }
+    return map;
   });
   const [levelCorrectCount, setLevelCorrectCount] = useState(savedSession?.levelCorrectCount || 0);
   // Meta pedagógica unificada de 25 aciertos (100%) por nivel, sincronizada exactamente con statsService y HomeView
@@ -622,6 +676,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
   const [placedChips, setPlacedChips] = useState<(string | null)[]>(wasPreviouslyAnswered ? [] : (savedSession?.placedChips || []));
   const [draggedChip, setDraggedChip] = useState<string | null>(null);
   const [dragDropChecked, setDragDropChecked] = useState(wasPreviouslyAnswered ? false : (savedSession?.dragDropChecked || false));
+  const [orderingOrder, setOrderingOrder] = useState<number[]>(wasPreviouslyAnswered ? [] : (savedSession?.orderingOrder || []));
+  const [orderingChecked, setOrderingChecked] = useState<boolean>(wasPreviouslyAnswered ? false : Boolean(savedSession?.orderingChecked));
+  const [currentAnswerStatus, setCurrentAnswerStatus] = useState<AnswerGradeStatus | null>(null);
+  const [currentAnswerScore, setCurrentAnswerScore] = useState<number | null>(null);
+  const consecutiveCorrectStreakRef = useRef<number>(0);
+  const skippedQuestionIdsRef = useRef<Set<string>>(new Set(Array.isArray(savedSession?.skippedQuestionIds) ? savedSession.skippedQuestionIds : []));
+  const questionStartTimeRef = useRef<number>(Date.now());
   const { theme } = useTheme();
 
   // ── RAG Evidence Modal State ───────────────────────────────────────────
@@ -787,10 +848,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     }
   };
 
-  // ── Calibración Pedagógica & Preguntas Dirigidas (Tuerca) ───────────────
+  // ── Calibración Pedagógica & Preguntas Dirigidas (Steerable Smart Study) ─
   const [showConfigDrawer, setShowConfigDrawer] = useState(false);
+  const [difficultyMode, setDifficultyMode] = useState<'auto' | 'easy' | 'medium' | 'hard'>(() => {
+    const mode = savedSession?.difficultyMode;
+    return mode === 'easy' || mode === 'medium' || mode === 'hard' || mode === 'auto' ? mode : 'auto';
+  });
+  const [selectedSectionIndices, setSelectedSectionIndices] = useState<number[]>(() => {
+    return Array.isArray(savedSession?.selectedSectionIndices)
+      ? savedSession.selectedSectionIndices.filter((n): n is number => typeof n === 'number' && n > 0)
+      : [];
+  });
+  const [customDirections, setCustomDirections] = useState<string>(() => {
+    return typeof savedSession?.customDirections === 'string' ? savedSession.customDirections.slice(0, 400) : '';
+  });
   const [activePracticeLevel, setActivePracticeLevel] = useState<1 | 2 | 3>(() => {
-    return ((savedSession as any)?.activePracticeLevel as 1 | 2 | 3) || (savedSession?.level as 1 | 2 | 3) || 1;
+    const raw = (savedSession as any)?.activePracticeLevel || savedSession?.level || 1;
+    return Math.min(3, Math.max(1, Number(raw) || 1)) as 1 | 2 | 3;
   });
   const [targetLevel, setTargetLevel] = useState<1 | 2 | 3>(() => activePracticeLevel);
   const [targetTopic, setTargetTopic] = useState<string>(() => {
@@ -817,12 +891,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       const saved = localStorage.getItem(`thea_study_type_filters_${kit.id}`);
       if (saved) {
         const parsed = JSON.parse(saved);
-        return {
-          multipleChoice: true,
-          trueFalse: true,
-          practical: true,
-          shortAnswer: Boolean(parsed.shortAnswer),
+        const restored: SmartStudyTypeFilters = {
+          multipleChoice: parsed.multipleChoice !== false,
+          trueFalse: parsed.trueFalse !== false,
+          practical: parsed.practical !== false,
+          shortAnswer: parsed.shortAnswer !== false,
         };
+        if (restored.multipleChoice || restored.trueFalse || restored.practical || restored.shortAnswer) {
+          return restored;
+        }
       }
     } catch {}
     return {
@@ -835,12 +912,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
   const toggleTypeFilter = (key: keyof SmartStudyTypeFilters) => {
     setTypeFilters(prev => {
-      const next: SmartStudyTypeFilters = {
-        multipleChoice: true,
-        trueFalse: true,
-        practical: true,
-        shortAnswer: key === 'shortAnswer' ? !prev.shortAnswer : prev.shortAnswer,
+      const candidate: SmartStudyTypeFilters = {
+        ...prev,
+        [key]: !prev[key],
       };
+      const anyEnabled = candidate.multipleChoice || candidate.trueFalse || candidate.practical || candidate.shortAnswer;
+      const next = anyEnabled ? candidate : prev;
       try {
         safeLocalStorageSetItem(`thea_study_type_filters_${kit.id}`, JSON.stringify(next));
       } catch {}
@@ -1014,8 +1091,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     placedChips: (string | null)[];
     dragDropChecked: boolean;
     shortAnswerInput: string;
+    orderingOrder: number[];
+    orderingChecked: boolean;
+    difficultyMode: 'auto' | 'easy' | 'medium' | 'hard';
+    selectedSectionIndices: number[];
+    customDirections: string;
     activeTab: 'practice' | 'history';
-    historyFilter: 'all' | 'correct' | 'incorrect';
+    historyFilter: 'all' | 'correct' | 'incorrect' | 'skipped';
     historyLevelFilter: number | 'all';
     shuffleSeed: number;
   }) => {
@@ -1024,6 +1106,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       ? Object.keys(snap.matchingPairsMap).sort().map(k => `${k}:${snap.matchingPairsMap[k]}`).join(';')
       : '';
     const chipsSig = Array.isArray(snap.placedChips) ? snap.placedChips.map(c => c ?? '').join(',') : '';
+    const orderSig = Array.isArray(snap.orderingOrder) ? snap.orderingOrder.join(',') : '';
+    const secSig = Array.isArray(snap.selectedSectionIndices) ? [...snap.selectedSectionIndices].sort((a, b) => a - b).join(',') : '';
     return [
       snap.kitId,
       snap.currentIndex,
@@ -1044,7 +1128,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       snap.matchingChecked ? '1' : '0',
       chipsSig,
       snap.dragDropChecked ? '1' : '0',
+      orderSig,
+      snap.orderingChecked ? '1' : '0',
       snap.shortAnswerInput || '',
+      snap.difficultyMode || 'auto',
+      secSig,
+      snap.customDirections || '',
       snap.activeTab,
       snap.historyFilter,
       String(snap.historyLevelFilter),
@@ -1096,7 +1185,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       matchingChecked: Boolean(merged.matchingChecked),
       placedChips: merged.placedChips || [],
       dragDropChecked: Boolean(merged.dragDropChecked),
+      orderingOrder: merged.orderingOrder || [],
+      orderingChecked: Boolean(merged.orderingChecked),
       shortAnswerInput: merged.shortAnswerInput || '',
+      difficultyMode: merged.difficultyMode || 'auto',
+      selectedSectionIndices: merged.selectedSectionIndices || [],
+      customDirections: merged.customDirections || '',
       activeTab: merged.activeTab || 'practice',
       historyFilter: merged.historyFilter || 'all',
       historyLevelFilter: merged.historyLevelFilter ?? 'all',
@@ -1110,8 +1204,27 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     // La selección de nivel en el panel de calibración es una preferencia previa;
     // no conmuta la pregunta activa ni dispara peticiones hasta hacer clic en "Generar y Evaluar Ahora".
     setTargetLevel(selectedLvl);
+    setDifficultyMode(selectedLvl === 1 ? 'easy' : selectedLvl === 2 ? 'medium' : 'hard');
     setTargetErrorNotice('');
     setTargetSuccessNotice('');
+  };
+
+  const handleSelectDifficultyMode = (mode: 'auto' | 'easy' | 'medium' | 'hard') => {
+    setDifficultyMode(mode);
+    if (mode === 'easy') setTargetLevel(1);
+    else if (mode === 'medium') setTargetLevel(2);
+    else if (mode === 'hard') setTargetLevel(3);
+    else setTargetLevel(Math.min(3, Math.max(1, level)) as 1 | 2 | 3);
+    setTargetErrorNotice('');
+    setTargetSuccessNotice('');
+  };
+
+  const toggleSectionFocus = (sectionIdx: number) => {
+    setSelectedSectionIndices(prev =>
+      prev.includes(sectionIdx)
+        ? prev.filter(idx => idx !== sectionIdx)
+        : [...prev, sectionIdx].sort((a, b) => a - b)
+    );
   };
 
   const handleGenerateTargetedQuestions = async () => {
@@ -1123,8 +1236,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     setShowConfigDrawer(false);
 
     try {
-      const targetDiff: 'easy' | 'medium' | 'hard' =
-        targetLevel === 1 ? 'easy' : targetLevel === 2 ? 'medium' : 'hard';
+      const effectiveModeDiff = resolveAdaptiveDifficultyForMode(
+        difficultyMode,
+        difficultyMode === 'auto' ? level : targetLevel,
+        socraticProfile.activeComplexityLevel
+      );
+      const effectiveCalibratedLevel: 1 | 2 | 3 =
+        effectiveModeDiff === 'easy' ? 1 : effectiveModeDiff === 'medium' ? 2 : 3;
+      const targetDiff: 'easy' | 'medium' | 'hard' = effectiveModeDiff;
       const masteredTopics = Array.from(
         new Set(
           (kit.questions || [])
@@ -1134,12 +1253,27 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         )
       );
 
+      const focusedChunks =
+        selectedSectionIndices.length > 0
+          ? documentSections
+              .filter(s => selectedSectionIndices.includes(s.index))
+              .flatMap(s => s.chunks)
+          : kit.chunks;
+      const targetChunksPool = focusedChunks && focusedChunks.length > 0 ? focusedChunks : kit.chunks;
+      const focusedSourceText =
+        selectedSectionIndices.length > 0
+          ? documentSections
+              .filter(s => selectedSectionIndices.includes(s.index))
+              .map(s => s.text)
+              .join('\n\n')
+          : '';
+
       const generated = await generateTargetedPedagogicalQuestions(
-        kit.sourceText || kit.description,
+        focusedSourceText || kit.sourceText || kit.description,
         targetTopic,
-        targetLevel,
+        effectiveCalibratedLevel,
         targetCount,
-        kit.chunks,
+        targetChunksPool,
         masteredTopics,
         {
           kitTitle: kit.title,
@@ -1148,12 +1282,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           allowMultipleChoice: typeFilters.multipleChoice,
           allowTrueFalse: typeFilters.trueFalse,
           allowPractical: typeFilters.practical,
+          customDirections: customDirections.trim() || undefined,
         }
       );
 
       if (generated && generated.length > 0) {
         // Se adopta la dificultad seleccionada para la práctica
-        setActivePracticeLevel(targetLevel);
+        setActivePracticeLevel(effectiveCalibratedLevel);
         setShuffleSeed(1);
         setCurrentIndex(0);
         setIsReinforcementMode(false);
@@ -1164,6 +1299,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         setMatchingChecked(false);
         setPlacedChips([]);
         setDragDropChecked(false);
+        setOrderingOrder([]);
+        setOrderingChecked(false);
+        setCurrentAnswerStatus(null);
+        setCurrentAnswerScore(null);
         setShortAnswerInput('');
         setShortAnswerEvalResult(null);
         setIsManuallyOverridden(false);
@@ -1173,6 +1312,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
         // La primera pregunta del nuevo bloque calibrado pasa a ser la pregunta activa
         const firstTargetedQ = generated[0];
+        if (firstTargetedQ.type === 'ordering' && firstTargetedQ.orderingItems && firstTargetedQ.orderingItems.length >= 3) {
+          setOrderingOrder(createDeterministicDerangedOrder(firstTargetedQ.orderingItems, firstTargetedQ.id));
+        }
+        questionStartTimeRef.current = Date.now();
         hasUserInteractedRef.current = true;
         setCurrentQuestion(firstTargetedQ);
         lastQId.current = firstTargetedQ.id;
@@ -1222,8 +1365,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         persistSessionSnapshot({
           currentIndex: 0,
           level,
-          activePracticeLevel: targetLevel,
+          activePracticeLevel: effectiveCalibratedLevel,
           targetTopic: cleanTopic || undefined,
+          difficultyMode,
+          selectedSectionIndices,
+          customDirections: customDirections.trim() || undefined,
           currentQuestionId: firstTargetedQ.id,
           currentQuestion: firstTargetedQ,
           levelCorrectCount: currentLevelCorrect,
@@ -1236,6 +1382,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           matchingChecked: false,
           placedChips: [],
           dragDropChecked: false,
+          orderingOrder:
+            firstTargetedQ.type === 'ordering' && firstTargetedQ.orderingItems && firstTargetedQ.orderingItems.length >= 3
+              ? createDeterministicDerangedOrder(firstTargetedQ.orderingItems, firstTargetedQ.id)
+              : [],
+          orderingChecked: false,
           isAnswered: false,
           isCurrentCorrect: null,
           shortAnswerInput: '',
@@ -1249,11 +1400,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           revealedQuestionIds,
           answeredQuestionIds: Array.from(preservedAnswered),
           seenQuestionIds: [firstTargetedQ.id],
+          skippedQuestionIds: Array.from(skippedQuestionIdsRef.current),
           shuffleSeed: 1,
         });
 
         setTargetSuccessNotice(
-          `Se generaron ${generated.length} preguntas de Nivel ${targetLevel} ${targetTopic.trim() ? `sobre "${targetTopic.trim()}"` : ''} listas para responder.`
+          `Se generaron ${generated.length} preguntas de Nivel ${effectiveCalibratedLevel} ${targetTopic.trim() ? `sobre "${targetTopic.trim()}"` : ''} listas para responder.`
         );
 
         setTimeout(() => {
@@ -1305,7 +1457,25 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     if (isAutoGeneratingRef.current) return;
 
     const compliantQuestions = filterCompliantQuestions(kit.questions);
-    const targetDiff = activeLevel === 1 ? 'easy' : activeLevel === 2 ? 'medium' : 'hard';
+    const adaptiveDiff = difficultyMode === 'auto'
+      ? resolveAdaptiveDifficultyForMode('auto', Math.max(level, activeLevel), socraticProfile.activeComplexityLevel)
+      : difficultyMode;
+    const targetDiff = activeLevel === level && difficultyMode !== 'auto'
+      ? adaptiveDiff
+      : (activeLevel === 1 ? 'easy' : activeLevel === 2 ? 'medium' : 'hard');
+    const resolvedPracticeLvl: 1 | 2 | 3 = targetDiff === 'easy' ? 1 : targetDiff === 'medium' ? 2 : 3;
+    const eligibleSections =
+      selectedSectionIndices.length > 0
+        ? documentSections.filter(s => selectedSectionIndices.includes(s.index))
+        : documentSections;
+    const activeSections = eligibleSections.length > 0 ? eligibleSections : documentSections;
+    const eligibleChunkIds = activeSections.flatMap(s => s.chunks.map(c => c.id)).filter(Boolean);
+    const dynamicCap = computeDynamicChunkCap(
+      compliantQuestions,
+      eligibleChunkIds.length > 0 ? eligibleChunkIds : (kit.chunks?.map(c => c.id) || []),
+      false
+    );
+
     const currentPool = compliantQuestions.filter(q => (q.difficulty || 'easy') === targetDiff);
     const unmasteredInPool = currentPool.filter(q => !isQuestionCorrectlyAnswered(q.id));
     const unseenInPool = currentPool.filter(q => !isQuestionAnswered(q.id) && !isQuestionCorrectlyAnswered(q.id));
@@ -1322,7 +1492,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       try {
         // 1. Seleccionar dinámicamente la sección y fragmentos menos evaluados en este nivel y en todo el documento
         const selection = selectUncoveredSectionAndChunks(
-          documentSections,
+          activeSections,
           compliantQuestions,
           targetDiff,
           recentPrefetchedSectionsRef.current
@@ -1364,7 +1534,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           generated = await generateTargetedPedagogicalQuestions(
             selection.prioritizedText || targetSection.text || kit.sourceText || kit.description,
             activeTopic,
-            activeLevel,
+            resolvedPracticeLvl,
             5,
             sectionChunks,
             existingSubtopics,
@@ -1375,6 +1545,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
               allowMultipleChoice: typeFilters.multipleChoice,
               allowTrueFalse: typeFilters.trueFalse,
               allowPractical: typeFilters.practical,
+              customDirections: customDirections.trim() || undefined,
+              revisitRound: dynamicCap,
             }
           );
         } else {
@@ -1401,14 +1573,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             existingSubtopics,
             existingStems,
             { title: kit.title, category: kit.category },
-            prefetchSlotPlan
+            prefetchSlotPlan,
+            {
+              customDirections: customDirections.trim() || undefined,
+              revisitRound: dynamicCap,
+              allowedTypes: typeFilters,
+            }
           );
         }
 
         if (generated.length > 0 && onUpdateKit) {
           const fresh = deduplicateAndDiversifyQuestions(generated, compliantQuestions, {
             kitTitle: kit.title,
-            maxPerChunk: (kit.chunks?.length || 0) >= 10 ? 2 : 3,
+            maxPerChunk: dynamicCap,
           });
           if (fresh.length > 0) {
             onUpdateKit({
@@ -1424,7 +1601,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         isAutoGeneratingRef.current = false;
       }
     }
-  }, [kit, documentSections, targetTopic, typeFilters, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+  }, [kit, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, targetTopic, typeFilters, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Disparar verificación y generación continua al cambiar de nivel o avanzar índice
   useEffect(() => {
@@ -1454,7 +1631,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     const t = q.type || 'multiple-choice';
     if (t === 'short-answer') return 'shortAnswer';
     if (t === 'true-false') return 'trueFalse';
-    if (t === 'matching' || t === 'drag-drop' || t === 'multi-select' || t === 'image-labeling') return 'practical';
+    if (t === 'matching' || t === 'ordering' || t === 'drag-drop' || t === 'multi-select' || t === 'image-labeling') return 'practical';
     return 'multipleChoice';
   }, []);
 
@@ -1637,7 +1814,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     }
     const targetDiff = targetLevel === 1 ? 'easy' : targetLevel === 2 ? 'medium' : 'hard';
     const levelQuestions = compliantKit.filter(q => (q.difficulty || 'easy') === targetDiff);
-    const pool = levelQuestions.length > 0 ? levelQuestions : compliantKit;
+    const focusedLevelPool =
+      selectedSectionIndices.length > 0
+        ? levelQuestions.filter(q => selectedSectionIndices.includes(getQuestionSectionIndex(q)))
+        : levelQuestions;
+    const focusedHasFresh = focusedLevelPool.some(
+      q => !skippedQuestionIdsRef.current.has(q.id) && !isQuestionAnswered(q.id) && !isQuestionCorrectlyAnswered(q.id)
+    );
+    const baseLevelPool = focusedLevelPool.length > 0 && focusedHasFresh ? focusedLevelPool : levelQuestions;
+    const pool = baseLevelPool.length > 0 ? baseLevelPool : compliantKit;
 
     // Frecuencia moderada y aleatoria de afirmaciones falsas (~15% - 20%): solo ocasionalmente y de forma impredecible
     const shouldPreferFalseConcept = (targetCat === 'multipleChoice') && (Math.random() < 0.18);
@@ -1721,6 +1906,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         const candidate = pool[i];
         if (
           candidate.id !== excludeQuestionId &&
+          !skippedQuestionIdsRef.current.has(candidate.id) &&
           !isQuestionAnswered(candidate.id) &&
           !isConceptOrQuestionMastered(candidate) &&
           getCategoryForQuestion(candidate) === targetCat &&
@@ -1736,6 +1922,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       const candidate = pool[i];
       if (
         candidate.id !== excludeQuestionId &&
+        !skippedQuestionIdsRef.current.has(candidate.id) &&
         !isQuestionAnswered(candidate.id) &&
         !isConceptOrQuestionMastered(candidate) &&
         getCategoryForQuestion(candidate) === targetCat &&
@@ -1750,6 +1937,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       const candidate = pool[i];
       if (
         candidate.id !== excludeQuestionId &&
+        !skippedQuestionIdsRef.current.has(candidate.id) &&
         !isQuestionAnswered(candidate.id) &&
         !isConceptOrQuestionMastered(candidate) &&
         getCategoryForQuestion(candidate) === targetCat
@@ -1769,6 +1957,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       const candidate = pool[i];
       if (
         candidate.id !== excludeQuestionId &&
+        !skippedQuestionIdsRef.current.has(candidate.id) &&
         !isQuestionAnswered(candidate.id) &&
         !isConceptOrQuestionMastered(candidate) &&
         safeActiveCategories.includes(getCategoryForQuestion(candidate))
@@ -1782,6 +1971,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       const candidate = pool[i];
       if (
         candidate.id !== excludeQuestionId &&
+        !skippedQuestionIdsRef.current.has(candidate.id) &&
         !isQuestionAnswered(candidate.id) &&
         !isConceptOrQuestionMastered(candidate)
       ) {
@@ -1898,7 +2088,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     }
 
     return finalizeQuestionSelection(bestCandidate);
-  }, [kit.questions, kit.title, socraticProfile, typeFilters, getCategoryForQuestion, getQuestionSectionIndex, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+  }, [kit.questions, kit.title, socraticProfile, typeFilters, selectedSectionIndices, getCategoryForQuestion, getQuestionSectionIndex, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Pregunta activa fijada en estado: NUNCA cambia por efectos secundarios en segundo plano
   const [currentQuestion, setCurrentQuestion] = useState<Question>(() => {
@@ -2280,11 +2470,17 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       }
       return 'multiple-choice';
     }
+    if (baseType === 'ordering') {
+      if (Array.isArray(currentQ?.orderingItems) && currentQ.orderingItems.length >= 3) {
+        return 'ordering';
+      }
+      return 'multiple-choice';
+    }
     if (baseType === 'true-false' && Array.isArray(currentQ?.options) && currentQ.options.length >= 3) {
       return 'multiple-choice';
     }
     return baseType;
-  }, [currentQ?.type, currentQ?.options, currentQ?.matchingPairs, effectiveTemplateSentence, effectiveBlanksCorrect]);
+  }, [currentQ?.type, currentQ?.options, currentQ?.matchingPairs, currentQ?.orderingItems, effectiveTemplateSentence, effectiveBlanksCorrect]);
 
   // ── Distribución Equitativa y Aleatoria de Opciones (Misma probabilidad del 25% para cada opción) ──
   const { safeOptions, safeCorrectIndex, safeCorrectIndices } = useMemo(() => {
@@ -2434,12 +2630,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     if (currentQ?.id) {
       seenQuestionIdsRef.current.add(currentQ.id);
     }
+    questionStartTimeRef.current = Date.now();
     setSelectedOption(null);
     setSelectedMultiIndices([]);
     setActiveMatchingTerm(null);
     setMatchingPairsMap({});
     setMatchingChecked(false);
     setDragDropChecked(false);
+    setOrderingChecked(false);
+    setCurrentAnswerStatus(null);
+    setCurrentAnswerScore(null);
     setShortAnswerInput('');
     setShortAnswerEvalResult(null);
     setIsManuallyOverridden(false);
@@ -2450,9 +2650,26 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       setPlacedChips([]);
     }
 
+    if (currentQ?.type === 'ordering' && Array.isArray(currentQ.orderingItems) && currentQ.orderingItems.length >= 3) {
+      setOrderingOrder(createDeterministicDerangedOrder(currentQ.orderingItems, currentQ.id));
+    } else {
+      setOrderingOrder([]);
+    }
+
     setIsAnswered(false);
     setIsCurrentCorrect(null);
-  }, [currentQ?.id, effectiveBlanksCorrect.length]);
+  }, [currentQ?.id, currentQ?.type, currentQ?.orderingItems, effectiveBlanksCorrect.length]);
+
+  useEffect(() => {
+    if (
+      qType === 'ordering' &&
+      Array.isArray(currentQ?.orderingItems) &&
+      currentQ.orderingItems.length >= 3 &&
+      orderingOrder.length !== currentQ.orderingItems.length
+    ) {
+      setOrderingOrder(createDeterministicDerangedOrder(currentQ.orderingItems, `${currentQ.id}_${shuffleSeed}`));
+    }
+  }, [qType, currentQ?.id, currentQ?.orderingItems, orderingOrder.length, shuffleSeed]);
 
   const initialSavedQId = savedSession?.currentQuestion?.id || savedSession?.currentQuestionId || '';
   const didResumeSavedUnanswered = Boolean(
@@ -2487,7 +2704,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     matchingChecked,
     placedChips,
     dragDropChecked,
+    orderingOrder,
+    orderingChecked,
     shortAnswerInput,
+    difficultyMode,
+    selectedSectionIndices,
+    customDirections,
     activeTab,
     historyFilter,
     historyLevelFilter,
@@ -2513,6 +2735,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     matchingChecked,
     placedChips,
     dragDropChecked,
+    orderingOrder,
+    orderingChecked,
+    difficultyMode,
+    selectedSectionIndices,
+    customDirections,
+    skippedQuestionIds: Array.from(skippedQuestionIdsRef.current).slice(-120),
     isAnswered,
     isCurrentCorrect,
     activeTab,
@@ -2587,20 +2815,25 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           ]);
         }
 
-        const rLevel = (idbSession.level as 1 | 2 | 3) || 1;
-        const rActiveLevel = ((idbSession as any).activePracticeLevel as 1 | 2 | 3) || rLevel;
-        const rCounts = (idbSession as any).levelCorrectCounts || {
-          1: rLevel === 1 ? (idbSession.levelCorrectCount || 0) : (rLevel > 1 ? 25 : 0),
-          2: rLevel === 2 ? (idbSession.levelCorrectCount || 0) : (rLevel > 2 ? 25 : 0),
-          3: rLevel === 3 ? (idbSession.levelCorrectCount || 0) : 0,
-        };
+        const rLevel = Math.max(1, idbSession.level || 1);
+        const rActiveLevel = Math.min(3, Math.max(1, (idbSession as any).activePracticeLevel || rLevel)) as 1 | 2 | 3;
+        const rCounts: Record<number, number> = (() => {
+          if ((idbSession as any).levelCorrectCounts && typeof (idbSession as any).levelCorrectCounts === 'object') {
+            return { ...(idbSession as any).levelCorrectCounts };
+          }
+          const map: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+          for (let lv = 1; lv <= rLevel; lv++) {
+            map[lv] = lv < rLevel ? 25 : (idbSession.levelCorrectCount || 0);
+          }
+          return map;
+        })();
         const rSeed = (idbSession as any).shuffleSeed || 1;
         const rErrorQ = filterCompliantQuestions(idbSession.errorQueue || []);
         const rReinforce = Boolean(idbSession.isReinforcementMode);
 
         setActiveTab(idbSession.activeTab || 'practice');
         setHistory((idbSession.history || []).slice(0, 50));
-        setHistoryFilter(idbSession.historyFilter || 'all');
+        setHistoryFilter((idbSession.historyFilter as 'all' | 'correct' | 'incorrect' | 'skipped') || 'all');
         setHistoryLevelFilter(idbSession.historyLevelFilter ?? 'all');
         setShuffleSeed(rSeed);
         setLevel(rLevel);
@@ -2608,6 +2841,20 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         setLevelCorrectCount(idbSession.levelCorrectCount || 0);
         setActivePracticeLevel(rActiveLevel);
         setTargetLevel(rActiveLevel);
+        if (idbSession.difficultyMode) {
+          setDifficultyMode(idbSession.difficultyMode);
+        }
+        if (Array.isArray(idbSession.selectedSectionIndices)) {
+          setSelectedSectionIndices(idbSession.selectedSectionIndices);
+        }
+        if (typeof idbSession.customDirections === 'string') {
+          setCustomDirections(idbSession.customDirections.slice(0, 400));
+        }
+        if (Array.isArray(idbSession.skippedQuestionIds)) {
+          idbSession.skippedQuestionIds.forEach((id: string) => {
+            if (id) skippedQuestionIdsRef.current.add(id);
+          });
+        }
         setErrorQueue(rErrorQ);
         if (Array.isArray(idbSession.scheduledErrorReviews) && scheduledErrorReviewsRef.current.length === 0) {
           scheduledErrorReviewsRef.current = idbSession.scheduledErrorReviews.filter(
@@ -2659,6 +2906,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           setMatchingChecked(Boolean(idbSession.matchingChecked));
           setPlacedChips(idbSession.placedChips || []);
           setDragDropChecked(Boolean(idbSession.dragDropChecked));
+          setOrderingOrder(Array.isArray(idbSession.orderingOrder) ? idbSession.orderingOrder : []);
+          setOrderingChecked(Boolean(idbSession.orderingChecked));
           setShortAnswerInput(idbSession.shortAnswerInput || '');
           setIsAnswered(false);
           setIsCurrentCorrect(null);
@@ -2686,9 +2935,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             matchingChecked: Boolean(idbSession.matchingChecked),
             placedChips: idbSession.placedChips || [],
             dragDropChecked: Boolean(idbSession.dragDropChecked),
+            orderingOrder: Array.isArray(idbSession.orderingOrder) ? idbSession.orderingOrder : [],
+            orderingChecked: Boolean(idbSession.orderingChecked),
             shortAnswerInput: idbSession.shortAnswerInput || '',
+            difficultyMode: idbSession.difficultyMode || 'auto',
+            selectedSectionIndices: Array.isArray(idbSession.selectedSectionIndices) ? idbSession.selectedSectionIndices : [],
+            customDirections: idbSession.customDirections || '',
             activeTab: idbSession.activeTab || 'practice',
-            historyFilter: idbSession.historyFilter || 'all',
+            historyFilter: (idbSession.historyFilter as 'all' | 'correct' | 'incorrect' | 'skipped') || 'all',
             historyLevelFilter: idbSession.historyLevelFilter ?? 'all',
             shuffleSeed: rSeed,
           });
@@ -2915,7 +3169,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     matchingChecked,
     placedChips,
     dragDropChecked,
+    orderingOrder,
+    orderingChecked,
     shortAnswerInput,
+    difficultyMode,
+    selectedSectionIndices,
+    customDirections,
     activeTab,
     historyFilter,
     historyLevelFilter,
@@ -3001,12 +3260,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     };
 
     const list = history.filter(item => {
+      const isSkipped = item.actionType === 'skip';
       const matchesStatus =
         historyFilter === 'all'
           ? true
+          : historyFilter === 'skipped'
+          ? isSkipped
           : historyFilter === 'correct'
-          ? item.isCorrect
-          : !item.isCorrect;
+          ? item.isCorrect && !isSkipped
+          : !item.isCorrect && !isSkipped;
 
       const matchesLevel =
         historyLevelFilter === 'all' ? true : item.level === historyLevelFilter;
@@ -3032,12 +3294,29 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     correct: boolean,
     userAnswerText: string,
     correctAnswerText: string,
-    overrideSelectedOption?: number | null
+    overrideSelectedOption?: number | null,
+    meta?: { score?: number; status?: AnswerGradeStatus; actionType?: 'answer' | 'give-up' }
   ) => {
+    const resolvedStatus: AnswerGradeStatus = meta?.status ?? (correct ? 'correct' : 'incorrect');
+    const resolvedScore = typeof meta?.score === 'number' ? meta.score : correct ? 1 : 0;
+    const actionType = meta?.actionType || 'answer';
+    const timeSpentSeconds = Math.max(1, Math.round((Date.now() - questionStartTimeRef.current) / 1000));
+
     setIsAnswered(true);
     setIsCurrentCorrect(correct);
+    setCurrentAnswerStatus(resolvedStatus);
+    setCurrentAnswerScore(resolvedScore);
     const nextQuestionsAnsweredTotal = questionsAnsweredTotal + 1;
     setQuestionsAnsweredTotal(nextQuestionsAnsweredTotal);
+
+    if (correct) {
+      consecutiveCorrectStreakRef.current += 1;
+      if (consecutiveCorrectStreakRef.current > 0 && consecutiveCorrectStreakRef.current % 5 === 0) {
+        confetti({ particleCount: 45, spread: 55, origin: { y: 0.65 } });
+      }
+    } else {
+      consecutiveCorrectStreakRef.current = 0;
+    }
 
     const nowEpoch = Date.now();
     // Guardar en el Historial de Preguntas
@@ -3051,6 +3330,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       userAnswer: userAnswerText,
       correctAnswer: correctAnswerText,
       isCorrect: correct,
+      score: resolvedScore,
+      status: resolvedStatus,
+      actionType,
       explanation: currentQ.explanation || 'Respuesta fundamentada en el material de estudio analizado.',
       timestamp: new Date(nowEpoch).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       timestampEpoch: nowEpoch,
@@ -3068,7 +3350,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       correct,
       userAnswerText,
       currentIndex,
-      kit.questions.length
+      kit.questions.length,
+      { score: resolvedScore, timeSpentSeconds, actionType }
     );
     setSocraticProfile(updatedProfile);
 
@@ -3172,6 +3455,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           subtopic: ansSubtopic,
           stemTokens: ansStemTokens,
           allTokens: ansAllTokens,
+          sourceChunkId: currentQ.sourceChunkId,
+          sectionIndex: getQuestionSectionIndex(currentQ),
+          pageOrSlide: currentQ.sourcePageOrSlide,
         }
       ];
     }
@@ -3198,6 +3484,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       matchingChecked,
       placedChips,
       dragDropChecked,
+      orderingOrder,
+      orderingChecked,
+      difficultyMode,
+      selectedSectionIndices,
+      customDirections,
       isAnswered: true,
       isCurrentCorrect: correct,
       activeTab,
@@ -3234,14 +3525,25 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       );
       setShortAnswerEvalResult(evalResult);
 
-      if (evalResult.isCorrect) {
+      const saStatus = classifyShortAnswerStatus(evalResult);
+      const saScore = typeof evalResult.score === 'number' ? evalResult.score : evalResult.similarity / 100;
+
+      if (saStatus === 'correct') {
         confetti({ particleCount: 75, spread: 60, origin: { y: 0.6 } });
       }
 
-      markQuestionResult(evalResult.isCorrect, shortAnswerInput.trim(), ideal);
+      markQuestionResult(saStatus === 'correct', shortAnswerInput.trim(), ideal, null, {
+        score: saScore,
+        status: saStatus,
+        actionType: 'answer',
+      });
     } catch (err) {
       console.warn('[handleSubmitShortAnswer] Error evaluando respuesta con IA:', err);
-      markQuestionResult(true, shortAnswerInput.trim(), currentQ.idealAnswer || currentQ.explanation);
+      markQuestionResult(true, shortAnswerInput.trim(), currentQ.idealAnswer || currentQ.explanation, null, {
+        score: 1,
+        status: 'correct',
+        actionType: 'answer',
+      });
     } finally {
       setIsEvaluatingShortAnswer(false);
     }
@@ -3252,11 +3554,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     if (!isAnswered || isCurrentCorrect) return;
 
     setIsCurrentCorrect(true);
+    setCurrentAnswerStatus('correct');
+    setCurrentAnswerScore(1);
     setIsManuallyOverridden(true);
 
     // Actualizar el historial para que quede registrada como correcta
     const nextHistory = history.map(item =>
-      item.questionId === currentQ.id ? { ...item, isCorrect: true } : item
+      item.questionId === currentQ.id && item.actionType !== 'skip'
+        ? { ...item, isCorrect: true, score: 1, status: 'correct' as const }
+        : item
     );
     setHistory(nextHistory);
 
@@ -3300,6 +3606,49 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     });
   };
 
+  const handleHistoryIWasRight = (entryId: string) => {
+    const targetItem = history.find(item => item.id === entryId);
+    if (!targetItem || targetItem.isCorrect || targetItem.actionType === 'skip') return;
+
+    const nextHistory = history.map(item =>
+      item.id === entryId
+        ? { ...item, isCorrect: true, score: 1, status: 'correct' as const }
+        : item
+    );
+    setHistory(nextHistory);
+
+    const nextErrorQueue = errorQueue.filter(q => q.id !== targetItem.questionId);
+    setErrorQueue(nextErrorQueue);
+
+    markQuestionAsCorrect(targetItem.questionId);
+    scheduledErrorReviewsRef.current = scheduledErrorReviewsRef.current.filter(
+      r => r.question.id !== targetItem.questionId
+    );
+
+    const targetLvl = Math.max(1, targetItem.level || level);
+    const prevLvlCount = levelCorrectCounts[targetLvl] ?? 0;
+    const nextLvlCount = Math.min(levelTarget, prevLvlCount + 1);
+    const nextCounts = { ...levelCorrectCounts, [targetLvl]: nextLvlCount };
+    setLevelCorrectCounts(nextCounts);
+    if (targetLvl === level) {
+      setLevelCorrectCount(nextLvlCount);
+    }
+    if (currentQ?.id === targetItem.questionId && isAnswered && !isCurrentCorrect) {
+      setIsCurrentCorrect(true);
+      setCurrentAnswerStatus('correct');
+      setCurrentAnswerScore(1);
+      setIsManuallyOverridden(true);
+    }
+
+    hasUserInteractedRef.current = true;
+    persistSessionSnapshot({
+      levelCorrectCount: targetLvl === level ? nextLvlCount : currentLevelCorrect,
+      levelCorrectCounts: nextCounts,
+      errorQueue: nextErrorQueue,
+      history: nextHistory,
+    });
+  };
+
   // 1. Multiple Choice & True/False Selection
   const handleSelectSingleOption = (index: number) => {
     if (isAnswered) return;
@@ -3331,9 +3680,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     if (isAnswered || selectedMultiIndices.length === 0) return;
     hasUserInteractedRef.current = true;
     const target = safeCorrectIndices;
-    const isExactMatch =
-      selectedMultiIndices.length === target.length &&
-      selectedMultiIndices.every(idx => target.includes(idx));
+    const partial = scoreMultiSelectAttempt(target, selectedMultiIndices);
 
     const userAns = selectedMultiIndices
       .slice()
@@ -3347,7 +3694,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       .map(i => safeOptions[i] || `Opción ${i + 1}`)
       .join(', ');
 
-    markQuestionResult(isExactMatch, userAns, correctAns);
+    markQuestionResult(partial.status === 'correct', userAns, correctAns, null, {
+      score: partial.score,
+      status: partial.status,
+      actionType: 'answer',
+    });
   };
 
   // 3. Matching Pair Click
@@ -3387,7 +3738,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     hasUserInteractedRef.current = true;
     setMatchingChecked(true);
     const pairs = currentQ.matchingPairs;
-    const allCorrect = pairs.every(p => matchingPairsMap[p.term] === p.definition);
+    const partial = scoreMatchingAttempt(pairs, matchingPairsMap);
 
     const userPairingsFormula = pairs.map((p, leftIdx) => {
       const pairedDef = matchingPairsMap[p.term];
@@ -3398,7 +3749,30 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     const userAns = `Tus uniones: ${userPairingsFormula}`;
     const correctAns = `Emparejamientos: ${correctMatchingFormula}`;
 
-    markQuestionResult(allCorrect, userAns, correctAns);
+    markQuestionResult(partial.status === 'correct', userAns, correctAns, null, {
+      score: partial.score,
+      status: partial.status,
+      actionType: 'answer',
+    });
+  };
+
+  // 3b. Ordering Check
+  const handleCheckOrdering = () => {
+    if (isAnswered || !currentQ.orderingItems || currentQ.orderingItems.length < 3) return;
+    hasUserInteractedRef.current = true;
+    setOrderingChecked(true);
+    const items = currentQ.orderingItems;
+    const currentOrder = orderingOrder.length === items.length ? orderingOrder : items.map((_, i) => i);
+    const result = scoreOrderingAttempt(items, currentOrder);
+
+    const userAns = currentOrder.map((idx, pos) => `${pos + 1}) ${items[idx] || ''}`).join(' → ');
+    const correctAns = items.map((it, idx) => `${idx + 1}) ${it}`).join(' → ');
+
+    markQuestionResult(result.status === 'correct', userAns, correctAns, null, {
+      score: result.score,
+      status: result.status,
+      actionType: 'answer',
+    });
   };
 
   // 4. Drag & Drop / Word bank
@@ -3469,55 +3843,181 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
   // ── Progression Check & Next Question ────────────────────────────────────
 
-  const handleSkipQuestion = () => {
-    if (isAnswered) return;
-
-    // Bloqueo de seguridad: Evitar salto accidental si la pregunta acaba de cargarse (<650ms) o esta avanzando
-    if (Date.now() - lastQuestionLoadTimeRef.current < 650 || isAdvancingRef.current) {
-      return;
-    }
-
-    let correctAns = 'Respuesta correcta';
+  const resolveCanonicalAnswerText = (): string => {
     if (qType === 'short-answer') {
-      correctAns = currentQ.idealAnswer || currentQ.explanation;
-    } else if (qType === 'true-false') {
-      correctAns = safeCorrectIndex === 0 ? 'Verdadero' : 'Falso';
-    } else if (qType === 'multi-select') {
-      correctAns = safeCorrectIndices.map(i => safeOptions[i] || `Opción ${i + 1}`).join(', ');
-      setSelectedMultiIndices(safeCorrectIndices);
-    } else if (qType === 'matching' && currentQ.matchingPairs) {
-      correctAns = `Emparejamientos: ${correctMatchingFormula}`;
-      const solution: Record<string, string> = {};
-      currentQ.matchingPairs.forEach(p => { solution[p.term] = p.definition; });
-      setMatchingPairsMap(solution);
-      setMatchingChecked(true);
-    } else if (qType === 'drag-drop' && effectiveBlanksCorrect.length > 0) {
+      return currentQ.idealAnswer || currentQ.explanation;
+    }
+    if (qType === 'true-false') {
+      return safeCorrectIndex === 0 ? 'Verdadero' : 'Falso';
+    }
+    if (qType === 'multi-select') {
+      return safeCorrectIndices.map(i => safeOptions[i] || `Opción ${i + 1}`).join(', ');
+    }
+    if (qType === 'matching' && currentQ.matchingPairs) {
+      return `Emparejamientos: ${correctMatchingFormula}`;
+    }
+    if (qType === 'ordering' && currentQ.orderingItems && currentQ.orderingItems.length >= 3) {
+      return currentQ.orderingItems.map((it, idx) => `${idx + 1}) ${it}`).join(' → ');
+    }
+    if (qType === 'drag-drop' && effectiveBlanksCorrect.length > 0) {
       let completedSentence = effectiveTemplateSentence || '';
       effectiveBlanksCorrect.forEach((blank, idx) => {
         completedSentence = completedSentence.replace(new RegExp(`\\{${idx}\\}`, 'g'), blank);
       });
-      correctAns = completedSentence || effectiveBlanksCorrect.map((b, idx) => `[${idx + 1}] ${b}`).join(' , ');
-      setPlacedChips([...effectiveBlanksCorrect]);
-      setDragDropChecked(true);
-    } else {
-      correctAns = safeOptions[safeCorrectIndex] || 'Opción señalada en verde';
+      return completedSentence || effectiveBlanksCorrect.map((b, idx) => `[${idx + 1}] ${b}`).join(' , ');
+    }
+    return safeOptions[safeCorrectIndex] || 'Opción señalada en verde';
+  };
+
+  /**
+   * "Mostrar respuesta" (GiveUp): revela la solución, explica por qué y agenda refuerzo socrático.
+   */
+  const handleGiveUp = () => {
+    if (isAnswered) return;
+    if (Date.now() - lastQuestionLoadTimeRef.current < 650 || isAdvancingRef.current) {
+      return;
     }
 
-    markQuestionResult(false, 'Pregunta saltada', correctAns);
+    const correctAns = resolveCanonicalAnswerText();
+    if (qType === 'multi-select') {
+      setSelectedMultiIndices(safeCorrectIndices);
+    } else if (qType === 'matching' && currentQ.matchingPairs) {
+      const solution: Record<string, string> = {};
+      currentQ.matchingPairs.forEach(p => { solution[p.term] = p.definition; });
+      setMatchingPairsMap(solution);
+      setMatchingChecked(true);
+    } else if (qType === 'ordering' && currentQ.orderingItems && currentQ.orderingItems.length >= 3) {
+      setOrderingOrder(currentQ.orderingItems.map((_, idx) => idx));
+      setOrderingChecked(true);
+    } else if (qType === 'drag-drop' && effectiveBlanksCorrect.length > 0) {
+      setPlacedChips([...effectiveBlanksCorrect]);
+      setDragDropChecked(true);
+    }
+
+    markQuestionResult(false, 'Respuesta revelada', correctAns, null, {
+      score: 0,
+      status: 'incorrect',
+      actionType: 'give-up',
+    });
+  };
+
+  /**
+   * "Saltar" (Skip real estilo Thea): avanza de inmediato sin penalizar precisión,
+   * sin contaminar errorQueue ni motor socrático, registrándolo como saltada.
+   */
+  const handleSkipQuestion = () => {
+    if (isAnswered) return;
+    if (Date.now() - lastQuestionLoadTimeRef.current < 650 || isAdvancingRef.current) {
+      return;
+    }
+
+    isAdvancingRef.current = true;
+    setIsAdvancing(true);
+    lastQuestionLoadTimeRef.current = Date.now();
+    setTimeout(() => {
+      isAdvancingRef.current = false;
+      setIsAdvancing(false);
+    }, 600);
+
+    const correctAns = resolveCanonicalAnswerText();
+    if (currentQ?.id) {
+      skippedQuestionIdsRef.current.add(currentQ.id);
+    }
+
+    const nowEpoch = Date.now();
+    const skipEntry: StudyHistoryItem = {
+      id: `hist-${nowEpoch}-${Math.random().toString(36).slice(2, 6)}`,
+      questionId: currentQ.id,
+      questionText: stripEmbeddedOptionsFromStem(currentQ.question),
+      topic: currentQ.topic || 'Conceptos Clave',
+      difficulty: currentQ.difficulty || 'easy',
+      type: qType,
+      userAnswer: 'Pregunta saltada (sin penalización)',
+      correctAnswer: correctAns,
+      isCorrect: false,
+      score: 0,
+      status: 'incorrect',
+      actionType: 'skip',
+      explanation: currentQ.explanation || 'Pregunta saltada para repasar más adelante.',
+      timestamp: new Date(nowEpoch).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      timestampEpoch: nowEpoch,
+      attemptNumber: history.length + 1,
+      level,
+      questionSnapshot: { ...currentQ, type: qType },
+    };
+    const nextHistory = [skipEntry, ...history].slice(0, 50);
+    setHistory(nextHistory);
+
+    const nextIdx = currentIndex + 1;
+    setCurrentIndex(nextIdx);
+    let nextQ = resolveNextQuestion(activePracticeLevel, nextIdx, isReinforcementMode, errorQueue, currentQ.id);
+    if (nextQ && nextQ.id === currentQ.id && kit.questions.length > 1) {
+      const alt = kit.questions.find(q => q.id !== currentQ.id && !skippedQuestionIdsRef.current.has(q.id))
+        || kit.questions.find(q => q.id !== currentQ.id);
+      if (alt) nextQ = alt;
+    }
+
+    checkAndPrefetchQuestions(activePracticeLevel, nextIdx);
+
+    if (nextQ) {
+      hasUserInteractedRef.current = true;
+      setCurrentQuestion(nextQ);
+      lastQId.current = nextQ.id;
+      resetQuestionAnswerState(nextQ);
+      persistSessionSnapshot({
+        currentIndex: nextIdx,
+        level,
+        activePracticeLevel,
+        currentQuestionId: nextQ.id,
+        currentQuestion: nextQ,
+        selectedOption: null,
+        selectedMultiIndices: [],
+        matchingPairsMap: {},
+        matchingChecked: false,
+        placedChips: [],
+        dragDropChecked: false,
+        orderingOrder:
+          nextQ.type === 'ordering' && nextQ.orderingItems && nextQ.orderingItems.length >= 3
+            ? createDeterministicDerangedOrder(nextQ.orderingItems, `${nextQ.id}_${shuffleSeed}`)
+            : [],
+        orderingChecked: false,
+        isAnswered: false,
+        isCurrentCorrect: null,
+        shortAnswerInput: '',
+        levelCorrectCount: currentLevelCorrect,
+        levelCorrectCounts,
+        errorQueue,
+        isReinforcementMode,
+        history: nextHistory,
+        skippedQuestionIds: Array.from(skippedQuestionIdsRef.current).slice(-120),
+        questionsAnsweredTotal,
+        totalErrorsReinforced,
+        answeredQuestionIds: Array.from(answeredQuestionIdsRef.current),
+      });
+    }
   };
 
   /** Reinicia únicamente los estados locales de respuesta al cambiar o avanzar de pregunta. */
   const resetQuestionAnswerState = (targetQ?: Question | null) => {
+    questionStartTimeRef.current = Date.now();
     setSelectedOption(null);
     setSelectedMultiIndices([]);
     setActiveMatchingTerm(null);
     setMatchingPairsMap({});
     setMatchingChecked(false);
     setDragDropChecked(false);
+    setOrderingChecked(false);
+    setCurrentAnswerStatus(null);
+    setCurrentAnswerScore(null);
     const nextBlanksCount = (targetQ?.blanksCorrect && targetQ.blanksCorrect.length > 0)
       ? targetQ.blanksCorrect.length
       : (targetQ?.templateSentence?.match(/\{\d+\}/g)?.length || targetQ?.question?.match(/\{\d+\}/g)?.length || 0);
     setPlacedChips(nextBlanksCount > 0 ? new Array(nextBlanksCount).fill(null) : []);
+    if (targetQ?.type === 'ordering' && Array.isArray(targetQ.orderingItems) && targetQ.orderingItems.length >= 3) {
+      setOrderingOrder(createDeterministicDerangedOrder(targetQ.orderingItems, `${targetQ.id}_${shuffleSeed}`));
+    } else {
+      setOrderingOrder([]);
+    }
     setShortAnswerInput('');
     setShortAnswerEvalResult(null);
     setIsManuallyOverridden(false);
@@ -3539,7 +4039,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     nextQ: Question,
     overrides: {
       currentIndex: number;
-      level: 1 | 2 | 3;
+      level: number;
       activePracticeLevel: 1 | 2 | 3;
       levelCorrectCount: number;
       errorQueue: Question[];
@@ -3550,6 +4050,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     hasUserInteractedRef.current = true;
     setCurrentQuestion(nextQ);
     lastQId.current = nextQ.id;
+
+    const initialOrdering =
+      nextQ.type === 'ordering' && nextQ.orderingItems && nextQ.orderingItems.length >= 3
+        ? createDeterministicDerangedOrder(nextQ.orderingItems, `${nextQ.id}_${shuffleSeed}`)
+        : [];
 
     persistSessionSnapshot({
       currentIndex: overrides.currentIndex,
@@ -3563,6 +4068,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
       matchingChecked: false,
       placedChips: [],
       dragDropChecked: false,
+      orderingOrder: initialOrdering,
+      orderingChecked: false,
       isAnswered: false,
       isCurrentCorrect: null,
       shortAnswerInput: '',
@@ -3628,43 +4135,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         }));
       }
 
-      // 2. Manejo de avance: Si se completó el objetivo del nivel actual (25 aciertos / 100%)
+      // 2. Manejo de avance: Si se completó el objetivo del nivel actual (25 aciertos / 100%) mostrar resumen estilo Thea
       if (currentLevelCorrect >= levelTarget) {
-        if (level < 3) {
-          const nextLevel = (level + 1) as 1 | 2 | 3;
-          const nextCount = levelCorrectCounts[nextLevel] ?? 0;
-          nextSavedLevel = nextLevel;
-          nextSavedActiveLevel = nextLevel;
-          nextSavedCount = nextCount;
-          nextSavedIndex = 0;
-          nextSavedErrorQueue = [];
-          nextSavedReinforcement = false;
-
-          setLevel(nextLevel);
-          setActivePracticeLevel(nextLevel);
-          setTargetLevel(nextLevel);
-          setLevelCorrectCount(nextCount);
-          setErrorQueue([]);
-          setIsReinforcementMode(false);
-          setCurrentIndex(0);
-
-          answeredQuestionIdsRef.current.clear();
-          completedSocraticIdsRef.current.clear();
-          // NOTA PEDAGÓGICA (Regla de Cero Repetición):
-          // NO borramos correctlyAnsweredIdsRef para preservar la memoria de preguntas dominadas
-          // entre niveles y evitar que los conceptos ya superados vuelvan a repetirse.
-
-          setLevelUpBanner(`¡Nivel ${level} Completado con Éxito! Iniciando ${levelLabels[nextLevel].title}`);
-
-          nextQ = resolveNextQuestion(nextLevel, 0, false, []);
-          setTimeout(() => {
-            void checkAndPrefetchQuestions(nextLevel, 0);
-          }, 260);
-        } else {
-          // Nivel 3 completado: Dominio total (transición CSS superligera sin tormenta de confetti en canvas)
-          setShowLevelCompleteModal(true);
-          return;
-        }
+        setShowLevelCompleteModal(true);
+        return;
       } else if (isReinforcementMode && errorQueue.length > 0) {
         if (isCurrentCorrect) {
           // Remueve la pregunta superada de la cola de refuerzo
@@ -3753,6 +4227,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     setMatchingChecked(false);
     setPlacedChips([]);
     setDragDropChecked(false);
+    setOrderingOrder([]);
+    setOrderingChecked(false);
+    setCurrentAnswerStatus(null);
+    setCurrentAnswerScore(null);
+    skippedQuestionIdsRef.current.clear();
+    consecutiveCorrectStreakRef.current = 0;
     setShortAnswerInput('');
     setShortAnswerEvalResult(null);
     setIsManuallyOverridden(false);
@@ -3807,40 +4287,40 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
 
   const handleAdvanceToNextLevel = () => {
     setShowLevelCompleteModal(false);
-    if (level < 3) {
-      const nextLevel = (level + 1) as 1 | 2 | 3;
-      const nextCount = levelCorrectCounts[nextLevel] ?? 0;
-      setLevel(nextLevel);
-      setActivePracticeLevel(nextLevel);
-      setTargetLevel(nextLevel);
-      setLevelCorrectCount(nextCount);
-      setErrorQueue([]);
-      setIsReinforcementMode(false);
-      setCurrentIndex(0);
+    const nextLevel = level + 1;
+    const nextPracticeLvl = Math.min(3, Math.max(1, nextLevel)) as 1 | 2 | 3;
+    const nextCount = levelCorrectCounts[nextLevel] ?? 0;
+    const nextCounts = { ...levelCorrectCounts, [nextLevel]: nextCount };
 
-      answeredQuestionIdsRef.current.clear();
-      completedSocraticIdsRef.current.clear();
-      setLevelUpBanner(`¡Nivel ${level} Completado con Éxito! Iniciando ${levelLabels[nextLevel].title}`);
+    setLevel(nextLevel);
+    setLevelCorrectCounts(nextCounts);
+    setActivePracticeLevel(nextPracticeLvl);
+    setTargetLevel(nextPracticeLvl);
+    setLevelCorrectCount(nextCount);
+    setErrorQueue([]);
+    setIsReinforcementMode(false);
+    setCurrentIndex(0);
 
-      const nextQ = resolveNextQuestion(nextLevel, 0, false, []);
-      resetQuestionAnswerState(nextQ);
-      if (nextQ) {
-        commitTransitionSession(nextQ, {
-          currentIndex: 0,
-          level: nextLevel,
-          activePracticeLevel: nextLevel,
-          levelCorrectCount: nextCount,
-          errorQueue: [],
-          isReinforcementMode: false,
-          answeredQuestionIds: [],
-        });
-      }
-      setTimeout(() => {
-        void checkAndPrefetchQuestions(nextLevel, 0);
-      }, 260);
-    } else {
-      setAllCompleted(true);
+    answeredQuestionIdsRef.current.clear();
+    completedSocraticIdsRef.current.clear();
+    setLevelUpBanner(`¡Nivel ${level} Completado con Éxito! Iniciando ${getLevelMeta(nextLevel).title}`);
+
+    const nextQ = resolveNextQuestion(nextPracticeLvl, 0, false, []);
+    resetQuestionAnswerState(nextQ);
+    if (nextQ) {
+      commitTransitionSession(nextQ, {
+        currentIndex: 0,
+        level: nextLevel,
+        activePracticeLevel: nextPracticeLvl,
+        levelCorrectCount: nextCount,
+        errorQueue: [],
+        isReinforcementMode: false,
+        answeredQuestionIds: [],
+      });
     }
+    setTimeout(() => {
+      void checkAndPrefetchQuestions(nextPracticeLvl, 0, true);
+    }, 260);
   };
 
   const activeReadAloudAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -3900,88 +4380,268 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
     3: { title: 'Nivel 3: Dominio Crítico', badge: 'Experto', color: 'from-purple-500 to-amber-600', icon: <Award className="w-5 h-5 text-amber-400" /> },
   };
 
-  // ── Render Level Complete Celebration Modal ──────────────────────────────
+  const getLevelMeta = (lvl: number) =>
+    levelLabels[lvl] || {
+      title: `Nivel ${lvl}: Maestría Continua`,
+      badge: 'Maestría+',
+      color: 'from-amber-400 to-yellow-500',
+      icon: <Trophy className="w-5 h-5 text-amber-300" />,
+    };
+
+  // ── Render Level Complete Celebration & Summary Modal ────────────────────
   if (showLevelCompleteModal) {
+    const levelSummary = computeLevelProgressSummary({
+      history,
+      completedLevel: level,
+      socraticMastery: socraticProfile.conceptMastery,
+    });
+    const isLightOrKitty = theme === 'light' || theme === 'kitty';
     return (
-      <div className="max-w-3xl mx-auto px-4 py-12 text-center animate-level-up">
-        <div className="bg-thea-surface rounded-3xl border border-amber-500/40 p-8 sm:p-12 shadow-lg relative overflow-hidden">
-          <div className="w-20 h-20 rounded-3xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center mx-auto mb-6 text-amber-400">
-            <Trophy className="w-10 h-10" />
+      <div className="max-w-3xl mx-auto px-4 py-8 sm:py-12 text-center animate-level-up">
+        <div
+          className={`rounded-3xl border p-6 sm:p-10 shadow-xl relative overflow-hidden ${
+            theme === 'kitty'
+              ? 'bg-white/95 border-pink-300 text-pink-950'
+              : theme === 'light'
+              ? 'bg-white border-amber-300 text-slate-900'
+              : 'bg-thea-surface border-amber-500/40 text-white glass-specular'
+          }`}
+        >
+          <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-3xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center mx-auto mb-5 text-amber-400">
+            <Trophy className="w-8 h-8 sm:w-10 sm:h-10" />
           </div>
 
-          <span className="text-xs font-bold uppercase tracking-widest text-amber-400 px-3 py-1 rounded-full bg-amber-950/60 border border-amber-500/30">
+          <span
+            className={`text-xs font-bold uppercase tracking-widest px-3 py-1 rounded-full border ${
+              isLightOrKitty
+                ? 'bg-amber-100 border-amber-300 text-amber-900'
+                : 'text-amber-400 bg-amber-950/60 border-amber-500/30'
+            }`}
+          >
             ¡Nivel {level} Superado!
           </span>
 
-          <h2 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white mt-4 mb-3">
-            {level === 3 ? '¡Felicidades! Has Dominado los 3 Niveles del Kit' : `¡Completaste ${levelLabels[level].title}!`}
+          <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight mt-4 mb-2">
+            {level === 3
+              ? '¡Has Completado los 3 Niveles Base!'
+              : `¡Completaste ${getLevelMeta(level).title}!`}
           </h2>
 
-          <p className="text-slate-300 text-sm sm:text-base max-w-xl mx-auto mb-8 leading-relaxed">
-            {level === 3
-              ? 'Has respondido con éxito las preguntas requeridas de los 3 niveles y superado todas las rondas de refuerzo socrático. Has consolidado el dominio total de este kit de estudio.'
-              : 'Has respondido con éxito las 25 preguntas requeridas y superado todas las rondas de refuerzo de este nivel. Tu comprensión conceptual está consolidada.'}
+          <p
+            className={`text-xs sm:text-sm max-w-xl mx-auto mb-6 leading-relaxed ${
+              theme === 'kitty'
+                ? 'text-pink-800'
+                : theme === 'light'
+                ? 'text-slate-600'
+                : 'text-slate-300'
+            }`}
+          >
+            {level >= 3
+              ? 'Puedes seguir subiendo al Nivel ' + (level + 1) + ' sin límite con retos continuos o consolidar tu dominio en Flashcards y Exámenes.'
+              : 'Resumen real de tu desempeño en este nivel antes de continuar al siguiente reto adaptativo.'}
           </p>
 
-          <div className="grid grid-cols-3 gap-4 max-w-md mx-auto mb-8 text-left">
-            <div className="p-4 rounded-2xl bg-thea-surfaceLight border border-thea-border">
-              <span className="text-xs text-slate-400 block mb-1">Aciertos Meta</span>
-              <span className="text-xl font-bold text-white tabular-nums">25 / 25</span>
+          <div className="grid grid-cols-3 gap-3 sm:gap-4 max-w-lg mx-auto mb-6 text-left">
+            <div
+              className={`p-3.5 sm:p-4 rounded-2xl border ${
+                isLightOrKitty
+                  ? 'bg-slate-50 border-slate-200'
+                  : 'bg-thea-surfaceLight border-thea-border'
+              }`}
+            >
+              <span className="text-[11px] text-slate-400 block mb-1">Respondidas</span>
+              <span className="text-lg sm:text-xl font-bold tabular-nums">
+                {levelSummary.questionsAnswered || currentLevelCorrect}
+              </span>
             </div>
-            <div className="p-4 rounded-2xl bg-thea-surfaceLight border border-thea-border">
-              <span className="text-xs text-slate-400 block mb-1">Reforzadas</span>
-              <span className="text-xl font-bold text-emerald-400 tabular-nums">+{totalErrorsReinforced}</span>
+            <div
+              className={`p-3.5 sm:p-4 rounded-2xl border ${
+                isLightOrKitty
+                  ? 'bg-slate-50 border-slate-200'
+                  : 'bg-thea-surfaceLight border-thea-border'
+              }`}
+            >
+              <span className="text-[11px] text-slate-400 block mb-1">Precisión Real</span>
+              <span className="text-lg sm:text-xl font-bold text-amber-500 tabular-nums">
+                {levelSummary.averageAccuracyPercent}%
+              </span>
             </div>
-            <div className="p-4 rounded-2xl bg-thea-surfaceLight border border-thea-border">
-              <span className="text-xs text-slate-400 block mb-1">Precisión Final</span>
-              <span className="text-xl font-bold text-amber-400 tabular-nums">100%</span>
+            <div
+              className={`p-3.5 sm:p-4 rounded-2xl border ${
+                isLightOrKitty
+                  ? 'bg-slate-50 border-slate-200'
+                  : 'bg-thea-surfaceLight border-thea-border'
+              }`}
+            >
+              <span className="text-[11px] text-slate-400 block mb-1">Reforzadas</span>
+              <span className="text-lg sm:text-xl font-bold text-emerald-500 tabular-nums">
+                +{totalErrorsReinforced}
+              </span>
             </div>
           </div>
 
-          {level === 3 ? (
-            <div className="space-y-4 pt-2 border-t border-thea-border/80">
-              <span className="text-xs uppercase tracking-wider font-extrabold text-amber-400 block mb-2">
-                ¿Qué deseas hacer a continuación?
+          {(levelSummary.strengths.length > 0 || levelSummary.developingSkills.length > 0) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-2xl mx-auto mb-6 text-left">
+              {levelSummary.strengths.length > 0 && (
+                <div
+                  className={`p-4 rounded-2xl border space-y-2 ${
+                    isLightOrKitty
+                      ? 'bg-emerald-50/80 border-emerald-200'
+                      : 'bg-emerald-950/20 border-emerald-500/30'
+                  }`}
+                >
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-500 block">
+                    Fortalezas
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {levelSummary.strengths.map((s, idx) => (
+                      <span
+                        key={idx}
+                        className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border ${
+                          isLightOrKitty
+                            ? 'bg-white border-emerald-300 text-emerald-900'
+                            : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                        }`}
+                      >
+                        {s}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {levelSummary.developingSkills.length > 0 && (
+                <div
+                  className={`p-4 rounded-2xl border space-y-2 ${
+                    isLightOrKitty
+                      ? 'bg-amber-50/80 border-amber-200'
+                      : 'bg-amber-950/20 border-amber-500/30'
+                  }`}
+                >
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-amber-500 block">
+                    Habilidades en Desarrollo
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {levelSummary.developingSkills.map((s, idx) => (
+                      <span
+                        key={idx}
+                        className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border ${
+                          isLightOrKitty
+                            ? 'bg-white border-amber-300 text-amber-900'
+                            : 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                        }`}
+                      >
+                        {s}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {documentSections.length > 1 && (
+            <div
+              className={`max-w-2xl mx-auto mb-6 p-4 rounded-2xl border text-left space-y-2.5 ${
+                isLightOrKitty
+                  ? 'bg-slate-50/80 border-slate-200'
+                  : 'bg-white/[0.025] border-white/[0.08]'
+              }`}
+            >
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
+                Enfoque de temas para el Nivel {level + 1}:
               </span>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedSectionIndices([])}
+                  className={`px-3 py-1 rounded-full text-xs font-semibold border transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
+                    selectedSectionIndices.length === 0
+                      ? 'bg-rose-600 border-rose-500 text-white'
+                      : isLightOrKitty
+                      ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                      : 'bg-white/[0.04] border-white/10 text-slate-300 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  Todo el documento
+                </button>
+                {documentSections.slice(0, 8).map(sec => {
+                  const active = selectedSectionIndices.includes(sec.index);
+                  return (
+                    <button
+                      key={sec.index}
+                      type="button"
+                      onClick={() => toggleSectionFocus(sec.index)}
+                      className={`px-3 py-1 rounded-full text-xs font-semibold border transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer truncate max-w-[200px] ${
+                        active
+                          ? 'bg-rose-600 border-rose-500 text-white'
+                          : isLightOrKitty
+                          ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                          : 'bg-white/[0.04] border-white/10 text-slate-300 hover:bg-white/[0.08]'
+                      }`}
+                      title={sec.title}
+                    >
+                      {sec.index}. {sec.title}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-center gap-3 mb-4">
+            <button
+              type="button"
+              onClick={handleAdvanceToNextLevel}
+              className="inline-flex items-center gap-2 px-8 py-3.5 rounded-2xl bg-gradient-to-r from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600 text-white font-extrabold text-sm sm:text-base shadow-md transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:-translate-y-0.5 cursor-pointer active:scale-[0.97]"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Continuar al Nivel {level + 1}</span>
+              <ArrowRight className="w-5 h-5" />
+            </button>
+          </div>
+
+          {level >= 3 && (
+            <div className="space-y-4 pt-4 border-t border-thea-border/50">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 max-w-xl mx-auto">
                 <button
                   type="button"
                   onClick={() => onNavigate && onNavigate('flashcards')}
-                  className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-violet-900/30 border border-thea-border hover:border-violet-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.98] cursor-pointer group shadow-sm"
+                  className="p-3.5 rounded-2xl bg-thea-surfaceLight hover:bg-violet-900/30 border border-thea-border hover:border-violet-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.98] cursor-pointer group shadow-sm"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center text-violet-400 mb-3 group-hover:scale-[1.03] transition-transform duration-150 ease-[var(--ease-out)]">
-                    <BookOpen className="w-5 h-5" />
+                  <div className="w-9 h-9 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center text-violet-400 mb-2">
+                    <BookOpen className="w-4 h-4" />
                   </div>
-                  <span className="text-sm font-bold text-white block mb-1">Ir a Flashcards</span>
-                  <span className="text-xs text-slate-400 block leading-tight">Repasar tarjetas de memoria activa</span>
+                  <span className="text-xs font-bold text-white block">Ir a Flashcards</span>
+                  <span className="text-[11px] text-slate-400 block">Repaso espaciado</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => onNavigate && onNavigate('tests')}
-                  className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-amber-900/30 border border-thea-border hover:border-amber-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.98] cursor-pointer group shadow-sm"
+                  className="p-3.5 rounded-2xl bg-thea-surfaceLight hover:bg-amber-900/30 border border-thea-border hover:border-amber-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.98] cursor-pointer group shadow-sm"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 mb-3 group-hover:scale-[1.03] transition-transform duration-150 ease-[var(--ease-out)]">
-                    <FileCheck2 className="w-5 h-5" />
+                  <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 mb-2">
+                    <FileCheck2 className="w-4 h-4" />
                   </div>
-                  <span className="text-sm font-bold text-white block mb-1">Dar un Examen Final</span>
-                  <span className="text-xs text-slate-400 block leading-tight">Evaluación simulada cronometrada</span>
+                  <span className="text-xs font-bold text-white block">Dar un Examen</span>
+                  <span className="text-[11px] text-slate-400 block">Simulacro cronometrado</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => onNavigate && onNavigate('home')}
-                  className="p-4 rounded-2xl bg-thea-surfaceLight hover:bg-emerald-900/30 border border-thea-border hover:border-emerald-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.98] cursor-pointer group shadow-sm"
+                  className="p-3.5 rounded-2xl bg-thea-surfaceLight hover:bg-emerald-900/30 border border-thea-border hover:border-emerald-500/50 text-left transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.98] cursor-pointer group shadow-sm"
                 >
-                  <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-3 group-hover:scale-[1.03] transition-transform duration-150 ease-[var(--ease-out)]">
-                    <Home className="w-5 h-5" />
+                  <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-2">
+                    <Home className="w-4 h-4" />
                   </div>
-                  <span className="text-sm font-bold text-white block mb-1">Cerrar el Kit</span>
-                  <span className="text-xs text-slate-400 block leading-tight">Volver al inicio con todos mis kits</span>
+                  <span className="text-xs font-bold text-white block">Volver al Inicio</span>
+                  <span className="text-[11px] text-slate-400 block">Todos tus kits</span>
                 </button>
               </div>
 
-              <div className="pt-3">
+              <div className="pt-1">
                 <button
                   type="button"
                   onClick={handleResetProgress}
@@ -3991,14 +4651,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 </button>
               </div>
             </div>
-          ) : (
-            <button
-              onClick={handleAdvanceToNextLevel}
-              className="inline-flex items-center gap-2 px-8 py-3.5 rounded-2xl bg-gradient-to-r from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600 text-white font-extrabold text-base shadow-md transition-transform duration-150 ease-[var(--ease-out)] hover:-translate-y-0.5 cursor-pointer active:scale-[0.97]"
-            >
-              <span>Avanzar al Nivel {level + 1}</span>
-              <ArrowRight className="w-5 h-5" />
-            </button>
           )}
         </div>
       </div>
@@ -4228,13 +4880,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
               </button>
               <button
                 onClick={() => setHistoryFilter('incorrect')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors duration-150 ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors duration-150 cursor-pointer ${
                   historyFilter === 'incorrect'
                     ? 'bg-rose-600 text-white shadow-sm'
                     : 'bg-thea-surfaceLight text-slate-400 hover:text-white'
                 }`}
               >
                 Fallos
+              </button>
+              <button
+                onClick={() => setHistoryFilter('skipped')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors duration-150 cursor-pointer ${
+                  historyFilter === 'skipped'
+                    ? 'bg-slate-600 text-white shadow-sm'
+                    : 'bg-thea-surfaceLight text-slate-400 hover:text-white'
+                }`}
+              >
+                Saltadas
               </button>
             </div>
 
@@ -4251,6 +4913,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                 <option value="1">Nivel 1 (Fácil)</option>
                 <option value="2">Nivel 2 (Intermedio)</option>
                 <option value="3">Nivel 3 (Difícil)</option>
+                {Array.from(new Set([level, ...history.map(h => h.level)])).filter(lv => lv >= 4).sort((a, b) => a - b).map(lv => (
+                  <option key={lv} value={lv}>Nivel {lv} (Maestría+)</option>
+                ))}
               </select>
             </div>
           </div>
@@ -4307,6 +4972,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                     </div>
 
                     <div className="flex items-center gap-2 flex-wrap">
+                      {item.actionType === 'skip' && (
+                        <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-800/80 border border-slate-600/50 text-slate-300 font-semibold">
+                          Saltada
+                        </span>
+                      )}
+                      {item.status === 'partial' && item.actionType !== 'skip' && (
+                        <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 font-semibold tabular-nums">
+                          Parcial {typeof item.score === 'number' ? `${Math.round(item.score * 100)}%` : ''}
+                        </span>
+                      )}
                       <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-thea-surfaceLight border border-thea-border text-slate-300 font-medium">
                         {item.topic}
                       </span>
@@ -4376,11 +5051,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                     const isJustificationOpen = expandedHistoryItemId === historyEntryKey;
                     return (
                       <>
-                        <div className="pt-1 flex items-center justify-between">
+                        <div className="pt-1 flex items-center justify-between flex-wrap gap-2">
                           <button
                             type="button"
                             onClick={() => toggleHistoryJustification(historyEntryKey)}
-                            className={`px-3.5 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all shadow-sm cursor-pointer ${
+                            className={`px-3.5 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] shadow-sm cursor-pointer ${
                               isJustificationOpen
                                 ? 'bg-violet-600 text-white hover:bg-violet-500 ring-1 ring-violet-400/50 shadow-violet-900/30'
                                 : 'bg-thea-surfaceLight hover:bg-thea-surfaceLight/80 text-violet-300 border border-violet-500/30'
@@ -4394,6 +5069,17 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                               }`}
                             />
                           </button>
+
+                          {!item.isCorrect && item.actionType !== 'skip' && (
+                            <button
+                              type="button"
+                              onClick={() => handleHistoryIWasRight(item.id)}
+                              className="px-3 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer"
+                            >
+                              <CheckCheck className="w-3.5 h-3.5" />
+                              <span>¡Tenía razón!</span>
+                            </button>
+                          )}
                         </div>
 
                         {/* Explicación Pedagógica (solo una activa a la vez) */}
@@ -4531,7 +5217,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
               >
                 <div
                   className={`w-full h-full rounded-full origin-left transition-transform duration-180 ease-[var(--ease-out)] ${
-                    theme === 'kitty'
+                    level >= 4
+                      ? 'bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-300'
+                      : theme === 'kitty'
                       ? 'bg-gradient-to-r from-pink-500 via-rose-400 to-pink-400'
                       : 'bg-gradient-to-r from-rose-700 via-rose-600 to-rose-400'
                   }`}
@@ -4969,6 +5657,22 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
         )}
 
 
+        {/* 4b. ORDERING RENDERER */}
+        {qType === 'ordering' && Array.isArray(currentQ.orderingItems) && currentQ.orderingItems.length >= 3 && (
+          <OrderingRenderer
+            orderingItems={currentQ.orderingItems}
+            orderingOrder={orderingOrder}
+            orderingHint={currentQ.orderingHint}
+            isAnswered={isAnswered}
+            onReorder={nextOrder => {
+              hasUserInteractedRef.current = true;
+              setOrderingOrder(nextOrder);
+              persistSessionSnapshot({ orderingOrder: nextOrder });
+            }}
+            onCheckOrdering={handleCheckOrdering}
+          />
+        )}
+
         {/* 5. TRUE / FALSE RENDERER */}
         {qType === 'true-false' && (
           <TrueFalseRenderer
@@ -4986,6 +5690,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             isAnswered={isAnswered}
             isEvaluatingShortAnswer={isEvaluatingShortAnswer}
             shortAnswerEvalResult={shortAnswerEvalResult}
+            answerStatus={currentAnswerStatus || undefined}
             idealAnswerOrExplanation={currentQ.idealAnswer || currentQ.explanation}
             onInputChange={(val: string) => {
               hasUserInteractedRef.current = true;
@@ -5002,10 +5707,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           />
         )}
 
-        {/* ── ESTADO INMEDIATO DE LA RESPUESTA PARA PREGUNTAS ABIERTAS Y EMPAREJAMIENTO ─── */}
-        {isAnswered && (qType === 'short-answer' || qType === 'matching') && (() => {
+        {/* ── ESTADO INMEDIATO DE LA RESPUESTA PARA PREGUNTAS ABIERTAS, EMPAREJAMIENTO, ORDEN Y MULTI ─── */}
+        {isAnswered && (qType === 'short-answer' || qType === 'matching' || qType === 'ordering' || (qType === 'multi-select' && currentAnswerStatus === 'partial')) && (() => {
           const rawFeedback = currentQ.idealAnswer || currentQ.explanation || '';
           const parsedFeedback = parseExplanationDetails(rawFeedback);
+          const isPartial = !isCurrentCorrect && currentAnswerStatus === 'partial';
 
           return (
             <div className={`p-4 sm:p-5 rounded-2xl mb-6 flex items-start justify-between gap-4 border shadow-lg animate-feedbackPop ${
@@ -5015,6 +5721,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                   : theme === 'light'
                   ? 'bg-emerald-50/95 border-emerald-300 text-emerald-950 ring-1 ring-emerald-300/60 shadow-sm'
                   : 'bg-emerald-950/70 border-emerald-500/60 text-emerald-200 ring-1 ring-emerald-500/40'
+                : isPartial
+                ? theme === 'kitty' || theme === 'light'
+                  ? 'bg-amber-50/95 border-amber-300 text-amber-950 ring-1 ring-amber-200 shadow-sm'
+                  : 'bg-amber-950/60 border-amber-500/50 text-amber-200 ring-1 ring-amber-500/35'
                 : theme === 'kitty'
                 ? 'bg-rose-50/95 border-rose-300 text-rose-950 ring-1 ring-rose-200 shadow-sm'
                 : theme === 'light'
@@ -5027,23 +5737,29 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                     ? theme === 'dark'
                       ? 'bg-emerald-500 text-slate-950'
                       : 'bg-emerald-600 text-white'
+                    : isPartial
+                    ? 'bg-amber-500 text-zinc-950'
                     : 'bg-rose-500 text-white'
                 }`}>
-                  {isCurrentCorrect ? <Check className="w-5 h-5 stroke-[3]" /> : <X className="w-5 h-5 stroke-[3]" />}
+                  {isCurrentCorrect ? <Check className="w-5 h-5 stroke-[3]" /> : isPartial ? <CheckCheck className="w-4 h-4 stroke-[2.5]" /> : <X className="w-5 h-5 stroke-[3]" />}
                 </div>
 
                 <div className="flex-1 min-w-0">
-                  <p className={`font-extrabold text-[15px] sm:text-[17px] ${
+                  <p className={`font-extrabold text-[15px] sm:text-[17px] tabular-nums ${
                     theme === 'dark'
                       ? 'text-white'
                       : isCurrentCorrect
                       ? 'text-emerald-950'
+                      : isPartial
+                      ? 'text-amber-950'
                       : 'text-rose-950'
                   }`}>
                     {isManuallyOverridden
                       ? '¡Respuesta Reclasificada! (¡Tenía razón!)'
                       : isCurrentCorrect
                       ? '¡Respuesta Correcta!'
+                      : isPartial
+                      ? `Parcialmente Correcto (${Math.round((currentAnswerScore ?? 0.5) * 100)}%)`
                       : 'Respuesta Incorrecta'}
                   </p>
 
@@ -5053,6 +5769,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                     }`}>
                       {qType === 'matching' && correctMatchingFormula
                         ? `Has emparejado todos los conceptos con exactitud: ${correctMatchingFormula}.`
+                        : qType === 'ordering'
+                        ? 'Has ordenado la secuencia completa con exactitud.'
                         : 'Tu respuesta coincide conceptualmente con la solución esperada.'}
                     </p>
                   ) : (
@@ -5072,12 +5790,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                         </div>
                       )}
 
-                      {parsedFeedback.main && (
+                      {parsedFeedback.main && qType !== 'ordering' && (
                         <div className={`leading-relaxed ${
                           theme === 'dark' ? 'text-slate-200' : 'text-slate-800 font-medium'
                         }`}>
                           <span className={`font-bold mr-1.5 ${
-                            theme === 'dark' ? 'text-rose-300' : 'text-rose-700'
+                            theme === 'dark' ? (isPartial ? 'text-amber-300' : 'text-rose-300') : (isPartial ? 'text-amber-800' : 'text-rose-700')
                           }`}>
                             {qType === 'matching' ? 'Fundamento esperado:' : 'La respuesta esperada era:'}
                           </span>
@@ -5130,62 +5848,73 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
           );
         })()}
 
-        {/* ── BOTÓN PRINCIPAL DE AVANCE / SALTAR PREGUNTA (ESTILO APPLE / LINEAR STUDIO) ── */}
-        <div className="flex justify-center mb-3 sm:mb-4 w-full max-w-full min-w-0">
-          <button
-            type="button"
-            onClick={handleNext}
-            disabled={isAdvancing}
-            title={
-              isAnswered
-                ? 'Avanzar a la siguiente pregunta'
-                : 'Saltar esta pregunta y ver la justificación sin penalizar tu progreso'
-            }
-            className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-2xl font-bold text-sm sm:text-base shadow-md transition-[background-color,border-color,transform,opacity] duration-150 ease-[var(--ease-out)] flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
-              isAdvancing ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
-            } ${
-              isAnswered
-                ? currentLevelCorrect >= levelTarget
+        {/* ── BOTONES PRINCIPALES: MOSTRAR RESPUESTA vs SALTAR / SIGUIENTE PREGUNTA ── */}
+        <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3 mb-3 sm:mb-4 w-full max-w-full min-w-0">
+          {!isAnswered ? (
+            <>
+              <button
+                type="button"
+                onClick={handleGiveUp}
+                disabled={isAdvancing}
+                title="Revela la respuesta correcta y agenda repaso de este concepto"
+                className={`active-press flex-1 sm:flex-none justify-center px-5 sm:px-6 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm shadow-sm transition-[background-color,border-color,transform,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer ${
+                  isAdvancing ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
+                } ${
+                  theme === 'dark'
+                    ? 'bg-slate-800/90 hover:bg-slate-700/90 border border-slate-600/80 hover:border-slate-500 text-white'
+                    : theme === 'kitty'
+                    ? 'bg-pink-100 hover:bg-pink-200 border border-pink-300 text-pink-950'
+                    : 'bg-white hover:bg-slate-100 border border-slate-300 text-slate-900'
+                }`}
+              >
+                <Eye className="w-4 h-4 shrink-0" />
+                <span>Mostrar respuesta</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleSkipQuestion}
+                disabled={isAdvancing}
+                title="Saltar pregunta ahora sin afectar tu precisión ni estadísticas"
+                className={`active-press justify-center px-5 sm:px-6 py-2.5 sm:py-3 rounded-2xl font-semibold text-xs sm:text-sm transition-[background-color,border-color,transform,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer border ${
+                  isAdvancing ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
+                } ${
+                  theme === 'dark'
+                    ? 'bg-white/[0.03] hover:bg-white/[0.08] border-white/10 text-slate-300 hover:text-white'
+                    : theme === 'kitty'
+                    ? 'bg-white/80 hover:bg-pink-50 border-pink-200 text-pink-700'
+                    : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <span>Saltar</span>
+                <SkipForward className="w-4 h-4 shrink-0" />
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={handleNext}
+              disabled={isAdvancing}
+              title="Avanzar a la siguiente pregunta"
+              className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-2xl font-bold text-sm sm:text-base shadow-md transition-[background-color,border-color,transform,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
+                isAdvancing ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
+              } ${
+                currentLevelCorrect >= levelTarget
                   ? 'bg-gradient-to-r from-amber-400 to-amber-300 text-zinc-950 shadow-amber-500/20 font-extrabold hover:from-amber-300 hover:to-amber-200'
                   : theme === 'dark'
                   ? 'bg-white hover:bg-zinc-200 text-zinc-950 shadow-black/40'
                   : theme === 'kitty'
                   ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-pink-500/25'
                   : 'thea-glass-card thea-glass-pill-hover border text-zinc-950'
-                : theme === 'dark'
-                ? 'bg-slate-800/90 hover:bg-slate-700/90 border border-slate-600/80 hover:border-slate-500 text-white shadow-black/40'
-                : theme === 'kitty'
-                ? 'bg-pink-100 hover:bg-pink-200 border-2 border-pink-300 hover:border-pink-400 text-black shadow-xs'
-                : 'bg-white hover:bg-slate-100 border-2 border-slate-300 hover:border-slate-400 text-black shadow-xs'
-            }`}
-            style={{
-              boxShadow:
-                !isAnswered
-                  ? theme === 'light'
-                    ? '0 1px 3px rgba(0,0,0,0.06), inset 0 1px 0 rgba(255,255,255,0.9)'
-                    : theme === 'kitty'
-                    ? '0 1px 3px rgba(236,72,153,0.15), inset 0 1px 0 rgba(255,255,255,0.9)'
-                    : '0 2px 6px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.1)'
-                  : undefined,
-            }}
-          >
-            <span>
-              {isAnswered
-                ? currentLevelCorrect >= levelTarget
-                  ? (level < 3 ? `Avanzar al Nivel ${level + 1}` : 'Finalizar Kit (Dominio Total)')
-                  : 'Siguiente pregunta'
-                : 'Saltar pregunta'}
-            </span>
-            {isAnswered ? (
+              }`}
+            >
+              <span>
+                {currentLevelCorrect >= levelTarget
+                  ? `Ver resumen del Nivel ${level}`
+                  : 'Siguiente pregunta'}
+              </span>
               <ArrowRight className="w-4 h-4 stroke-[2.5]" />
-            ) : (
-              <SkipForward
-                className={`w-4 h-4 stroke-[2.5] ${
-                  theme === 'dark' ? 'text-white' : 'text-black'
-                }`}
-              />
-            )}
-          </button>
+            </button>
+          )}
         </div>
 
         {/* ── ACTION ROW: HISTORIAL + FEEDBACK ────── */}
@@ -5322,6 +6051,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
               kitCategory={kit.category}
               onZoomImage={(asset) => setZoomAsset(asset)}
             />
+
+            {/* Acordeón bajo demanda "Profundizar más" (estilo LearnMore de Thea sin costo extra de cuota) */}
+            <div className="mt-3">
+              <LearnMoreAccordion
+                question={currentQ}
+                sourceContext={currentQ.sourceChunkText || currentQ.sourceExcerpt}
+                kitTitle={kit.title}
+                kitCategory={kit.category}
+              />
+            </div>
           </div>
         )}
             </>
@@ -5717,68 +6456,124 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
             </button>
           </div>
 
-          {/* Drawer Content */}
-          <div className="p-6 space-y-6 overflow-y-auto flex-1">
-            {/* 1. Selector de Nivel */}
+          {/* Drawer Content (Steerable Smart Study) */}
+          <div className="p-6 space-y-5 overflow-y-auto flex-1">
+            {/* 1. Selector de Modo / Nivel de Dificultad (Auto + 1/2/3) */}
             <div>
               <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2">
                 Nivel de Dificultad Académica
               </label>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSelectDifficultyMode('auto')}
+                  disabled={isGeneratingTargeted}
+                  className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer disabled:opacity-50 ${
+                    difficultyMode === 'auto'
+                      ? 'bg-rose-950/60 border-rose-400 text-white shadow-md ring-1 ring-rose-400/40'
+                      : 'bg-thea-surfaceLight border-thea-border text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <span className="text-[10px] uppercase font-bold text-rose-400 block mb-0.5">Adaptativo</span>
+                  <span className="text-xs font-bold block">Auto (Motor Socrático)</span>
+                  <span className="text-[10px] text-slate-400 block mt-0.5">Sube según tu fluidez</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => handleSelectDifficulty(1)}
                   disabled={isGeneratingTargeted}
-                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer disabled:opacity-50 ${
-                    targetLevel === 1
+                  className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer disabled:opacity-50 ${
+                    difficultyMode === 'easy'
                       ? 'bg-emerald-950/50 border-emerald-500 text-white shadow-md ring-1 ring-emerald-500/40'
                       : 'bg-thea-surfaceLight border-thea-border text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-0.5">
-                    <span className="text-[10px] uppercase font-bold text-emerald-400">Nivel 1</span>
-                  </div>
+                  <span className="text-[10px] uppercase font-bold text-emerald-400 block mb-0.5">Nivel 1</span>
                   <span className="text-xs font-bold block">Fundamentos</span>
-                  <span className="text-[10px] text-slate-400 block mt-1">Retención directa</span>
+                  <span className="text-[10px] text-slate-400 block mt-0.5">Retención directa</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => handleSelectDifficulty(2)}
                   disabled={isGeneratingTargeted}
-                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer disabled:opacity-50 ${
-                    targetLevel === 2
+                  className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer disabled:opacity-50 ${
+                    difficultyMode === 'medium'
                       ? 'bg-blue-950/50 border-blue-500 text-white shadow-md ring-1 ring-blue-500/40'
                       : 'bg-thea-surfaceLight border-thea-border text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-0.5">
-                    <span className="text-[10px] uppercase font-bold text-blue-400">Nivel 2</span>
-                  </div>
+                  <span className="text-[10px] uppercase font-bold text-blue-400 block mb-0.5">Nivel 2</span>
                   <span className="text-xs font-bold block">Aplicación</span>
-                  <span className="text-[10px] text-slate-400 block mt-1">Casos y causas</span>
+                  <span className="text-[10px] text-slate-400 block mt-0.5">Casos y causas</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => handleSelectDifficulty(3)}
                   disabled={isGeneratingTargeted}
-                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer relative disabled:opacity-50 ${
-                    targetLevel === 3
+                  className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer relative disabled:opacity-50 ${
+                    difficultyMode === 'hard'
                       ? 'bg-purple-950/60 border-amber-400 text-white shadow-md ring-1 ring-amber-400/50'
                       : 'bg-thea-surfaceLight border-thea-border text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-0.5">
-                    <span className="text-[10px] uppercase font-bold text-amber-400">Nivel 3</span>
-                  </div>
+                  <span className="text-[10px] uppercase font-bold text-amber-400 block mb-0.5">Nivel 3+</span>
                   <span className="text-xs font-bold block">Máximo</span>
-                  <span className="text-[10px] text-amber-300/80 block mt-1">Opciones Similares</span>
+                  <span className="text-[10px] text-amber-300/80 block mt-0.5">Opciones Similares</span>
                 </button>
               </div>
             </div>
 
-            {/* 2. Cuadro de Texto de Tema Concreto */}
+            {/* 2. Selector de Secciones del Documento */}
+            {documentSections.length > 1 && (
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                    Secciones del Documento
+                  </label>
+                  <span className="text-[11px] text-slate-400 tabular-nums">
+                    {selectedSectionIndices.length === 0
+                      ? 'Todas'
+                      : `${selectedSectionIndices.length} selec.`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSectionIndices([])}
+                    className={`px-3 py-1 rounded-full text-[11px] font-semibold border transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
+                      selectedSectionIndices.length === 0
+                        ? 'bg-rose-600 border-rose-500 text-white'
+                        : 'bg-thea-surfaceLight border-thea-border text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Todo
+                  </button>
+                  {documentSections.map(sec => {
+                    const active = selectedSectionIndices.includes(sec.index);
+                    return (
+                      <button
+                        key={sec.index}
+                        type="button"
+                        onClick={() => toggleSectionFocus(sec.index)}
+                        title={sec.title}
+                        className={`px-3 py-1 rounded-full text-[11px] font-semibold border transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer truncate max-w-[190px] ${
+                          active
+                            ? 'bg-rose-600 border-rose-500 text-white'
+                            : 'bg-thea-surfaceLight border-thea-border text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {sec.index}. {sec.title}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 3. Cuadro de Texto de Tema Concreto */}
             <div>
               <div className="flex items-center justify-between mb-2">
                 <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
@@ -5797,32 +6592,96 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                       handleGenerateTargetedQuestions();
                     }
                   }}
-                  placeholder="Ej: Mecanismo de acción, Diagnóstico diferencial, Artículos..."
-                  className="w-full px-4 py-3 rounded-2xl bg-thea-surfaceLight border border-thea-border text-base md:text-sm text-white placeholder-slate-500 focus:outline-hidden focus:border-amber-500/80 transition-colors"
+                  placeholder="Ej: Mecanismo de acción, Diagnóstico diferencial..."
+                  className="w-full px-4 py-2.5 rounded-2xl bg-thea-surfaceLight border border-thea-border text-base md:text-sm text-white placeholder-slate-500 focus:outline-hidden focus:border-amber-500/80 transition-colors"
                 />
               </div>
             </div>
 
-            {/* 3. Interruptor de Preguntas Abiertas */}
-            <div className="bg-thea-surfaceLight/60 p-3.5 rounded-2xl border border-thea-border">
-              <div className="flex items-center justify-between py-1">
-                <div className="pr-3">
-                  <span className="text-xs font-bold text-white block">Preguntas Abiertas Cortas</span>
-                  <span className="text-[10px] text-slate-400 block mt-0.5">Escribe tu respuesta y la IA evalúa la similitud conceptual</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => toggleTypeFilter('shortAnswer')}
-                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    typeFilters.shortAnswer ? 'bg-violet-600' : 'bg-slate-700'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ease-in-out ${
-                      typeFilters.shortAnswer ? 'translate-x-5' : 'translate-x-0'
-                    }`}
-                  />
-                </button>
+            {/* 4. Indicaciones Personalizadas (Steerable Directions) */}
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                  Indicaciones para la IA
+                </label>
+                <span className="text-[11px] text-slate-500 tabular-nums">
+                  {customDirections.length}/400
+                </span>
+              </div>
+              <textarea
+                rows={2}
+                maxLength={400}
+                value={customDirections}
+                onChange={e => setCustomDirections(e.target.value)}
+                placeholder="Ej: Enfócate en dosis, excepciones y diferencias entre tratamientos..."
+                className="w-full px-3.5 py-2.5 rounded-2xl bg-thea-surfaceLight border border-thea-border text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-hidden focus:border-amber-500/80 transition-colors resize-none"
+              />
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {[
+                  'Casos clínicos aplicados',
+                  'Cifras y criterios exactos',
+                  'Diagnóstico diferencial',
+                ].map(chip => (
+                  <button
+                    key={chip}
+                    type="button"
+                    onClick={() =>
+                      setCustomDirections(prev => {
+                        const clean = prev.trim();
+                        if (clean.toLowerCase().includes(chip.toLowerCase())) return prev;
+                        return (clean ? `${clean}. ${chip}` : chip).slice(0, 400);
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 text-slate-300 hover:text-white transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer"
+                  >
+                    + {chip}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* 5. Formatos de Pregunta (Combinación libre, mín. 1 activo) */}
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                  Formatos de Pregunta
+                </label>
+                <span className="text-[11px] text-slate-500">Combinación libre</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { key: 'multipleChoice', label: 'Opción Múltiple', sub: '4 alternativas A-D' },
+                    { key: 'trueFalse', label: 'Verdadero / Falso', sub: 'Juicio declarativo' },
+                    { key: 'practical', label: 'Interactivas', sub: 'Ordenar, pares, huecos' },
+                    { key: 'shortAnswer', label: 'Respuesta Corta', sub: 'Abierta + voz IA' },
+                  ] as Array<{ key: keyof SmartStudyTypeFilters; label: string; sub: string }>
+                ).map(fmt => {
+                  const active = typeFilters[fmt.key];
+                  return (
+                    <button
+                      key={fmt.key}
+                      type="button"
+                      onClick={() => toggleTypeFilter(fmt.key)}
+                      aria-pressed={active}
+                      className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
+                        active
+                          ? 'bg-violet-600/20 border-violet-400/70 text-white'
+                          : 'bg-thea-surfaceLight/50 border-thea-border text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold block">{fmt.label}</span>
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            active ? 'bg-emerald-400' : 'bg-slate-600'
+                          }`}
+                        />
+                      </div>
+                      <span className="text-[10px] text-slate-400 block mt-0.5">{fmt.sub}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -5842,16 +6701,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                     const q = resolveNextQuestion(activePracticeLevel, 0, false, [], currentQ.id);
                     setCurrentQuestion(q);
                     lastQId.current = q.id;
-                    setSelectedOption(null);
-                    setSelectedMultiIndices([]);
-                    setActiveMatchingTerm(null);
-                    setMatchingPairsMap({});
-                    setMatchingChecked(false);
-                    setPlacedChips([]);
-                    setDragDropChecked(false);
-                    setIsAnswered(false);
-                    setIsCurrentCorrect(null);
-                    setShortAnswerInput('');
+                    resetQuestionAnswerState(q);
                     persistSessionSnapshot({
                       currentIndex: 0,
                       currentQuestionId: q.id,
@@ -5862,6 +6712,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                       matchingChecked: false,
                       placedChips: [],
                       dragDropChecked: false,
+                      orderingOrder:
+                        q.type === 'ordering' && q.orderingItems && q.orderingItems.length >= 3
+                          ? createDeterministicDerangedOrder(q.orderingItems, `${q.id}_${nextSeed}`)
+                          : [],
+                      orderingChecked: false,
                       isAnswered: false,
                       isCurrentCorrect: null,
                       shortAnswerInput: '',
@@ -5876,7 +6731,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, onU
                     });
                     setShowConfigDrawer(false);
                   }}
-                  className="w-full p-3.5 rounded-2xl border border-thea-border bg-thea-surfaceLight text-slate-300 hover:text-white hover:border-violet-500/50 flex items-center justify-center gap-2 text-xs font-bold cursor-pointer transition-all active:scale-[0.98]"
+                  className="w-full p-3.5 rounded-2xl border border-thea-border bg-thea-surfaceLight text-slate-300 hover:text-white hover:border-violet-500/50 flex items-center justify-center gap-2 text-xs font-bold cursor-pointer transition-[transform,border-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97]"
                 >
                   <Shuffle className="w-4 h-4 text-violet-400" />
                   <span>Barajar Preguntas</span>

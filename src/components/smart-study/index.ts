@@ -15,3 +15,9 @@ export type { TrueFalseRendererProps } from './TrueFalseRenderer';
 
 export { ShortAnswerRenderer } from './ShortAnswerRenderer';
 export type { ShortAnswerRendererProps } from './ShortAnswerRenderer';
+
+export { OrderingRenderer } from './OrderingRenderer';
+export type { OrderingRendererProps } from './OrderingRenderer';
+
+export { LearnMoreAccordion } from './LearnMoreAccordion';
+export type { LearnMoreAccordionProps } from './LearnMoreAccordion';

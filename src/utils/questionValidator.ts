@@ -207,6 +207,13 @@ export function explainQuestionNonCompliance(q: any): string | null {
   if (typeof q.idealAnswer === 'string' && isNonAcademicMetaTrivia(q.idealAnswer, null, hasAttachedVisual)) {
     return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
   }
+  const rawOrderCheck = q.orderingItems || q.elementos_ordenados;
+  if (
+    Array.isArray(rawOrderCheck) &&
+    rawOrderCheck.some((it: unknown) => typeof it === 'string' && isNonAcademicMetaTrivia(it, null, hasAttachedVisual))
+  ) {
+    return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
+  }
   if (!isValidQuestionStem(q.question, q.topic, hasAttachedVisual)) {
     return 'El enunciado de la pregunta es demasiado corto, genérico o está incompleto';
   }
@@ -341,6 +348,25 @@ export function explainQuestionNonCompliance(q: any): string | null {
     const keys = Array.isArray(q.keyPoints) ? q.keyPoints : [];
     if (ideal.length < 5 && keys.length === 0) {
       return 'Pregunta de respuesta corta sin respuesta modelo ni puntos clave';
+    }
+    return null;
+  }
+
+  if (type === 'ordering') {
+    const items = q.orderingItems || q.elementos_ordenados;
+    if (!Array.isArray(items) || items.length < 3 || items.length > 6) {
+      return `Tipo ordering requiere entre 3 y 6 pasos secuenciales (tiene ${items?.length || 0})`;
+    }
+    const seen = new Set<string>();
+    for (let i = 0; i < items.length; i++) {
+      if (typeof items[i] !== 'string' || items[i].trim().length < 3 || isPlaceholderOption(items[i])) {
+        return `Elemento de secuencia ${i + 1} vacío o marcador inválido`;
+      }
+      const key = items[i].trim().toLowerCase();
+      if (seen.has(key)) {
+        return `Elemento de secuencia ${i + 1} duplicado ("${items[i]}")`;
+      }
+      seen.add(key);
     }
     return null;
   }
@@ -743,6 +769,30 @@ export function repairQuestionStructure(q: Question): Question {
       question: promptText.length >= 15 ? promptText : 'Completa los espacios en blanco del siguiente enunciado:',
       templateSentence: template,
     };
+  }
+
+  // 6. Normalización de ordenamiento (ordering)
+  if (currentType === 'ordering' || Array.isArray(q.orderingItems)) {
+    const rawItems = q.orderingItems || (q as any).elementos_ordenados || [];
+    if (Array.isArray(rawItems) && rawItems.length >= 3) {
+      const cleanedItems = rawItems
+        .map((it: any) =>
+          sanitizeOptionText(String(it || ''))
+            .replace(/^(?:Paso|Etapa|Fase)\s+\d+\s*[:.\-]\s*/i, '')
+            .trim()
+        )
+        .filter((it: string) => it.length >= 3 && !isPlaceholderOption(it));
+      return {
+        ...q,
+        type: 'ordering',
+        question:
+          promptText.length >= 15
+            ? promptText
+            : 'Ordena cronológica o secuencialmente los siguientes pasos:',
+        orderingItems: cleanedItems,
+        orderingHint: q.orderingHint,
+      };
+    }
   }
 
   return {

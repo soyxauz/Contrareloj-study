@@ -38,6 +38,16 @@ import {
   cleanOcrOutputText,
   shouldInvertForDarkSlide,
 } from '../src/services/ocrService';
+import {
+  computeDynamicChunkCap,
+  scoreMatchingAttempt,
+  scoreMultiSelectAttempt,
+  scoreOrderingAttempt,
+  classifyShortAnswerStatus,
+  createDeterministicDerangedOrder,
+  computeLevelProgressSummary,
+  resolveAdaptiveDifficultyForMode,
+} from '../src/engine/smartStudyPlanner';
 
 function makeChunks(count: number, bodySize: number = 420): DocumentChunk[] {
   return Array.from({ length: count }, (_, idx) => {
@@ -1139,6 +1149,146 @@ function makeQuestion(id: string, chunkId: string, diff: 'easy' | 'medium' | 'ha
   assert.equal(freshChunkPenalty, 0, 'Chunk y sección completamente distintos deben tener penalización 0');
 
   console.log('✓ 15. Planificación 1-a-1 por fragmento, orden espaciado, deduplicación semántica, intercalado y penalización por segmento verificados');
+}
+
+// 16. Motor estilo Thea: ordenamiento secuencial, cupo dinámico por rondas, puntuación parcial, resúmenes y dificultad adaptativa L4+
+{
+  // 16a. Cupo dinámico por rondas (computeDynamicChunkCap)
+  assert.equal(computeDynamicChunkCap([], makeChunks(14).map(c => c.id), true), 1, 'Creación inicial >=12 chunks debe limitar a 1');
+  assert.equal(computeDynamicChunkCap([], makeChunks(6).map(c => c.id), true), 2, 'Creación inicial <12 chunks permite 2');
+  const ids3 = ['c1', 'c2', 'c3'];
+  assert.equal(computeDynamicChunkCap([], ids3, false), 1, 'Sin preguntas previas debe empezar en ronda 1');
+  const qRound1: Question[] = ids3.map((cid, i) => ({
+    id: `r1-${i}`,
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Tema',
+    sourceChunkId: cid,
+    question: `¿Pregunta ${i}?`,
+    options: ['Opción válida uno completa', 'Opción válida dos completa', 'Opción válida tres completa', 'Opción válida cuatro completa'],
+    correctIndex: 0,
+    explanation: 'Explicación clínica.',
+  }));
+  assert.equal(computeDynamicChunkCap(qRound1, ids3, false), 2, 'Cuando todos los chunks tienen 1 pregunta, sube el cupo a 2 (ronda 2)');
+  const qRound2 = [
+    ...qRound1,
+    ...ids3.map((cid, i) => ({ ...qRound1[0], id: `r2-${i}`, sourceChunkId: cid })),
+  ];
+  assert.equal(computeDynamicChunkCap(qRound2, ids3, false), 3, 'Cuando todos los chunks tienen 2 preguntas, sube el cupo a 3');
+
+  // 16b. Desordenamiento determinista (createDeterministicDerangedOrder) para n = 3, 4, 5
+  for (const n of [3, 4, 5]) {
+    const steps = Array.from({ length: n }, (_, i) => `Fase clínica ${i + 1}`);
+    const orderA = createDeterministicDerangedOrder(steps, `seed-n-${n}`);
+    const orderB = createDeterministicDerangedOrder(steps, `seed-n-${n}`);
+    assert.deepEqual(orderA, orderB, `Debe ser determinista para n=${n}`);
+    assert.equal(orderA.length, n);
+    assert.equal(new Set(orderA).size, n, 'Permutación debe contener todos los índices sin duplicados');
+    const isIdentity = orderA.every((val, pos) => val === pos);
+    assert.equal(isIdentity, false, `La permutación inicial para n=${n} nunca puede coincidir con [0..n-1]`);
+  }
+
+  // 16c. Puntuación de Ordering, Matching, Multi-Select y Short Answer
+  const orderingItems4 = ['Paso 1', 'Paso 2', 'Paso 3', 'Paso 4'];
+  const ordPerfect = scoreOrderingAttempt(orderingItems4, [0, 1, 2, 3]);
+  assert.equal(ordPerfect.score, 1);
+  assert.equal(ordPerfect.status, 'correct');
+
+  const ordPartial = scoreOrderingAttempt(orderingItems4, [0, 1, 3, 2]);
+  assert.equal(ordPartial.correctPositions, 2);
+  assert.equal(ordPartial.score, 0.5);
+  assert.equal(ordPartial.status, 'partial');
+
+  const ordZero = scoreOrderingAttempt(orderingItems4, [1, 2, 3, 0]);
+  assert.equal(ordZero.correctPositions, 0);
+  assert.equal(ordZero.score, 0);
+  assert.equal(ordZero.status, 'incorrect');
+
+  const matchPartial = scoreMatchingAttempt(
+    [
+      { term: 'A', definition: 'Def A' },
+      { term: 'B', definition: 'Def B' },
+      { term: 'C', definition: 'Def C' },
+    ],
+    { A: 'Def A', B: 'Def B', C: 'Def A' }
+  );
+  assert.equal(matchPartial.correctCount, 2);
+  assert.equal(matchPartial.status, 'partial');
+
+  const msPartial = scoreMultiSelectAttempt([0, 2], [0]);
+  assert.equal(msPartial.matchedCorrect, 1);
+  assert.equal(msPartial.status, 'partial');
+
+  assert.equal(classifyShortAnswerStatus({ similarity: 85, isCorrect: true }), 'correct');
+  assert.equal(classifyShortAnswerStatus({ similarity: 50, isCorrect: false }), 'partial');
+  assert.equal(classifyShortAnswerStatus({ similarity: 20, isCorrect: false }), 'incorrect');
+
+  // 16d. Validador de preguntas Ordering (acepta válidas y rechaza inválidas/duplicadas/meta-trivia)
+  const validOrderingQ: Question = {
+    id: 'ord-valid-1',
+    type: 'ordering',
+    difficulty: 'medium',
+    topic: 'Cascada fisiopatológica renal',
+    question: '¿Cuál es el orden cronológico correcto desde el estímulo inicial hasta la respuesta compensatoria renal?',
+    orderingItems: [
+      'Disminución del flujo sanguíneo aferente renal',
+      'Liberación de renina por células yuxtaglomerulares',
+      'Conversión de angiotensinógeno a angiotensina I',
+      'Vasoconstricción sistémica y retención de sodio',
+    ],
+    explanation: 'Eje renina-angiotensina-aldosterona paso a paso.',
+  };
+  assert.equal(isQuestionCompliantWithStandard(validOrderingQ), true, 'Ordering válida debe aprobar el validador');
+
+  const repairedNumberedOrd = repairQuestionStructure({
+    ...validOrderingQ,
+    id: 'ord-numbered',
+    orderingItems: [
+      '1) Estímulo inicial en mácula densa',
+      '2. Secreción hormonal yuxtaglomerular',
+      '3 - Vasoconstricción eferente sostenida',
+    ],
+  });
+  assert.equal(repairedNumberedOrd.orderingItems?.[0].startsWith('1)'), false, 'Debe limpiar prefijos numéricos');
+
+  const shortOrderingQ: Question = { ...validOrderingQ, id: 'ord-short', orderingItems: ['Uno', 'Dos'] };
+  assert.equal(isQuestionCompliantWithStandard(shortOrderingQ), false, 'Ordering con <3 pasos debe rechazarse');
+
+  const dupOrderingQ: Question = { ...validOrderingQ, id: 'ord-dup', orderingItems: ['Paso A', 'Paso B', 'paso a'] };
+  assert.equal(isQuestionCompliantWithStandard(dupOrderingQ), false, 'Ordering con pasos duplicados debe rechazarse');
+
+  const placeholderOrderingQ: Question = { ...validOrderingQ, id: 'ord-ph', orderingItems: ['Opción A', 'Paso B válida', 'Paso C válido'] };
+  assert.equal(isQuestionCompliantWithStandard(placeholderOrderingQ), false, 'Ordering con placeholders debe rechazarse');
+
+  const metaOrderingQ: Question = {
+    ...validOrderingQ,
+    id: 'ord-meta',
+    orderingItems: ['Diapositiva 1 de portada', 'Sección 2 del índice', 'Diapositiva final de gracias'],
+  };
+  assert.equal(isQuestionCompliantWithStandard(metaOrderingQ), false, 'Ordering sobre meta-diapositivas debe rechazarse');
+
+  // 16e. Resumen de Nivel excluyendo 'skip' y dificultad adaptativa Nivel 4+
+  const summary = computeLevelProgressSummary({
+    completedLevel: 2,
+    history: [
+      { questionId: 'h1', topic: 'Fisiología glomerular', level: 2, isCorrect: true, score: 1, actionType: 'answer' },
+      { questionId: 'h2', topic: 'Fisiología glomerular', level: 2, isCorrect: true, score: 1, actionType: 'answer' },
+      { questionId: 'h3', topic: 'Fármacos diuréticos', level: 2, isCorrect: false, score: 0.5, actionType: 'answer' },
+      { questionId: 'h4', topic: 'Tema saltado sin penalización', level: 2, isCorrect: false, score: 0, actionType: 'skip' },
+      { questionId: 'h5', topic: 'Otro nivel', level: 1, isCorrect: true, score: 1, actionType: 'answer' },
+    ],
+  });
+  assert.equal(summary.questionsAnswered, 3, 'El resumen no debe contar preguntas con actionType=skip ni de otros niveles');
+  assert.equal(summary.averageAccuracyPercent, 83, 'Precisión debe promediar (1+1+0.5)/3 = 83%');
+  assert.ok(summary.strengths.includes('Fisiología glomerular'), 'Debe incluir Fisiología glomerular en Fortalezas');
+  assert.ok(summary.developingSkills.includes('Fármacos diuréticos'), 'Debe incluir Fármacos diuréticos en Habilidades en Desarrollo');
+  assert.equal(summary.developingSkills.some(s => s.includes('saltado')), false, 'Tema saltado no debe figurar en habilidades');
+
+  assert.equal(resolveAdaptiveDifficultyForMode('auto', 4, 1), 'hard', 'Nivel 4+ en modo auto debe exigir dificultad hard');
+  assert.equal(resolveAdaptiveDifficultyForMode('auto', 5, 2), 'hard', 'Nivel 5+ en modo auto debe exigir dificultad hard');
+  assert.equal(resolveAdaptiveDifficultyForMode('easy', 4, 3), 'easy', 'Modo explícito debe respetarse');
+
+  console.log('✓ 16. Motor tipo Thea (Ordering, cupo dinámico, puntuación parcial, skip real, resumen y Nivel 4+) verificado');
 }
 
 console.log('ALL SMART STUDY & ORAL DIVERSITY TESTS PASSED');

@@ -147,7 +147,12 @@ export function updateSocraticProfileOnAnswer(
   isCorrect: boolean,
   userAnswer: string,
   currentIndex: number,
-  poolSize?: number
+  poolSize?: number,
+  options?: {
+    score?: number;
+    timeSpentSeconds?: number;
+    actionType?: 'answer' | 'give-up';
+  }
 ): {
   updatedProfile: SocraticSessionProfile;
   interventionScheduled?: SocraticIntervention;
@@ -177,6 +182,9 @@ export function updateSocraticProfileOnAnswer(
   let newStatus: ConceptMastery['status'] = currentMastery.status;
   let scheduled: SocraticIntervention | undefined = undefined;
   let levelPromoted: (1 | 2 | 3) | undefined = undefined;
+  const numericScore = typeof options?.score === 'number' ? options.score : (isCorrect ? 1 : 0);
+  const isPartialAttempt = !isCorrect && numericScore >= 0.35 && numericScore < 0.9;
+  const isFastFluency = isCorrect && typeof options?.timeSpentSeconds === 'number' && options.timeSpentSeconds <= 10;
 
   // Si la pregunta respondida era una reformulación socrática, marcarla como completada
   if (question.isSocraticReformulation) {
@@ -206,7 +214,7 @@ export function updateSocraticProfileOnAnswer(
 
   if (isCorrect) {
     nextProfile.consecutiveCorrect = profile.consecutiveCorrect + 1;
-    newMasteryScore = Math.min(1.0, currentMastery.mastery + 0.25);
+    newMasteryScore = Math.min(1.0, currentMastery.mastery + (isFastFluency ? 0.30 : 0.25));
 
     // Elevación dinámica de complejidad en tiempo real
     if (
@@ -220,11 +228,12 @@ export function updateSocraticProfileOnAnswer(
       nextProfile.consecutiveCorrect = 0; // Reiniciar racha para calibrar nuevo nivel
     }
   } else {
-    // Manejo de Error: Se registra debilidad y se activa el protocolo socrático
+    // Manejo de Error (o acierto parcial): Se registra debilidad y se activa el protocolo socrático
     nextProfile.consecutiveCorrect = 0;
     nextProfile.totalErrorsEncountered = profile.totalErrorsEncountered + 1;
-    newMasteryScore = Math.max(0.05, currentMastery.mastery - 0.35);
-    newStatus = 'weakness';
+    const penaltyDelta = isPartialAttempt ? 0.15 : 0.35;
+    newMasteryScore = Math.max(0.05, currentMastery.mastery - penaltyDelta);
+    newStatus = isPartialAttempt ? 'learning' : 'weakness';
 
     // A1: Programar reaparición intercalada con espaciado dinámico inteligente
     // Kits muy pequeños (< 8 preguntas): 4 a 5 preguntas de separación

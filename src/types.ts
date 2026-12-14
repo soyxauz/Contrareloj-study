@@ -5,6 +5,7 @@ export type QuestionType =
   | 'multi-select'
   | 'matching'
   | 'drag-drop'
+  | 'ordering'
   | 'true-false'
   | 'image-labeling'
   | 'short-answer';
@@ -90,6 +91,10 @@ export interface Question {
   templateSentence?: string; // e.g. "El proceso de respiración celular ocurre en la {0} y genera {1}."
   blanksCorrect?: string[];  // ['mitocondria', 'ATP']
   wordBank?: string[];       // ['mitocondria', 'ATP', 'cloroplasto', 'glucógeno']
+
+  // Ordering (secuencia ordenada de pasos, fases o jerarquías)
+  orderingItems?: string[];  // Orden correcto [paso 1, paso 2, paso 3, ...]
+  orderingHint?: string;
 
   // Image & Diagram Labeling (mover/colocar cuadros de texto en partes de una imagen o diagrama)
   imageHotspots?: ImageLabelHotspot[];
@@ -258,7 +263,7 @@ export interface User {
 
 export interface SmartStudySessionState {
   currentIndex: number;
-  level: 1 | 2 | 3;
+  level: number;
   levelCorrectCount: number;
   errorQueue: Question[];
   scheduledErrorReviews?: Array<{ question: Question; targetIndex: number }>;
@@ -270,25 +275,31 @@ export interface SmartStudySessionState {
   matchingChecked: boolean;
   placedChips: (string | null)[];
   dragDropChecked: boolean;
+  orderingOrder?: number[];
+  orderingChecked?: boolean;
   isAnswered: boolean;
   isCurrentCorrect: boolean | null;
   activeTab: 'practice' | 'history';
   history: any[];
-  historyFilter: 'all' | 'correct' | 'incorrect';
+  historyFilter: 'all' | 'correct' | 'incorrect' | 'skipped';
   historyLevelFilter: number | 'all';
   questionsAnsweredTotal: number;
   totalErrorsReinforced: number;
   revealedQuestionIds?: string[];
-  levelCorrectCounts?: Record<1 | 2 | 3, number>;
+  levelCorrectCounts?: Record<number, number>;
   lastUpdated: number;
   currentQuestionId?: string;
   currentQuestion?: Question;
   shortAnswerInput?: string;
-  activePracticeLevel?: 1 | 2 | 3;
+  activePracticeLevel?: number;
   activePracticeDifficulty?: 'easy' | 'medium' | 'hard';
+  difficultyMode?: 'auto' | 'easy' | 'medium' | 'hard';
+  selectedSectionIndices?: number[] | null;
+  customDirections?: string;
   targetTopic?: string;
   seenQuestionIds?: string[];
   answeredQuestionIds?: string[];
+  skippedQuestionIds?: string[];
   resetAt?: number;
 }
 

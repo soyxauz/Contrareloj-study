@@ -241,38 +241,63 @@ export function sanitizeSmartStudySession(session: SmartStudySessionState | null
     };
   }
 
-  // Determinar el nivel real exacto ganado:
-  // Nivel 1: < 25 aciertos en L1
-  // Nivel 2: nivel 1 completado (>= 25) y nivel 2 en progreso (< 25)
-  // Nivel 3: niveles 1 y 2 completados (>= 25 cada uno)
-  let realLevel: 1 | 2 | 3 = 1;
+  // Nivel 4+ (Dominio continuo estilo Thea Uncapped): conservar contadores por nivel >= 4 cuando L1, L2 y L3 ya están en 25
+  const countsMap: Record<number, number> = {
+    1: Math.min(25, Math.max(0, l1)),
+    2: Math.min(25, Math.max(0, l2)),
+    3: Math.min(25, Math.max(0, l3)),
+  };
+
+  let realLevel: number = 1;
+  let extraSum = 0;
   if (l1 >= 25) {
     l1 = 25;
+    countsMap[1] = 25;
     if (l2 >= 25) {
       l2 = 25;
-      realLevel = 3;
+      countsMap[2] = 25;
+      if (l3 >= 25 && (session.level || 1) >= 4) {
+        l3 = 25;
+        countsMap[3] = 25;
+        realLevel = 4;
+        const maxStoredLvl = Math.max(4, session.level || 4);
+        for (let lv = 4; lv <= maxStoredLvl; lv++) {
+          const val = typeof session.levelCorrectCounts?.[lv] === 'number'
+            ? Math.min(25, Math.max(0, session.levelCorrectCounts[lv]))
+            : (lv === (session.level || 4) ? Math.min(25, Math.max(0, session.levelCorrectCount || 0)) : 25);
+          countsMap[lv] = val;
+          extraSum += val;
+          if (val >= 25 && lv < maxStoredLvl) {
+            realLevel = lv + 1;
+          } else {
+            realLevel = lv;
+            break;
+          }
+        }
+      } else {
+        realLevel = 3;
+      }
     } else {
       realLevel = 2;
       l3 = 0;
+      countsMap[3] = 0;
     }
   } else {
     realLevel = 1;
     l2 = 0;
     l3 = 0;
+    countsMap[2] = 0;
+    countsMap[3] = 0;
   }
 
-  const currentCount = realLevel === 1 ? l1 : (realLevel === 2 ? l2 : l3);
+  const currentCount = countsMap[realLevel] ?? 0;
 
   return {
     ...session,
     level: realLevel,
     levelCorrectCount: Math.min(25, Math.max(0, currentCount)),
-    levelCorrectCounts: {
-      1: Math.min(25, Math.max(0, l1)),
-      2: Math.min(25, Math.max(0, l2)),
-      3: Math.min(25, Math.max(0, l3)),
-    },
-    questionsAnsweredTotal: Math.max(answeredTotal, l1 + l2 + l3),
+    levelCorrectCounts: countsMap,
+    questionsAnsweredTotal: Math.max(answeredTotal, l1 + l2 + l3 + extraSum),
     answeredQuestionIds: Array.isArray((session as any).answeredQuestionIds)
       ? (session as any).answeredQuestionIds
       : Array.from(new Set(history.map((h: any) => h.questionId).filter(Boolean))),

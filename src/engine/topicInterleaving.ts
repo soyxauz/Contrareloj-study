@@ -331,6 +331,9 @@ function getEffectiveQuestionTextForDedup(q: Question): string {
   if (q.type === 'matching' && Array.isArray(q.matchingPairs) && q.matchingPairs.length > 0) {
     return q.matchingPairs.map(p => `${p.term} ${p.definition}`).join(' ').trim();
   }
+  if (q.type === 'ordering' && Array.isArray(q.orderingItems) && q.orderingItems.length > 0) {
+    return `${q.question || ''} ${q.orderingItems.join(' ')}`.trim();
+  }
   return (q.question || '').trim();
 }
 
@@ -345,6 +348,8 @@ function extractCoreAndAnswerTokens(q: Question, kitTitle?: string): Set<string>
     for (const idx of q.correctIndices) {
       if (q.options[idx]) parts.push(q.options[idx]);
     }
+  } else if (q.type === 'ordering' && Array.isArray(q.orderingItems)) {
+    parts.push(q.orderingItems.join(' '));
   } else if (q.type === 'short-answer') {
     if (q.idealAnswer) parts.push(q.idealAnswer);
     if (Array.isArray(q.keyPoints)) parts.push(q.keyPoints.join(' '));

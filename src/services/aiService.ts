@@ -8,6 +8,7 @@ import {
   explainStrictGeneratedQuestionLogicalDefect,
   filterCompliantQuestions,
   isPlaceholderMatchingValue,
+  isPlaceholderOption,
   repairQuestionStructure,
   sanitizeGeneratedQuestionDirectness,
   stripMetaDocumentReferences,
@@ -4128,6 +4129,45 @@ export function mergeRecalibratedLevelQuestions(
   return [...finalGenerated, ...preserved];
 }
 
+function sanitizeRawOrderingItems(rawItems: unknown): string[] | undefined {
+  if (!Array.isArray(rawItems)) return undefined;
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const raw of rawItems) {
+    const step = stripMetaDocumentReferences(
+      String(raw ?? '')
+        .replace(/«/g, '"')
+        .replace(/»/g, '"')
+        .replace(/^\s*(?:paso\s*)?\d+[\.\)\-:]\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
+    if (step.length < 3 || isPlaceholderOption(step)) continue;
+    const key = step.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(step);
+    if (cleaned.length >= 6) break;
+  }
+  return cleaned.length >= 3 ? cleaned : undefined;
+}
+
+function buildCustomDirectionsDirective(customDirections?: string, revisitRound?: number): string {
+  const parts: string[] = [];
+  const trimmed = String(customDirections || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+  if (trimmed) {
+    parts.push(
+      `\n- INDICACIÓN PERSONALIZADA DEL ESTUDIANTE (RESPETAR SIEMPRE SIN INVENTAR NI CONTRADECIR EL DOCUMENTO): "${trimmed}"`
+    );
+  }
+  if (typeof revisitRound === 'number' && revisitRound > 1) {
+    parts.push(
+      `\n- RONDA DE PROFUNDIZACIÓN #${revisitRound}: Estos fragmentos ya tuvieron una evaluación inicial. Formula preguntas desde un ÁNGULO DISTINTO (comparación, mecanismo detallado, excepción clínica, secuencia causal o caso práctico aplicado), sin repetir definiciones básicas ya vistas.`
+    );
+  }
+  return parts.join('');
+}
+
 /**
  * Construye una síntesis de respuesta correcta representativa para cualquier formato
  * (usada por la ficha explicativa y resumen de búsqueda) y enlaza evidencias RAG por tipo/par.
@@ -4138,6 +4178,7 @@ function buildFormatAwareAnswerSummary(params: {
   correctIndex: number;
   correctIndices?: number[];
   matchingPairs?: { term: string; definition: string }[];
+  orderingItems?: string[];
   templateSentence?: string;
   blanksCorrect?: string[];
   rawCorrectFlag?: any;
@@ -4149,6 +4190,7 @@ function buildFormatAwareAnswerSummary(params: {
     correctIndex,
     correctIndices,
     matchingPairs,
+    orderingItems,
     templateSentence,
     blanksCorrect,
     rawCorrectFlag,
@@ -4156,6 +4198,9 @@ function buildFormatAwareAnswerSummary(params: {
   } = params;
   if (qType === 'short-answer' && idealAnswer && idealAnswer.trim().length > 0) {
     return idealAnswer.trim();
+  }
+  if (qType === 'ordering' && Array.isArray(orderingItems) && orderingItems.length >= 3) {
+    return orderingItems.map((item, idx) => `${idx + 1}) ${item}`).join(' → ');
   }
   if (qType === 'true-false') {
     return rawCorrectFlag === 'B' || correctIndex === 1 ? 'Falso' : 'Verdadero';
@@ -4307,6 +4352,8 @@ function normalizeAuditedRepairItem(
     ? 'drag-drop'
     : rawType.includes('multi-select')
     ? 'multi-select'
+    : rawType.includes('order') || rawType.includes('orden') || rawType.includes('secuenc')
+    ? 'ordering'
     : rawType.includes('short-answer') || rawType.includes('abierta')
     ? 'short-answer'
     : 'multiple-choice';
@@ -4348,6 +4395,12 @@ function normalizeAuditedRepairItem(
   const wordBank = Array.isArray(p?.banco_palabras)
     ? p.banco_palabras.map((w: any) => String(w).trim())
     : orig.wordBank;
+  const orderingItems =
+    sanitizeRawOrderingItems(p?.elementos_ordenados ?? p?.orderingItems ?? p?.pasos_ordenados) || orig.orderingItems;
+  const orderingHint =
+    typeof (p?.pista_orden ?? p?.orderingHint) === 'string' && String(p?.pista_orden ?? p?.orderingHint).trim().length > 0
+      ? String(p?.pista_orden ?? p?.orderingHint).trim()
+      : orig.orderingHint;
   const idealAnswer = String(p?.respuesta_ideal || p?.idealAnswer || (qType === 'multiple-choice' ? finalOptions[finalCorrectIndex] : '') || orig.idealAnswer || '').trim();
 
   const correctAnswerSummary = buildFormatAwareAnswerSummary({
@@ -4356,9 +4409,11 @@ function normalizeAuditedRepairItem(
     correctIndex: finalCorrectIndex,
     correctIndices,
     matchingPairs,
+    orderingItems,
     templateSentence,
     blanksCorrect,
     rawCorrectFlag: p?.respuesta_correcta,
+    idealAnswer: qType === 'short-answer' ? idealAnswer : undefined,
   });
 
   const topic = String(p?.concepto_evaluado || p?.tema || orig.topic || 'Concepto Clínico').trim();
@@ -4383,10 +4438,12 @@ function normalizeAuditedRepairItem(
       difficulty: orig.difficulty || difficulty,
       topic,
       question: fullQuestion,
-      options: qType === 'short-answer' ? undefined : finalOptions,
-      correctIndex: qType === 'short-answer' ? undefined : finalCorrectIndex,
+      options: qType === 'short-answer' || qType === 'ordering' ? undefined : finalOptions,
+      correctIndex: qType === 'short-answer' || qType === 'ordering' ? undefined : finalCorrectIndex,
       correctIndices,
       matchingPairs,
+      orderingItems: qType === 'ordering' ? orderingItems : undefined,
+      orderingHint: qType === 'ordering' ? orderingHint : undefined,
       templateSentence,
       blanksCorrect,
       wordBank,
@@ -4600,6 +4657,7 @@ export function isQuestionGroundedInSourceText(q: Question, sourceText: string):
     q.idealAnswer || '',
     ...(Array.isArray(q.keyPoints) ? q.keyPoints : []),
     ...(Array.isArray(q.matchingPairs) ? q.matchingPairs.flatMap(p => [p.term, p.definition]) : []),
+    ...(Array.isArray(q.orderingItems) ? q.orderingItems : []),
     q.templateSentence || '',
     q.sourceExcerpt || '',
   ];
@@ -4641,7 +4699,17 @@ export async function generateAIPedagogicalQuestions(
     title?: string;
     category?: string;
   },
-  slotPlan?: PerQuestionChunkPlan
+  slotPlan?: PerQuestionChunkPlan,
+  customOptions?: {
+    customDirections?: string;
+    revisitRound?: number;
+    allowedTypes?: {
+      multipleChoice?: boolean;
+      shortAnswer?: boolean;
+      trueFalse?: boolean;
+      practical?: boolean;
+    };
+  }
 ): Promise<Question[]> {
   const settings = getAISettings();
   if (!settings.enabled) {
@@ -4673,9 +4741,10 @@ Para una experiencia pedagógica estimulante, sólida y variada, DEBES respetar 
 1. "multiple-choice" (OPCIÓN MÚLTIPLE CLÁSICA A, B, C, D): Representa aproximadamente el 45% del lote con 4 opciones equilibradas de alta calidad académica:
    - Preguntas afirmativas de comprensión directa, principios clave y deducción en casos prácticos (~80% de las de opción múltiple).
    - Preguntas de detección de concepto equivocado, afirmación falsa o elemento impostor (~15%-20% del total de opción múltiple: ej. '¿Cuál de los siguientes enunciados es FALSO respecto a...', 'Señala el concepto EQUIVOCADO sobre...', 'Todas las siguientes afirmaciones son correctas, EXCEPTO:').
-2. El 55% restante DEBE rotar de forma equilibrada entre los otros 5 formatos interactivos:
+2. El 55% restante DEBE rotar de forma equilibrada entre los otros 6 formatos interactivos:
    - "true-false": Afirmación conceptual declarativa directa para juzgar Verdadero o Falso ("opciones": { "A": "Verdadero", "B": "Falso" }, "respuesta_correcta": "A" o "B"). Prohibido redactarlo como selección múltiple ("¿Cuál de las siguientes...").
    - "matching": Emparejar conceptos (3 o 4 pares de "termino" breve <-> "definicion" exacta del texto).
+   - "ordering": Ordenar cronológica, causal o secuencialmente entre 3 y 5 pasos o fases del documento ("elementos_ordenados": ["Primer paso...", "Segundo paso...", "Tercer paso..."], EN EL ORDEN CORRECTO DE PRINCIPIO A FIN y sin prefijos numéricos, opcionalmente con "pista_orden"). Úsala cuando existan etapas, algoritmos, cascadas o jerarquías.
    - "drag-drop": Completar espacios en blanco ("oracion_plantilla" con {0}, {1}, "huecos_correctos" y "banco_palabras" con distractores).
    - "multi-select": Selección múltiple sobre una lista de 4 o 5 afirmaciones donde exactamente 2 son correctas ("opciones_multiples" e "indices_correctos").
    - "short-answer": Pregunta abierta de respuesta corta que exige formular o explicar brevemente una causa, criterio, cifra o mecanismo clave, incluyendo "respuesta_modelo" (1 a 3 frases claras) y "puntos_clave" (lista de 2 a 4 conceptos imprescindibles).
@@ -4720,7 +4789,7 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:
       "chunk_id_origen": "ID del fragmento origen (ej: chk-0-abc)",
       "dificultad": "easy | medium | hard",
       "angulo_cognitivo": "definicion | mecanismo | caso_practico | comparacion | dato_exacto | excepcion | secuencia",
-      "tipo": "multiple-choice | matching | drag-drop | multi-select | true-false | short-answer",
+      "tipo": "multiple-choice | matching | ordering | drag-drop | multi-select | true-false | short-answer",
       "longitud_enunciado": "corto (75% del lote) | extenso_caso (25% del lote)",
       "concepto_evaluado": "Subtema granular específico y distintivo (ej: Fisiopatología Celular, Criterios Diagnósticos, Mecanismo de Biguanidas, Secretagogos, Factores de Riesgo). NUNCA repitas el mismo concepto para todas las preguntas ni uses el título general del kit.",
       "pregunta": "Enunciado completo de la pregunta. Si es un caso clínico o supuesto práctico, incluye primero el caso con todos sus datos y síntomas antes del signo de interrogación final (resalta con **...** la parte nuclear de la pregunta)",
@@ -4748,6 +4817,8 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:
       "banco_palabras": ["término 1", "término 2", "distractor 1", "distractor 2"],
       "respuesta_modelo": "Respuesta modelo concisa de 1 a 3 frases (obligatoria si tipo es short-answer).",
       "puntos_clave": ["Punto clave 1", "Punto clave 2"],
+      "elementos_ordenados": ["Paso 1 correcto", "Paso 2 correcto", "Paso 3 correcto", "Paso 4 correcto"],
+      "pista_orden": "Criterio breve de ordenamiento (obligatorio si tipo es ordering).",
       "cita_textual_exacta": "Oración o pasaje textual exacto y específico del documento (copiado verbatim) que fundamenta y responde directamente esta pregunta.",
       "verificacion_fidelidad": "Confirmación breve de qué afirma el documento y por qué la respuesta marcada coincide sin contradicción.",
       "retroalimentacion": {
@@ -4834,18 +4905,32 @@ REGLA ESTRICTA DE RETROALIMENTACIÓN (BÚSQUEDA FACTUAL EXTERNA):
     : '';
 
   const slotPlanDirective = hasSlotPlan ? slotPlan!.promptDirective : '';
+  const customDirectionsDirective = buildCustomDirectionsDirective(
+    customOptions?.customDirections,
+    customOptions?.revisitRound
+  );
+  const allowedList: string[] = [];
+  if (customOptions?.allowedTypes) {
+    if (customOptions.allowedTypes.multipleChoice !== false) allowedList.push('"multiple-choice"');
+    if (customOptions.allowedTypes.trueFalse !== false) allowedList.push('"true-false"');
+    if (customOptions.allowedTypes.practical !== false) allowedList.push('"matching"', '"ordering"', '"drag-drop"', '"multi-select"');
+    if (customOptions.allowedTypes.shortAnswer !== false) allowedList.push('"short-answer"');
+  }
+  const allowedTypesDirective = allowedList.length > 0
+    ? `\n- FORMATOS PERMITIDOS POR EL ESTUDIANTE: Genera preguntas ÚNICAMENTE usando estos tipos: ${allowedList.join(', ')}.`
+    : '';
 
   const userPrompt = `PARÁMETROS DE ENTRADA:
 - Texto fuente a analizar (cobertura integral de diapositivas y páginas):
 ${sourceRepresentation}
 
 - Cantidad exacta de preguntas a generar: ${effectiveCount}
-- Nivel de exigencia: ${difficulty.toUpperCase()}${sectionDirective}${slotPlanDirective}${exclusionDirective}${stemsDirective}
+- Nivel de exigencia: ${difficulty.toUpperCase()}${sectionDirective}${slotPlanDirective}${customDirectionsDirective}${allowedTypesDirective}${exclusionDirective}${stemsDirective}
 - DIVERSIDAD CONCEPTUAL E INTERNA ESTRICTA: Cada pregunta del lote DEBE evaluar un concepto, dato, tabla o mecanismo DIFERENTE y un "angulo_cognitivo" distinto al de las demás. Asigna un "chunk_id_origen" diferente por pregunta siempre que haya varios fragmentos.
 - COBERTURA COMPLETA OBLIGATORIA: Distribuye las preguntas de manera equilibrada a lo largo de TODOS los fragmentos presentados (desde el inicio, pasando por el desarrollo intermedio, hasta el cierre), dando máxima prioridad a los fragmentos [FRAGMENTO PRIORITARIO SIN EVALUAR].
 - PROPORCIÓN Y VARIEDAD BALANCEADA:
   * Aproximadamente el 45% del lote DEBE ser "multiple-choice" con 4 opciones (A, B, C, D), priorizando preguntas afirmativas de comprensión directa y deducción, con presencia moderada (~15%-20%) de preguntas de afirmación falsa o concepto equivocado.
-  * El 55% restante DEBE ser una rotación variada y balanceada entre "matching", "true-false", "multi-select", "drag-drop" y "short-answer" (en "short-answer" incluye siempre "respuesta_modelo" y "puntos_clave").
+  * El 55% restante DEBE ser una rotación variada y balanceada entre "matching", "ordering", "true-false", "multi-select", "drag-drop" y "short-answer" (en "short-answer" incluye siempre "respuesta_modelo" y "puntos_clave"; en "ordering" incluye "elementos_ordenados" en orden correcto de principio a fin).
 - AUTOSUFICIENCIA Y CONTEXTO COMPLETO: Todo caso clínico, supuesto de hecho o viñeta analítica DEBE incluir la descripción completa y autosuficiente con todos sus datos y síntomas en el campo "pregunta" ANTES del signo de interrogación. Queda TERMINANTEMENTE PROHIBIDO formular preguntas sobre "este paciente", "dicha paciente" o "el caso anterior" sin haber descrito al paciente o los hechos completos en el propio enunciado.
 - REGLA ESTRICTA PARA "drag-drop": La propiedad "pregunta" DEBE ser una instrucción ("Completa los espacios en blanco del siguiente enunciado:" o "Completa los espacios en blanco sobre **[concepto]**:"). NUNCA pongas {0} o {1} en "pregunta". La oración con los huecos {0}, {1} DEBE ir en "oracion_plantilla", las palabras correctas en orden en "huecos_correctos" y todas las palabras con 2-3 distractores en "banco_palabras". OBLIGATORIO: Cada espacio en blanco {0}, {1} DEBE estar separado por al menos 2 o 3 palabras descriptivas del texto; NUNCA coloques dos o tres espacios consecutivos ({0} {1} {2}) juntos.
 - TRADUCCIÓN OBLIGATORIA A ESPAÑOL: Si el texto fuente está en inglés u otro idioma, formula y responde TODAS las preguntas, opciones, alternativas y justificaciones 100% EN ESPAÑOL académico.
@@ -4898,13 +4983,28 @@ Genera el JSON completo respetando la estructura exigida:`;
 
       let qType: Question['type'] = 'multiple-choice';
 
+      const orderingItems = sanitizeRawOrderingItems(
+        p.elementos_ordenados ?? p.orderingItems ?? p.pasos_ordenados
+      );
+      const orderingHint =
+        typeof (p.pista_orden ?? p.orderingHint) === 'string' && String(p.pista_orden ?? p.orderingHint).trim().length > 0
+          ? String(p.pista_orden ?? p.orderingHint).trim()
+          : undefined;
+      const isExplicitOrdering =
+        detectedType.includes('order') ||
+        detectedType.includes('orden') ||
+        detectedType.includes('secuenc');
+      const hasValidOrdering = Boolean(orderingItems && orderingItems.length >= 3);
+
       const hasValidMatching = Array.isArray(p.pares_emparejamiento) && p.pares_emparejamiento.length >= 2;
       const hasValidDragDrop = Boolean(
         (templateSentence && blanksCorrect && blanksCorrect.length > 0 && /\{\d+\}/.test(templateSentence)) ||
         (hasPlaceholders && blanksCorrect && blanksCorrect.length > 0)
       );
 
-      if (hasValidMatching) {
+      if (isExplicitOrdering && hasValidOrdering) {
+        qType = 'ordering';
+      } else if (hasValidMatching) {
         qType = 'matching';
       } else if (hasValidDragDrop) {
         qType = 'drag-drop';
@@ -4912,6 +5012,8 @@ Genera el JSON completo respetando la estructura exigida:`;
         qType = 'multi-select';
       } else if (isExplicitShortAnswerType(detectedType) && (idealAnswerRaw.length >= 5 || keyPointsRaw.length > 0)) {
         qType = 'short-answer';
+      } else if (hasValidOrdering && (!Array.isArray(p.opciones_multiples) || detectedType === '')) {
+        qType = 'ordering';
       } else if (detectedType.includes('image') || detectedType.includes('labeling') || (Array.isArray(p.etiquetas_diagrama) && p.etiquetas_diagrama.length >= 2)) {
         if (Array.isArray(p.etiquetas_diagrama) && p.etiquetas_diagrama.length >= 2) {
           const validDiagramPairs = p.etiquetas_diagrama
@@ -4937,7 +5039,7 @@ Genera el JSON completo respetando la estructura exigida:`;
       // Preparación de opciones estándar seguras (garantizar 4 literales completos siempre)
       const optsObj = p.opciones || {};
       let optionsArray: string[] = [];
-      if (qType !== 'short-answer') {
+      if (qType !== 'short-answer' && qType !== 'ordering') {
         if (Array.isArray(p.opciones) && p.opciones.length >= 2) {
           optionsArray = p.opciones.map((o: any) => String(o).trim()).filter(Boolean);
         } else if (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= 2) {
@@ -4964,6 +5066,7 @@ Genera el JSON completo respetando la estructura exigida:`;
       // Solo clasificar como true-false si es declarativa directa, sin 4 opciones y sin enunciado de selección
       if (
         qType !== 'short-answer' &&
+        qType !== 'ordering' &&
         (detectedType === 'true-false' || detectedType === 'verdadero-falso' || detectedType === 'true/false' || detectedType === 'verdadero_falso') &&
         !hasMultipleOptions &&
         !isSelectionPrompt
@@ -4971,7 +5074,7 @@ Genera el JSON completo respetando la estructura exigida:`;
         qType = 'true-false';
       }
 
-      const correctIndex = qType === 'short-answer' ? 0 : parseCorrectIndex(p.respuesta_correcta, optionsArray, qType);
+      const correctIndex = qType === 'short-answer' || qType === 'ordering' ? 0 : parseCorrectIndex(p.respuesta_correcta, optionsArray, qType);
 
       let finalOptions = optionsArray;
       let finalCorrectIndex = correctIndex;
@@ -4992,7 +5095,7 @@ Genera el JSON completo respetando la estructura exigida:`;
           .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
       );
 
-      if (qType === 'true-false' || (qType !== 'short-answer' && (detectedType.includes('true-false') || detectedType.includes('verdadero')))) {
+      if (qType === 'true-false' || (qType !== 'short-answer' && qType !== 'ordering' && (detectedType.includes('true-false') || detectedType.includes('verdadero')))) {
         qType = 'true-false';
         const match = rawPregunta.match(
           /^(?:¿\s*)?(?:cu[aá]l de las siguientes opciones\s+describe con mayor precisi[oó]n a|es verdadero o falso que|es correcto afirmar que)\s*["“](.+?)["”]\s*\??$/i
@@ -5111,6 +5214,7 @@ Genera el JSON completo respetando la estructura exigida:`;
         correctIndex: finalCorrectIndex,
         correctIndices,
         matchingPairs,
+        orderingItems: qType === 'ordering' ? orderingItems : undefined,
         templateSentence,
         blanksCorrect,
         rawCorrectFlag: p.respuesta_correcta,
@@ -5146,10 +5250,12 @@ Genera el JSON completo respetando la estructura exigida:`;
           difficulty: questionDifficulty,
           topic: String(p.concepto_evaluado || topicFallback).trim(),
           question: fullQuestion || 'Pregunta pedagógica de evaluación.',
-          options: qType === 'true-false' ? ['Verdadero', 'Falso'] : qType === 'short-answer' ? [] : finalOptions,
+          options: qType === 'true-false' ? ['Verdadero', 'Falso'] : (qType === 'short-answer' || qType === 'ordering') ? [] : finalOptions,
           correctIndex: finalCorrectIndex,
           correctIndices,
           matchingPairs,
+          orderingItems: qType === 'ordering' ? orderingItems : undefined,
+          orderingHint: qType === 'ordering' ? orderingHint : undefined,
           templateSentence,
           blanksCorrect,
           wordBank,
@@ -7520,6 +7626,8 @@ export async function generateTargetedPedagogicalQuestions(
     allowMultipleChoice?: boolean;
     allowTrueFalse?: boolean;
     allowPractical?: boolean;
+    customDirections?: string;
+    revisitRound?: number;
   }
 ): Promise<Question[]> {
   const settings = getAISettings();
@@ -7605,7 +7713,7 @@ DIRECTRICES GENERALES DE GENERACIÓN:
 9. Tema Enfocado: ${topicQuery.trim() ? `TODAS las preguntas deben abordar exclusivamente: "${topicQuery.trim()}".` : 'Aborda los núcleos temáticos más desafiantes del documento.'}
 10. DISTRIBUCIÓN OBLIGATORIA DE FORMATOS (~45% OPCIÓN MÚLTIPLE / ~55% ESTILOS INTERACTIVOS VARIADOS):
    - Las preguntas de 'multiple-choice' (4 opciones) representan ~45% del lote.
-   - El ~55% restante DEBE rotar de forma activa entre 'true-false' (Verdadero/Falso), 'matching' (Emparejamiento), 'drag-drop' (Completar huecos), 'multi-select' (Selección múltiple) y 'short-answer' (Respuesta corta con "respuesta_modelo" y "puntos_clave").
+   - El ~55% restante DEBE rotar de forma activa entre 'true-false' (Verdadero/Falso), 'matching' (Emparejamiento), 'ordering' (Secuencia o jerarquía en "elementos_ordenados" con 3 a 5 pasos sin prefijos numéricos), 'drag-drop' (Completar huecos), 'multi-select' (Selección múltiple) y 'short-answer' (Respuesta corta con "respuesta_modelo" y "puntos_clave").
    - Respeta estrictamente los tipos solicitados para cada pregunta y rota también el ángulo cognitivo (definición, causa-efecto, caso práctico, comparación, cifra/criterio exacto, excepción o secuencia) usando distintos fragmentos del documento.
 11. PROHIBICIÓN ESTRICTA DE ENCABEZADOS O TÍTULOS COMO PREGUNTAS:
    - El campo "pregunta" NUNCA debe ser una frase nominal o título suelto (ej. 'lesión cutánea elemental...', 'fisiopatología de la diabetes...'). Debe ser SIEMPRE una pregunta gramaticalmente completa con signos de interrogación ¿?, o una viñeta clínica/caso práctico contextualizado.
@@ -7635,7 +7743,7 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
     {
       "id": 1,
       "chunk_id_origen": "ID del fragmento utilizado",
-      "tipo": "multiple-choice | matching | drag-drop | multi-select | true-false",
+      "tipo": "multiple-choice | matching | ordering | drag-drop | multi-select | true-false | short-answer",
       "longitud_enunciado": "corto | medio_largo",
       "concepto_evaluado": "Subconcepto específico y granular evaluado (no repetir el tema general)",
       "contexto_o_enunciado": "Planteamiento del escenario o premisa.",
@@ -7663,6 +7771,8 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
       "banco_palabras": ["término 1", "término 2", "distractor 1", "distractor 2"],
       "respuesta_modelo": "Respuesta modelo concisa (obligatoria si tipo es short-answer).",
       "puntos_clave": ["Concepto clave 1", "Concepto clave 2"],
+      "elementos_ordenados": ["Paso 1 correcto", "Paso 2 correcto", "Paso 3 correcto"],
+      "pista_orden": "Criterio breve de ordenamiento (si tipo es ordering).",
       "cita_textual_exacta": "Oración o pasaje textual exacto del documento que sustenta la respuesta (o principio afín de referencia si el tema es complementario).",
       "verificacion_fidelidad": "Verificación explícita de que la respuesta marcada coincide con el documento y su polaridad (Verdadero/Falso o negativa) es coherente.",
       "retroalimentacion": {
@@ -7692,7 +7802,7 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
   const allowMC = options?.allowMultipleChoice !== false;
   const nonMcRotation: Array<Question['type']> = [];
   if (options?.allowTrueFalse !== false) nonMcRotation.push('true-false');
-  if (options?.allowPractical !== false) nonMcRotation.push('matching', 'drag-drop', 'multi-select');
+  if (options?.allowPractical !== false) nonMcRotation.push('matching', 'ordering', 'drag-drop', 'multi-select');
   if (options?.allowShortAnswer !== false) nonMcRotation.push('short-answer');
 
   let nonMcIndex = 0;
@@ -7735,12 +7845,14 @@ ${currentBatchTypes.map((t, idx) => `  * Pregunta ${idx + 1}: DEBE ser tipo '${t
     ? ' (Verdadero o Falso directo. El campo "pregunta" debe ser una afirmación conceptual declarativa directa, sin redactar como selección múltiple)'
     : t === 'matching'
     ? ' (Emparejamiento conceptual con 3 o 4 pares en "pares_emparejamiento" con { "termino": "...", "definicion": "..." })'
+    : t === 'ordering'
+    ? ' (Ordenar secuencialmente de principio a fin entre 3 y 5 etapas en "elementos_ordenados", sin prefijos numéricos, más "pista_orden")'
     : t === 'drag-drop'
     ? ' (Completar espacios en blanco con "oracion_plantilla" que use {0} y {1}, "huecos_correctos" y "banco_palabras")'
     : t === 'short-answer'
     ? ' (Respuesta corta abierta que incluya "respuesta_modelo" de 1 a 3 frases y "puntos_clave" con 2 a 4 criterios esenciales)'
     : ' (Selección múltiple con "opciones_multiples" de 4 alternativas e "indices_correctos" con exactamente 2 respuestas correctas)'
-}`).join('\n')}${accumulatedTopics.length > 0 ? `\n- CONCEPTOS YA EVALUADOS (NO REPETIR): ${accumulatedTopics.slice(-40).join(', ')}` : ''}${accumulatedStems.length > 0 ? `\n- ENUNCIADOS RECIENTES (NO REFORMULAR): ${accumulatedStems.slice(-15).map(s => `"${s}"`).join(' | ')}` : ''}
+}`).join('\n')}${buildCustomDirectionsDirective(options?.customDirections, options?.revisitRound)}${accumulatedTopics.length > 0 ? `\n- CONCEPTOS YA EVALUADOS (NO REPETIR): ${accumulatedTopics.slice(-40).join(', ')}` : ''}${accumulatedStems.length > 0 ? `\n- ENUNCIADOS RECIENTES (NO REFORMULAR): ${accumulatedStems.slice(-15).map(s => `"${s}"`).join(' | ')}` : ''}
 - DISTRIBUCIÓN DE EXTENSIÓN (RELACIÓN 1:8 CORTAS vs DENSAS): La gran mayoría (~80%-85%) DEBEN ser enunciados CORTOS Y DIRECTOS (entre 8 y 22 palabras, 1 o 2 líneas sin preámbulos). Máximo 1 de cada 8 preguntas puede ser un caso clínico más extenso (35-50 palabras).
 - PROHIBICIÓN TOTAL DE PREÁMBULOS: CERO preámbulos como "Análisis Crítico:", "Evalúa la rigurosidad...", etc. El enunciado debe nombrar directamente la patología, fármaco o concepto central con su contexto fáctico.
 - CERO TÍTULOS SUELTOS: El enunciado de la pregunta DEBE ser una interrogación gramaticalmente completa con signos de interrogación ¿?, NUNCA un título copiado de diapositiva o frase nominal huérfana.
@@ -7788,9 +7900,23 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
             (templateSentence && /\{\d+\}/.test(templateSentence))
           );
 
+          const orderingItems = sanitizeRawOrderingItems(
+            p.elementos_ordenados ?? p.orderingItems ?? p.pasos_ordenados
+          );
+          const orderingHint =
+            typeof (p.pista_orden ?? p.orderingHint) === 'string' && String(p.pista_orden ?? p.orderingHint).trim().length > 0
+              ? String(p.pista_orden ?? p.orderingHint).trim()
+              : undefined;
+          const isExplicitOrdering =
+            detectedType.includes('order') ||
+            detectedType.includes('orden') ||
+            detectedType.includes('secuenc');
+
           let qType: Question['type'] = 'multiple-choice';
 
-          if (detectedType.includes('matching') || (Array.isArray(p.pares_emparejamiento) && p.pares_emparejamiento.length >= 2)) {
+          if (isExplicitOrdering && orderingItems && orderingItems.length >= 3) {
+            qType = 'ordering';
+          } else if (detectedType.includes('matching') || (Array.isArray(p.pares_emparejamiento) && p.pares_emparejamiento.length >= 2)) {
             qType = 'matching';
           } else if (
             detectedType.includes('drag') ||
@@ -7805,12 +7931,14 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
             qType = 'multi-select';
           } else if (isExplicitShortAnswerType(detectedType) && (idealAnswerRaw.length >= 5 || keyPointsRaw.length > 0)) {
             qType = 'short-answer';
+          } else if (orderingItems && orderingItems.length >= 3 && !Array.isArray(p.opciones_multiples)) {
+            qType = 'ordering';
           } else {
             qType = 'multiple-choice';
           }
 
           const optsObj = p.opciones || {};
-          const rawOptionsArray: string[] = qType === 'short-answer'
+          const rawOptionsArray: string[] = qType === 'short-answer' || qType === 'ordering'
             ? []
             : Array.isArray(p.opciones_multiples) && p.opciones_multiples.length > 0
               ? p.opciones_multiples.map((o: any) => String(o).trim())
@@ -7821,7 +7949,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
                   String(optsObj.D || optsObj['d'] || '').trim(),
                 ].filter(o => o.length > 0);
 
-          const parsedRawCorrectIndex = qType === 'short-answer'
+          const parsedRawCorrectIndex = qType === 'short-answer' || qType === 'ordering'
             ? 0
             : parseCorrectIndex(p.respuesta_correcta, rawOptionsArray, qType);
 
@@ -7841,6 +7969,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
 
           if (
             qType !== 'short-answer' &&
+            qType !== 'ordering' &&
             (detectedType === 'true-false' || detectedType === 'verdadero-falso' || detectedType === 'true/false' || detectedType === 'verdadero_falso') &&
             !hasMultipleOptions &&
             !isSelectionPrompt
@@ -7848,7 +7977,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
             qType = 'true-false';
           }
 
-          const correctIndex = qType === 'short-answer'
+          const correctIndex = qType === 'short-answer' || qType === 'ordering'
             ? 0
             : qType === 'true-false'
             ? parseCorrectIndex(p.respuesta_correcta, ['Verdadero', 'Falso'], 'true-false')
@@ -7874,7 +8003,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
               .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
           );
 
-          if (qType === 'true-false' || (qType !== 'short-answer' && (detectedType.includes('true-false') || detectedType.includes('verdadero')))) {
+          if (qType === 'true-false' || (qType !== 'short-answer' && qType !== 'ordering' && (detectedType.includes('true-false') || detectedType.includes('verdadero')))) {
             qType = 'true-false';
             const match = rawPregunta.match(/¿Cuál de las siguientes opciones describe con mayor precisión a\s*["“](.+?)["”]\??/i);
             if (match && match[1]) {
@@ -7975,6 +8104,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
             correctIndex: finalCorrectIndex,
             correctIndices,
             matchingPairs,
+            orderingItems: qType === 'ordering' ? orderingItems : undefined,
             templateSentence,
             blanksCorrect,
             rawCorrectFlag: p.respuesta_correcta,
@@ -8010,10 +8140,12 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
               difficulty,
               topic: String(p.concepto_evaluado || defaultTopic).trim(),
               question: fullQuestion || 'Pregunta calibrada de alta exigencia.',
-              options: qType === 'true-false' ? ['Verdadero', 'Falso'] : qType === 'short-answer' ? [] : finalOptions,
+              options: qType === 'true-false' ? ['Verdadero', 'Falso'] : (qType === 'short-answer' || qType === 'ordering') ? [] : finalOptions,
               correctIndex: finalCorrectIndex,
               correctIndices,
               matchingPairs,
+              orderingItems: qType === 'ordering' ? orderingItems : undefined,
+              orderingHint: qType === 'ordering' ? orderingHint : undefined,
               templateSentence,
               blanksCorrect,
               wordBank,
@@ -8778,6 +8910,130 @@ Genera tu evaluación académica en formato JSON:`;
     keyPointsCovered: Array.from(userTokens).slice(0, 3),
     keyPointsMissed: idealTokens.filter(t => !userTokens.has(t)).slice(0, 3),
   };
+}
+
+export interface FollowUpQA {
+  question: string;
+  answer: string;
+  keyTakeaway?: string;
+}
+
+/**
+ * Genera bajo demanda 3 preguntas-respuesta breves para profundizar en una pregunta
+ * (equivalente al acordeón "Learn More" de Thea, con 0 costo de cuota si no se pulsa).
+ */
+export async function generateFollowUpLearningQuestions(params: {
+  question: Question;
+  sourceContext?: string;
+  kitTitle?: string;
+  kitCategory?: string;
+}): Promise<FollowUpQA[]> {
+  const { question, sourceContext, kitTitle, kitCategory } = params;
+  const fallbackFromOverview = (): FollowUpQA[] => {
+    const bullets = Array.isArray(question.googleOverview?.bullets)
+      ? question.googleOverview.bullets.filter(b => typeof b === 'string' && b.trim().length > 10)
+      : [];
+    const items: FollowUpQA[] = [];
+    if (bullets[0]) {
+      items.push({
+        question: `¿Cuál es la base fundamental detrás de ${question.topic || 'este concepto'}?`,
+        answer: bullets[0],
+        keyTakeaway: 'Núcleo conceptual',
+      });
+    }
+    if (bullets[1]) {
+      items.push({
+        question: `¿Cómo opera el mecanismo o criterio clínico/técnico clave?`,
+        answer: bullets[1],
+        keyTakeaway: 'Mecanismo de acción',
+      });
+    }
+    if (bullets[2]) {
+      items.push({
+        question: `¿Cómo evitar errores o confusiones frecuentes al evaluarlo?`,
+        answer: bullets[2],
+        keyTakeaway: 'Diferenciación práctica',
+      });
+    }
+    if (items.length === 0 && question.explanation) {
+      items.push({
+        question: `¿Por qué es relevante ${question.topic || 'esta respuesta'}?`,
+        answer: question.explanation,
+        keyTakeaway: 'Síntesis del concepto',
+      });
+    }
+    return items;
+  };
+
+  const settings = getAISettings();
+  if (!settings.enabled) {
+    return fallbackFromOverview();
+  }
+
+  const contextSnippet = stripMetaDocumentReferences(
+    String(sourceContext || question.sourceChunkText || question.sourceExcerpt || '').trim()
+  ).slice(0, 1800);
+
+  const systemPrompt = `Eres un tutor universitario socrático y conciso de ContraReloj Study.
+Responde ÚNICAMENTE con un objeto JSON válido en español académico:
+{
+  "followUps": [
+    {
+      "question": "Pregunta breve de profundización (¿...?)",
+      "answer": "Explicación clara y rigurosa de 2 a 3 frases (usa **negritas** para términos clave).",
+      "keyTakeaway": "Idea fuerza de 3 a 6 palabras"
+    }
+  ]
+}
+REGLAS:
+- Genera exactamente 3 pares útiles y complementarios entre sí:
+  1) Por qué / mecanismo subyacente;
+  2) Trampa o diagnóstico/criterio diferencial frente a conceptos parecidos;
+  3) Implicación o aplicación práctica real.
+- Mantente fiel al contexto del material${kitTitle ? ` ("${kitTitle}"${kitCategory ? `, ${kitCategory}` : ''})` : ''}.
+- Prohibido decir "según el texto", "en el documento" o "en la diapositiva".`;
+
+  const userPrompt = `TEMA: ${question.topic || 'Concepto de estudio'}
+PREGUNTA BASE: ${question.question}
+RESPUESTA CORRECTA O REFERENCIA: ${
+    question.type === 'ordering' && question.orderingItems?.length
+      ? question.orderingItems.join(' -> ')
+      : question.type === 'matching' && question.matchingPairs?.length
+      ? question.matchingPairs.map(p => `${p.term}: ${p.definition}`).join('; ')
+      : question.type === 'short-answer' && question.idealAnswer
+      ? question.idealAnswer
+      : Array.isArray(question.options) && typeof question.correctIndex === 'number'
+      ? question.options[question.correctIndex] || ''
+      : question.explanation || ''
+  }${contextSnippet ? `\nEXTRACTO DE REFERENCIA:\n${contextSnippet}` : ''}`;
+
+  try {
+    const raw = await queryAICompletion(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      true
+    );
+    const parsed = safeParseAIJSON<{ followUps?: any[] }>(raw);
+    if (parsed && Array.isArray(parsed.followUps)) {
+      const cleaned: FollowUpQA[] = parsed.followUps
+        .map(item => ({
+          question: stripMetaDocumentReferences(String(item?.question || '').trim()),
+          answer: stripMetaDocumentReferences(String(item?.answer || '').trim()),
+          keyTakeaway: String(item?.keyTakeaway || '').trim() || undefined,
+        }))
+        .filter(item => item.question.length >= 8 && item.answer.length >= 16)
+        .slice(0, 3);
+      if (cleaned.length > 0) {
+        return cleaned;
+      }
+    }
+  } catch (err) {
+    console.warn('[generateFollowUpLearningQuestions] Fallback a explicación integrada:', err);
+  }
+
+  return fallbackFromOverview();
 }
 
 /**
