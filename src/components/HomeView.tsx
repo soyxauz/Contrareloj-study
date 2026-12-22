@@ -8,7 +8,6 @@ import {
   Plus,
   Brain,
   BookOpen,
-  Layers,
   BarChart3,
   Orbit,
   Shapes,
@@ -23,7 +22,6 @@ import {
   Trash2,
   Microscope,
   Binary,
-  Image as ImageIcon,
   Filter,
   Scale,
   Dna,
@@ -708,32 +706,18 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               actionsDragScroll.isDragging ? 'cursor-grabbing [&_*]:cursor-grabbing' : 'cursor-grab'
             }`}
           >
-            <button
-              type="button"
-              onClick={() => onNavigate('create', 'topic')}
-              className={`active-press px-3.5 py-1.5 rounded-lg font-semibold text-xs flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer shrink-0 ${
-                theme === 'dark'
-                  ? 'bg-white text-zinc-950 hover:bg-zinc-200'
-                  : theme === 'kitty'
-                  ? 'bg-pink-500 text-white hover:bg-pink-600 shadow-pink-500/20'
-                  : 'bg-zinc-900 text-white hover:bg-zinc-800'
-              }`}
-            >
-              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-              <span>Nuevo Kit</span>
-            </button>
-
+            {/* Botones secundarios tranquilos (el CTA principal + Crear Kit está arriba en la barra superior) */}
             <button
               type="button"
               onClick={() => setShowMateriaManagerModal(true)}
               className={`active-press text-xs flex items-center gap-1.5 px-3 py-1.5 rounded-lg border transition-colors cursor-pointer font-medium shrink-0 ${
                 theme === 'dark'
-                  ? 'text-slate-300 hover:text-white bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] hover:border-white/15'
+                  ? 'text-[#c9bfc6] hover:text-[#f6f2f4] bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.08] hover:border-white/15'
                   : 'thea-glass-pill thea-glass-pill-hover text-slate-700 hover:text-zinc-950'
               }`}
               title="Gestionar materias de estudio"
             >
-              <FolderEdit className="w-3.5 h-3.5 text-slate-400" />
+              <FolderEdit className={`w-3.5 h-3.5 ${theme === 'kitty' ? 'text-pink-600/80' : 'text-slate-400'}`} />
               <span>Materias</span>
             </button>
 
@@ -914,7 +898,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
             </button>
           </div>
         ) : (
-          <div className="w-full max-w-full min-w-0 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-4 xl:gap-5">
+          <div className="w-full max-w-full min-w-0 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-5">
             {/* Tarjetas de kits con fondo tintado distintivo y espaciado amplio Studio Space */}
             {filteredKits.map((kit, index) => {
               const isActive = currentKit?.id === kit.id;
@@ -956,53 +940,57 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                   }}
                   style={{
                     background: theme === 'light'
-                      ? `radial-gradient(ellipse 120% 90% at 0% 0%, ${mTheme.hex}1c 0%, #ffffff 58%, #fdfaf9 100%)`
+                      ? `radial-gradient(ellipse 120% 90% at 0% 0%, ${mTheme.hex}14 0%, #ffffff 55%, #fdfaf9 100%)`
                       : theme === 'kitty'
-                      ? `radial-gradient(ellipse 130% 95% at 0% 0%, ${mTheme.hex}14 0%, rgba(255, 246, 251, 0.72) 60%, rgba(253, 232, 244, 0.62) 100%)`
-                      : `radial-gradient(ellipse 120% 90% at 0% 0%, ${mTheme.hex}24 0%, ${mTheme.cardBgHex} 62%, #11131a 100%)`,
+                      ? `radial-gradient(ellipse 125% 92% at 0% 0%, ${mTheme.hex}12 0%, rgba(255, 248, 252, 0.86) 58%, rgba(253, 232, 244, 0.72) 100%)`
+                      : `radial-gradient(ellipse 120% 90% at 0% 0%, ${mTheme.hex}18 0%, ${mTheme.cardBgHex} 45%, #120e14 100%)`,
                     borderColor: theme === 'light'
-                      ? `${mTheme.hex}38`
+                      ? `${mTheme.hex}2e`
                       : theme === 'kitty'
-                      ? 'rgba(244, 114, 182, 0.34)'
-                      : `${mTheme.hex}38`,
+                      ? 'rgba(244, 114, 182, 0.30)'
+                      : `${mTheme.hex}2e`,
                     animationDelay: `${Math.min(index * 25, 200)}ms`,
                   }}
-                  className={`animate-stagger-item study-kit-card glass-specular group relative text-left p-4 sm:p-5 rounded-2xl sm:rounded-[22px] border cursor-pointer overflow-hidden flex flex-col justify-between min-h-[148px] sm:min-h-[172px] transition-transform duration-160 ease-out hover:scale-[1.015] hover:-translate-y-1 active:scale-[0.985] ${
+                  className={`animate-stagger-item study-kit-card glass-specular group relative text-left p-5 rounded-[20px] border cursor-pointer overflow-hidden flex flex-col justify-between min-h-[168px] transition-transform duration-160 ease-out hover:scale-[1.012] hover:-translate-y-0.5 active:scale-[0.985] ${
                     isSelectionMode && isKitSelected
                       ? 'ring-2 ring-white/50 border-white shadow-2xl'
                       : isActive
-                      ? theme === 'dark' ? 'ring-1 ring-white/30 border-white/40 shadow-2xl' : theme === 'kitty' ? 'ring-1 ring-pink-400/60 border-pink-400/70' : 'ring-1 ring-slate-400/50 border-slate-400/60'
+                      ? theme === 'dark' ? 'ring-1 ring-white/25 border-white/30 shadow-xl' : theme === 'kitty' ? 'ring-1 ring-pink-400/55 border-pink-400/65' : 'ring-1 ring-[#181215]/15 border-[#181215]/20'
                       : ''
                   }`}
                 >
-                  {/* Línea de luz superior con el color distintivo de la materia */}
+                  {/* Línea de luz superior sutil con el color distintivo de la materia */}
                   <div
-                    className="absolute top-0 left-0 right-0 h-[2.5px] pointer-events-none opacity-90 group-hover:opacity-100 transition-opacity duration-200"
+                    className="absolute top-0 left-0 right-0 h-[1.5px] pointer-events-none opacity-70 group-hover:opacity-100 transition-opacity duration-200"
                     style={{
-                      background: `linear-gradient(90deg, ${mTheme.hex} 0%, ${mTheme.hex}55 60%, transparent 100%)`,
+                      background: `linear-gradient(90deg, ${mTheme.hex} 0%, ${mTheme.hex}45 55%, transparent 100%)`,
                     }}
                   />
 
-                  {/* Marca de agua ilustrativa interactiva con animación hover pop-up y rotación dinámica */}
+                  {/* Marca de agua ilustrativa discreta (susurro visual para no saturar el texto) */}
                   <div
                     style={{ color: mTheme.hex }}
-                    className={`absolute -bottom-2.5 -right-2.5 pointer-events-none select-none z-0 origin-bottom-right transition-transform duration-200 ease-out rotate-[13deg] translate-y-3.5 translate-x-1 ${
-                      theme === 'dark' ? 'opacity-40 group-hover:opacity-90' : 'opacity-15 group-hover:opacity-30'
-                    } group-hover:rotate-0 group-hover:-translate-y-1.5 group-hover:translate-x-0`}
+                    className={`absolute -bottom-3 -right-2.5 pointer-events-none select-none z-0 origin-bottom-right transition-transform duration-200 ease-out rotate-[12deg] translate-y-2.5 translate-x-1 ${
+                      theme === 'dark'
+                        ? 'opacity-[0.08] group-hover:opacity-[0.18]'
+                        : theme === 'kitty'
+                        ? 'opacity-[0.09] group-hover:opacity-[0.18]'
+                        : 'opacity-[0.06] group-hover:opacity-[0.13]'
+                    } group-hover:rotate-0 group-hover:-translate-y-1 group-hover:translate-x-0`}
                   >
                     {renderWatermarkIcon(kit.icon, kit.category, kit.title)}
                   </div>
 
-                  {/* Top Area: Título y Menú de tres puntos */}
-                  <div className="flex items-start justify-between gap-2.5 relative z-10 w-full max-w-full min-w-0">
-                    <div className="flex items-start gap-2.5 flex-1 min-w-0">
+                  {/* Top Area: Píldora discreta de categoría + Activo + Menú */}
+                  <div className="flex items-start justify-between gap-2 relative z-10 w-full max-w-full min-w-0">
+                    <div className="flex items-center gap-2 flex-1 min-w-0">
                       {isSelectionMode && (
                         <div
                           onClick={(e) => {
                             e.stopPropagation();
                             toggleKitSelection(kit.id);
                           }}
-                          className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 mt-0.5 ${
+                          className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 ${
                             isKitSelected
                               ? 'bg-white text-zinc-950 border-white shadow-md'
                               : theme === 'dark'
@@ -1013,38 +1001,37 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                           <Check className="w-3.5 h-3.5 stroke-[3]" />
                         </div>
                       )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 mb-2 flex-wrap min-w-0">
-                          <span
-                            className="text-[11px] font-bold tracking-wider uppercase truncate"
-                            style={{ color: mTheme.hex }}
-                          >
-                            {kit.category || 'General'}
-                          </span>
-                          {kit.sourceLanguage && kit.sourceLanguage !== 'Español' && (
-                            <span className="inline-flex items-center gap-1.5 text-[10px] font-medium text-slate-400">
-                              <Globe className="w-3 h-3 text-slate-500" />
-                              <span>ES (orig. {kit.sourceLanguage})</span>
-                            </span>
-                          )}
-                        </div>
-                        <h3 className={`font-bold text-base sm:text-lg leading-snug line-clamp-2 tracking-tight transition-colors break-words ${
-                          theme === 'dark' ? 'text-white' : 'text-zinc-950'
-                        }`}>
-                          {kit.title}
-                        </h3>
-                      </div>
+                      <span
+                        className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium border truncate max-w-full"
+                        style={{
+                          backgroundColor: theme === 'dark' ? `${mTheme.hex}18` : `${mTheme.hex}14`,
+                          borderColor: theme === 'dark' ? `${mTheme.hex}33` : `${mTheme.hex}30`,
+                          color: theme === 'dark' ? mTheme.hex : theme === 'kitty' ? '#9d174d' : '#181215',
+                        }}
+                      >
+                        {kit.category || 'General'}
+                      </span>
+                      {kit.sourceLanguage && kit.sourceLanguage !== 'Español' && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-400 shrink-0">
+                          <Globe className="w-3 h-3 text-slate-500" />
+                          <span>ES</span>
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
                       {isActive && (
-                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shadow-sm whitespace-nowrap ${
+                        <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full border whitespace-nowrap ${
                           theme === 'dark'
-                            ? 'bg-white/15 text-white border-white/25'
+                            ? 'bg-white/[0.06] text-[#f6f2f4] border-white/[0.12]'
                             : theme === 'kitty'
-                            ? 'bg-pink-100 text-pink-700 border-pink-200'
-                            : 'bg-slate-100 text-slate-800 border-slate-200'
+                            ? 'bg-pink-100/90 text-pink-700 border-pink-200/90'
+                            : 'bg-white/90 text-[#181215] border-[#eae3df]'
                         }`}>
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{ backgroundColor: mTheme.hex }}
+                          />
                           Activo
                         </span>
                       )}
@@ -1096,42 +1083,39 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                     </div>
                   </div>
 
-                  {/* Bottom Area: Estadísticas + Micro-barra de progreso con respiración amplia */}
-                  <div className="mt-4 sm:mt-5 relative z-10 space-y-2 sm:space-y-2.5 w-full max-w-full min-w-0">
-                    {/* Estadísticas del kit */}
-                    <div className={`flex items-center gap-2.5 sm:gap-4 text-[11px] sm:text-xs font-semibold flex-wrap tabular-nums w-full max-w-full min-w-0 ${
-                      theme === 'dark' ? 'text-white/90' : 'text-slate-800'
+                  {/* Title Row */}
+                  <div className="relative z-10 mt-3 mb-4 min-w-0">
+                    <h3 className={`font-semibold text-[15.5px] sm:text-[16.5px] leading-[1.35] line-clamp-2 tracking-[-0.015em] break-words ${
+                      theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-zinc-950' : 'text-[#181215]'
                     }`}>
-                      <span className="flex items-center gap-1.5" title={`Smart Study - ${kStats.levelName}`}>
-                        <Brain className="w-3.5 h-3.5 shrink-0" style={{ color: mTheme.hex }} />
-                        <span>
-                          Nivel {kStats.level || 1}:{' '}
-                          <span className={`font-bold tabular-nums ${theme === 'dark' ? 'text-white' : theme === 'kitty' ? 'text-pink-950' : 'text-zinc-950'}`}>
-                            {smartStudyPct}%
-                          </span>
-                        </span>
+                      {kit.title}
+                    </h3>
+                  </div>
+
+                  {/* Bottom Area: Nivel + % tabular sobre barra fina y pie limpio sin iconos */}
+                  <div className="relative z-10 space-y-2 w-full max-w-full min-w-0">
+                    <div className="flex items-center justify-between text-[12px] tabular-nums" title={`Smart Study - ${kStats.levelName}`}>
+                      <span className={theme === 'dark' ? 'text-[#a89ca4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'}>
+                        Nivel {kStats.level || 1}
                       </span>
-                      <span className="flex items-center gap-1.5">
-                        <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: mTheme.hex }} />
-                        <span>{kStats.flashcardsMastered}/{kStats.flashcardsTotal} cards</span>
+                      <span className={`font-semibold ${theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#181215]'}`}>
+                        {smartStudyPct}%
                       </span>
-                      {kStats.assetsCount > 0 && (
-                        <span className="flex items-center gap-1.5">
-                          <ImageIcon className={`w-3.5 h-3.5 shrink-0 ${theme === 'dark' ? 'text-white/70' : 'text-slate-700'}`} />
-                          <span>{kStats.assetsCount} img</span>
-                        </span>
-                      )}
                     </div>
 
-                    {/* Barra de progreso de precisión con color distintivo de la materia */}
-                    <div className={`w-full h-1.5 rounded-full overflow-hidden ${theme === 'dark' ? 'bg-black/50' : 'bg-slate-200'}`}>
+                    <div className={`w-full h-1 rounded-full overflow-hidden ${theme === 'dark' ? 'bg-white/[0.08]' : theme === 'kitty' ? 'bg-pink-200/70' : 'bg-[#181215]/[0.07]'}`}>
                       <div
                         style={{
-                          width: `${progressPercent}%`,
+                          transform: `scaleX(${Math.max(0, Math.min(1, progressPercent / 100))})`,
                           backgroundColor: mTheme.hex,
                         }}
-                        className="h-full rounded-full transition-[width] duration-300 ease-out shadow-sm"
+                        className="h-full w-full rounded-full origin-left transition-transform duration-300 ease-[cubic-bezier(0.23,1,0.32,1)]"
                       />
+                    </div>
+
+                    <div className={`text-[12px] tabular-nums truncate pt-0.5 ${theme === 'dark' ? 'text-[#8b7f87]' : theme === 'kitty' ? 'text-pink-800/65' : 'text-[#776b70]'}`}>
+                      {kStats.flashcardsMastered}/{kStats.flashcardsTotal} cards
+                      {kStats.assetsCount > 0 ? ` · ${kStats.assetsCount} img` : ''}
                     </div>
                   </div>
                 </div>
