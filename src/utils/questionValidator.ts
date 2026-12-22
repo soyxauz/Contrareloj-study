@@ -97,6 +97,14 @@ const META_TRIVIA_ADMIN_SYLLABUS_REGEX =
 const ACADEMIC_TITLE_OPTION_REGEX =
   /(?:^(?:ab\.?|abg\.?|dr\.?|dra\.?|ing\.?|lic\.?|mg\.?|mgs\.?|msc\.?|ph\.?d\.?|prof\.?)\s+|,\s*(?:mg\.?|mgs\.?|msc\.?|ph\.?d\.?|espe?c\.?)\.?$)/i;
 
+const INTERNAL_CHUNK_ID_REGEX = /\bchk-\d+(?:-[a-z0-9]+)?\b/i;
+
+const INTERNAL_FRAGMENT_LEAK_REGEX =
+  /(?:\bchk-\d+(?:-[a-z0-9]+)?\b|\b(?:fragmento|chunk|extracto|bloque|segmento|pasaje)\s+(?:id|asignado|prioritario|numero|num\.?|n[°º.]?|#)?\s*(?:chk[\w-]*|\d+)\b|\b(?:el|la|este|esta|dicho|dicha|un|una)\s+(?:fragmento|extracto|chunk|segmento|pasaje|bloque\s+de\s+texto)\s+(?:id\b|chk-|asignado|prioritario|de\s+la\s+(?:pagina|diapositiva|seccion|lamina)|del\s+(?:documento|texto|archivo|pdf|material|compendio|libro)|contiene|no\s+contiene|trata|aborda|habla|menciona|incluye|presenta|describe|expone|corresponde|pertenece|se\s+enfoca|carece|aporta)\b|\b(?:en\s+el|del|al|segun\s+el)\s+(?:fragmento|extracto|chunk)\s+(?:id\b|asignado|prioritario|anterior|siguiente|de\s+la\s+(?:pagina|diapositiva|seccion)|del\s+(?:documento|texto|archivo|pdf)|chk-|\d+)\b|\bfragmento\s+de\s+la\s+(?:pagina|diapositiva|seccion|lamina)\b|\b(?:chunk_id_origen|chunk_id|sourcechunkid|id\s+del\s+fragmento|identificador\s+del\s+fragmento)\b|\b(?:la\s+)?(?:pagina|diapositiva|lamina|hoja)\s+(?:\d+|actual|anterior|siguiente|inicial|final)\s+(?:contiene|no\s+contiene|trata|aborda|menciona|describe|habla|incluye|expone|carece)\b|\b(?:este|el)\s+(?:documento|archivo|pdf|texto|compendio|material)\s+(?:contiene|no\s+contiene|carece\s+de)\s+informacion\b|\bcontiene\s+informacion\s+(?:clinica|academica|medica|juridica|cientifica|relevante|especifica)?\s*sobre\b)/i;
+
+const DOCUMENT_AUTHOR_META_REGEX =
+  /(?:\b(?:autor(?:es|as|a)?|coautor(?:es|as|a)?|redactor(?:es|as|a)?|editor(?:es|as|a)?|coordinador(?:es|as|a)?|compilador(?:es|as|a)?|traductor(?:es|as|a)?|elaborador(?:es|as|a)?|responsable(?:s)?|expositor(?:es|as|a)?|ponente(?:s)?|integrantes?|estudiantes?|alumnos?)\s+(?:de\s+(?:este|esta|el|la)\s+|del\s+|de\s+la\s+)(?:documento|archivo|pdf|texto|material|guia|compendio|manual|libro|capitulo|articulo|presentacion|diapositiva(?:s)?|informe|trabajo|ensayo|monografia|tesis|modulo|unidad|curso|clase|apuntes?|estudio|publicacion|obra|tema)\b|\bquien(?:es)?\s+(?:es|son|fue|fueron|escribio|escribieron|redacto|redactaron|elaboro|elaboraron|publico|publicaron|edito|editaron|compilo|coordino|tradujo|dirigio|presento|impartio|creo|diseno|firmo|suscribio)\s+(?:el\s+autor|la\s+autora|los\s+autores|las\s+autoras|el|la|este|esta)\s+(?:documento|archivo|pdf|material|compendio|manual|capitulo|guia|presentacion|diapositiva(?:s)?|trabajo|informe|silabo|modulo|texto|articulo|libro)\b|\b(?:datos?\s+(?:del|de\s+los|de\s+la|de)\s+(?:autor(?:es|a)?|coautor(?:es|a)?|publicacion|edicion|editorial|impresion|portada|documento|archivo|curso|docente)|autoria\s+del\s+(?:documento|material|capitulo|articulo|texto|libro)|(?:a?filiacion)\s+(?:institucional|academica)\s+del\s+autor|correo\s+(?:electronico\s+)?del\s+autor|biografia\s+del\s+autor|editorial\s+(?:(?:que\s+)?publico|del\s+(?:libro|manual|documento|texto|compendio))|casa\s+editorial|numero\s+de\s+(?:edicion|paginas?\s+del\s+(?:documento|libro|archivo|pdf))|fecha\s+de\s+(?:publicacion|impresion|elaboracion|entrega|creacion)\s+del\s+(?:documento|archivo|material|trabajo|manual|libro|compendio)|lugar\s+de\s+(?:publicacion|impresion|edicion)|ciudad\s+donde\s+se\s+(?:publico|imprimio|edito)|cita\s+bibliografica|formato\s+(?:apa|vancouver|ieee)\s+de)\b|\b(?:se\s+encuentra\s+en\s+la\s+(?:pagina|diapositiva|seccion|lamina|hoja)|en\s+que\s+(?:pagina|diapositiva|seccion|capitulo|fragmento|apartado)\b|que\s+(?:pagina|diapositiva|seccion|fragmento)\s+(?:contiene|aborda|trata|presenta|describe|expone|menciona))\b)/i;
+
 const DANGLING_STEM_END_REGEX =
   /\b(?:titulad[oa]s?|llamad[oa]s?|denominad[oa]s?|conocid[oa]s?\s+como|definid[oa]s?\s+como|se\s+refiere\s+a|consiste\s+en|debido\s+a\s+que|porque|puesto\s+que|dado\s+que|es\s+decir|de|del|al|en|con|por|para|sobre|entre|hacia|desde|segun|que|el|la|los|las|un|una|unos|unas|y|e|o|u)\s*[:?,.]*$/i;
 
@@ -111,9 +119,15 @@ export function isNonAcademicMetaTrivia(
 ): boolean {
   const normQ = normalizeValidatorText(questionText);
   const normTopic = normalizeValidatorText(topic);
+  const matchesMeta = (txt: string): boolean =>
+    META_TRIVIA_SLIDE_REGEX.test(txt) ||
+    NUMBERED_DOC_SECTION_REF_REGEX.test(txt) ||
+    META_TRIVIA_ADMIN_SYLLABUS_REGEX.test(txt) ||
+    INTERNAL_FRAGMENT_LEAK_REGEX.test(txt) ||
+    DOCUMENT_AUTHOR_META_REGEX.test(txt);
   if (
-    (normQ.length > 0 && (META_TRIVIA_SLIDE_REGEX.test(normQ) || NUMBERED_DOC_SECTION_REF_REGEX.test(normQ) || META_TRIVIA_ADMIN_SYLLABUS_REGEX.test(normQ))) ||
-    (normTopic.length > 0 && (META_TRIVIA_SLIDE_REGEX.test(normTopic) || NUMBERED_DOC_SECTION_REF_REGEX.test(normTopic) || META_TRIVIA_ADMIN_SYLLABUS_REGEX.test(normTopic)))
+    (normQ.length > 0 && matchesMeta(normQ)) ||
+    (normTopic.length > 0 && matchesMeta(normTopic))
   ) {
     return true;
   }
@@ -188,6 +202,9 @@ export function explainQuestionNonCompliance(q: any): string | null {
   const hasAttachedVisual = Boolean(q.imageUrl || q.imageAssetId || q.diagramImageUrl);
   if (isNonAcademicMetaTrivia(q.question, q.topic, hasAttachedVisual)) {
     return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
+  }
+  if (typeof q.explanation === 'string' && INTERNAL_CHUNK_ID_REGEX.test(normalizeValidatorText(q.explanation))) {
+    return 'Pregunta con fuga de identificador interno de fragmento';
   }
   if (
     Array.isArray(q.options) &&

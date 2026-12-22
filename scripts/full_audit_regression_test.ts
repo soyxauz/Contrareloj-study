@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { isProtectedStorageKey } from '../src/utils/storageKeys';
 import {
   isQuestionCompliantWithStandard,
+  explainQuestionNonCompliance,
   filterCompliantQuestions,
   repairQuestionStructure,
 } from '../src/utils/questionValidator';
@@ -25,6 +26,7 @@ import {
   buildGroqCascadeRoutes,
   fitMessagesToGroqTpmBudget,
   buildCompactAuditReferenceText,
+  isNonAcademicBoilerplateChunk,
   GROQ_PRIMARY_MODEL,
   GROQ_SECONDARY_MODEL,
 } from '../src/services/aiService';
@@ -559,6 +561,172 @@ run('shouldDeferToPrefetchInsteadOfRepeating blocks 1-question infinite loops', 
   assert.equal(shouldDeferToPrefetchInsteadOfRepeating([q1], 'q-only', new Set()), true);
   assert.equal(shouldDeferToPrefetchInsteadOfRepeating([q1], undefined, new Set(['q-only'])), true);
   assert.equal(shouldDeferToPrefetchInsteadOfRepeating([q1, q2], 'q-only', new Set(['q-only'])), false);
+});
+
+run('questionValidator rejects internal chunk IDs, fragment-of-page refs, and author/publisher meta while preserving academic "fragmento" terms', () => {
+  const leakedChunkTF: Question = {
+    id: 'leaked-chunk-tf',
+    type: 'true-false',
+    question: '"El fragmento ID chk-48-x7n11mny contiene información clínica sobre **la litiasis biliar.**"',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 1,
+    explanation: 'Error de prueba',
+    difficulty: 'easy',
+    topic: 'Litiasis biliar',
+  };
+  assert.equal(isQuestionCompliantWithStandard(leakedChunkTF), false);
+  assert.ok(explainQuestionNonCompliance(leakedChunkTF) !== null);
+
+  const badVariants: Question[] = [
+    {
+      id: 'bad-frag-page',
+      type: 'multiple-choice',
+      question: '¿Qué patología se describe en el fragmento de la página 12 del documento?',
+      options: ['Colecistitis aguda', 'Apendicitis aguda', 'Pancreatitis', 'Diverticulitis'],
+      correctIndex: 0,
+      explanation: 'Explicación',
+      difficulty: 'easy',
+      topic: 'Patología',
+    },
+    {
+      id: 'bad-frag-aborda',
+      type: 'true-false',
+      question: '"Este fragmento aborda principalmente el tratamiento quirúrgico de las hernias inguinales."',
+      options: ['Verdadero', 'Falso'],
+      correctIndex: 0,
+      explanation: 'Explicación',
+      difficulty: 'easy',
+      topic: 'Hernias',
+    },
+    {
+      id: 'bad-authors',
+      type: 'multiple-choice',
+      question: '¿Quiénes son los autores del documento de cirugía general?',
+      options: ['Dr. Juan Pérez', 'Dra. María López', 'Dr. Carlos Ruiz', 'Dr. Ana Torres'],
+      correctIndex: 0,
+      explanation: 'Explicación',
+      difficulty: 'easy',
+      topic: 'Créditos',
+    },
+    {
+      id: 'bad-publisher',
+      type: 'multiple-choice',
+      question: '¿Qué editorial publicó este manual de medicina interna?',
+      options: ['Editorial Médica Panamericana', 'McGraw Hill', 'Elsevier', 'Springer'],
+      correctIndex: 0,
+      explanation: 'Explicación',
+      difficulty: 'easy',
+      topic: 'Editorial',
+    },
+    {
+      id: 'bad-page-loc',
+      type: 'multiple-choice',
+      question: '¿En qué página se encuentra la clasificación de Child-Pugh?',
+      options: ['Página 42', 'Página 18', 'Página 65', 'Página 90'],
+      correctIndex: 0,
+      explanation: 'Explicación',
+      difficulty: 'easy',
+      topic: 'Cirrosis',
+    },
+    {
+      id: 'bad-chk-in-expl',
+      type: 'multiple-choice',
+      question: '¿Cuál es el síntoma cardinal del cólico biliar clásico en el hipocondrio derecho?',
+      options: [
+        'Dolor visceral postprandial constante que irradia a la escápula derecha',
+        'Disuria con polaquiuria y fiebre elevada vespertina',
+        'Tos productiva con hemoptisis en accesos nocturnos',
+        'Diplopía horizontal asociada a ptosis palpebral',
+      ],
+      correctIndex: 0,
+      explanation: 'Según chk-12-abcd el cólico biliar se presenta tras comidas grasas.',
+      difficulty: 'easy',
+      topic: 'Litiasis biliar',
+    },
+  ];
+  for (const bq of badVariants) {
+    assert.equal(isQuestionCompliantWithStandard(bq), false, `Expected reject for ${bq.id}: ${bq.question}`);
+  }
+
+  // Zero false positives for legitimate academic uses of "fragmento"
+  const legitQuestions: Question[] = [
+    {
+      id: 'legit-fab',
+      type: 'multiple-choice',
+      question: '¿Cuál es la función del fragmento Fab de las inmunoglobulinas en el reconocimiento antigénico?',
+      options: [
+        'Unirse específicamente al epítopo del antígeno mediante sus regiones variables',
+        'Activar directamente la vía clásica del complemento en su extremo carboxilo',
+        'Fijarse al receptor Fc de los macrófagos para promover opsonización',
+        'Determinar la clase isotípica y el transporte placentario del anticuerpo',
+      ],
+      correctIndex: 0,
+      explanation: 'El fragmento Fab contiene las regiones variables VH y VL que reconocen el antígeno.',
+      difficulty: 'medium',
+      topic: 'Inmunología',
+    },
+    {
+      id: 'legit-okazaki',
+      type: 'multiple-choice',
+      question: '¿Qué papel cumplen los fragmentos de Okazaki durante la replicación discontinua del ADN?',
+      options: [
+        'Permitir la síntesis en dirección 5\'→3\' de la hebra rezagada antes de su unión por ligasa',
+        'Desenrollar la doble hélice parental mediante hidrólisis directa de ATP',
+        'Remover el superenrollamiento positivo aguas arriba de la horquilla',
+        'Proteger los telómeros cromosómicos frente a la degradación por exonucleasas',
+      ],
+      correctIndex: 0,
+      explanation: 'La hebra rezagada se sintetiza de forma discontinua mediante fragmentos de Okazaki.',
+      difficulty: 'medium',
+      topic: 'Biología molecular',
+    },
+    {
+      id: 'legit-bone',
+      type: 'multiple-choice',
+      question: '¿Qué caracteriza a la lesión del fragmento óseo distal en una fractura desplazada de radio?',
+      options: [
+        'Presenta desviación dorsal y acortamiento radial que requieren reducción anatómica',
+        'Conserva la alineación cortical completa sin pérdida de congruencia articular',
+        'Se limita exclusivamente al periostio superficial sin comprometer la trabécula',
+        'Solo afecta a los cartílagos epifisarios en pacientes adultos mayores de 70 años',
+      ],
+      correctIndex: 0,
+      explanation: 'El desplazamiento del fragmento distal compromete la congruencia de la muñeca.',
+      difficulty: 'medium',
+      topic: 'Traumatología',
+    },
+  ];
+  for (const lq of legitQuestions) {
+    assert.equal(
+      isQuestionCompliantWithStandard(lq),
+      true,
+      `Unexpected false positive for ${lq.id}: ${explainQuestionNonCompliance(lq)}`
+    );
+  }
+});
+
+run('isNonAcademicBoilerplateChunk rejects author/copyright/editorial front-matter and keeps clinical chunks', () => {
+  const authorChunk: DocumentChunk = {
+    id: 'chk-0-front',
+    chunkIndex: 0,
+    pageOrSlide: 1,
+    heading: 'Autores y colaboradores',
+    text: 'Dr. Juan Pérez, M.D.\nHospital Universitario Central\nDra. María López, Ph.D.\nDepartamento de Cirugía\nDr. Carlos Ruiz, M.D.\nPrimera edición. Todos los derechos reservados. Editorial Médica.',
+    tokenCount: 40,
+    assetIds: [],
+  };
+  assert.equal(isNonAcademicBoilerplateChunk(authorChunk), true);
+
+  const clinicalChunk: DocumentChunk = {
+    id: 'chk-5-clin',
+    chunkIndex: 5,
+    pageOrSlide: 14,
+    heading: 'Litiasis biliar sintomática',
+    text: 'La colelitiasis sintomática se manifiesta clásicamente con cólico biliar: dolor visceral intenso en el hipocondrio derecho o epigastrio desencadenado por la ingesta de alimentos ricos en grasas, que suele durar entre 30 minutos y 4 horas y puede irradiarse hacia la escápula derecha. La ecografía abdominal constituye el estudio diagnóstico de primera línea por su alta sensibilidad para detectar cálculos mayores de 2 mm.',
+    tokenCount: 85,
+    assetIds: [],
+  };
+  assert.equal(isNonAcademicBoilerplateChunk(clinicalChunk), false);
 });
 
 if (!process.exitCode) {

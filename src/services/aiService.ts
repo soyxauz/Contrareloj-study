@@ -3643,10 +3643,10 @@ function sampleParagraphsWithinBudget(paragraphs: string[], maxChars: number = 9
 }
 
 export const ANTI_METADATA_TRIVIA_DIRECTIVE =
-  'PROHIBICIÓN ABSOLUTA DE METADATOS ADMINISTRATIVOS: NUNCA generes preguntas, flashcards, secciones ni ejemplos sobre portadas, carátulas, docentes, profesores, autores, compiladores, tutores, número de créditos, códigos de asignatura, facultades, universidades, carreras, semestres, períodos académicos, ISBN/ISSN/DOI, editorial, año de publicación, tabla de contenido, índices, bibliografía, referencias, agradecimientos ("Gracias"), números de diapositiva/página ni gráficos/figuras no adjuntos. Si un fragmento solo contiene datos administrativos o de portada, OMÍTELO y enfócate exclusivamente en el contenido conceptual y disciplinar.';
+  'PROHIBICIÓN ABSOLUTA DE METADATOS, AUTORES Y CÓDIGOS INTERNOS: NUNCA generes preguntas, flashcards, secciones ni ejemplos sobre portadas, carátulas, docentes, profesores, autores, coautores, editores, traductores, compiladores, tutores, afiliaciones institucionales, editoriales, fechas/lugares de publicación, número de créditos, códigos de asignatura, facultades, universidades, carreras, semestres, períodos académicos, ISBN/ISSN/DOI, tabla de contenido, índices, bibliografía, referencias, citas bibliográficas, integrantes ni agradecimientos ("Gracias"). Queda TERMINANTEMENTE PROHIBIDO escribir códigos internos (como "chk-..."), "fragmento", "fragmento ID", "fragmento de la página", "bloque", "página X", "diapositiva X" o gráficos/figuras no adjuntos, ni preguntar si un fragmento o página contiene información sobre un tema. Si un bloque solo contiene datos de autores, portada, editorial o bibliografía, OMÍTELO y enfócate exclusivamente en el contenido conceptual y disciplinar.';
 
 const BOILERPLATE_HEADING_REGEX =
-  /^(?:muchas\s+gracias|gracias(?:\s+por\s+su\s+atenci[oó]n)?|bibliograf[ií]a|referencias(?:\s+bibliogr[aá]ficas)?|fuentes(?:\s+consultadas)?|webgraf[ií]a|[ií]ndice(?:\s+general|\s+de\s+contenidos?)?|tabla\s+de\s+contenido|portada|car[aá]tula|contraportada|informaci[oó]n\s+bibliogr[aá]fic[ao]|informaci[oó]n\s+del\s+curso|datos\s+(?:generales|informativos|del\s+curso|bibliogr[aá]ficos)|ficha\s+t[eé]cnica|s[ií]labo|syllabus|cr[eé]ditos|agradecimientos?|preguntas\s*\??|dudas\s*(?:o|y)\s*preguntas\s*\??)$/i;
+  /^(?:muchas\s+gracias|gracias(?:\s+por\s+su\s+atenci[oó]n)?|bibliograf[ií]a|referencias(?:\s+bibliogr[aá]ficas)?|fuentes(?:\s+consultadas)?|webgraf[ií]a|[ií]ndice(?:\s+general|\s+de\s+contenidos?)?|tabla\s+de\s+contenido|portada|car[aá]tula|contraportada|informaci[oó]n\s+bibliogr[aá]fic[ao]|informaci[oó]n\s+del\s+curso|datos\s+(?:generales|informativos|del\s+curso|bibliogr[aá]ficos)|ficha\s+t[eé]cnica|s[ií]labo|syllabus|cr[eé]ditos|agradecimientos?|autores?|coautores?|colaboradores?|derechos\s+de\s+autor|pr[oó]logo\s+editorial|prefacio\s+editorial|preguntas\s*\??|dudas\s*(?:o|y)\s*preguntas\s*\??)$/i;
 
 const BOILERPLATE_BODY_REGEX =
   /^(?:muchas\s+gracias|gracias(?:\s+por\s+su\s+atenci[oó]n)?|fin(?:\s+de\s+la\s+presentaci[oó]n)?|¿?\s*(?:dudas|preguntas|comentarios)\s*\??|bibliograf[ií]a|referencias\s+bibliogr[aá]ficas)[.!\s]*$/i;
@@ -3661,6 +3661,7 @@ const ADMIN_SYLLABUS_MARKERS = [
   /\bcatedratic[oa]\b/i,
   /\btutor(?:a)?\b/i,
   /\bcompilador(?:a)?\b/i,
+  /\b(?:autores?|coautores?|colaboradores?|editores?|coordinadores?|traductores?|revisores?\s+tecnicos?)\b/i,
   /\bcreditos\b/i,
   /\bsemestre\b/i,
   /\bperiodo\s+academico\b/i,
@@ -3673,8 +3674,11 @@ const ADMIN_SYLLABUS_MARKERS = [
   /\bisbn\b|\bissn\b|\bdoi\b/i,
   /\beditorial\b/i,
   /\bderechos\s+de\s+autor\b|\bcopyright\b/i,
+  /\btodos\s+los\s+derechos\s+reservados\b|\bprohibida\s+la\s+reproduccion\b/i,
+  /\b(?:departamento\s+de|servicio\s+de|hospital\s+universitario|escuela\s+de\s+medicina)\b/i,
+  /\bimpreso\s+en\b|\bprimera\s+edicion\b|\b\d+[ªa°o]?\s+edicion\b/i,
   /\btabla\s+de\s+contenido\b/i,
-  /\b(?:ab\.|abg\.|mg\.|mgs\.|msc\.|phd|ing\.|lic\.)\b/i,
+  /\b(?:ab\.|abg\.|mg\.|mgs\.|msc\.|phd|m\.d\.|dr\.|dra\.|ing\.|lic\.)\b/i,
 ];
 
 /**
@@ -3697,7 +3701,7 @@ export function stripNonAcademicSlideNoise(text: string): string {
     .trim();
 }
 
-function isNonAcademicBoilerplateChunk(chunk: DocumentChunk): boolean {
+export function isNonAcademicBoilerplateChunk(chunk: DocumentChunk): boolean {
   const normHeading = (chunk.heading || '')
     .toLowerCase()
     .normalize('NFD')
@@ -3720,11 +3724,11 @@ function isNonAcademicBoilerplateChunk(chunk: DocumentChunk): boolean {
   if (alphaLen < 45) return true;
   if (normHeading && BOILERPLATE_HEADING_REGEX.test(normHeading)) return true;
   if (BOILERPLATE_BODY_REGEX.test(strippedNormBody)) return true;
-  if (/^(?:bibliografia|referencias(?:\s+bibliograficas)?|webgrafia|tabla\s+de\s+contenido|indice(?:\s+general)?)\b/i.test(strippedNormBody)) {
+  if (/^(?:bibliografia|referencias(?:\s+bibliograficas)?|webgrafia|tabla\s+de\s+contenido|indice(?:\s+general)?|autores|colaboradores|creditos|derechos\s+de\s+autor)\b/i.test(strippedNormBody)) {
     return true;
   }
 
-  // Densidad de metadatos de portada / sílabo / ficha administrativa de curso
+  // Densidad de metadatos de portada / autores / editorial / sílabo / ficha administrativa de curso
   let adminMarkerHits = 0;
   for (const rx of ADMIN_SYLLABUS_MARKERS) {
     if (rx.test(strippedNormBody)) adminMarkerHits++;
@@ -3733,9 +3737,18 @@ function isNonAcademicBoilerplateChunk(chunk: DocumentChunk): boolean {
   if (adminMarkerHits >= 4) return true;
   if (isEarlyOrLate && adminMarkerHits >= 3) return true;
 
-  // Bloque tipo bibliografía APA (múltiples años entre paréntesis + URLs/DOI)
+  // Lista de autores/colaboradores con títulos académicos o editorial breve
+  const bodyWords = strippedNormBody.split(/\s+/).filter(Boolean).length;
+  const authorTitleLineMatches = rawBody
+    .split(/\n+/)
+    .filter(line => /\b(?:dr\.|dra\.|m\.?d\.?|ph\.?d\.?|prof\.?|ab\.?|abg\.?|ing\.?|mg\.?|mgs\.?|msc\.)\b/i.test(line))
+    .length;
+  if (authorTitleLineMatches >= 3 && bodyWords < 160) return true;
+
+  const etAlCount = (strippedNormBody.match(/\bet\s+al\b/g) || []).length;
   const yearCitationCount = (rawBody.match(/\(\s*(?:19|20)\d{2}\s*\)/g) || []).length;
   const urlCount = (rawBody.match(/https?:\/\/|doi\.org|www\./gi) || []).length;
+  if ((etAlCount + yearCitationCount) >= 3 && bodyWords < 120) return true;
   if (yearCitationCount >= 4 && urlCount >= 1) return true;
 
   return false;
@@ -4182,20 +4195,21 @@ export function buildPerQuestionChunkPlan(
         : `${body.slice(0, perChunkBudget - 3)}...`;
     }
     const headingLabel = (c.heading || 'Contenido Académico').replace(/[\r\n]+/g, ' ').slice(0, 70);
-    return `[FRAGMENTO ASIGNADO | ID: ${c.id} | Pág/Diap: ${c.pageOrSlide ?? 1} | Tema: ${headingLabel}]\n${body}`;
+    return `[${c.id} | ${headingLabel}]\n${body}`;
   });
 
   const compactSourceText = formattedBlocks.join('\n\n---\n\n').slice(0, maxTotalChars);
 
   const slotLines = slots.map(s => {
     const headingLabel = (s.chunk.heading || 'Contenido').replace(/[\r\n]+/g, ' ').slice(0, 50);
-    return `  * Pregunta #${s.slotNumber} -> Extraer SOLO del FRAGMENTO [ID: ${s.chunk.id}] ("${headingLabel}") | "chunk_id_origen": "${s.chunk.id}" | "dificultad": "${s.difficulty}"`;
+    return `  * Pregunta #${s.slotNumber} -> Extrae contenido académico del bloque [${s.chunk.id}] ("${headingLabel}") | "chunk_id_origen": "${s.chunk.id}" | "dificultad": "${s.difficulty}"`;
   });
 
   const promptDirective = `\n- ASIGNACIÓN OBLIGATORIA 1-A-1 POR PREGUNTA (INCUMPLIRLA INVALIDA EL LOTE):
   Debes generar EXACTAMENTE ${slots.length} preguntas siguiendo estrictamente esta tabla uno a uno:
 ${slotLines.join('\n')}
-  PROHIBIDO sacar 2 preguntas del mismo fragmento cuando tienen IDs asignados distintos. PROHIBIDO concentrarse en el primer fragmento. Respeta exactamente el "chunk_id_origen" y la "dificultad" asignada a cada pregunta.`;
+  PROHIBIDO sacar 2 preguntas del mismo bloque cuando tienen IDs asignados distintos. PROHIBIDO concentrarse en el primer bloque. Respeta exactamente el "chunk_id_origen" y la "dificultad" asignada a cada pregunta.
+  PROHIBICIÓN CRÍTICA: "chunk_id_origen" es SOLO metadato JSON interno; JAMÁS escribas "fragmento", "ID", "chk-...", "página" ni nombres de autores/editorial del documento en "pregunta", "opciones", "concepto_evaluado" ni "explicacion". Si un bloque solo tiene autores, portada o bibliografía, ignóralo y formula sobre conceptos académicos de otro bloque.`;
 
   return {
     slots,
