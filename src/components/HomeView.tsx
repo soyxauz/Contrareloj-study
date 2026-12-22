@@ -225,53 +225,6 @@ const QUICK_ACTIONS: {
   },
 ];
 
-const QUICK_ACTION_ACCENTS: Record<StudyMode, { dark: string; light: string }> = {
-  'smart-study': {
-    dark: 'bg-rose-500/20 border-rose-400/30 text-rose-300',
-    light: 'bg-rose-50 border-rose-200 text-rose-700',
-  },
-  'study-guide': {
-    dark: 'bg-amber-500/15 border-amber-400/25 text-amber-300',
-    light: 'bg-amber-50 border-amber-200 text-amber-700',
-  },
-  images: {
-    dark: 'bg-sky-500/15 border-sky-400/25 text-sky-300',
-    light: 'bg-sky-50 border-sky-200 text-sky-700',
-  },
-  podcast: {
-    dark: 'bg-purple-500/15 border-purple-400/25 text-purple-300',
-    light: 'bg-purple-50 border-purple-200 text-purple-700',
-  },
-  flashcards: {
-    dark: 'bg-emerald-500/15 border-emerald-400/25 text-emerald-300',
-    light: 'bg-emerald-50 border-emerald-200 text-emerald-700',
-  },
-  'ask-thea': {
-    dark: 'bg-teal-500/15 border-teal-400/25 text-teal-300',
-    light: 'bg-teal-50 border-teal-200 text-teal-700',
-  },
-  'oral-lesson': {
-    dark: 'bg-orange-500/15 border-orange-400/25 text-orange-300',
-    light: 'bg-orange-50 border-orange-200 text-orange-700',
-  },
-  tests: {
-    dark: 'bg-rose-500/15 border-rose-400/25 text-rose-300',
-    light: 'bg-rose-50 border-rose-200 text-rose-700',
-  },
-  analytics: {
-    dark: 'bg-sky-500/15 border-sky-400/25 text-sky-300',
-    light: 'bg-sky-50 border-sky-200 text-sky-700',
-  },
-  home: {
-    dark: 'bg-white/10 border-white/15 text-slate-200',
-    light: 'bg-slate-100 border-slate-200 text-slate-700',
-  },
-  create: {
-    dark: 'bg-rose-500/20 border-rose-400/30 text-rose-300',
-    light: 'bg-rose-50 border-rose-200 text-rose-700',
-  },
-};
-
 export const HomeView: React.FC<HomeViewProps> = ({
   kits,
   currentKit,
@@ -494,9 +447,9 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
   BookOpen,
 };
 
-  const renderKitIcon = (iconName: string, colorHex?: string) => {
+  const renderKitIcon = (iconName: string, colorHex?: string, sizeClass = 'w-5 h-5') => {
     const IconComp = KIT_ICON_COMPONENTS[iconName] || GraduationCap;
-    return <IconComp className="w-5 h-5" style={colorHex ? { color: colorHex } : undefined} />;
+    return <IconComp className={`${sizeClass} stroke-[1.5]`} style={colorHex ? { color: colorHex } : undefined} />;
   };
 
   const renderWatermarkIcon = (iconName: string, category?: string, title?: string) => {
@@ -669,23 +622,11 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               }}
               className="rounded-2xl p-3.5 border flex items-center justify-between gap-3 relative overflow-hidden"
             >
-              <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
-                  style={
-                    theme === 'kitty'
-                      ? {
-                          backgroundColor: 'rgba(236, 72, 153, 0.12)',
-                          border: '1px solid rgba(244, 114, 182, 0.38)',
-                        }
-                      : {
-                          backgroundColor: `${featuredKitTheme.hex}${theme === 'dark' ? '26' : '1f'}`,
-                          border: `1px solid ${featuredKitTheme.hex}${theme === 'dark' ? '4a' : '44'}`,
-                        }
-                  }
-                >
-                  {renderKitIcon(featuredKit.icon, theme === 'kitty' ? '#db2777' : featuredKitTheme.hex)}
+              <div className="flex items-center gap-3.5 min-w-0 pl-0.5">
+                <div className="shrink-0 flex items-center justify-center opacity-90">
+                  {renderKitIcon(featuredKit.icon, theme === 'kitty' ? '#db2777' : featuredKitTheme.hex, 'w-[22px] h-[22px]')}
                 </div>
+                <div className={`w-px h-8 shrink-0 ${theme === 'dark' ? 'bg-white/[0.08]' : theme === 'kitty' ? 'bg-pink-200/80' : 'bg-[#181215]/[0.08]'}`} />
                 <div className="min-w-0">
                   <div
                     className="text-[11px] font-semibold uppercase tracking-wide"
@@ -1238,15 +1179,15 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
           }`}>
             <span
               aria-hidden="true"
-              className={`w-6 h-6 rounded-[8px] border flex items-center justify-center shrink-0 ${
+              className={`flex items-center justify-center shrink-0 ${
                 theme === 'dark'
-                  ? 'bg-white/[0.04] border-white/[0.08] text-white/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
+                  ? 'text-[#a89ca4]'
                   : theme === 'kitty'
-                  ? 'bg-pink-500/[0.08] border-pink-400/[0.20] text-pink-600 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]'
-                  : 'bg-slate-900/[0.04] border-slate-200/80 text-zinc-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]'
+                  ? 'text-pink-600'
+                  : 'text-[#64595e]'
               }`}
             >
-              <Command className="w-3.5 h-3.5 stroke-[1.85]" />
+              <Command className="w-4 h-4 stroke-[1.6]" />
             </span>
             Acciones Rápidas
           </h2>
@@ -1275,12 +1216,12 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               >
                 <span
                   aria-hidden="true"
-                  className={`w-8 h-8 rounded-[10px] border flex items-center justify-center shrink-0 [&>svg]:w-[17px] [&>svg]:h-[17px] transform-gpu transition-[transform,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:scale-[1.06] ${
+                  className={`w-5 h-5 flex items-center justify-center shrink-0 [&>svg]:w-[18px] [&>svg]:h-[18px] [&>svg]:stroke-[1.5] transform-gpu transition-[transform,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:scale-[1.06] ${
                     theme === 'kitty'
-                      ? 'bg-pink-500/[0.09] border-pink-300/70 text-pink-600 group-hover:text-pink-700'
+                      ? 'text-pink-600/75 group-hover:text-pink-700'
                       : theme === 'dark'
-                      ? (QUICK_ACTION_ACCENTS[action.id]?.dark || 'bg-white/[0.06] border-white/10 text-slate-200')
-                      : (QUICK_ACTION_ACCENTS[action.id]?.light || 'bg-slate-100 border-slate-200 text-slate-700')
+                      ? 'text-[#a89ca4] group-hover:text-[#f6f2f4]'
+                      : 'text-[#64595e] group-hover:text-[#181215]'
                   }`}
                 >
                   {action.icon}
