@@ -5,64 +5,70 @@
 @layer base {
   :root,
   [data-theme="dark"] {
-    /* RGB channels for Tailwind alpha-value support (Bordeaux Dark) */
-    --thea-bg: 13 4 8;
-    --thea-surface: 24 8 16;
-    --thea-surface-light: 38 12 25;
-    --thea-border: 70 20 40;
-    --thea-accent: 190 18 60;
-    --thea-accent-hover: 159 18 57;
+    /* RGB channels for Tailwind alpha-value support (Opción A — Obsidiana Burdeos Cinematográfico) */
+    --thea-bg: 13 9 13;
+    --thea-surface: 21 15 21;
+    --thea-surface-light: 29 20 28;
+    --thea-border: 42 27 39;
+    --thea-accent: 225 29 72;
+    --thea-accent-hover: 190 18 60;
     --thea-plus-gold: 245 158 11;
     --thea-plus-rose: 236 72 153;
-    --thea-cyan: 6 182 212;
+    --thea-cyan: 56 189 248;
 
     /* Hex references for SVG/Canvas or standard CSS properties */
-    --thea-bg-hex: #0d0408;
-    --thea-surface-hex: #180810;
-    --thea-surface-light-hex: #260c19;
-    --thea-border-hex: #461428;
-    --thea-accent-hex: #be123c;
+    --thea-bg-hex: #0d090d;
+    --thea-surface-hex: #150f15;
+    --thea-surface-light-hex: #1d141c;
+    --thea-border-hex: #2a1b27;
+    --thea-accent-hex: #e11d48;
 
     /* Emil Kowalski & Apple Design Easing Curves */
     --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
     --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
     --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-    /* Multilayer Dark Glass Shadows con specular top-edge */
-    --shadow-glass: 0 1px 2px rgba(0, 0, 0, 0.45), 0 6px 16px -2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.12);
-    --shadow-glass-hover: 0 4px 6px rgba(0, 0, 0, 0.4), 0 14px 28px -4px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    /* Multilayer Dark Glass Shadows con specular top-edge (Obsidiana Burdeos) */
+    --glass-surface: rgba(24, 15, 23, 0.78);
+    --glass-surface-chrome: rgba(16, 10, 15, 0.78);
+    --glass-surface-strong: rgba(29, 20, 28, 0.94);
+    --glass-surface-subtle: rgba(30, 19, 28, 0.72);
+    --glass-border: rgba(255, 228, 234, 0.08);
+    --glass-border-strong: rgba(255, 228, 234, 0.14);
+    --shadow-glass: 0 2px 6px rgba(0, 0, 0, 0.45), 0 12px 28px -6px rgba(0, 0, 0, 0.60), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    --shadow-glass-hover: 0 6px 14px rgba(0, 0, 0, 0.55), 0 18px 36px -8px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.16);
     --shadow-glass-active: 0 1px 2px rgba(0, 0, 0, 0.6), 0 3px 8px -2px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 
     color-scheme: dark;
   }
 
-  /* ── TEMA MODO CLARO (Light Mode: fondo claro limpio y colores vivos) ── */
+  /* ── TEMA MODO CLARO (Opción A — Claro Cálido Rubí: alabastro luminoso y acento rubí) ── */
   [data-theme="light"] {
-    --thea-bg: 248 249 251;
+    --thea-bg: 251 248 246;
     --thea-surface: 255 255 255;
-    --thea-surface-light: 241 245 249;
-    --thea-border: 226 232 240;
-    --thea-accent: 225 29 72;
-    --thea-accent-hover: 190 18 60;
+    --thea-surface-light: 243 236 232;
+    --thea-border: 234 227 223;
+    --thea-accent: 190 18 60;
+    --thea-accent-hover: 225 29 72;
     --thea-plus-gold: 217 119 6;
     --thea-plus-rose: 225 29 72;
     --thea-cyan: 2 132 199;
 
-    --thea-bg-hex: #f8f9fb;
+    --thea-bg-hex: #fbf8f6;
     --thea-surface-hex: #ffffff;
-    --thea-surface-light-hex: #f1f5f9;
-    --thea-border-hex: #e2e8f0;
-    --thea-accent-hex: #e11d48;
+    --thea-surface-light-hex: #f3ece8;
+    --thea-border-hex: #eae3df;
+    --thea-accent-hex: #be123c;
 
-    --glass-surface: rgba(255, 255, 255, 0.78);
-    --glass-surface-chrome: rgba(255, 255, 255, 0.84);
+    --glass-surface: rgba(255, 255, 255, 0.86);
+    --glass-surface-chrome: rgba(255, 255, 255, 0.82);
     --glass-surface-strong: #ffffff;
-    --glass-surface-subtle: rgba(255, 255, 255, 0.68);
-    --glass-border: rgba(148, 163, 184, 0.30);
-    --glass-border-strong: rgba(148, 163, 184, 0.44);
-    --shadow-glass: 0 2px 6px -1px rgba(15, 23, 42, 0.05), 0 10px 26px -4px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.94);
-    --shadow-glass-hover: 0 6px 14px -2px rgba(15, 23, 42, 0.08), 0 18px 36px -6px rgba(15, 23, 42, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.98);
-    --shadow-glass-active: 0 1px 3px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+    --glass-surface-subtle: rgba(253, 250, 249, 0.88);
+    --glass-border: #eae3df;
+    --glass-border-strong: #dcd1cb;
+    --shadow-glass: 0 2px 6px rgba(24, 18, 21, 0.04), 0 10px 24px -6px rgba(24, 18, 21, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+    --shadow-glass-hover: 0 6px 14px rgba(24, 18, 21, 0.06), 0 16px 32px -8px rgba(24, 18, 21, 0.11), inset 0 1px 0 #ffffff;
+    --shadow-glass-active: 0 1px 3px rgba(24, 18, 21, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
 
     color-scheme: light;
   }
@@ -502,13 +508,29 @@ html {
    REGLAS INTEGRALES DE ESTILO PARA MODO CLARO Y MODO KITTY (120 FPS FLUIDO)
    ══════════════════════════════════════════════════════════════════════════════ */
 
-/* ── 1. Fondos y Superficies Principales ── */
-[data-theme="light"] body {
-  background-color: #f3f6fb;
+/* ── 1. Fondos y Superficies Principales (Opción A Oscuro & Claro) ── */
+:is(:root, [data-theme="dark"]) body {
+  background-color: #0d090d;
   background-image:
-    radial-gradient(ellipse 80% 55% at 12% -8%, rgba(225, 29, 72, 0.08), transparent 62%),
-    radial-gradient(ellipse 75% 55% at 92% 8%, rgba(99, 102, 241, 0.10), transparent 60%);
-  color: #09090b;
+    radial-gradient(ellipse 68% 42% at 22% 0%, rgba(190, 18, 60, 0.20) 0%, transparent 70%),
+    radial-gradient(ellipse 52% 36% at 78% 4%, rgba(245, 158, 11, 0.10) 0%, transparent 65%),
+    radial-gradient(ellipse 80% 50% at 50% 100%, rgba(88, 28, 48, 0.12) 0%, transparent 70%);
+  background-attachment: fixed;
+  color: #f6f2f4;
+}
+
+:is(:root, [data-theme="dark"]) #root > .min-h-screen.bg-thea-bg {
+  background-color: transparent !important;
+}
+
+[data-theme="light"] body {
+  background-color: #fbf8f6;
+  background-image:
+    radial-gradient(ellipse 68% 42% at 22% 0%, rgba(225, 29, 72, 0.065) 0%, transparent 70%),
+    radial-gradient(ellipse 52% 36% at 78% 4%, rgba(245, 158, 11, 0.055) 0%, transparent 65%),
+    radial-gradient(ellipse 80% 50% at 50% 100%, rgba(190, 18, 60, 0.03) 0%, transparent 70%);
+  background-attachment: fixed;
+  color: #181215;
 }
 
 [data-theme="light"] #root > .min-h-screen.bg-thea-bg {
@@ -619,11 +641,19 @@ html {
   box-shadow: var(--shadow-glass-hover);
 }
 
+:is(:root, [data-theme="dark"]) .thea-glass-chrome {
+  background-color: var(--glass-surface-chrome) !important;
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+  border-bottom-color: rgba(255, 228, 234, 0.08) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 6px 24px rgba(0, 0, 0, 0.45);
+}
+
 :is([data-theme="light"], [data-theme="kitty"]) .thea-glass-chrome {
   background-color: var(--glass-surface-chrome) !important;
-  -webkit-backdrop-filter: blur(12px);
-  backdrop-filter: blur(12px);
-  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.72), 0 4px 20px -6px rgba(15, 23, 42, 0.08);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 4px 18px rgba(24, 18, 21, 0.04);
 }
 
 [data-theme="kitty"] .thea-glass-chrome {
@@ -827,7 +857,7 @@ img[alt*="Gráfico"],
 [data-theme="light"] [class*="border-[#be123c]"],
 [data-theme="light"] [class*="border-[#4c0519]"],
 [data-theme="light"] [class*="border-[#461428]"] {
-  border-color: #e2e8f0 !important;
+  border-color: #eae3df !important;
 }
 
 [data-theme="kitty"] [class*="border-[#881337]"],
@@ -921,14 +951,18 @@ img[alt*="Gráfico"],
   color: #9f1239 !important;
 }
 
-/* ── 3. Tipografía: Letras Negras que Resaltan sobre Fondo Claro ── */
-[data-theme="light"] h1, [data-theme="light"] h2, [data-theme="light"] h3, [data-theme="light"] h4, [data-theme="light"] h5, [data-theme="light"] h6,
+/* ── 3. Tipografía: Letras Cálidas de Alto Contraste sobre Fondo Claro ── */
+[data-theme="light"] h1, [data-theme="light"] h2, [data-theme="light"] h3, [data-theme="light"] h4, [data-theme="light"] h5, [data-theme="light"] h6 {
+  color: #181215 !important;
+}
 [data-theme="kitty"] h1, [data-theme="kitty"] h2, [data-theme="kitty"] h3, [data-theme="kitty"] h4, [data-theme="kitty"] h5, [data-theme="kitty"] h6 {
   color: #09090b !important;
 }
 
-/* Reemplazar text-white por negro profundo excepto en botones con fondo de color */
-[data-theme="light"] .text-white:not(button[class*="bg-"]:not(.bg-transparent):not(.bg-white)):not(.badge-white-text):not(.keep-white),
+/* Reemplazar text-white por tinta cálida profunda excepto en botones con fondo de color */
+[data-theme="light"] .text-white:not(button[class*="bg-"]:not(.bg-transparent):not(.bg-white)):not(.badge-white-text):not(.keep-white) {
+  color: #181215 !important;
+}
 [data-theme="kitty"] .text-white:not(button[class*="bg-"]:not(.bg-transparent):not(.bg-white)):not(.badge-white-text):not(.keep-white) {
   color: #09090b !important;
 }
@@ -936,7 +970,9 @@ img[alt*="Gráfico"],
 [data-theme="light"] .text-slate-100,
 [data-theme="light"] .text-slate-200,
 [data-theme="light"] .text-zinc-100,
-[data-theme="light"] .text-zinc-200,
+[data-theme="light"] .text-zinc-200 {
+  color: #181215 !important;
+}
 [data-theme="kitty"] .text-slate-100,
 [data-theme="kitty"] .text-slate-200,
 [data-theme="kitty"] .text-zinc-100,
@@ -945,21 +981,27 @@ img[alt*="Gráfico"],
 }
 
 [data-theme="light"] .text-slate-300,
-[data-theme="light"] .text-zinc-300,
+[data-theme="light"] .text-zinc-300 {
+  color: #362d31 !important;
+}
 [data-theme="kitty"] .text-slate-300,
 [data-theme="kitty"] .text-zinc-300 {
   color: #27272a !important;
 }
 
 [data-theme="light"] .text-slate-400,
-[data-theme="light"] .text-zinc-400,
+[data-theme="light"] .text-zinc-400 {
+  color: #64595e !important;
+}
 [data-theme="kitty"] .text-slate-400,
 [data-theme="kitty"] .text-zinc-400 {
   color: #475569 !important;
 }
 
 [data-theme="light"] .text-slate-500,
-[data-theme="light"] .text-zinc-500,
+[data-theme="light"] .text-zinc-500 {
+  color: #776b70 !important;
+}
 [data-theme="kitty"] .text-slate-500,
 [data-theme="kitty"] .text-zinc-500 {
   color: #64748b !important;

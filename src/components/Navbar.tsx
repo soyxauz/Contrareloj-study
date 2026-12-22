@@ -129,10 +129,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                 />
               </div>
             ) : (
-              <div className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl flex items-center justify-center font-black text-xs shrink-0 tracking-tight shadow-sm transition-transform active:scale-95 ${
+              <div className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-[10px] flex items-center justify-center font-bold text-xs sm:text-sm shrink-0 tracking-tight transition-transform active:scale-95 ${
                 theme === 'light'
-                  ? 'bg-gradient-to-br from-rose-500 to-amber-500 text-white shadow-rose-500/25'
-                  : 'bg-gradient-to-br from-rose-600 to-violet-700 text-white shadow-black/40'
+                  ? 'bg-gradient-to-br from-[#e11d48] to-[#be123c] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_10px_rgba(190,18,60,0.28)]'
+                  : 'bg-gradient-to-br from-[#e11d48] to-[#be123c] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_10px_rgba(225,29,72,0.40)]'
               }`}>
                 C
               </div>
@@ -171,19 +171,17 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               onClick={() => onSelectMode('create')}
               title="Crear nuevo Study Kit"
-              className={`active-press flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer border ${
-                currentMode === 'create'
-                  ? theme === 'kitty'
+              className={`active-press flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition-[transform,filter,background-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
+                theme === 'kitty'
+                  ? currentMode === 'create'
                     ? 'bg-pink-500 text-white border-pink-500 shadow-sm'
-                    : 'bg-rose-600 text-white border-rose-600 shadow-sm'
+                    : 'thea-glass-pill thea-glass-pill-hover text-pink-900'
                   : theme === 'dark'
-                  ? 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-slate-300 hover:text-white'
-                  : theme === 'kitty'
-                  ? 'thea-glass-pill thea-glass-pill-hover text-pink-900'
-                  : 'thea-glass-pill thea-glass-pill-hover text-slate-800'
+                  ? 'bg-gradient-to-b from-[#e11d48] to-[#be123c] text-white border-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_10px_rgba(190,18,60,0.45)] hover:brightness-110'
+                  : 'bg-gradient-to-b from-[#e11d48] to-[#be123c] text-white border-[#be123c]/20 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_10px_rgba(190,18,60,0.30)] hover:brightness-110'
               }`}
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus className="w-3.5 h-3.5 stroke-[2.25]" />
               <span>Crear Kit</span>
             </button>
 
@@ -208,7 +206,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
 
           {/* Subtle Divider */}
-          <div className={`hidden md:block h-4 w-px mx-1 ${theme === 'dark' ? 'bg-white/[0.08]' : 'bg-slate-200'}`} />
+          <div className={`hidden md:block h-4 w-px mx-1 ${theme === 'dark' ? 'bg-white/[0.08]' : theme === 'kitty' ? 'bg-pink-200/80' : 'bg-[#eae3df]'}`} />
 
           {/* Streak Indicator */}
           <div

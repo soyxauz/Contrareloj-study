@@ -161,6 +161,7 @@ interface HomeViewProps {
   onDeleteKit?: (kitId: string) => void;
   onUpdateKit?: (kit: StudyKit) => void;
   userId?: string | null;
+  userName?: string | null;
   onOpenAISettings?: () => void;
   onOpenAuth?: () => void;
   onDeleteKitsBatch?: (kitIds: string[]) => void;
@@ -224,6 +225,53 @@ const QUICK_ACTIONS: {
   },
 ];
 
+const QUICK_ACTION_ACCENTS: Record<StudyMode, { dark: string; light: string }> = {
+  'smart-study': {
+    dark: 'bg-rose-500/20 border-rose-400/30 text-rose-300',
+    light: 'bg-rose-50 border-rose-200 text-rose-700',
+  },
+  'study-guide': {
+    dark: 'bg-amber-500/15 border-amber-400/25 text-amber-300',
+    light: 'bg-amber-50 border-amber-200 text-amber-700',
+  },
+  images: {
+    dark: 'bg-sky-500/15 border-sky-400/25 text-sky-300',
+    light: 'bg-sky-50 border-sky-200 text-sky-700',
+  },
+  podcast: {
+    dark: 'bg-purple-500/15 border-purple-400/25 text-purple-300',
+    light: 'bg-purple-50 border-purple-200 text-purple-700',
+  },
+  flashcards: {
+    dark: 'bg-emerald-500/15 border-emerald-400/25 text-emerald-300',
+    light: 'bg-emerald-50 border-emerald-200 text-emerald-700',
+  },
+  'ask-thea': {
+    dark: 'bg-teal-500/15 border-teal-400/25 text-teal-300',
+    light: 'bg-teal-50 border-teal-200 text-teal-700',
+  },
+  'oral-lesson': {
+    dark: 'bg-orange-500/15 border-orange-400/25 text-orange-300',
+    light: 'bg-orange-50 border-orange-200 text-orange-700',
+  },
+  tests: {
+    dark: 'bg-rose-500/15 border-rose-400/25 text-rose-300',
+    light: 'bg-rose-50 border-rose-200 text-rose-700',
+  },
+  analytics: {
+    dark: 'bg-sky-500/15 border-sky-400/25 text-sky-300',
+    light: 'bg-sky-50 border-sky-200 text-sky-700',
+  },
+  home: {
+    dark: 'bg-white/10 border-white/15 text-slate-200',
+    light: 'bg-slate-100 border-slate-200 text-slate-700',
+  },
+  create: {
+    dark: 'bg-rose-500/20 border-rose-400/30 text-rose-300',
+    light: 'bg-rose-50 border-rose-200 text-rose-700',
+  },
+};
+
 export const HomeView: React.FC<HomeViewProps> = ({
   kits,
   currentKit,
@@ -232,6 +280,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onDeleteKit,
   onUpdateKit,
   userId = null,
+  userName = null,
   onOpenAuth,
   onDeleteKitsBatch,
   onChangeCategoryBatch,
@@ -502,16 +551,168 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
     return map;
   }, [availableMateriasList, kits, userId, materiaVersion]);
 
+  const heroHour = new Date().getHours();
+  const heroSessionLabel = heroHour < 12 ? 'Sesión matutina' : heroHour < 19 ? 'Sesión vespertina' : 'Sesión nocturna';
+  const heroGreeting = heroHour < 12 ? 'Buenos días' : heroHour < 19 ? 'Buenas tardes' : 'Buenas noches';
+  const firstUserName = React.useMemo(() => {
+    const raw = (userName || '').trim();
+    if (!raw) return '';
+    return raw.split(/\s+/)[0].replace(/[,.;:]+$/, '');
+  }, [userName]);
+  const featuredKit = currentKit && kits.some((k) => k.id === currentKit.id) ? currentKit : kits[0] || null;
+  const featuredKitStats = featuredKit ? (bookStatsMap.get(featuredKit.id) || getBookRealStats(featuredKit, userId)) : null;
+  const featuredKitTheme = featuredKit
+    ? (materiaThemeMap.get((featuredKit.category || 'General').trim().toLowerCase()) || getMateriaTheme(featuredKit.category, kits, userId))
+    : null;
+  const globalAccuracyPct = Math.round(Math.max(0, Math.min(100, globalStats.overallAccuracy || 0)));
+
   return (
     <div className="w-full max-w-6xl mx-auto px-2.5 sm:px-5 lg:px-6 py-3 sm:py-6 min-w-0 overflow-x-hidden">
 
-      {/* ── Header de Espacio de Estudio (Estilo Linear / Raycast Studio) ── */}
+      {/* ── Hero Cinematográfico Opción A (solo Oscuro & Claro; Kitty intacto) ── */}
+      {theme !== 'kitty' && (
+        <section aria-label="Resumen de sesión" className="mb-5 sm:mb-7 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+          <div className="lg:col-span-7 flex flex-col gap-2 min-w-0">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium border ${
+                  theme === 'dark'
+                    ? 'bg-[#e11d48]/15 border-[#e11d48]/30 text-rose-200'
+                    : 'bg-rose-50 border-rose-200 text-[#be123c] font-semibold'
+                }`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[#e11d48]" />
+                {heroSessionLabel}
+              </span>
+              <span
+                className={`text-[12px] tabular-nums ${
+                  theme === 'dark' ? 'text-[#a89ca4]' : 'text-[#64595e]'
+                }`}
+              >
+                Racha activa:{' '}
+                <strong className={theme === 'dark' ? 'text-[#f6f2f4] font-semibold' : 'text-[#181215] font-semibold'}>
+                  {globalStats.realStreakDays} {globalStats.realStreakDays === 1 ? 'día' : 'días'}
+                </strong>
+              </span>
+            </div>
+
+            <h1
+              className={`font-bold text-2xl sm:text-[30px] leading-[1.15] tracking-[-0.03em] truncate ${
+                theme === 'dark' ? 'text-[#f6f2f4]' : 'text-[#181215]'
+              }`}
+            >
+              {firstUserName ? `${heroGreeting}, ${firstUserName}` : heroGreeting}
+            </h1>
+
+            <div className="flex items-center gap-3 max-w-md pt-0.5">
+              <span className={`text-[12px] whitespace-nowrap ${theme === 'dark' ? 'text-[#a89ca4]' : 'text-[#64595e]'}`}>
+                Precisión global
+              </span>
+              <div
+                className={`flex-1 h-1.5 rounded-full overflow-hidden ${
+                  theme === 'dark' ? 'bg-white/[0.08]' : 'bg-[#181215]/[0.08]'
+                }`}
+              >
+                <div
+                  className="h-full w-full rounded-full bg-gradient-to-r from-[#e11d48] to-amber-400 origin-left transition-transform duration-300 ease-[cubic-bezier(0.23,1,0.32,1)]"
+                  style={{ transform: `scaleX(${Math.max(0.02, globalAccuracyPct / 100)})` }}
+                />
+              </div>
+              <span
+                className={`text-[12px] font-semibold tabular-nums whitespace-nowrap ${
+                  theme === 'dark' ? 'text-[#f6f2f4]' : 'text-[#181215]'
+                }`}
+              >
+                {globalAccuracyPct}% · {globalStats.totalAnswered} resp.
+              </span>
+            </div>
+          </div>
+
+          {featuredKit && featuredKitStats && featuredKitTheme && (
+            <div className="lg:col-span-5 min-w-0">
+              <div
+                style={{
+                  background: theme === 'dark'
+                    ? `radial-gradient(ellipse 90% 110% at 0% 0%, ${featuredKitTheme.hex}26 0%, rgba(24, 15, 23, 0.90) 65%)`
+                    : `radial-gradient(ellipse 90% 110% at 0% 0%, ${featuredKitTheme.hex}1f 0%, #ffffff 65%)`,
+                  borderColor: `${featuredKitTheme.hex}${theme === 'dark' ? '3d' : '4a'}`,
+                  boxShadow: theme === 'dark'
+                    ? 'inset 0 1px 0 rgba(255,255,255,0.10), 0 8px 24px -6px rgba(0,0,0,0.55)'
+                    : 'inset 0 1px 0 rgba(255,255,255,0.95), 0 6px 20px -6px rgba(24,18,21,0.07)',
+                }}
+                className="rounded-2xl p-3.5 border flex items-center justify-between gap-3 relative overflow-hidden"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                    style={{
+                      backgroundColor: `${featuredKitTheme.hex}${theme === 'dark' ? '26' : '1f'}`,
+                      border: `1px solid ${featuredKitTheme.hex}${theme === 'dark' ? '4a' : '44'}`,
+                    }}
+                  >
+                    {renderKitIcon(featuredKit.icon, featuredKitTheme.hex)}
+                  </div>
+                  <div className="min-w-0">
+                    <div
+                      className="text-[11px] font-semibold uppercase tracking-wide"
+                      style={{ color: featuredKitTheme.hex }}
+                    >
+                      Continuar estudiando
+                    </div>
+                    <div
+                      className={`text-[14px] font-semibold truncate tracking-[-0.01em] ${
+                        theme === 'dark' ? 'text-[#f6f2f4]' : 'text-[#181215]'
+                      }`}
+                    >
+                      {featuredKit.title}
+                    </div>
+                    <div className={`text-[12px] tabular-nums truncate ${theme === 'dark' ? 'text-[#a89ca4]' : 'text-[#64595e]'}`}>
+                      Nivel {featuredKitStats.level || 1}: {featuredKitStats.smartStudyProgressPercent ?? 0}% · {featuredKitStats.totalQuestions} preg.
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectKit(featuredKit);
+                    onNavigate('smart-study');
+                  }}
+                  style={{
+                    backgroundColor: theme === 'dark' ? `${featuredKitTheme.hex}26` : featuredKitTheme.hex,
+                    borderColor: theme === 'dark' ? `${featuredKitTheme.hex}55` : 'transparent',
+                    color: theme === 'dark' ? featuredKitTheme.hex : '#ffffff',
+                  }}
+                  className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-full border text-[12px] font-semibold whitespace-nowrap cursor-pointer active:scale-[0.97] transition-[transform,opacity,background-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] hover:opacity-90 keep-white"
+                >
+                  <span>Retomar</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ── Header de Espacio de Estudio ── */}
       <section className="mb-4 sm:mb-5 w-full max-w-full min-w-0">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 w-full max-w-full min-w-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white truncate">
-              Tus Study Kits
-            </h1>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <h2 className={`text-lg sm:text-[21px] font-semibold tracking-[-0.02em] truncate ${
+              theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-zinc-950' : 'text-[#181215]'
+            }`}>
+              {theme === 'kitty' ? 'Tus Study Kits' : 'Mis Kits de Estudio'}
+            </h2>
+            {theme !== 'kitty' && (
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[12px] font-medium tabular-nums border shrink-0 ${
+                  theme === 'dark'
+                    ? 'bg-white/[0.06] border-white/10 text-[#a89ca4]'
+                    : 'bg-white border-[#eae3df] text-[#64595e]'
+                }`}
+              >
+                {kits.length} {kits.length === 1 ? 'kit' : 'kits'}
+              </span>
+            )}
           </div>
 
           {/* Barra de Acciones Globales Unificada */}
@@ -614,18 +815,18 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
             <button
               type="button"
               onClick={() => setSelectedMateria('all')}
-              className={`active-press px-3.5 py-1.5 rounded-xl text-xs font-medium shrink-0 cursor-pointer tabular-nums flex items-center gap-2 border transition-[transform,background-color,border-color] ${
+              className={`active-press px-3.5 py-1.5 rounded-full text-xs font-medium shrink-0 cursor-pointer tabular-nums flex items-center gap-2 border transition-[transform,background-color,border-color] ${
                 selectedMateria === 'all'
                   ? theme === 'dark'
-                    ? 'bg-white/[0.12] text-white border-white/25 shadow-sm shadow-black/40'
+                    ? 'bg-[#e11d48] text-white border-[#e11d48] shadow-[0_2px_10px_rgba(225,29,72,0.35)]'
                     : theme === 'kitty'
                     ? 'bg-pink-500 text-white border-pink-500 shadow-sm shadow-pink-500/25'
-                    : 'bg-zinc-900 text-white border-zinc-900 shadow-sm'
+                    : 'bg-[#be123c] text-white border-[#be123c] shadow-[0_2px_10px_rgba(190,18,60,0.28)]'
                   : theme === 'dark'
-                  ? 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                  ? 'bg-white/[0.04] border-white/[0.09] text-[#a89ca4] hover:text-[#f6f2f4] hover:border-white/20 hover:bg-white/[0.07]'
                   : theme === 'kitty'
                   ? 'thea-glass-pill thea-glass-pill-hover text-pink-900'
-                  : 'thea-glass-pill thea-glass-pill-hover text-slate-700 hover:text-zinc-950'
+                  : 'bg-white border-[#eae3df] text-[#64595e] hover:text-[#181215] hover:border-[#dcd1cb]'
               }`}
             >
               <span>Todas</span>
@@ -652,18 +853,18 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                   key={materia.name}
                   type="button"
                   onClick={() => setSelectedMateria(materia.name)}
-                  className={`active-press px-3.5 py-1.5 rounded-xl text-xs font-medium shrink-0 cursor-pointer flex items-center gap-2 border tabular-nums transition-[transform,background-color,border-color] ${
+                  className={`active-press px-3.5 py-1.5 rounded-full text-xs font-medium shrink-0 cursor-pointer flex items-center gap-2 border tabular-nums transition-[transform,background-color,border-color] ${
                     isSelected
                       ? theme === 'dark'
-                        ? 'bg-white/[0.12] text-white border-white/25 shadow-sm shadow-black/40'
+                        ? 'bg-[#e11d48] text-white border-[#e11d48] shadow-[0_2px_10px_rgba(225,29,72,0.35)]'
                         : theme === 'kitty'
                         ? 'bg-pink-500 text-white border-pink-500 shadow-sm shadow-pink-500/25'
-                        : 'bg-zinc-900 text-white border-zinc-900 shadow-sm'
+                        : 'bg-[#be123c] text-white border-[#be123c] shadow-[0_2px_10px_rgba(190,18,60,0.28)]'
                       : theme === 'dark'
-                      ? 'bg-white/[0.03] border-white/[0.08] text-slate-300 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                      ? 'bg-white/[0.04] border-white/[0.09] text-[#a89ca4] hover:text-[#f6f2f4] hover:border-white/20 hover:bg-white/[0.07]'
                       : theme === 'kitty'
                       ? 'thea-glass-pill thea-glass-pill-hover text-pink-900'
-                      : 'thea-glass-pill thea-glass-pill-hover text-slate-700 hover:text-zinc-950'
+                      : 'bg-white border-[#eae3df] text-[#64595e] hover:text-[#181215] hover:border-[#dcd1cb]'
                   }`}
                 >
                   <span className="tracking-tight">{materia.name}</span>
@@ -769,15 +970,15 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                   }}
                   style={{
                     background: theme === 'light'
-                      ? `radial-gradient(ellipse 130% 95% at 0% 0%, ${mTheme.hex}1c 0%, rgba(255, 255, 255, 0.72) 58%, rgba(248, 250, 255, 0.62) 100%)`
+                      ? `radial-gradient(ellipse 120% 90% at 0% 0%, ${mTheme.hex}1c 0%, #ffffff 58%, #fdfaf9 100%)`
                       : theme === 'kitty'
                       ? `radial-gradient(ellipse 130% 95% at 0% 0%, ${mTheme.hex}14 0%, rgba(255, 246, 251, 0.72) 60%, rgba(253, 232, 244, 0.62) 100%)`
-                      : `radial-gradient(ellipse 120% 90% at 0% 0%, ${mTheme.hex}22 0%, ${mTheme.cardBgHex} 65%, #0e0b16 100%)`,
+                      : `radial-gradient(ellipse 120% 90% at 0% 0%, ${mTheme.hex}24 0%, ${mTheme.cardBgHex} 62%, #11131a 100%)`,
                     borderColor: theme === 'light'
-                      ? `${mTheme.hex}36`
+                      ? `${mTheme.hex}38`
                       : theme === 'kitty'
                       ? 'rgba(244, 114, 182, 0.34)'
-                      : `${mTheme.hex}30`,
+                      : `${mTheme.hex}38`,
                     animationDelay: `${Math.min(index * 25, 200)}ms`,
                   }}
                   className={`animate-stagger-item study-kit-card glass-specular group relative text-left p-3.5 sm:p-6 md:p-7 rounded-2xl sm:rounded-[26px] border cursor-pointer overflow-hidden flex flex-col justify-between min-h-[145px] sm:min-h-[185px] transition-transform duration-160 ease-out hover:scale-[1.015] hover:-translate-y-1 active:scale-[0.985] ${
@@ -1009,7 +1210,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
         <div
           className={`rounded-[22px] p-1.5 border backdrop-blur-md transition-colors duration-150 ${
             theme === 'dark'
-              ? 'bg-[#140810]/90 border-white/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.45),0_12px_32px_-8px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.08)]'
+              ? 'bg-[#150f15]/80 border-[rgba(255,228,234,0.08)] shadow-[0_8px_24px_-6px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.10)]'
               : 'thea-glass-card'
           }`}
         >
@@ -1029,12 +1230,12 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               >
                 <span
                   aria-hidden="true"
-                  className={`w-6 h-6 flex items-center justify-center shrink-0 [&>svg]:w-[19px] [&>svg]:h-[19px] transform-gpu transition-[transform,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:scale-[1.06] ${
-                    theme === 'dark'
-                      ? 'text-white/55 group-hover:text-white/95'
-                      : theme === 'kitty'
-                      ? 'text-pink-600/65 group-hover:text-pink-700'
-                      : 'text-zinc-900/55 group-hover:text-zinc-950'
+                  className={`w-8 h-8 rounded-[10px] border flex items-center justify-center shrink-0 [&>svg]:w-[17px] [&>svg]:h-[17px] transform-gpu transition-[transform,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:scale-[1.06] ${
+                    theme === 'kitty'
+                      ? 'border-transparent text-pink-600/65 group-hover:text-pink-700'
+                      : theme === 'dark'
+                      ? (QUICK_ACTION_ACCENTS[action.id]?.dark || 'bg-white/[0.06] border-white/10 text-slate-200')
+                      : (QUICK_ACTION_ACCENTS[action.id]?.light || 'bg-slate-100 border-slate-200 text-slate-700')
                   }`}
                 >
                   {action.icon}
@@ -1044,8 +1245,8 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                   <h3
                     className={`text-[13.5px] font-semibold tracking-[-0.015em] leading-snug truncate transition-colors duration-[160ms] ${
                       theme === 'dark'
-                        ? 'text-white/90 group-hover:text-white'
-                        : 'text-zinc-900 group-hover:text-zinc-950'
+                        ? 'text-[#f6f2f4] group-hover:text-white'
+                        : 'text-[#181215] group-hover:text-black'
                     }`}
                   >
                     {action.label}
@@ -1053,10 +1254,10 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                   <p
                     className={`text-[11.5px] leading-snug truncate mt-0.5 transition-colors duration-[160ms] ${
                       theme === 'dark'
-                        ? 'text-white/45 group-hover:text-white/65'
+                        ? 'text-[#a89ca4] group-hover:text-[#cfc5cc]'
                         : theme === 'kitty'
                         ? 'text-pink-900/55 group-hover:text-pink-900/75'
-                        : 'text-slate-500 group-hover:text-slate-600'
+                        : 'text-[#64595e] group-hover:text-[#453c40]'
                     }`}
                   >
                     {action.desc}

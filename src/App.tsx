@@ -1478,6 +1478,7 @@ export const App: React.FC = () => {
               onDeleteKitsBatch={handleDeleteKitsBatch}
               onChangeCategoryBatch={handleChangeCategoryBatch}
               userId={currentUser?.id || authService.getCurrentUser()?.id || null}
+              userName={currentUser?.displayName || currentUser?.username || authService.getCurrentUser()?.displayName || authService.getCurrentUser()?.username || null}
               onOpenAISettings={handleOpenAIModal}
               onOpenAuth={handleOpenAuthModal}
               onShareKit={(k) => setKitToShare({ kit: k })}

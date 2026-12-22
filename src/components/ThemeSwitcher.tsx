@@ -63,31 +63,31 @@ export const ThemeSwitcher: React.FC<ThemeSwitcherProps> = ({
 
   const trackStyles =
     currentTheme === 'dark'
-      ? 'bg-white/[0.045] border-white/[0.08] shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]'
+      ? 'bg-[#1a1119] border-white/[0.10] shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]'
       : currentTheme === 'kitty'
       ? 'bg-pink-500/[0.07] border-pink-300/60 shadow-[inset_0_1px_2px_rgba(236,72,153,0.08)]'
-      : 'bg-slate-900/[0.05] border-slate-900/[0.07] shadow-[inset_0_1px_2px_rgba(15,23,42,0.06)]';
+      : 'bg-[#f3ece8] border-[#eae3df] shadow-[inset_0_1px_2px_rgba(24,18,21,0.05)]';
 
   const thumbStyles =
     currentTheme === 'dark'
-      ? 'bg-white/[0.11] border-white/[0.14] shadow-[0_1px_3px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.16)]'
+      ? 'bg-[#2a1b27] border-white/[0.12] shadow-[0_1px_3px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.14)]'
       : currentTheme === 'kitty'
       ? 'bg-white/95 border-pink-200/90 shadow-[0_1px_4px_rgba(236,72,153,0.16),inset_0_1px_0_rgba(255,255,255,1)]'
-      : 'bg-white border-black/[0.06] shadow-[0_1px_3px_rgba(15,23,42,0.10),0_1px_1px_rgba(15,23,42,0.04),inset_0_1px_0_rgba(255,255,255,1)]';
+      : 'bg-white border-[#eae3df] shadow-[0_1px_3px_rgba(24,18,21,0.08),inset_0_1px_0_rgba(255,255,255,1)]';
 
   const inactiveTextStyles =
     currentTheme === 'dark'
-      ? 'text-white/50 hover:text-white/85 focus-visible:ring-white/30'
+      ? 'text-[#a89ca4] hover:text-[#f6f2f4] focus-visible:ring-white/30'
       : currentTheme === 'kitty'
       ? 'text-pink-900/50 hover:text-pink-900 focus-visible:ring-pink-400/50'
-      : 'text-slate-500 hover:text-zinc-800 focus-visible:ring-slate-400/50';
+      : 'text-[#64595e] hover:text-[#181215] focus-visible:ring-rose-400/40';
 
   const activeTextStyles =
     currentTheme === 'dark'
-      ? 'text-white focus-visible:ring-white/30'
+      ? 'text-[#f6f2f4] focus-visible:ring-white/30'
       : currentTheme === 'kitty'
       ? 'text-pink-600 focus-visible:ring-pink-400/50'
-      : 'text-zinc-900 focus-visible:ring-slate-400/50';
+      : 'text-[#181215] focus-visible:ring-rose-400/40';
 
   return (
     <div
