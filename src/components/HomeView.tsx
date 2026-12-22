@@ -569,129 +569,174 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
   return (
     <div className="w-full max-w-6xl mx-auto px-2.5 sm:px-5 lg:px-6 py-3 sm:py-6 min-w-0 overflow-x-hidden">
 
-      {/* ── Hero Cinematográfico Opción A (solo Oscuro & Claro; Kitty intacto) ── */}
-      {theme !== 'kitty' && (
-        <section aria-label="Resumen de sesión" className="mb-5 sm:mb-7 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
-          <div className="lg:col-span-7 flex flex-col gap-2 min-w-0">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <span
-                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium border ${
-                  theme === 'dark'
-                    ? 'bg-[#e11d48]/15 border-[#e11d48]/30 text-rose-200'
-                    : 'bg-rose-50 border-rose-200 text-[#be123c] font-semibold'
-                }`}
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-[#e11d48]" />
-                {heroSessionLabel}
-              </span>
-              <span
-                className={`text-[12px] tabular-nums ${
-                  theme === 'dark' ? 'text-[#a89ca4]' : 'text-[#64595e]'
-                }`}
-              >
-                Racha activa:{' '}
-                <strong className={theme === 'dark' ? 'text-[#f6f2f4] font-semibold' : 'text-[#181215] font-semibold'}>
-                  {globalStats.realStreakDays} {globalStats.realStreakDays === 1 ? 'día' : 'días'}
-                </strong>
-              </span>
-            </div>
-
-            <h1
-              className={`font-bold text-2xl sm:text-[30px] leading-[1.15] tracking-[-0.03em] truncate ${
-                theme === 'dark' ? 'text-[#f6f2f4]' : 'text-[#181215]'
+      {/* ── Hero Cinematográfico Opción A (Oscuro, Claro y Kitty con su paleta rosa pastel) ── */}
+      <section aria-label="Resumen de sesión" className="mb-5 sm:mb-7 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+        <div className="lg:col-span-7 flex flex-col gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium border ${
+                theme === 'dark'
+                  ? 'bg-[#e11d48]/15 border-[#e11d48]/30 text-rose-200'
+                  : theme === 'kitty'
+                  ? 'bg-pink-100/90 border-pink-300/80 text-pink-700 font-semibold'
+                  : 'bg-rose-50 border-rose-200 text-[#be123c] font-semibold'
               }`}
             >
-              {firstUserName ? `${heroGreeting}, ${firstUserName}` : heroGreeting}
-            </h1>
-
-            <div className="flex items-center gap-3 max-w-md pt-0.5">
-              <span className={`text-[12px] whitespace-nowrap ${theme === 'dark' ? 'text-[#a89ca4]' : 'text-[#64595e]'}`}>
-                Precisión global
-              </span>
-              <div
-                className={`flex-1 h-1.5 rounded-full overflow-hidden ${
-                  theme === 'dark' ? 'bg-white/[0.08]' : 'bg-[#181215]/[0.08]'
-                }`}
+              <span className={`w-1.5 h-1.5 rounded-full ${theme === 'kitty' ? 'bg-pink-500' : 'bg-[#e11d48]'}`} />
+              {heroSessionLabel}
+            </span>
+            <span
+              className={`text-[12px] tabular-nums ${
+                theme === 'dark' ? 'text-[#a89ca4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
+              }`}
+            >
+              Racha activa:{' '}
+              <strong
+                className={
+                  theme === 'dark'
+                    ? 'text-[#f6f2f4] font-semibold'
+                    : theme === 'kitty'
+                    ? 'text-pink-950 font-semibold'
+                    : 'text-[#181215] font-semibold'
+                }
               >
-                <div
-                  className="h-full w-full rounded-full bg-gradient-to-r from-[#e11d48] to-amber-400 origin-left transition-transform duration-300 ease-[cubic-bezier(0.23,1,0.32,1)]"
-                  style={{ transform: `scaleX(${Math.max(0.02, globalAccuracyPct / 100)})` }}
-                />
-              </div>
-              <span
-                className={`text-[12px] font-semibold tabular-nums whitespace-nowrap ${
-                  theme === 'dark' ? 'text-[#f6f2f4]' : 'text-[#181215]'
-                }`}
-              >
-                {globalAccuracyPct}% · {globalStats.totalAnswered} resp.
-              </span>
-            </div>
+                {globalStats.realStreakDays} {globalStats.realStreakDays === 1 ? 'día' : 'días'}
+              </strong>
+            </span>
           </div>
 
-          {featuredKit && featuredKitStats && featuredKitTheme && (
-            <div className="lg:col-span-5 min-w-0">
+          <h1
+            className={`font-bold text-2xl sm:text-[30px] leading-[1.15] tracking-[-0.03em] truncate ${
+              theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-zinc-950' : 'text-[#181215]'
+            }`}
+          >
+            {firstUserName ? `${heroGreeting}, ${firstUserName}` : heroGreeting}
+          </h1>
+
+          <div className="flex items-center gap-3 max-w-md pt-0.5">
+            <span
+              className={`text-[12px] whitespace-nowrap ${
+                theme === 'dark' ? 'text-[#a89ca4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
+              }`}
+            >
+              Precisión global
+            </span>
+            <div
+              className={`flex-1 h-1.5 rounded-full overflow-hidden ${
+                theme === 'dark'
+                  ? 'bg-white/[0.08]'
+                  : theme === 'kitty'
+                  ? 'bg-pink-200/70'
+                  : 'bg-[#181215]/[0.08]'
+              }`}
+            >
               <div
-                style={{
-                  background: theme === 'dark'
-                    ? `radial-gradient(ellipse 90% 110% at 0% 0%, ${featuredKitTheme.hex}26 0%, rgba(24, 15, 23, 0.90) 65%)`
-                    : `radial-gradient(ellipse 90% 110% at 0% 0%, ${featuredKitTheme.hex}1f 0%, #ffffff 65%)`,
-                  borderColor: `${featuredKitTheme.hex}${theme === 'dark' ? '3d' : '4a'}`,
-                  boxShadow: theme === 'dark'
-                    ? 'inset 0 1px 0 rgba(255,255,255,0.10), 0 8px 24px -6px rgba(0,0,0,0.55)'
-                    : 'inset 0 1px 0 rgba(255,255,255,0.95), 0 6px 20px -6px rgba(24,18,21,0.07)',
-                }}
-                className="rounded-2xl p-3.5 border flex items-center justify-between gap-3 relative overflow-hidden"
-              >
-                <div className="flex items-center gap-3 min-w-0">
+                className={`h-full w-full rounded-full origin-left transition-transform duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                  theme === 'kitty'
+                    ? 'bg-gradient-to-r from-pink-500 to-rose-400'
+                    : 'bg-gradient-to-r from-[#e11d48] to-amber-400'
+                }`}
+                style={{ transform: `scaleX(${Math.max(0.02, globalAccuracyPct / 100)})` }}
+              />
+            </div>
+            <span
+              className={`text-[12px] font-semibold tabular-nums whitespace-nowrap ${
+                theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#181215]'
+              }`}
+            >
+              {globalAccuracyPct}% · {globalStats.totalAnswered} resp.
+            </span>
+          </div>
+        </div>
+
+        {featuredKit && featuredKitStats && featuredKitTheme && (
+          <div className="lg:col-span-5 min-w-0">
+            <div
+              style={{
+                background: theme === 'dark'
+                  ? `radial-gradient(ellipse 90% 110% at 0% 0%, ${featuredKitTheme.hex}26 0%, rgba(24, 15, 23, 0.90) 65%)`
+                  : theme === 'kitty'
+                  ? 'radial-gradient(ellipse 90% 110% at 0% 0%, rgba(236, 72, 153, 0.14) 0%, rgba(255, 248, 252, 0.92) 65%)'
+                  : `radial-gradient(ellipse 90% 110% at 0% 0%, ${featuredKitTheme.hex}1f 0%, #ffffff 65%)`,
+                borderColor: theme === 'kitty'
+                  ? 'rgba(244, 114, 182, 0.40)'
+                  : `${featuredKitTheme.hex}${theme === 'dark' ? '3d' : '4a'}`,
+                boxShadow: theme === 'dark'
+                  ? 'inset 0 1px 0 rgba(255,255,255,0.10), 0 8px 24px -6px rgba(0,0,0,0.55)'
+                  : theme === 'kitty'
+                  ? 'inset 0 1px 0 rgba(255,255,255,0.95), 0 6px 20px -6px rgba(236,72,153,0.14)'
+                  : 'inset 0 1px 0 rgba(255,255,255,0.95), 0 6px 20px -6px rgba(24,18,21,0.07)',
+              }}
+              className="rounded-2xl p-3.5 border flex items-center justify-between gap-3 relative overflow-hidden"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                  style={
+                    theme === 'kitty'
+                      ? {
+                          backgroundColor: 'rgba(236, 72, 153, 0.12)',
+                          border: '1px solid rgba(244, 114, 182, 0.38)',
+                        }
+                      : {
+                          backgroundColor: `${featuredKitTheme.hex}${theme === 'dark' ? '26' : '1f'}`,
+                          border: `1px solid ${featuredKitTheme.hex}${theme === 'dark' ? '4a' : '44'}`,
+                        }
+                  }
+                >
+                  {renderKitIcon(featuredKit.icon, theme === 'kitty' ? '#db2777' : featuredKitTheme.hex)}
+                </div>
+                <div className="min-w-0">
                   <div
-                    className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
-                    style={{
-                      backgroundColor: `${featuredKitTheme.hex}${theme === 'dark' ? '26' : '1f'}`,
-                      border: `1px solid ${featuredKitTheme.hex}${theme === 'dark' ? '4a' : '44'}`,
-                    }}
+                    className="text-[11px] font-semibold uppercase tracking-wide"
+                    style={{ color: theme === 'kitty' ? '#db2777' : featuredKitTheme.hex }}
                   >
-                    {renderKitIcon(featuredKit.icon, featuredKitTheme.hex)}
+                    Continuar estudiando
                   </div>
-                  <div className="min-w-0">
-                    <div
-                      className="text-[11px] font-semibold uppercase tracking-wide"
-                      style={{ color: featuredKitTheme.hex }}
-                    >
-                      Continuar estudiando
-                    </div>
-                    <div
-                      className={`text-[14px] font-semibold truncate tracking-[-0.01em] ${
-                        theme === 'dark' ? 'text-[#f6f2f4]' : 'text-[#181215]'
-                      }`}
-                    >
-                      {featuredKit.title}
-                    </div>
-                    <div className={`text-[12px] tabular-nums truncate ${theme === 'dark' ? 'text-[#a89ca4]' : 'text-[#64595e]'}`}>
-                      Nivel {featuredKitStats.level || 1}: {featuredKitStats.smartStudyProgressPercent ?? 0}% · {featuredKitStats.totalQuestions} preg.
-                    </div>
+                  <div
+                    className={`text-[14px] font-semibold truncate tracking-[-0.01em] ${
+                      theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-zinc-950' : 'text-[#181215]'
+                    }`}
+                  >
+                    {featuredKit.title}
+                  </div>
+                  <div
+                    className={`text-[12px] tabular-nums truncate ${
+                      theme === 'dark' ? 'text-[#a89ca4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
+                    }`}
+                  >
+                    Nivel {featuredKitStats.level || 1}: {featuredKitStats.smartStudyProgressPercent ?? 0}% · {featuredKitStats.totalQuestions} preg.
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectKit(featuredKit);
-                    onNavigate('smart-study');
-                  }}
-                  style={{
-                    backgroundColor: theme === 'dark' ? `${featuredKitTheme.hex}26` : featuredKitTheme.hex,
-                    borderColor: theme === 'dark' ? `${featuredKitTheme.hex}55` : 'transparent',
-                    color: theme === 'dark' ? featuredKitTheme.hex : '#ffffff',
-                  }}
-                  className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-full border text-[12px] font-semibold whitespace-nowrap cursor-pointer active:scale-[0.97] transition-[transform,opacity,background-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] hover:opacity-90 keep-white"
-                >
-                  <span>Retomar</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectKit(featuredKit);
+                  onNavigate('smart-study');
+                }}
+                style={
+                  theme === 'kitty'
+                    ? {
+                        backgroundColor: '#ec4899',
+                        borderColor: 'transparent',
+                        color: '#ffffff',
+                      }
+                    : {
+                        backgroundColor: theme === 'dark' ? `${featuredKitTheme.hex}26` : featuredKitTheme.hex,
+                        borderColor: theme === 'dark' ? `${featuredKitTheme.hex}55` : 'transparent',
+                        color: theme === 'dark' ? featuredKitTheme.hex : '#ffffff',
+                      }
+                }
+                className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-full border text-[12px] font-semibold whitespace-nowrap cursor-pointer active:scale-[0.97] transition-[transform,opacity,background-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] hover:opacity-90 keep-white"
+              >
+                <span>Retomar</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
             </div>
-          )}
-        </section>
-      )}
+          </div>
+        )}
+      </section>
 
       {/* ── Header de Espacio de Estudio ── */}
       <section className="mb-4 sm:mb-5 w-full max-w-full min-w-0">
@@ -700,19 +745,19 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
             <h2 className={`text-lg sm:text-[21px] font-semibold tracking-[-0.02em] truncate ${
               theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-zinc-950' : 'text-[#181215]'
             }`}>
-              {theme === 'kitty' ? 'Tus Study Kits' : 'Mis Kits de Estudio'}
+              Mis Kits de Estudio
             </h2>
-            {theme !== 'kitty' && (
-              <span
-                className={`px-2.5 py-0.5 rounded-full text-[12px] font-medium tabular-nums border shrink-0 ${
-                  theme === 'dark'
-                    ? 'bg-white/[0.06] border-white/10 text-[#a89ca4]'
-                    : 'bg-white border-[#eae3df] text-[#64595e]'
-                }`}
-              >
-                {kits.length} {kits.length === 1 ? 'kit' : 'kits'}
-              </span>
-            )}
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[12px] font-medium tabular-nums border shrink-0 ${
+                theme === 'dark'
+                  ? 'bg-white/[0.06] border-white/10 text-[#a89ca4]'
+                  : theme === 'kitty'
+                  ? 'bg-pink-100/80 border-pink-200/90 text-pink-700'
+                  : 'bg-white border-[#eae3df] text-[#64595e]'
+              }`}
+            >
+              {kits.length} {kits.length === 1 ? 'kit' : 'kits'}
+            </span>
           </div>
 
           {/* Barra de Acciones Globales Unificada */}
@@ -1232,7 +1277,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                   aria-hidden="true"
                   className={`w-8 h-8 rounded-[10px] border flex items-center justify-center shrink-0 [&>svg]:w-[17px] [&>svg]:h-[17px] transform-gpu transition-[transform,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] group-hover:scale-[1.06] ${
                     theme === 'kitty'
-                      ? 'border-transparent text-pink-600/65 group-hover:text-pink-700'
+                      ? 'bg-pink-500/[0.09] border-pink-300/70 text-pink-600 group-hover:text-pink-700'
                       : theme === 'dark'
                       ? (QUICK_ACTION_ACCENTS[action.id]?.dark || 'bg-white/[0.06] border-white/10 text-slate-200')
                       : (QUICK_ACTION_ACCENTS[action.id]?.light || 'bg-slate-100 border-slate-200 text-slate-700')

@@ -118,7 +118,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             className="flex items-center gap-1.5 sm:gap-2.5 cursor-pointer shrink-0 text-left bg-transparent border-0 p-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 rounded-lg"
           >
             {theme === 'kitty' ? (
-              <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl flex items-center justify-center shrink-0 tracking-tight shadow-sm transition-transform active:scale-95 bg-gradient-to-br from-pink-500 to-rose-400 p-0.5 shadow-pink-500/30 overflow-hidden">
+              <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-[10px] flex items-center justify-center shrink-0 tracking-tight shadow-sm transition-transform active:scale-95 bg-gradient-to-br from-pink-500 to-rose-400 p-0.5 shadow-pink-500/30 overflow-hidden">
                 <img
                   src={HELLO_KITTY_PNG_DATA_URL}
                   alt="Hello Kitty Logo"
@@ -174,8 +174,8 @@ export const Navbar: React.FC<NavbarProps> = ({
               className={`active-press flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition-[transform,filter,background-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
                 theme === 'kitty'
                   ? currentMode === 'create'
-                    ? 'bg-pink-500 text-white border-pink-500 shadow-sm'
-                    : 'thea-glass-pill thea-glass-pill-hover text-pink-900'
+                    ? 'bg-pink-600 text-white border-pink-600 shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_10px_rgba(236,72,153,0.35)]'
+                    : 'bg-gradient-to-b from-pink-500 to-pink-600 text-white border-pink-400/50 shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_10px_rgba(236,72,153,0.30)] hover:brightness-105'
                   : theme === 'dark'
                   ? 'bg-gradient-to-b from-[#e11d48] to-[#be123c] text-white border-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_10px_rgba(190,18,60,0.45)] hover:brightness-110'
                   : 'bg-gradient-to-b from-[#e11d48] to-[#be123c] text-white border-[#be123c]/20 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_10px_rgba(190,18,60,0.30)] hover:brightness-110'
