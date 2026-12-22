@@ -42,6 +42,11 @@ def sanitize_tts_text(raw_text: str) -> str:
     text = re.sub(r'https?://\S+', '', text)
     text = re.sub(r'&nbsp;', ' ', text, flags=re.IGNORECASE)
     text = re.sub(r'&amp;', ' y ', text, flags=re.IGNORECASE)
+    text = re.sub(r'\\d?frac\{([^}]*)\}\{([^}]*)\}', r'\1 sobre \2', text)
+    text = re.sub(r'\\sqrt\{([^}]*)\}', r'raíz de \1', text)
+    text = re.sub(r'\\(?:text|textbf|textit|mathrm|mathbf)\{([^}]*)\}', r'\1', text)
+    text = re.sub(r'\\(?:\(|\)|\[|\])', '', text)
+    text = re.sub(r'\|+', ', ', text)
     text = re.sub(
         r'(?:&[hH]arr;|&leftrightarrow;|&Leftrightarrow;|\\leftrightarrow\b|<-->|<->|<=>|[↔⇔⟷⟺⇄⇆])',
         ' y ',
@@ -72,9 +77,25 @@ def sanitize_tts_text(raw_text: str) -> str:
         text,
         flags=re.IGNORECASE,
     )
+    text = text.replace('α', ' alfa ').replace('β', ' beta ').replace('γ', ' gamma ')
+    text = text.replace('Δ', ' delta ').replace('δ', ' delta ').replace('μ', ' micro ')
+    text = re.sub(r'°C\b', ' grados Celsius ', text)
+    text = re.sub(r'°F\b', ' grados Fahrenheit ', text)
+    text = re.sub(r'CO₂|CO2', 'ce o dos', text)
+    text = re.sub(r'H₂O|H2O', 'hache dos o', text)
+    text = text.replace('O₂', 'oxígeno molecular').replace('Ca²⁺', 'calcio iónico')
+    text = text.replace('×', ' por ').replace('÷', ' dividido entre ')
+    text = re.sub(r'\bp\.?\s*ej\.?', 'por ejemplo', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bej\.', 'ejemplo', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bvs\.', 'frente a', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bmg/dL\b', 'miligramos por decilitro', text)
+    text = re.sub(r'\bmmHg\b', 'milímetros de mercurio', text)
     text = text.replace('≥', ' mayor o igual que ').replace('>=', ' mayor o igual que ')
     text = text.replace('≤', ' menor o igual que ').replace('<=', ' menor o igual que ')
     text = text.replace('≠', ' diferente de ').replace('≈', ' aproximadamente ').replace('±', ' más o menos ')
+    text = re.sub(r'(?<!<)<(?!=)', ' menor que ', text)
+    text = re.sub(r'(?<!>)>(?!=)', ' mayor que ', text)
+    text = text.replace('&', ' y ')
     text = re.sub(r'[*_#`~[\]$]', '', text)
     text = re.sub(r'\s+([,;:.!?])', r'\1', text)
     text = re.sub(r'([,;:])\s*,+', r'\1', text)

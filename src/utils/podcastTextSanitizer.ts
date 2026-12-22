@@ -98,6 +98,10 @@ export function sanitizePodcastText(rawText: string): string {
     .replace(/≠/g, ' diferente de ')
     .replace(/≈/g, ' aproximadamente ')
     .replace(/±/g, ' más o menos ')
+    // Verbalizar <, > y & sueltos para evitar que rompan SSML en Edge TTS
+    .replace(/(?<!<)<(?!=)/g, ' menor que ')
+    .replace(/(?<!>)>(?!=)/g, ' mayor que ')
+    .replace(/&/g, ' y ')
     // Normalizar puntuación y espacios tras sustituciones
     .replace(/\s+([,;:.!?])/g, '$1')
     .replace(/([,;:])\s*,+/g, '$1')

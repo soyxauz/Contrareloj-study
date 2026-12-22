@@ -87,10 +87,10 @@ import {
   isFemalePodcastSpeaker,
   getAzureVoiceForSpeaker,
   synthesizeAzureEdgeSpeech,
-  prefetchAzureEdgeSpeech,
   preloadEntireAzurePodcast,
   clearAzureAudioCache,
   getCachedAudioDuration,
+  setActiveAzureAudioUrl,
 } from '../services/azureEdgeTtsService';
 import { googleDriveService } from '../services/googleDriveService';
 import {
@@ -157,9 +157,15 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   const [showVoiceModal, setShowVoiceModal] = useState(false);
   const [voiceModalTab, setVoiceModalTab] = useState<'azure' | 'new_episode'>('azure');
   const [showConfirmReplaceModal, setShowConfirmReplaceModal] = useState(false);
-  const [selectedFormat, setSelectedFormat] = useState<PodcastFormat>('detailed');
-  const [selectedDuration, setSelectedDuration] = useState<PodcastDuration>('normal');
+  const [selectedFormat, setSelectedFormat] = useState<PodcastFormat>(kit.podcast?.format || 'detailed');
+  const [selectedDuration, setSelectedDuration] = useState<PodcastDuration>(kit.podcast?.durationMode || 'normal');
   const [orientationInput, setOrientationInput] = useState<string>(() => getPodcastSettings().orientation || '');
+
+  // Sincronizar formato y duración al cambiar de kit o cuando llega un episodio guardado
+  useEffect(() => {
+    setSelectedFormat(kit.podcast?.format || 'detailed');
+    setSelectedDuration(kit.podcast?.durationMode || 'normal');
+  }, [kit.id, kit.podcast?.id, kit.podcast?.format, kit.podcast?.durationMode]);
   const [isTestingVoice, setIsTestingVoice] = useState(false);
   const [synthesisError, setSynthesisError] = useState<string | null>(null);
 
@@ -392,6 +398,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       audio.onloadedmetadata = null;
       audio.pause();
       if (dismantle) {
+        setActiveAzureAudioUrl(null);
         audio.src = '';
         audio.load();
         audioPlayerRef.current = null;
@@ -747,6 +754,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         }
 
         audioPlayerRef.current = audio;
+        setActiveAzureAudioUrl(audioUrl);
         loadedAudioSegmentRef.current = index;
         audio.playbackRate = playbackSpeedRef.current;
         audio.muted = isMutedRef.current;
@@ -944,15 +952,22 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         audio = new Audio();
         audioPlayerRef.current = audio;
       }
+      audio.ontimeupdate = null;
+      audio.onloadedmetadata = null;
+      audio.muted = false;
       audio.src = testUrl;
       audio.playbackRate = 1;
+      setActiveAzureAudioUrl(testUrl);
       audio.onended = () => setIsTestingVoice(false);
       audio.onerror = () => setIsTestingVoice(false);
       await audio.play();
     } catch (err: unknown) {
       setIsTestingVoice(false);
-      const msg = err instanceof Error ? err.message : String(err);
-      alert('Error al reproducir voz Azure Neural: ' + (msg || 'Error de conexión'));
+      const isAbort = err instanceof Error && /abort|interrupted|pause/i.test(`${err.name} ${err.message}`);
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSynthesisError('Error al reproducir voz Azure Neural: ' + (msg || 'Error de conexión'));
+      }
     }
   };
 
@@ -974,15 +989,22 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         audio = new Audio();
         audioPlayerRef.current = audio;
       }
+      audio.ontimeupdate = null;
+      audio.onloadedmetadata = null;
+      audio.muted = false;
       audio.src = testUrl;
       audio.playbackRate = 1;
+      setActiveAzureAudioUrl(testUrl);
       audio.onended = () => setIsTestingVoice(false);
       audio.onerror = () => setIsTestingVoice(false);
       await audio.play();
     } catch (err: unknown) {
       setIsTestingVoice(false);
-      const msg = err instanceof Error ? err.message : String(err);
-      alert('Fallo al probar la voz de Azure Neural: ' + (msg || 'Error de conexión'));
+      const isAbort = err instanceof Error && /abort|interrupted|pause/i.test(`${err.name} ${err.message}`);
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSynthesisError('Fallo al probar la voz de Azure Neural: ' + (msg || 'Error de conexión'));
+      }
     }
   };
 
@@ -1364,6 +1386,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
   const handleCloseVoiceModal = () => {
     stopCurrentAudio(true);
+    loadedAudioSegmentRef.current = -1;
     setIsTestingVoice(false);
     setShowVoiceModal(false);
     const updated = savePodcastSettings({ orientation: orientationInput.trim() });
@@ -1411,7 +1434,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       currentLineIndexRef.current = 0;
       setCurrentPlaybackSecs(0);
       currentPlaybackSecsRef.current = 0;
-      setWordPosition(0, 0, 0, 0);
+      setWordPosition(0, 0, 0, 0, true);
     }
 
     try {
@@ -1454,31 +1477,6 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       } else if (overrideOptions?.isReplacement) {
         setSynthesisError('No se pudo generar el nuevo episodio. Verifica tu configuración de IA e inténtalo de nuevo.');
       }
-      if (generated?.dialogue && generated.dialogue.length > 0) {
-        setRealSegmentDurations({});
-        const firstItem = generated.dialogue[0];
-        const voice = getAzureVoiceForSpeaker(firstItem.speaker, edgeSofiaVoice, edgeMateoVoice);
-        synthesizeAzureEdgeSpeech(firstItem.text, voice)
-          .then((url) => {
-            if (isMountedRef.current) {
-              const firstAudio = new Audio();
-              firstAudio.preload = 'auto';
-              firstAudio.src = url;
-              firstAudio.onloadedmetadata = () => {
-                recordRealSegmentDuration(0, firstAudio.duration);
-              };
-              firstAudio.load();
-              preloadedNextAudioRef.current = { index: 0, audio: firstAudio };
-
-              if (generated.dialogue[1]) {
-                const secondItem = generated.dialogue[1];
-                const secondVoice = getAzureVoiceForSpeaker(secondItem.speaker, edgeSofiaVoice, edgeMateoVoice);
-                prefetchAzureEdgeSpeech(secondItem.text, secondVoice);
-              }
-            }
-          })
-          .catch(() => {});
-      }
     } catch (e) {
       console.error(e);
       setSynthesisError(formatPodcastGenerationError(e));
@@ -1488,24 +1486,31 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     }
   };
 
-  const renderConfirmReplaceModal = () => (
-    <ConfirmReplacePodcastModal
-      show={showConfirmReplaceModal}
-      formatTitle={PODCAST_FORMAT_OPTIONS.find((f) => f.id === selectedFormat)?.title || 'Personalizado'}
-      durationSubtitle={PODCAST_DURATION_OPTIONS.find((d) => d.id === selectedDuration)?.subtitle || 'Normal'}
-      onClose={() => setShowConfirmReplaceModal(false)}
-      onConfirm={async () => {
-        setShowConfirmReplaceModal(false);
-        setShowVoiceModal(false);
-        await handleGeneratePodcast({
-          format: selectedFormat,
-          duration: selectedDuration,
-          orientation: orientationInput,
-          isReplacement: true,
-        });
-      }}
-    />
-  );
+  const renderConfirmReplaceModal = () => {
+    const explicitReq = parseRequestedMinutesFromOrientation(orientationInput);
+    const durationSubtitle =
+      explicitReq?.label ||
+      PODCAST_DURATION_OPTIONS.find((d) => d.id === selectedDuration)?.subtitle ||
+      'Normal';
+    return (
+      <ConfirmReplacePodcastModal
+        show={showConfirmReplaceModal}
+        formatTitle={PODCAST_FORMAT_OPTIONS.find((f) => f.id === selectedFormat)?.title || 'Personalizado'}
+        durationSubtitle={durationSubtitle}
+        onClose={() => setShowConfirmReplaceModal(false)}
+        onConfirm={async () => {
+          setShowConfirmReplaceModal(false);
+          setShowVoiceModal(false);
+          await handleGeneratePodcast({
+            format: selectedFormat,
+            duration: selectedDuration,
+            orientation: orientationInput,
+            isReplacement: true,
+          });
+        }}
+      />
+    );
+  };
 
   const handleSelectDuration = useCallback((nextDuration: PodcastDuration) => {
     setSelectedDuration(nextDuration);
@@ -1546,7 +1551,9 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     const replaceFormatTitle =
       PODCAST_FORMAT_OPTIONS.find((f) => f.id === (lastReplacementOptsRef.current?.format || selectedFormat))?.title ||
       'Personalizado';
+    const activeReq = parseRequestedMinutesFromOrientation(lastReplacementOptsRef.current?.orientation || orientationInput);
     const replaceDurationSubtitle =
+      activeReq?.label ||
       PODCAST_DURATION_OPTIONS.find((d) => d.id === (lastReplacementOptsRef.current?.duration || selectedDuration))?.subtitle ||
       'Normal';
 

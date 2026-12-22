@@ -294,6 +294,39 @@ run('sanitizePodcastText verbalizes LaTeX fractions, CO2, degrees, and pipes', (
   assert.match(cleaned, /ce o dos/i);
 });
 
+run('sanitizePodcastText verbalizes bare XML chars (<, >, &) to protect Edge TTS SSML', () => {
+  const raw = 'El pH < 7.35 y K+ > 5.5 con A & B, HbA1c < 7%.';
+  const cleaned = sanitizePodcastText(raw);
+  assert.equal(cleaned.includes('<'), false, `Leftover < in: ${cleaned}`);
+  assert.equal(cleaned.includes('>'), false, `Leftover > in: ${cleaned}`);
+  assert.equal(cleaned.includes('&'), false, `Leftover & in: ${cleaned}`);
+  assert.match(cleaned, /menor que/i);
+  assert.match(cleaned, /mayor que/i);
+});
+
+run('computePodcastLengthPlan uses distinct bounds, 2-3 acts for long, and >=1600/3600 reasoning token budgets', () => {
+  const shortPlan = computePodcastLengthPlan('short', '', 12000, 'brief');
+  assert.equal(shortPlan.actsCount, 1);
+  assert.ok(shortPlan.maxMinutes <= 2.0);
+  assert.ok(shortPlan.maxTokensPerAct >= 1600);
+
+  const normalPlan = computePodcastLengthPlan('normal', '', 12000, 'detailed');
+  assert.equal(normalPlan.actsCount, 1);
+  assert.ok(normalPlan.minMinutes >= 4.0 && normalPlan.maxMinutes <= 6.0);
+  assert.ok(normalPlan.targetMinutes < 4.9);
+  assert.ok(normalPlan.maxTokensPerAct >= 2800);
+
+  const longMedium = computePodcastLengthPlan('long', '', 12000, 'detailed');
+  assert.ok(longMedium.actsCount >= 2 && longMedium.actsCount <= 3);
+  assert.ok(longMedium.minMinutes >= 10.5 && longMedium.maxMinutes <= 30.0);
+  assert.ok(longMedium.maxTokensPerAct >= 3600);
+
+  const longLarge = computePodcastLengthPlan('long', '', 30000, 'detailed');
+  assert.ok(longLarge.actsCount >= 2 && longLarge.actsCount <= 3);
+  assert.ok(longLarge.minMinutes >= 13.0 && longLarge.maxMinutes <= 30.0);
+  assert.ok(longLarge.maxTokensPerAct >= 3600);
+});
+
 if (!process.exitCode) {
   console.log('\nALL FULL AUDIT REGRESSION TESTS PASSED');
 }

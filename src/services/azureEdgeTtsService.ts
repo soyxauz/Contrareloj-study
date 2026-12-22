@@ -110,12 +110,18 @@ const DB_NAME = 'ContrarelojAudioDB';
 const DB_VERSION = 3;
 const STORE_NAME = 'azure_edge_audio_cache';
 
-const MAX_ACTIVE_AUDIO_URLS = 10;
+const MAX_ACTIVE_AUDIO_URLS = 24;
 const memoryAudioUrlCache = new Map<string, string>();
+let activePlaybackUrl: string | null = null;
 const audioDurationCache = new Map<string, number>();
 const ongoingRequests = new Map<string, Promise<string>>();
 const ongoingDurationRequests = new Map<string, Promise<number>>();
 const ongoingBlobFetches = new Map<string, Promise<Blob>>();
+
+/** Marca la URL actualmente en reproducción para protegerla del desalojo LRU en RAM. */
+export function setActiveAzureAudioUrl(url: string | null): void {
+  activePlaybackUrl = url || null;
+}
 
 function cleanTtsText(text: string): string {
   return sanitizePodcastText(text);
@@ -178,15 +184,21 @@ function registerAudioUrl(cacheKey: string, url: string): void {
     }
     memoryAudioUrlCache.delete(cacheKey);
   } else if (memoryAudioUrlCache.size >= MAX_ACTIVE_AUDIO_URLS) {
-    const oldestKey = memoryAudioUrlCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      const evictedUrl = memoryAudioUrlCache.get(oldestKey);
-      if (evictedUrl) {
+    let keyToEvict: string | undefined;
+    for (const [k, v] of memoryAudioUrlCache.entries()) {
+      if (v !== activePlaybackUrl) {
+        keyToEvict = k;
+        break;
+      }
+    }
+    if (keyToEvict !== undefined) {
+      const evictedUrl = memoryAudioUrlCache.get(keyToEvict);
+      if (evictedUrl && evictedUrl !== activePlaybackUrl) {
         try {
           URL.revokeObjectURL(evictedUrl);
         } catch {}
       }
-      memoryAudioUrlCache.delete(oldestKey);
+      memoryAudioUrlCache.delete(keyToEvict);
     }
   }
   memoryAudioUrlCache.set(cacheKey, url);
@@ -363,7 +375,7 @@ async function fetchAzureAudioBlob(
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 16000);
+          const timeoutId = setTimeout(() => controller.abort(), 20000);
 
           const response = await fetch('/api/edge-tts', {
             method: 'POST',
@@ -494,9 +506,12 @@ export async function synthesizeAzureEdgeSpeech(
 
   const cacheKey = computeCacheKey(clean, voice, rate, pitch);
 
-  // 1. Memoria RAM instantánea (0ms)
+  // 1. Memoria RAM instantánea (0ms) con refresco de orden LRU
   if (memoryAudioUrlCache.has(cacheKey)) {
-    return memoryAudioUrlCache.get(cacheKey)!;
+    const existingUrl = memoryAudioUrlCache.get(cacheKey)!;
+    memoryAudioUrlCache.delete(cacheKey);
+    memoryAudioUrlCache.set(cacheKey, existingUrl);
+    return existingUrl;
   }
 
   // 2. Caché persistente en IndexedDB (5-10ms)

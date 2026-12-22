@@ -7280,7 +7280,15 @@ export async function generateAIPodcast(
     const accumulatedTurns: DialogueTurnDraft[] = [];
 
     const maxAllowedSecs = Math.round(plan.maxMinutes * 60);
+    const minSecsFloor = Math.round(plan.minMinutes * 60);
+    let actInterrupted = false;
+
     for (let actIdx = 0; actIdx < plan.actsCount; actIdx++) {
+      // Pausa breve entre actos para evitar picos back-to-back TPM 429 en Groq
+      if (actIdx > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1800));
+      }
+
       const currentWordsNow = countDialogueWords(accumulatedTurns);
       const currentSecsNow = computeDialogueDurationSecs(accumulatedTurns);
       // Si ya estamos cerca del tope superior, saltar actos intermedios para no sobrepasar el intervalo pedido
@@ -7315,8 +7323,8 @@ export async function generateAIPodcast(
           ],
           plan.maxTokensPerAct,
           stageLabel,
-          actIdx === 0 ? 20000 : 15000,
-          75000
+          actIdx === 0 ? 35000 : 45000,
+          120000
         );
         const extracted = extractTurns(res);
         if (actIdx === 0 && extracted.titleCandidate) {
@@ -7328,23 +7336,19 @@ export async function generateAIPodcast(
           throw new Error('El modelo de IA devolvió una respuesta sin guion de podcast válido.');
         }
       } catch (actErr) {
-        // Si falló el primer acto o aún no hay suficiente guion base, propagar error
-        if (actIdx === 0 || accumulatedTurns.length < 8) {
+        // Solo propagar error si falló el primer acto o casi no hay contenido base;
+        // si ya tenemos base, saltar al bucle de continuaciones para intentar alcanzar minSecsFloor.
+        if (actIdx === 0 || accumulatedTurns.length < 4) {
           throw actErr;
         }
-        console.warn(`[Podcast AI] Acto ${actIdx + 1} finalizado anticipadamente tras límite transitorio:`, actErr);
-        const closingSpeaker = getNextPodcastSpeaker(accumulatedTurns[accumulatedTurns.length - 1]?.speaker);
-        accumulatedTurns.push({
-          speaker: closingSpeaker,
-          text: `Y con estos núcleos conceptuales esenciales cerramos nuestra sesión de repaso sobre ${title}. ¡Mucho éxito en tu estudio y a seguir afianzando el conocimiento!`,
-        });
+        actInterrupted = true;
+        console.warn(`[Podcast AI] Acto ${actIdx + 1} interrumpido por límite transitorio; intentando completar duración mediante continuación:`, actErr);
         break;
       }
     }
 
-    // Refuerzo automático si el modelo generó menos duración del mínimo estricto (incluye modo corto)
-    const maxContinuations = plan.durationMode === 'long' ? 3 : 1;
-    const minSecsFloor = Math.round(plan.minMinutes * 60);
+    // Refuerzo automático si el modelo generó menos duración del mínimo estricto
+    const maxContinuations = plan.durationMode === 'long' ? 4 : plan.durationMode === 'normal' ? 2 : 1;
 
     for (let cont = 0; cont < maxContinuations; cont++) {
       const currentWords = countDialogueWords(accumulatedTurns);
@@ -7354,6 +7358,10 @@ export async function generateAIPodcast(
       }
       if (currentSecs >= maxAllowedSecs * 0.92) {
         break;
+      }
+
+      if (cont > 0 || actInterrupted) {
+        await new Promise((resolve) => setTimeout(resolve, 1800));
       }
 
       // Quitar despedida prematura antes de continuar para evitar dobles cierres
@@ -7381,10 +7389,10 @@ export async function generateAIPodcast(
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt },
           ],
-          plan.maxTokensPerAct,
+          Math.min(4096, Math.max(2200, plan.maxTokensPerAct)),
           contLabel,
-          10000,
-          45000
+          35000,
+          95000
         );
         const extracted = extractTurns(contRes);
         if (extracted.turns.length === 0) break;
@@ -7393,6 +7401,25 @@ export async function generateAIPodcast(
         console.warn('[Podcast AI] Continuación omitida tras límite transitorio:', contErr);
         break;
       }
+    }
+
+    // Si algún acto quedó interrumpido y el guion no cierra naturalmente, agregar cierre breve
+    if (actInterrupted && accumulatedTurns.length > 0) {
+      const tailText = accumulatedTurns[accumulatedTurns.length - 1]?.text || '';
+      if (!/\b(cerramos|hasta la pr[oó]xima|nos vemos|nos escuchamos|mucho [eé]xito|eso es todo por hoy|gracias por escuchar)\b/i.test(tailText)) {
+        const closingSpeaker = getNextPodcastSpeaker(accumulatedTurns[accumulatedTurns.length - 1]?.speaker);
+        accumulatedTurns.push({
+          speaker: closingSpeaker,
+          text: `Y con estos núcleos conceptuales esenciales cerramos nuestra sesión de repaso sobre ${title}. ¡Mucho éxito en tu estudio!`,
+        });
+      }
+    }
+
+    const finalSecsBeforeCap = computeDialogueDurationSecs(accumulatedTurns);
+    if (finalSecsBeforeCap < minSecsFloor) {
+      console.warn(
+        `[Podcast AI] El episodio quedó en ${finalSecsBeforeCap}s, por debajo del mínimo solicitado (${minSecsFloor}s) debido a límites del proveedor de IA.`
+      );
     }
 
     // Garantía dura de tope superior: nunca exceder maxMinutes del intervalo seleccionado

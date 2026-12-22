@@ -199,20 +199,38 @@ export function computePodcastLengthPlan(
     targetMinutes: number,
     maxMinutes: number,
     explicitMinutesRequested: number | null,
-    explicitRangeLabel: string | null
+    explicitRangeLabel: string | null,
+    overrideActsCount?: number,
+    overrideTurnsRange?: [number, number],
+    overrideWordsRange?: [number, number],
+    overrideMaxTokens?: number
   ): PodcastLengthPlan => {
     const minWords = Math.max(90, Math.round(minMinutes * EFFECTIVE_SPANISH_TTS_WPM));
     const targetWords = Math.max(minWords + 20, Math.round(targetMinutes * EFFECTIVE_SPANISH_TTS_WPM));
     const maxWords = Math.max(targetWords + 20, Math.round(maxMinutes * EFFECTIVE_SPANISH_TTS_WPM));
-    const actsCount = targetWords <= 1150 ? 1 : Math.min(5, Math.max(2, Math.ceil(targetWords / 850)));
+    const actsCount = overrideActsCount !== undefined
+      ? overrideActsCount
+      : targetWords <= 1100
+      ? 1
+      : Math.min(4, Math.max(2, Math.ceil(targetWords / 1050)));
     const wordsPerAct = Math.round(targetWords / actsCount);
 
-    const avgWordsPerTurn = mode === 'short' ? 32 : mode === 'normal' ? 48 : 68;
+    const avgWordsPerTurn = mode === 'short' ? 30 : mode === 'normal' ? 46 : 68;
     const midTurns = Math.max(5, Math.min(18, Math.round(wordsPerAct / avgWordsPerTurn)));
-    const turnsPerActRange: [number, number] = [Math.max(4, midTurns - 2), Math.min(20, midTurns + 2)];
-    const minTurnW = Math.max(18, Math.round((minWords / actsCount) / turnsPerActRange[1]));
-    const maxTurnW = Math.min(105, Math.max(minTurnW + 14, Math.round((maxWords / actsCount) / turnsPerActRange[0])));
-    const maxTokensPerAct = Math.min(4000, Math.max(900, Math.round(wordsPerAct * 2.35 + 260)));
+    const turnsPerActRange: [number, number] = overrideTurnsRange || [
+      Math.max(4, midTurns - 2),
+      Math.min(20, midTurns + 2),
+    ];
+    const minTurnW = overrideWordsRange
+      ? overrideWordsRange[0]
+      : Math.max(18, Math.round((minWords / actsCount) / turnsPerActRange[1]));
+    const maxTurnW = overrideWordsRange
+      ? overrideWordsRange[1]
+      : Math.min(105, Math.max(minTurnW + 14, Math.round((maxWords / actsCount) / turnsPerActRange[0])));
+    // Presupuesto generoso para modelos con razonamiento (ej. gpt-oss-120b con reasoning_effort='low') + JSON
+    const maxTokensPerAct = overrideMaxTokens !== undefined
+      ? overrideMaxTokens
+      : Math.min(4096, Math.max(1600, Math.round(wordsPerAct * 3.0 + 700)));
 
     const wholeMins = Math.floor(targetMinutes);
     const remSecs = Math.round((targetMinutes - wholeMins) * 60);
@@ -250,29 +268,18 @@ export function computePodcastLengthPlan(
   }
 
   if (selectedDuration === 'short' || (asksShort && selectedDuration !== 'long')) {
-    return buildDynamicPlanFromRange('short', 1.0, 1.55, 1.95, null, null);
+    return buildDynamicPlanFromRange('short', 1.0, 1.45, 1.92, null, null, 1, [5, 8], [22, 38], 1600);
   }
 
   if (selectedDuration === 'long') {
-    let minMinutes = 10.5;
-    let targetMinutes = 14;
-    let maxMinutes = 22;
-
-    if (materialLength > 36000) {
-      minMinutes = 16;
-      targetMinutes = 22;
-      maxMinutes = 29.5;
-    } else if (materialLength > 18000 || asksExhaustive) {
-      minMinutes = 12;
-      targetMinutes = 17;
-      maxMinutes = 26;
+    if (materialLength > 24000 || (materialLength > 14000 && asksExhaustive)) {
+      return buildDynamicPlanFromRange('long', 14.0, 19.0, 29.0, null, null, 3, [12, 16], [55, 85], 4096);
     }
-
-    return buildDynamicPlanFromRange('long', minMinutes, targetMinutes, maxMinutes, null, null);
+    return buildDynamicPlanFromRange('long', 11.0, 14.0, 23.0, null, null, 2, [13, 18], [55, 88], 4096);
   }
 
-  // Normal (4–6 min estricto)
-  return buildDynamicPlanFromRange('normal', 4.1, 5.0, 5.85, null, null);
+  // Normal (4–6 min estricto, objetivo centrado en 4:45 para no chocar con el techo)
+  return buildDynamicPlanFromRange('normal', 4.1, 4.75, 5.85, null, null, 1, [13, 16], [34, 56], 3000);
 }
 
 /**
@@ -304,13 +311,20 @@ export function enforcePodcastUpperBound(
     }
   }
 
-  // Si el último turno original es demasiado largo, recortarlo suavemente a una oración de cierre
+  // Si el último turno original es demasiado largo o se excede el tope exacto, recortar sin superar nunca maxSecs
   if (acc + closingSecs <= maxSecs) {
     kept.push(closingTurn);
   } else {
     const closingSentences = closingTurn.text.match(/[^.!?]+[.!?]+/g);
-    const shortClosing = closingSentences?.[closingSentences.length - 1]?.trim() ||
+    let shortClosing = closingSentences?.[closingSentences.length - 1]?.trim() ||
       'Con esto cerramos este repaso esencial.';
+    if (acc + estimateTurnDurationSecs(shortClosing) > maxSecs) {
+      shortClosing = 'Con esto cerramos este repaso.';
+    }
+    while (kept.length > 2 && acc + estimateTurnDurationSecs(shortClosing) > maxSecs) {
+      const removed = kept.pop()!;
+      acc -= estimateTurnDurationSecs(removed.text);
+    }
     kept.push({ speaker: getNextPodcastSpeaker(kept[kept.length - 1]?.speaker), text: shortClosing });
   }
   return kept;
@@ -432,23 +446,29 @@ export function buildPodcastActPrompts(
 
   const actMission =
     actsCount === 1
-      ? `MISIÓN DEL EPISODIO COMPLETO (${plan.durationMode === 'short' ? 'CORTO' : 'NORMAL'}):
+      ? plan.durationMode === 'short'
+        ? `MISIÓN DEL EPISODIO COMPLETO (CORTO — MÁXIMO 2 MINUTOS):
+- Duración real ESTRICTA: entre ${plan.minMinutes} y ${plan.maxMinutes} minutos (objetivo ${plan.targetWords} palabras, PROHIBIDO superar ${plan.maxWords} palabras).
+- Genera entre ${minTurns} y ${maxTurns} turnos breves y ágiles (${minTurnWords}–${maxTurnWords} palabras por turno).
+- Apertura sugerida: ${openingStyle}
+- Cierra con una frase breve y directa.`
+        : `MISIÓN DEL EPISODIO COMPLETO (NORMAL — 4 A 6 MINUTOS):
 - Duración real ESTRICTA: entre ${plan.minMinutes} y ${plan.maxMinutes} minutos (mínimo ${plan.minWords} palabras, objetivo ${plan.targetWords} palabras, MÁXIMO ${plan.maxWords} palabras).
-- Genera entre ${minTurns} y ${maxTurns} turnos de conversación alternando intervenciones naturales (algunas breves reactivas y otras explicativas, entre ${minTurnWords} y ${maxTurnWords} palabras en promedio).
+- Genera entre ${minTurns} y ${maxTurns} turnos equilibrados (${minTurnWords}–${maxTurnWords} palabras en promedio, variando réplicas cortas y explicaciones medias).
 - Apertura sugerida: ${openingStyle}
 - Cierra con una síntesis breve y memorable.`
       : isFirstAct
-      ? `MISIÓN DEL ACTO 1 DE ${actsCount} (APERTURA — OBJETIVO TOTAL ${plan.targetMinutes} MIN):
-- Genera entre ${minTurns} y ${maxTurns} intervenciones naturales (~${targetActWords} palabras en este acto, promedio ${minTurnWords}–${maxTurnWords} palabras).
+      ? `MISIÓN DEL ACTO 1 DE ${actsCount} (APERTURA EXTENSA — OBJETIVO TOTAL ${plan.targetMinutes} MIN):
+- Genera entre ${minTurns} y ${maxTurns} intervenciones ricas y detalladas (~${targetActWords} palabras en este acto, promedio ${minTurnWords}–${maxTurnWords} palabras por turno).
 - Apertura sugerida: ${openingStyle}
-- PROHIBIDO despedirse en este acto: termina abriendo un puente natural hacia el siguiente tema.`
+- PROHIBIDO despedirse o cerrar el episodio en este acto: termina abriendo un puente natural hacia el siguiente bloque temático.`
       : isFinalAct
-      ? `MISIÓN DEL ACTO ${actIndex + 1} DE ${actsCount} (CIERRE — OBJETIVO RESTANTE ~${targetActWords} PALABRAS):
+      ? `MISIÓN DEL ACTO ${actIndex + 1} DE ${actsCount} (CIERRE EXTENSO — OBJETIVO RESTANTE ~${targetActWords} PALABRAS):
 - Continúa directamente hablando ${firstSpeaker}, SIN volver a saludar ni repetir lo ya explicado.
-- Genera ~${targetActWords} palabras (${minTurns}–${maxTurns} intervenciones) cubriendo los últimos conceptos, errores frecuentes y una despedida breve y natural.`
-      : `MISIÓN DEL ACTO ${actIndex + 1} DE ${actsCount} (DESARROLLO — OBJETIVO ~${targetActWords} PALABRAS):
+- Genera ~${targetActWords} palabras (${minTurns}–${maxTurns} intervenciones profundas) cubriendo los últimos conceptos, errores frecuentes y una despedida breve y natural.`
+      : `MISIÓN DEL ACTO ${actIndex + 1} DE ${actsCount} (DESARROLLO PROFUNDO — OBJETIVO ~${targetActWords} PALABRAS):
 - Continúa directamente hablando ${firstSpeaker}, SIN saludar ni resumir el inicio.
-- Genera entre ${minTurns} y ${maxTurns} intervenciones (~${targetActWords} palabras) profundizando los conceptos de esta sección.
+- Genera entre ${minTurns} y ${maxTurns} intervenciones extensas (~${targetActWords} palabras) profundizando los conceptos de esta sección.
 - PROHIBIDO despedirse aquí: deja el hilo abierto al Acto ${actIndex + 2}.`;
 
   const actMaterial = sliceMaterialForAct(fullMaterial, actIndex, actsCount);
@@ -506,7 +526,7 @@ export function buildDeficitContinuationPrompts(
   const { title, category, fullMaterial, selectedFormat, plan, customOrientation, translationDirective } = ctx;
   const maxAddableWords = Math.max(60, plan.maxWords - currentWords);
   const desiredDeficit = Math.max(60, plan.targetWords - currentWords);
-  const remainingWords = Math.min(maxAddableWords, Math.min(850, desiredDeficit));
+  const remainingWords = Math.min(maxAddableWords, Math.min(1100, desiredDeficit));
   const avgTurnWords = plan.durationMode === 'short' ? 30 : plan.durationMode === 'normal' ? 48 : 65;
   const targetTurns = Math.max(3, Math.min(12, Math.round(remainingWords / avgTurnWords)));
   const minTurnW = Math.max(18, Math.round((remainingWords / (targetTurns + 1)) * 0.78));
