@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, startTransition } from 'react';
 import { createPortal } from 'react-dom';
 import type { StudyKit, Question, QuestionType, StudyMode, DocumentAsset, DocumentChunk, ShortAnswerEvaluation, SmartStudyTypeFilters, RagEvidenceItem } from '../types';
 import { authService } from '../services/authService';
@@ -48,7 +48,7 @@ import {
 } from 'lucide-react';
 import { resolveRealPageNumber, resolveQuestionRagEvidences } from '../engine/ragExcerptExtractor';
 import { chunkDocument } from '../engine/chunker';
-import { generateKitQuestions } from '../engine/contentProcessor';
+import { attachQuestionRagMetadata, generateKitQuestions } from '../engine/contentProcessor';
 import { ImageZoomModal } from './ImageZoomModal';
 import { GeminiIcon } from './GeminiIcon';
 import { TheaExplanationView } from './TheaExplanationView';
@@ -65,6 +65,7 @@ import {
   parseCorrectIndex,
   parseCorrectIndices,
   partitionDocumentIntoSections,
+  selectDiverseChunksForProgressiveBlock,
   selectUncoveredSectionAndChunks,
 } from '../services/aiService';
 import {
@@ -82,6 +83,7 @@ import {
   calculateInterleavingPenalty,
   isQuestionThematicallyRecent,
   deduplicateAndDiversifyQuestions,
+  interleaveQuestionsBySectionAndChunk,
   type QuestionSignature,
 } from '../engine/topicInterleaving';
 import { FormattedText } from './FormattedText';
@@ -1484,12 +1486,18 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     [kit.questions]
   );
 
+  // Refs siempre actualizadas para mezclar bloques progresivos en segundo plano sin pisar progreso concurrente
+  const kitRef = useRef(kit);
+  kitRef.current = kit;
+  const compliantKitQuestionsRef = useRef(compliantKitQuestions);
+  compliantKitQuestionsRef.current = compliantKitQuestions;
+
   const checkAndPrefetchQuestions = useCallback(async (
     activeLevel: 1 | 2 | 3,
     activeIndex: number,
     forceLookahead: boolean = false
   ) => {
-    // No competir con la hidratación inicial en segundo plano ("Completando...") ni pisar sus lotes
+    // No competir con la hidratación inicial si hubiera alguna activa ni lanzar dos bloques en paralelo
     if (isAutoGeneratingRef.current || isHydratingQuestions) return;
 
     const compliantQuestions = compliantKitQuestions;
@@ -1518,72 +1526,105 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const unseenInPool = currentPool.filter(q => !isQuestionAnswered(q.id) && !isQuestionCorrectlyAnswered(q.id));
     const remainingAhead = unmasteredInPool.length - (activeIndex + 1);
     const now = Date.now();
-    const minSpacingElapsed = now - lastPrefetchAtRef.current >= 4000;
+    const minSpacingElapsed = now - lastPrefetchAtRef.current >= 6000;
 
-    // Prefetch anticipado en segundo plano antes de agotar el bloque actual (con enfriamiento de 4s para cuidar RPM)
-    const needsMoreInLevel = forceLookahead || unseenInPool.length <= 5 || remainingAhead <= 4 || unmasteredInPool.length < 7;
+    // Síntesis progresiva pura: al llevar ~40-50% del bloque actual (o durante el 1.er bloque de 6),
+    // sintetiza en segundo plano un bloque extenso y surtido de 10 preguntas con auditoría lógica.
+    const needsMoreInLevel = forceLookahead || unseenInPool.length <= 4 || remainingAhead <= 3 || unmasteredInPool.length < 6;
     if (needsMoreInLevel && (forceLookahead || minSpacingElapsed)) {
+      const requestKitId = kit.id;
       isAutoGeneratingRef.current = true;
       lastPrefetchAtRef.current = now;
 
       try {
-        // 1. Seleccionar dinámicamente la sección y fragmentos menos evaluados en este nivel y en todo el documento
-        const selection = selectUncoveredSectionAndChunks(
+        const blockSize = 10;
+        const multiSelection = activeSections.length > 0
+          ? selectDiverseChunksForProgressiveBlock(
+              activeSections,
+              compliantQuestions,
+              targetDiff,
+              difficultyMode,
+              blockSize,
+              recentPrefetchedSectionsRef.current
+            )
+          : null;
+
+        const targetSectionFallback = multiSelection ? null : selectUncoveredSectionAndChunks(
           activeSections,
           compliantQuestions,
           targetDiff,
           recentPrefetchedSectionsRef.current
         );
-        const targetSection = selection.section;
-        recentPrefetchedSectionsRef.current = [
-          ...recentPrefetchedSectionsRef.current.slice(-2),
-          targetSection.index,
-        ];
 
-        // 2. Prohibir subtemas y enunciados ya evaluados para evitar repeticiones
+        const touchedIndices = multiSelection && multiSelection.touchedSectionIndices.length > 0
+          ? multiSelection.touchedSectionIndices
+          : targetSectionFallback
+          ? [targetSectionFallback.section.index]
+          : [];
+        if (touchedIndices.length > 0) {
+          recentPrefetchedSectionsRef.current = [
+            ...recentPrefetchedSectionsRef.current.slice(-3),
+            ...touchedIndices.slice(-2),
+          ];
+        }
+
+        // Prohibir subtemas y enunciados ya evaluados para evitar repeticiones
         const existingSubtopics = Array.from(new Set(
           compliantQuestions
             .map(q => q.topic || deriveGranularSubtopic(q, kit.title))
             .filter(Boolean)
         ));
         const existingStems = compliantQuestions
-          .slice(-20)
+          .slice(-24)
           .map(q => q.question)
           .filter(Boolean);
 
-        const sectionMeta = {
-          sectionIndex: targetSection.index,
-          totalSections: targetSection.total,
-          sectionTitle: targetSection.title,
-          keyConcepts: targetSection.keywords,
-          pageRange: targetSection.startPage && targetSection.endPage
-            ? `${targetSection.startPage} - ${targetSection.endPage}`
-            : undefined,
-        };
+        // En bloques multi-sección dejamos que `prefetchSlotPlan` (1-a-1) mande sin restringir el prompt a 1 sola sección
+        const sectionMeta = multiSelection
+          ? undefined
+          : {
+              sectionIndex: targetSectionFallback!.section.index,
+              totalSections: targetSectionFallback!.section.total,
+              sectionTitle: targetSectionFallback!.section.title,
+              keyConcepts: targetSectionFallback!.section.keywords,
+              pageRange: targetSectionFallback!.section.startPage && targetSectionFallback!.section.endPage
+                ? `${targetSectionFallback!.section.startPage} - ${targetSectionFallback!.section.endPage}`
+                : undefined,
+            };
 
-        const sectionChunks = selection.prioritizedChunks.length > 0
-          ? selection.prioritizedChunks
-          : (targetSection.chunks.length > 0 ? targetSection.chunks : kit.chunks);
+        const candidateChunks = multiSelection && multiSelection.selectedChunks.length > 0
+          ? multiSelection.selectedChunks
+          : targetSectionFallback && targetSectionFallback.prioritizedChunks.length > 0
+          ? targetSectionFallback.prioritizedChunks
+          : (kit.chunks || []);
+
+        const schedule = multiSelection
+          ? multiSelection.difficultySchedule
+          : Array<'easy' | 'medium' | 'hard'>(blockSize).fill(targetDiff);
 
         const levelCoveredChunkIds = new Set(
           currentPool.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
         );
-        const prefetchSlotPlan = sectionChunks && sectionChunks.length > 0
+        const prefetchSlotPlan = candidateChunks.length > 0
           ? buildPerQuestionChunkPlan(
-              sectionChunks,
-              5,
+              candidateChunks,
+              blockSize,
               levelCoveredChunkIds,
-              [targetDiff, targetDiff, targetDiff, targetDiff, targetDiff],
-              5400
+              schedule,
+              10500
             )
           : undefined;
+
+        const batchDiffArg: 'easy' | 'medium' | 'hard' | 'mixed' =
+          difficultyMode === 'auto' ? 'mixed' : targetDiff;
+
         const rawGenerated = await generateAIPedagogicalQuestions(
           prefetchSlotPlan && prefetchSlotPlan.compactSourceText
             ? prefetchSlotPlan.compactSourceText
-            : (selection.prioritizedText || targetSection.text),
-          prefetchSlotPlan && prefetchSlotPlan.slots.length > 0 ? prefetchSlotPlan.slots.length : 5,
-          targetDiff,
-          prefetchSlotPlan && prefetchSlotPlan.selectedChunks.length > 0 ? prefetchSlotPlan.selectedChunks : sectionChunks,
+            : (targetSectionFallback?.prioritizedText || targetSectionFallback?.section.text || kit.sourceText || ''),
+          prefetchSlotPlan && prefetchSlotPlan.slots.length > 0 ? prefetchSlotPlan.slots.length : blockSize,
+          batchDiffArg,
+          prefetchSlotPlan && prefetchSlotPlan.selectedChunks.length > 0 ? prefetchSlotPlan.selectedChunks : candidateChunks,
           sectionMeta,
           existingSubtopics,
           existingStems,
@@ -1593,20 +1634,45 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             customDirections: customDirections.trim() || undefined,
             revisitRound: dynamicCap,
             allowedTypes: typeFilters,
+            enableSemanticAudit: true,
+            maxTokens: 4096,
           }
         );
+
+        // Ceder el frame al navegador antes de procesar RAG, deduplicación y commit (cero lag)
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (kitRef.current.id !== requestKitId) return;
+
         const generated = filterQuestionsByTypeFilters(rawGenerated, typeFilters);
 
         if (generated.length > 0 && onUpdateKit) {
-          const fresh = deduplicateAndDiversifyQuestions(generated, compliantQuestions, {
-            kitTitle: kit.title,
+          const latestKit = kitRef.current;
+          const latestCompliant = compliantKitQuestionsRef.current;
+          const latestChunks = latestKit.chunks || [];
+          const latestAssets = latestKit.assets || [];
+
+          if (latestChunks.length > 0 || latestAssets.length > 0) {
+            for (const q of generated) {
+              attachQuestionRagMetadata(q, latestChunks, latestAssets);
+            }
+          }
+
+          const fresh = deduplicateAndDiversifyQuestions(generated, latestCompliant, {
+            kitTitle: latestKit.title,
             maxPerChunk: dynamicCap,
           });
           if (fresh.length > 0) {
-            onUpdateKit({
-              ...kit,
-              targetTopic: undefined,
-              questions: [...compliantQuestions, ...fresh],
+            const interleavedFresh = interleaveQuestionsBySectionAndChunk(
+              fresh,
+              (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
+              { randomizeBucketOrder: true }
+            );
+            startTransition(() => {
+              onUpdateKit({
+                ...latestKit,
+                targetTopic: undefined,
+                questions: [...latestCompliant, ...interleavedFresh],
+              });
             });
           }
         }
@@ -1634,7 +1700,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       q => (q.difficulty || 'easy') === nextDiff && !isQuestionCorrectlyAnswered(q.id)
     ).length;
 
-    if (nextUnmasteredCount < 8 && !isAutoGeneratingRef.current) {
+    if (nextUnmasteredCount < 5 && !isAutoGeneratingRef.current) {
       void checkAndPrefetchQuestions(nextLevel, 0, true);
     }
   }, [level, activePracticeLevel, currentLevelCorrect, levelTarget, kit.questions, checkAndPrefetchQuestions, isQuestionCorrectlyAnswered]);

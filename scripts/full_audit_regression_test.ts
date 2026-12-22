@@ -14,6 +14,9 @@ import {
   parseCorrectIndices,
   isQuestionGroundedInSourceText,
   normalizeStudyGuideBullets,
+  selectDiverseChunksForProgressiveBlock,
+  applySemanticAuditVerdicts,
+  partitionDocumentIntoSections,
 } from '../src/services/aiService';
 import { cleanConceptTerm } from '../src/components/flashcards/flashcardSanitizer';
 import { extractGlossaryConcepts } from '../src/utils/glossaryExtractor';
@@ -27,7 +30,7 @@ import {
   getNextPodcastSpeaker,
 } from '../src/utils/podcastPromptBuilder';
 import { sanitizePodcastText } from '../src/utils/podcastTextSanitizer';
-import type { Question, StudyKit } from '../src/types';
+import type { Question, StudyKit, DocumentChunk } from '../src/types';
 
 function run(name: string, fn: () => void) {
   try {
@@ -325,6 +328,132 @@ run('computePodcastLengthPlan uses distinct bounds, 2-3 acts for long, and >=160
   assert.ok(longLarge.actsCount >= 2 && longLarge.actsCount <= 3);
   assert.ok(longLarge.minMinutes >= 13.0 && longLarge.maxMinutes <= 30.0);
   assert.ok(longLarge.maxTokensPerAct >= 3600);
+});
+
+run('selectDiverseChunksForProgressiveBlock picks 10 diverse chunks across sections with 6/2/2 auto split', () => {
+  const sampleChunks: DocumentChunk[] = Array.from({ length: 16 }, (_, i) => ({
+    id: `chk-prog-${i}`,
+    chunkIndex: i,
+    heading: `Sección Temática ${Math.floor(i / 4) + 1} - Concepto ${i}`,
+    text: `El mecanismo fisiopatológico número ${i} regula el equilibrio ácido-base y la respuesta celular frente a la hipoxia tisular mediante enzimas mitocondriales específicas.`,
+    pageOrSlide: i + 1,
+    keywords: [`mecanismo_${i}`, 'equilibrio', 'enzimas'],
+  }));
+  const sections = partitionDocumentIntoSections(sampleChunks, '');
+  const existing: Question[] = [
+    {
+      id: 'q-prev-0',
+      type: 'multiple-choice',
+      difficulty: 'easy',
+      topic: 'Concepto 0',
+      question: '¿Qué regula el mecanismo fisiopatológico número 0 sobre el equilibrio ácido-base?',
+      options: ['Equilibrio celular', 'Función ósea', 'Reflejo tendinoso', 'Síntesis cutánea'],
+      correctIndex: 0,
+      explanation: 'Regula el equilibrio ácido-base.',
+      sourceChunkId: 'chk-prog-0',
+    },
+  ];
+
+  const autoSel = selectDiverseChunksForProgressiveBlock(sections, existing, 'easy', 'auto', 10, []);
+  assert.equal(autoSel.selectedChunks.length, 10);
+  assert.ok(autoSel.touchedSectionIndices.length >= 3, `Expected >= 3 sections, got ${autoSel.touchedSectionIndices.length}`);
+  // Debe priorizar fragmentos aún no cubiertos (chk-prog-0 ya estaba cubierto)
+  assert.equal(autoSel.selectedChunks.some((c) => c.id === 'chk-prog-0'), false);
+  // Distribución 6 / 2 / 2 en modo auto
+  assert.equal(autoSel.difficultySchedule.length, 10);
+  assert.equal(autoSel.difficultySchedule.filter((d) => d === 'easy').length, 6);
+  assert.equal(autoSel.difficultySchedule.filter((d) => d === 'medium').length, 2);
+  assert.equal(autoSel.difficultySchedule.filter((d) => d === 'hard').length, 2);
+
+  // En modo de dificultad fija deben ser 10/0/0
+  const fixedSel = selectDiverseChunksForProgressiveBlock(sections, existing, 'hard', 'hard', 10, []);
+  assert.equal(fixedSel.difficultySchedule.filter((d) => d === 'hard').length, 10);
+});
+
+run('applySemanticAuditVerdicts preserves ok RAG, repairs corregir, drops descartar, and falls back safely', () => {
+  const candidates: Question[] = [
+    {
+      id: 'q-ok',
+      type: 'multiple-choice',
+      difficulty: 'easy',
+      topic: 'Principio de legalidad',
+      question: '¿Qué exige el principio de legalidad penal para imponer una sanción?',
+      options: ['Ley previa, escrita y estricta', 'Costumbre judicial', 'Decreto verbal', 'Analogía extensiva'],
+      correctIndex: 0,
+      explanation: 'Garantía constitucional penal.',
+      sourceChunkId: 'chk-legal-1',
+      sourcePageOrSlide: 4,
+    },
+    {
+      id: 'q-fix',
+      type: 'multiple-choice',
+      difficulty: 'medium',
+      topic: 'Supremacía constitucional',
+      question: '¿Cuál enunciado expresa el efecto de la supremacía constitucional?',
+      options: ['Las leyes se subordinan a la Constitución', 'Opción A', 'Opción B', 'Opción C'],
+      correctIndex: 0,
+      explanation: 'Prevalencia normativa.',
+      sourceChunkId: 'chk-legal-2',
+    },
+    {
+      id: 'q-drop',
+      type: 'true-false',
+      difficulty: 'easy',
+      topic: 'Ruido ilógico',
+      question: 'Afirmación contradictoria imposible de reparar.',
+      options: ['Verdadero', 'Falso'],
+      correctIndex: 0,
+      explanation: 'Defectuosa.',
+      sourceChunkId: 'chk-legal-3',
+    },
+  ];
+
+  const out = applySemanticAuditVerdicts(
+    candidates,
+    [
+      { indice: 0, estado: 'ok' },
+      {
+        indice: 1,
+        estado: 'corregir',
+        motivo: 'Distractores placeholder',
+        correccion: {
+          tipo: 'multiple-choice',
+          concepto_evaluado: 'Supremacía constitucional',
+          pregunta: '¿Qué consecuencia jurídica genera la supremacía constitucional sobre una ley ordinaria contraria?',
+          opciones: [
+            'La norma inferior cede y debe interpretarse conforme a la Constitución.',
+            'La Constitución queda suspendida hasta la siguiente legislatura.',
+            'El reglamento municipal prevalece sobre la Carta Magna.',
+            'El tratado de derechos humanos pierde toda validez interna.',
+          ],
+          respuesta_correcta: 'A',
+          explicacion: 'La Constitución es la cúspide del ordenamiento.',
+        },
+      },
+      { indice: 2, estado: 'descartar', motivo: 'Contradictoria' },
+    ],
+    'medium',
+    [],
+    [candidates[0]]
+  );
+
+  assert.equal(out.length, 2);
+  assert.equal(out[0].id, 'q-ok');
+  assert.equal(out[0].sourceChunkId, 'chk-legal-1');
+  assert.equal(out[0].sourcePageOrSlide, 4);
+  assert.equal(out[1].id, 'q-fix');
+  assert.equal(out[1].options.includes('Opción A'), false);
+
+  // Fallback seguro si el auditor descartara absolutamente todo
+  const allDropped = applySemanticAuditVerdicts(
+    [candidates[0]],
+    [{ indice: 0, estado: 'descartar', motivo: 'Excesivo' }],
+    'easy',
+    [],
+    [candidates[0]]
+  );
+  assert.equal(allDropped.length, 1);
+  assert.equal(allDropped[0].id, 'q-ok');
 });
 
 if (!process.exitCode) {

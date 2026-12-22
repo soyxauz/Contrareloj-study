@@ -1218,11 +1218,11 @@ export async function processContentAsync(
   const vectorStore = new LocalVectorStore(chunks);
   const initialSections = partitionDocumentIntoSections(chunks, cleanText);
 
-  // Clasificación + títulos de sección en paralelo con el 1.er bloque rápido de Smart Study
+  // 1) Clasificación primero (secuencial) para evitar contención TPM en Groq y dar disciplina/título exacto al 1.er bloque
   onProgress?.(
     langDetection.isForeign
-      ? `Traduciendo, clasificando y preparando el bloque inicial (${langDetection.detectedLanguage})...`
-      : 'Clasificando materia y preparando preguntas iniciales...'
+      ? `Traduciendo y clasificando documento (${langDetection.detectedLanguage})...`
+      : 'Analizando estructura y clasificando materia...'
   );
 
   const preliminaryTitle =
@@ -1234,16 +1234,7 @@ export async function processContentAsync(
       ? title
       : undefined;
 
-  const [aiClassification, fastBatchResult] = await Promise.all([
-    classifyDocumentWithAI(cleanText, chunks, initialSections),
-    generateInitialFastKitBatch(
-      cleanText,
-      chunks,
-      onProgress,
-      { title: preliminaryTitle },
-      DEFAULT_SMART_STUDY_TYPE_FILTERS
-    ),
-  ]);
+  const aiClassification = await classifyDocumentWithAI(cleanText, chunks, initialSections);
 
   // Decisión de título (Tema):
   // Si el usuario no lo editó manualmente o si es un nombre de archivo/genérico, la IA decide el tema.
@@ -1260,6 +1251,15 @@ export async function processContentAsync(
 
   const finalCategory = aiClassification.materia || 'General';
   const finalDescription = description || aiClassification.descripcion || `Study Kit de ${finalCategory} sobre "${finalTitle}".`;
+
+  // 2) Generar el 1.er bloque compacto (6 preguntas equilibradas) con contexto amplio + auditoría lógica con IA
+  const fastBatchResult = await generateInitialFastKitBatch(
+    cleanText,
+    chunks,
+    onProgress,
+    { title: finalTitle || preliminaryTitle, category: finalCategory },
+    DEFAULT_SMART_STUDY_TYPE_FILTERS
+  );
   const finalVisuals = aiClassification.icon
     ? { icon: aiClassification.icon, color: aiClassification.color }
     : inferContentVisuals(finalTitle, cleanText, aiClassification.palabrasClave, finalCategory);

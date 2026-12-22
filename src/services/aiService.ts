@@ -4150,6 +4150,218 @@ ${slotLines.join('\n')}
  * Selecciona la sección y fragmentos menos evaluados en el nivel actual y a lo largo de todo el documento,
  * priorizando los fragmentos aún sin preguntas para maximizar la cobertura real de temas y datos.
  */
+export interface ProgressiveBlockSelection {
+  selectedChunks: DocumentChunk[];
+  difficultySchedule: Array<'easy' | 'medium' | 'hard'>;
+  touchedSectionIndices: number[];
+  sectionMetaSummary: {
+    sectionIndex: number;
+    totalSections: number;
+    sectionTitle: string;
+    keyConcepts: string[];
+  };
+}
+
+/**
+ * Selecciona `desiredCount` fragmentos (por defecto 10) distribuidos en round-robin por TODAS
+ * las secciones académicas del documento (priorizando fragmentos aún no cubiertos y rotando
+ * secciones recientes), además de un calendario equilibrado de dificultades (60/20/20 en modo 'auto').
+ */
+export function selectDiverseChunksForProgressiveBlock(
+  sections: DocumentSection[],
+  existingQuestions: Question[],
+  activeDifficulty: 'easy' | 'medium' | 'hard',
+  difficultyMode: 'auto' | 'easy' | 'medium' | 'hard',
+  desiredCount: number = 10,
+  recentSectionIndices: number[] = []
+): ProgressiveBlockSelection {
+  const safeTarget = Math.max(1, desiredCount);
+  const recentSet = new Set(recentSectionIndices);
+
+  const safeSections = (sections || []).map((sec) => {
+    const academic = (sec.chunks || []).filter((c) => !isNonAcademicBoilerplateChunk(c));
+    return {
+      section: sec,
+      pool: academic.length > 0 ? academic : (sec.chunks || []),
+    };
+  }).filter((entry) => entry.pool.length > 0);
+
+  // Contar cobertura total y por dificultad activa por chunkId
+  const totalCountByChunk = new Map<string, number>();
+  const activeDiffCountByChunk = new Map<string, number>();
+  for (const q of existingQuestions || []) {
+    if (!q.sourceChunkId) continue;
+    totalCountByChunk.set(q.sourceChunkId, (totalCountByChunk.get(q.sourceChunkId) || 0) + 1);
+    if ((q.difficulty || 'easy') === activeDifficulty) {
+      activeDiffCountByChunk.set(
+        q.sourceChunkId,
+        (activeDiffCountByChunk.get(q.sourceChunkId) || 0) + 1
+      );
+    }
+  }
+
+  // Ordenar secciones: menos cubiertas primero (con penalización ligera si salieron muy recientemente)
+  const rankedSections = safeSections
+    .map((entry) => {
+      const totalHits = entry.pool.reduce((acc, c) => acc + (totalCountByChunk.get(c.id) || 0), 0);
+      const diffHits = entry.pool.reduce((acc, c) => acc + (activeDiffCountByChunk.get(c.id) || 0), 0);
+      const uncoveredCount = entry.pool.filter((c) => (totalCountByChunk.get(c.id) || 0) === 0).length;
+      const recentPenalty = recentSet.has(entry.section.index) ? 1.5 : 0;
+      const score = diffHits * 2 + totalHits - uncoveredCount * 0.8 + recentPenalty;
+      const sortedChunks = [...entry.pool].sort((a, b) => {
+        const totA = totalCountByChunk.get(a.id) || 0;
+        const totB = totalCountByChunk.get(b.id) || 0;
+        if (totA !== totB) return totA - totB;
+        const diffA = activeDiffCountByChunk.get(a.id) || 0;
+        const diffB = activeDiffCountByChunk.get(b.id) || 0;
+        if (diffA !== diffB) return diffA - diffB;
+        return a.chunkIndex - b.chunkIndex;
+      });
+      return {
+        section: entry.section,
+        sortedChunks,
+        score,
+        cursor: 0,
+      };
+    })
+    .sort((a, b) => a.score - b.score);
+
+  const selectedChunks: DocumentChunk[] = [];
+  const chosenIds = new Set<string>();
+  const touchedSet = new Set<number>();
+
+  // Pasada 1: round-robin tomando SOLO chunks completamente sin cubrir
+  let addedInPass = true;
+  while (selectedChunks.length < safeTarget && addedInPass) {
+    addedInPass = false;
+    for (const bucket of rankedSections) {
+      if (selectedChunks.length >= safeTarget) break;
+      while (bucket.cursor < bucket.sortedChunks.length) {
+        const cand = bucket.sortedChunks[bucket.cursor++];
+        if (!chosenIds.has(cand.id) && (totalCountByChunk.get(cand.id) || 0) === 0) {
+          chosenIds.add(cand.id);
+          selectedChunks.push(cand);
+          touchedSet.add(bucket.section.index);
+          addedInPass = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // Pasada 2: round-robin tomando los chunks menos cubiertos en la dificultad activa
+  if (selectedChunks.length < safeTarget) {
+    for (const bucket of rankedSections) bucket.cursor = 0;
+    addedInPass = true;
+    while (selectedChunks.length < safeTarget && addedInPass) {
+      addedInPass = false;
+      for (const bucket of rankedSections) {
+        if (selectedChunks.length >= safeTarget) break;
+        while (bucket.cursor < bucket.sortedChunks.length) {
+          const cand = bucket.sortedChunks[bucket.cursor++];
+          if (!chosenIds.has(cand.id) && (activeDiffCountByChunk.get(cand.id) || 0) === 0) {
+            chosenIds.add(cand.id);
+            selectedChunks.push(cand);
+            touchedSet.add(bucket.section.index);
+            addedInPass = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Pasada 3: round-robin general por menor cobertura total (cuando todo ya se vio al menos 1 vez)
+  if (selectedChunks.length < safeTarget) {
+    for (const bucket of rankedSections) bucket.cursor = 0;
+    addedInPass = true;
+    while (selectedChunks.length < safeTarget && addedInPass) {
+      addedInPass = false;
+      for (const bucket of rankedSections) {
+        if (selectedChunks.length >= safeTarget) break;
+        while (bucket.cursor < bucket.sortedChunks.length) {
+          const cand = bucket.sortedChunks[bucket.cursor++];
+          if (!chosenIds.has(cand.id)) {
+            chosenIds.add(cand.id);
+            selectedChunks.push(cand);
+            touchedSet.add(bucket.section.index);
+            addedInPass = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  selectedChunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
+
+  // Construir calendario equilibrado de dificultades
+  const difficultySchedule: Array<'easy' | 'medium' | 'hard'> = [];
+  if (difficultyMode === 'auto' && safeTarget >= 5) {
+    const others = (['easy', 'medium', 'hard'] as const).filter((d) => d !== activeDifficulty);
+    const otherCountEach = Math.max(1, Math.round(safeTarget * 0.2));
+    const activeCount = Math.max(1, safeTarget - otherCountEach * 2);
+    const pool: Array<'easy' | 'medium' | 'hard'> = [];
+    for (let i = 0; i < activeCount; i++) pool.push(activeDifficulty);
+    for (let i = 0; i < otherCountEach; i++) pool.push(others[0]);
+    for (let i = 0; i < otherCountEach; i++) pool.push(others[1]);
+    // Intercalar limpiamente para que el bloque nunca quede agrupado
+    const buckets: Record<'easy' | 'medium' | 'hard', Array<'easy' | 'medium' | 'hard'>> = {
+      easy: pool.filter((d) => d === 'easy'),
+      medium: pool.filter((d) => d === 'medium'),
+      hard: pool.filter((d) => d === 'hard'),
+    };
+    const order: Array<'easy' | 'medium' | 'hard'> = [activeDifficulty, others[0], activeDifficulty, others[1], activeDifficulty];
+    let guard = 0;
+    while (difficultySchedule.length < safeTarget && guard < 40) {
+      guard++;
+      for (const d of order) {
+        if (difficultySchedule.length >= safeTarget) break;
+        if (buckets[d].length > 0) {
+          difficultySchedule.push(buckets[d].pop()!);
+        }
+      }
+    }
+    while (difficultySchedule.length < safeTarget) {
+      difficultySchedule.push(activeDifficulty);
+    }
+  } else {
+    for (let i = 0; i < safeTarget; i++) {
+      difficultySchedule.push(activeDifficulty);
+    }
+  }
+
+  const touchedSectionIndices = Array.from(touchedSet).sort((a, b) => a - b);
+  const firstSec = rankedSections[0]?.section;
+  const totalSections = sections.length || 1;
+  const touchedTitles = safeSections
+    .filter((e) => touchedSet.has(e.section.index))
+    .map((e) => e.section.title)
+    .filter(Boolean);
+  const keywordSet = new Set<string>();
+  for (const e of safeSections) {
+    if (!touchedSet.has(e.section.index)) continue;
+    for (const kw of e.section.keywords || []) {
+      if (keywordSet.size < 10) keywordSet.add(kw);
+    }
+  }
+
+  return {
+    selectedChunks,
+    difficultySchedule,
+    touchedSectionIndices,
+    sectionMetaSummary: {
+      sectionIndex: touchedSectionIndices[0] ?? firstSec?.index ?? 1,
+      totalSections,
+      sectionTitle:
+        touchedTitles.length > 1
+          ? `Bloque surtido (${touchedTitles.slice(0, 3).join(' · ')}${touchedTitles.length > 3 ? '…' : ''})`
+          : (touchedTitles[0] || firstSec?.title || 'Contenido General'),
+      keyConcepts: Array.from(keywordSet),
+    },
+  };
+}
+
 export function selectUncoveredSectionAndChunks(
   sections: DocumentSection[],
   existingQuestions: Question[],
@@ -4814,6 +5026,194 @@ Devuelve exactamente ${defectPayload.length} preguntas corregidas en JSON:`;
   return firstAudit.valid;
 }
 
+export interface SemanticAuditVerdict {
+  indice: number;
+  estado: 'ok' | 'corregir' | 'descartar';
+  motivo?: string;
+  correccion?: Record<string, any>;
+}
+
+/**
+ * Aplica de forma determinista y segura los veredictos del Auditor Lógico y Académico con IA.
+ * Preserva íntegramente metadatos RAG en ítems `"ok"`, valida reparaciones `"corregir"` y
+ * aplica un piso seguro si la IA marcara todo para descarte.
+ */
+export function applySemanticAuditVerdicts(
+  candidates: Question[],
+  verdicts: SemanticAuditVerdict[] | null | undefined,
+  difficulty: 'easy' | 'medium' | 'hard',
+  chunks?: DocumentChunk[],
+  fallbackValid: Question[] = []
+): Question[] {
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return fallbackValid;
+  }
+  if (!Array.isArray(verdicts) || verdicts.length === 0) {
+    return fallbackValid.length > 0 ? fallbackValid : candidates;
+  }
+
+  const verdictByIndex = new Map<number, SemanticAuditVerdict>();
+  for (const v of verdicts) {
+    const idx = Number(v?.indice);
+    if (Number.isInteger(idx) && idx >= 0 && idx < candidates.length && !verdictByIndex.has(idx)) {
+      verdictByIndex.set(idx, v);
+    }
+  }
+
+  const accepted: Question[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const orig = candidates[i];
+    const verdict = verdictByIndex.get(i);
+    if (!verdict || verdict.estado === 'ok') {
+      accepted.push(orig);
+      continue;
+    }
+    if (verdict.estado === 'descartar') {
+      continue;
+    }
+    if (verdict.estado === 'corregir' && verdict.correccion && typeof verdict.correccion === 'object') {
+      const normalized = normalizeAuditedRepairItem(verdict.correccion, orig, difficulty, chunks);
+      const recheck = auditAndFilterGeneratedQuestions([normalized]);
+      if (recheck.valid.length > 0) {
+        accepted.push(recheck.valid[0]);
+      } else {
+        const origCheck = auditAndFilterGeneratedQuestions([orig]);
+        if (origCheck.valid.length > 0) {
+          accepted.push(origCheck.valid[0]);
+        }
+      }
+      continue;
+    }
+    accepted.push(orig);
+  }
+
+  if (accepted.length === 0 && fallbackValid.length > 0) {
+    return fallbackValid.slice(0, Math.min(3, fallbackValid.length));
+  }
+  return accepted;
+}
+
+/**
+ * Auditoría semántica y lógica con IA para TODO el bloque generado (6 o 10 preguntas):
+ * comprueba coherencia lógica, fidelidad estricta, polaridad (V/F y EXCEPTO) y distractores.
+ * Los ítems `"ok"` se responden de forma ultraligera para mantener bajo consumo de tokens.
+ */
+async function verifyAndRefineQuestionBatchWithAI(
+  validQuestions: Question[],
+  rejectedEntries: Array<{ question: Question; reason: string }>,
+  sourceText: string,
+  difficulty: 'easy' | 'medium' | 'hard',
+  chunks?: DocumentChunk[],
+  allowedTypes?: {
+    multipleChoice?: boolean;
+    shortAnswer?: boolean;
+    trueFalse?: boolean;
+    practical?: boolean;
+  }
+): Promise<Question[]> {
+  const candidates: Array<{ question: Question; preRejectReason?: string }> = [
+    ...validQuestions.map((q) => ({ question: q })),
+    ...rejectedEntries.slice(0, 2).map((entry) => ({
+      question: entry.question,
+      preRejectReason: explainStrictGeneratedQuestionLogicalDefect(entry.question) || entry.reason,
+    })),
+  ];
+
+  if (candidates.length === 0) return [];
+
+  const allowSA = Boolean(allowedTypes?.shortAnswer);
+  const compactItems = candidates.map((entry, idx) => {
+    const q = entry.question;
+    return {
+      indice: idx,
+      tipo: q.type,
+      dificultad: q.difficulty || difficulty,
+      concepto: q.topic,
+      pregunta: q.question,
+      opciones: q.options && q.options.length > 0 ? q.options : undefined,
+      respuesta_correcta_index: typeof q.correctIndex === 'number' ? q.correctIndex : undefined,
+      indices_correctos: q.correctIndices,
+      pares_emparejamiento: q.matchingPairs,
+      elementos_ordenados: q.orderingItems,
+      oracion_plantilla: q.templateSentence,
+      huecos_correctos: q.blanksCorrect,
+      respuesta_modelo: q.idealAnswer,
+      cita_fuente: q.sourceExcerpt,
+      alerta_previa: entry.preRejectReason,
+    };
+  });
+
+  const activeTypeHint = allowSA
+    ? 'multiple-choice | true-false | matching | ordering | multi-select | drag-drop | short-answer'
+    : 'multiple-choice | true-false | matching | ordering | multi-select | drag-drop';
+
+  const systemPrompt = `Eres el Auditor Lógico y Académico estricto de ContraReloj Study.
+Revisa CADA pregunta del lote frente al MATERIAL DE REFERENCIA para impedir preguntas ilógicas, ambiguas, contradictorias o mal planteadas.
+
+CRITERIOS DE VEREDICTO POR PREGUNTA:
+1. Coherencia lógica y claridad: el enunciado debe ser autosuficiente, gramaticalmente completo, sin tautologías ni premisas absurdas.
+2. Fidelidad y polaridad estricta: la respuesta marcada debe coincidir 100% con el material (revisa con extremo cuidado Verdadero/Falso, preguntas con "NO"/"EXCEPTO"/"INCORRECTA", desigualdades y cifras).
+3. Opciones y distractores: en opción múltiple, una única respuesta correcta y 3 distractores plausibles y excluyentes.
+4. Si una pregunta tiene "alerta_previa", DEBES corregirla o descartarla (nunca la marques "ok").
+5. Si no es recuperable con los hechos del material, usa "estado": "descartar".
+
+${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}
+${ANTI_METADATA_TRIVIA_DIRECTIVE}
+
+RESPONDE ÚNICAMENTE con JSON válido (para las correctas usa solo {"indice": i, "estado": "ok"}):
+{
+  "evaluaciones": [
+    { "indice": 0, "estado": "ok" },
+    { "indice": 1, "estado": "corregir", "motivo": "motivo breve", "correccion": { "tipo": "${activeTypeHint}", "concepto_evaluado": "...", "pregunta": "...", "opciones": ["A","B","C","D"], "respuesta_correcta": "A", "pares_emparejamiento": [], "elementos_ordenados": [], "indices_correctos": [], "oracion_plantilla": "", "huecos_correctos": [], "banco_palabras": [], "cita_textual_exacta": "...", "explicacion": "..." } },
+    { "indice": 2, "estado": "descartar", "motivo": "motivo breve" }
+  ]
+}`;
+
+  const userPrompt = `MATERIAL DE REFERENCIA:
+${(sourceText || '').slice(0, 8800)}
+
+PREGUNTAS A AUDITAR (${compactItems.length}):
+${JSON.stringify(compactItems)}
+
+Devuelve exactamente ${compactItems.length} evaluaciones en JSON:`;
+
+  try {
+    const rawAuditReply = await queryAICompletion(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      true,
+      undefined,
+      {
+        temperature: 0.15,
+        max_tokens: 2600,
+        maxRetryWaitMs: 12000,
+        preferredRole: 'oral',
+      }
+    );
+    const parsedAudit = safeParseAIJSON<any>(rawAuditReply);
+    const verdicts = Array.isArray(parsedAudit?.evaluaciones)
+      ? (parsedAudit.evaluaciones as SemanticAuditVerdict[])
+      : null;
+
+    if (verdicts && verdicts.length > 0) {
+      return applySemanticAuditVerdicts(
+        candidates.map((c) => c.question),
+        verdicts,
+        difficulty,
+        chunks,
+        validQuestions
+      );
+    }
+  } catch (auditErr) {
+    console.warn('[verifyAndRefineQuestionBatchWithAI] Auditoría semántica omitida por límite transitorio:', auditErr);
+  }
+
+  return validQuestions;
+}
+
 /**
  * Motor de Inteligencia Pedagógica ContraReloj Study
  * FASE 1: Análisis profundo del texto (disciplina, naturaleza, anclaje y limpieza).
@@ -4960,6 +5360,8 @@ export async function generateAIPedagogicalQuestions(
       trueFalse?: boolean;
       practical?: boolean;
     };
+    enableSemanticAudit?: boolean;
+    maxTokens?: number;
   }
 ): Promise<Question[]> {
   const settings = getAISettings();
@@ -5125,12 +5527,15 @@ PARÁMETROS:
 Genera el JSON estricto:`;
 
   try {
+    const targetMaxTokens = customOptions?.maxTokens ?? (effectiveCount >= 8 ? 4096 : 3200);
     const rawResponse = await queryAICompletion(
       [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      true
+      true,
+      undefined,
+      { max_tokens: targetMaxTokens }
     );
 
     const extractParsedQuestionsArray = (parsedObj: any): any[] | null => {
@@ -5501,16 +5906,26 @@ Genera el JSON estricto:`;
       }
     }
 
-    // Auditoría determinista instantánea; solo invocar 2.ª pasada LLM si quedaron < 2 válidas
+    // Auditoría determinista + Auditoría semántica/lógica con IA sobre todo el bloque
     const preAudit = auditAndFilterGeneratedQuestions(mappedQuestions);
-    const auditedQuestions = preAudit.valid.length >= Math.min(2, effectiveCount)
-      ? preAudit.valid
-      : await auditAndSelfCorrectQuestionsWithSameAI(
-          mappedQuestions,
-          sourceRepresentation,
-          difficulty === 'mixed' ? 'medium' : difficulty,
-          effectiveChunks
-        );
+    const auditedQuestions =
+      customOptions?.enableSemanticAudit !== false && mappedQuestions.length > 0
+        ? await verifyAndRefineQuestionBatchWithAI(
+            preAudit.valid,
+            preAudit.rejected,
+            sourceRepresentation,
+            difficulty === 'mixed' ? 'medium' : difficulty,
+            effectiveChunks,
+            customOptions?.allowedTypes
+          )
+        : preAudit.valid.length >= Math.min(2, effectiveCount)
+        ? preAudit.valid
+        : await auditAndSelfCorrectQuestionsWithSameAI(
+            mappedQuestions,
+            sourceRepresentation,
+            difficulty === 'mixed' ? 'medium' : difficulty,
+            effectiveChunks
+          );
     const groundingSource = `${sourceRepresentation}\n${(effectiveChunks || []).map(c => c.text).join('\n')}`;
     const groundedQuestions = auditedQuestions.filter(q => {
       const ok = isQuestionGroundedInSourceText(q, groundingSource);
@@ -5800,8 +6215,9 @@ export async function generateCompleteAIPedagogicalBatch(
 }
 
 /**
- * Arranque rápido estilo Thea.study: genera en UNA sola llamada un primer lote de 5-6 preguntas
- * distribuidas 1-a-1 desde el inicio, centro y final del documento para abrir Smart Study en ~5-8s.
+ * Bloque inicial de alta calidad: genera en UNA pasada principal + auditoría lógica con IA
+ * un primer bloque compacto y equilibrado (6 preguntas de distintas secciones del documento)
+ * con contexto amplio por fragmento para priorizar sentido lógico antes que prisa.
  */
 export async function generateInitialFastKitBatch(
   rawText: string,
@@ -5828,17 +6244,17 @@ export async function generateInitialFastKitBatch(
 
   const initialCount = poolChunks.length > 0
     ? Math.min(6, Math.max(4, poolChunks.length))
-    : 5;
+    : 6;
 
-  onProgress?.('Generando primer bloque equilibrado para entrar de inmediato a Smart Study...');
+  onProgress?.('Sintetizando y auditando primer bloque de preguntas de alta calidad...');
 
   const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
   const slotPlan = poolChunks.length > 0
-    ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 5400)
+    ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 8600)
     : undefined;
 
   const generated = await generateAIPedagogicalQuestions(
-    slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 7500),
+    slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 9500),
     slotPlan && slotPlan.slots.length > 0 ? slotPlan.slots.length : initialCount,
     'mixed',
     slotPlan && slotPlan.selectedChunks.length > 0 ? slotPlan.selectedChunks : chunks,
@@ -5847,7 +6263,7 @@ export async function generateInitialFastKitBatch(
     [],
     kitContext,
     slotPlan,
-    { allowedTypes }
+    { allowedTypes, enableSemanticAudit: true, maxTokens: 3200 }
   );
 
   const filtered = filterQuestionsByTypeFilters(generated, allowedTypes);
@@ -5859,6 +6275,27 @@ export async function generateInitialFastKitBatch(
       maxPerChunk: poolChunks.length >= 12 ? 1 : 2,
     }
   );
+
+  // Equilibrar niveles cuando el bloque tiene >= 6 preguntas (2 por nivel si hay exceso en uno solo)
+  if (safeInitial.length >= 6) {
+    const levels: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
+    const counts = () => ({
+      easy: safeInitial.filter(q => (q.difficulty || 'easy') === 'easy').length,
+      medium: safeInitial.filter(q => q.difficulty === 'medium').length,
+      hard: safeInitial.filter(q => q.difficulty === 'hard').length,
+    });
+    const minPerLevel = 2;
+    for (const missingLevel of levels) {
+      while (counts()[missingLevel] < minPerLevel) {
+        const current = counts();
+        const donor = levels.reduce((a, b) => (current[a] >= current[b] ? a : b));
+        if (current[donor] <= minPerLevel) break;
+        const donorIdx = safeInitial.findIndex(q => (q.difficulty || 'easy') === donor);
+        if (donorIdx === -1) break;
+        safeInitial[donorIdx].difficulty = missingLevel;
+      }
+    }
+  }
 
   const coveredChunkIds = safeInitial
     .map(q => q.sourceChunkId)

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, startTransition } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import type { StudyKit, StudyMode, DeveloperSettings, User } from './types';
 import { BookOpen, AlertCircle, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { GoogleDriveAuthGate } from './components/GoogleDriveAuthGate';
@@ -21,10 +21,7 @@ import { recoverAndPurgeCorruptedKeys } from './utils/storageKeys';
 import { revokeAllAzureAudioUrls } from './services/azureEdgeTtsService';
 import { revokeAllPodcastAudioUrls, savePodcastSettings } from './services/geminiAudioService';
 import { googleDriveService } from './services/googleDriveService';
-import { hydrateRemainingKitSections, resetAISettingsToDefault, saveAISettings } from './services/aiService';
-import { attachQuestionRagMetadata } from './engine/contentProcessor';
-import { deduplicateAndDiversifyQuestions } from './engine/topicInterleaving';
-import { DEFAULT_SMART_STUDY_TYPE_FILTERS } from './engine/smartStudyPlanner';
+import { resetAISettingsToDefault, saveAISettings } from './services/aiService';
 import type { InputTab } from './components/CreateStudyKitView';
 import { restoreCustomMateriasAsync } from './services/materiaService';
 import { initUltraLightSmoothScroll, resetUltraLightSmoothScroll } from './utils/smoothScroll';
@@ -201,7 +198,7 @@ export const App: React.FC = () => {
   const isStartupHydrationRef = useRef(true);
   const modeCleanupTimerRef = useRef<any>(null);
   const activeImportKeyRef = useRef<string | null>(null);
-  const [hydratingKitIds, setHydratingKitIds] = useState<Set<string>>(() => new Set());
+  const [hydratingKitIds] = useState<Set<string>>(() => new Set());
   const hydrationControllersRef = useRef<Map<string, AbortController>>(new Map());
 
   useEffect(() => {
@@ -1260,120 +1257,6 @@ export const App: React.FC = () => {
       });
     }
     handleSelectMode('smart-study', true);
-
-    // Hidratar en segundo plano las secciones restantes si el documento tiene más fragmentos por cubrir
-    const chunkCount = kitWithTime.chunks?.length || 0;
-    const qCount = kitWithTime.questions?.length || 0;
-    if (chunkCount > qCount && qCount < 20 && (kitWithTime.sourceText?.length || 0) > 120) {
-      const kitId = kitWithTime.id;
-      const userId = currentUser ? currentUser.id : null;
-      hydrationControllersRef.current.get(kitId)?.abort();
-      const controller = new AbortController();
-      hydrationControllersRef.current.set(kitId, controller);
-
-      setHydratingKitIds(prev => {
-        const next = new Set(prev);
-        next.add(kitId);
-        return next;
-      });
-
-      let allowedForHydration = DEFAULT_SMART_STUDY_TYPE_FILTERS;
-      try {
-        const rawFilter = localStorage.getItem(`thea_study_type_filters_${kitId}`);
-        if (rawFilter) {
-          const parsed = JSON.parse(rawFilter);
-          allowedForHydration = {
-            multipleChoice: parsed.multipleChoice !== false,
-            trueFalse: parsed.trueFalse !== false,
-            practical: parsed.practical !== false,
-            shortAnswer: parsed.shortAnswer === true,
-          };
-        }
-      } catch {}
-
-      let addedQuestionsCount = 0;
-      const rawSource = kitWithTime.sourceText || kitWithTime.description;
-      const sourceChunks = kitWithTime.chunks || [];
-      const sourceAssets = kitWithTime.assets || [];
-
-      let hydrationSaveTimer: ReturnType<typeof setTimeout> | null = null;
-      void hydrateRemainingKitSections({
-        rawText: rawSource,
-        chunks: sourceChunks,
-        existingQuestions: kitWithTime.questions || [],
-        kitContext: { title: kitWithTime.title, category: kitWithTime.category },
-        allowedTypes: allowedForHydration,
-        signal: controller.signal,
-        onSectionBatch: (freshBatch) => {
-          if (controller.signal.aborted || !freshBatch || freshBatch.length === 0) return;
-
-          // Ejecutar etiquetado RAG y commit en micro-paso no bloqueante para no congelar la UI durante "Completando..."
-          setTimeout(() => {
-            if (controller.signal.aborted) return;
-            for (const q of freshBatch) {
-              attachQuestionRagMetadata(q, sourceChunks, sourceAssets);
-            }
-
-            const prevKits = kitsRef.current;
-            const target = prevKits.find(k => k.id === kitId);
-            if (!target) return;
-
-            const freshUnique = deduplicateAndDiversifyQuestions(freshBatch, target.questions || [], {
-              kitTitle: target.title,
-              maxPerChunk: sourceChunks.length >= 12 ? 1 : 2,
-            });
-            if (freshUnique.length === 0) return;
-
-            addedQuestionsCount += freshUnique.length;
-            const updatedTarget: StudyKit = {
-              ...target,
-              questions: [...(target.questions || []), ...freshUnique],
-              updatedAt: Date.now(),
-            };
-            const strippedTarget = stripAssetDataUrlsFromKit(updatedTarget, true);
-            const nextList = prevKits.map(k => (k.id === kitId ? strippedTarget : k));
-            kitsRef.current = nextList;
-
-            startTransition(() => {
-              setKits(nextList);
-              setCurrentKit(prevCurr => (prevCurr && prevCurr.id === kitId ? strippedTarget : prevCurr));
-            });
-
-            if (hydrationSaveTimer) clearTimeout(hydrationSaveTimer);
-            hydrationSaveTimer = setTimeout(() => {
-              hydrationSaveTimer = null;
-              if (controller.signal.aborted) return;
-              try {
-                authService.saveUserKitsAsync(userId, kitsRef.current, true).catch(() => {});
-              } catch {}
-            }, 900);
-          }, 0);
-        },
-      })
-        .catch(() => {})
-        .finally(() => {
-          if (hydrationSaveTimer) {
-            clearTimeout(hydrationSaveTimer);
-            hydrationSaveTimer = null;
-          }
-          hydrationControllersRef.current.delete(kitId);
-          setHydratingKitIds(prev => {
-            if (!prev.has(kitId)) return prev;
-            const next = new Set(prev);
-            next.delete(kitId);
-            return next;
-          });
-          if (!controller.signal.aborted && addedQuestionsCount > 0) {
-            try {
-              authService.saveUserKits(userId, kitsRef.current);
-              authService.saveUserKitsAsync(userId, kitsRef.current, true).catch(() => {});
-            } catch {}
-            if (userId) {
-              googleDriveService.scheduleAutoSync(userId, kitsRef.current, 1500);
-            }
-          }
-        });
-    }
   };
 
   const handleUpdateKit = useCallback((updatedKit: StudyKit) => {
