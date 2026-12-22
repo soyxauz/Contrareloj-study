@@ -503,7 +503,6 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
   }, [availableMateriasList, kits, userId, materiaVersion]);
 
   const heroHour = new Date().getHours();
-  const heroSessionLabel = heroHour < 12 ? 'Sesión matutina' : heroHour < 19 ? 'Sesión vespertina' : 'Sesión nocturna';
   const heroGreeting = heroHour < 12 ? 'Buenos días' : heroHour < 19 ? 'Buenas tardes' : 'Buenas noches';
   const firstUserName = React.useMemo(() => {
     const raw = (userName || '').trim();
@@ -523,39 +522,6 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
       {/* ── Hero Cinematográfico Opción A (Oscuro, Claro y Kitty con su paleta rosa pastel) ── */}
       <section aria-label="Resumen de sesión" className="mb-5 sm:mb-7 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
         <div className="lg:col-span-7 flex flex-col gap-2 min-w-0">
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium border ${
-                theme === 'dark'
-                  ? 'bg-[#e11d48]/15 border-[#e11d48]/30 text-rose-200'
-                  : theme === 'kitty'
-                  ? 'bg-pink-100/90 border-pink-300/80 text-pink-700 font-semibold'
-                  : 'bg-rose-50 border-rose-200 text-[#be123c] font-semibold'
-              }`}
-            >
-              <span className={`w-1.5 h-1.5 rounded-full ${theme === 'kitty' ? 'bg-pink-500' : 'bg-[#e11d48]'}`} />
-              {heroSessionLabel}
-            </span>
-            <span
-              className={`text-[12px] tabular-nums ${
-                theme === 'dark' ? 'text-[#a89ca4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
-              }`}
-            >
-              Racha activa:{' '}
-              <strong
-                className={
-                  theme === 'dark'
-                    ? 'text-[#f6f2f4] font-semibold'
-                    : theme === 'kitty'
-                    ? 'text-pink-950 font-semibold'
-                    : 'text-[#181215] font-semibold'
-                }
-              >
-                {globalStats.realStreakDays} {globalStats.realStreakDays === 1 ? 'día' : 'días'}
-              </strong>
-            </span>
-          </div>
-
           <h1
             className={`font-bold text-2xl sm:text-[30px] leading-[1.15] tracking-[-0.03em] truncate ${
               theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-zinc-950' : 'text-[#181215]'
