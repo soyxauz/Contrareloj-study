@@ -294,6 +294,54 @@ body {
   }
 }
 
+/* ── Thea-Style GPU Orbital Loader & Quota Card (120 FPS Composite-Only, Cero Blur) ── */
+@keyframes theaOrbitSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes theaOrbitSpinReverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes theaLoaderEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+.animate-thea-orbit {
+  animation: theaOrbitSpin 1.35s linear infinite;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.animate-thea-orbit-reverse {
+  animation: theaOrbitSpinReverse 2.4s linear infinite;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.animate-thea-loader-enter {
+  animation: theaLoaderEnter 200ms var(--ease-out) forwards;
+  transform-origin: center center;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-fadeIn,
   .animate-level-up,
@@ -301,11 +349,14 @@ body {
   .animate-modal-card {
     animation: modalBackdropFadeIn 120ms ease forwards;
   }
-  .animate-podcast-panel-enter {
+  .animate-podcast-panel-enter,
+  .animate-thea-loader-enter {
     animation: modalBackdropFadeIn 180ms ease forwards;
   }
   .animate-podcast-wave-bar,
-  .animate-podcast-sheen {
+  .animate-podcast-sheen,
+  .animate-thea-orbit,
+  .animate-thea-orbit-reverse {
     animation: podcastReducedPulse 1.3s ease-in-out infinite alternate;
   }
 }

@@ -45,12 +45,13 @@ import {
   RefreshCw,
   Eye,
   Sparkles,
+  Clock,
+  Layers,
 } from 'lucide-react';
 import { resolveRealPageNumber, resolveQuestionRagEvidences } from '../engine/ragExcerptExtractor';
 import { chunkDocument } from '../engine/chunker';
 import { attachQuestionRagMetadata, generateKitQuestions } from '../engine/contentProcessor';
 import { ImageZoomModal } from './ImageZoomModal';
-import { GeminiIcon } from './GeminiIcon';
 import { TheaExplanationView } from './TheaExplanationView';
 import { triggerThemeAwareConfetti as confetti } from '../utils/kittyConfetti';
 import { useTheme } from '../services/themeService';
@@ -60,10 +61,12 @@ import {
   generateSectionTitlesWithAI,
   generateSocraticReformulatedQuestion,
   generateTargetedPedagogicalQuestions,
+  getGroqQuotaGateStatus,
   mergeRecalibratedLevelQuestions,
   evaluateShortAnswer,
   parseCorrectIndex,
   parseCorrectIndices,
+  parseGroqCooldownDurationMs,
   partitionDocumentIntoSections,
   selectDiverseChunksForProgressiveBlock,
   selectUncoveredSectionAndChunks,
@@ -115,6 +118,7 @@ import {
   resolveAdaptiveDifficultyForMode,
   pickLeastRecentlySeenQuestion,
   shouldDeferToPrefetchInsteadOfRepeating,
+  shouldTriggerSmartStudyPrefetch,
   type AnswerGradeStatus,
 } from '../engine/smartStudyPlanner';
 import { synthesizeAzureEdgeSpeech } from '../services/azureEdgeTtsService';
@@ -459,6 +463,18 @@ export function sanitizeQuestionStructure(q: Question, allKitQuestions?: Questio
 }
 
 const normalizeQId = (id: string): string => (!id ? '' : id.replace(/^(?:tf-|sa-|mc-|dd-|drag-drop-)/, ''));
+
+function formatQuotaCountdown(remainingMs: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${pad(minutes)}:${pad(seconds)}`;
+  }
+  return `${pad(minutes)}:${pad(seconds)}`;
+}
 
 export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydratingQuestions = false, onUpdateKit, onNavigate, onShareKit }) => {
   // Conversion automatica de preguntas obsoletas de tipo 'image-labeling' a formato conceptual
@@ -880,9 +896,17 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   });
   const [targetLevel, setTargetLevel] = useState<1 | 2 | 3>(() => activePracticeLevel);
   const [isGeneratingTargeted, setIsGeneratingTargeted] = useState(false);
+  const [isPrefetching, setIsPrefetching] = useState(false);
+  const [loadingReason, setLoadingReason] = useState<'initial' | 'settings' | 'fast-advance'>('initial');
+  const [loaderProgress, setLoaderProgress] = useState(0);
   const [prefetchError, setPrefetchError] = useState<string | null>(null);
+  const [quotaCooldownUntilMs, setQuotaCooldownUntilMs] = useState<number>(0);
+  const [quotaRemainingMs, setQuotaRemainingMs] = useState<number>(0);
+  const [isDailyQuotaExhausted, setIsDailyQuotaExhausted] = useState<boolean>(false);
   const [targetSuccessNotice, setTargetSuccessNotice] = useState('');
   const [targetErrorNotice, setTargetErrorNotice] = useState('');
+  const socraticAiCountRef = useRef<number>(0);
+  const lastSocraticAiAtRef = useRef<number>(0);
 
   // ── Filtros de Tipos de Pregunta (Tuerca) ──────────────────────────────
   const [typeFilters, setTypeFilters] = useState<SmartStudyTypeFilters>(() => {
@@ -1363,11 +1387,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       });
 
       if (matchingFreshPool.length < 6) {
-        void checkAndPrefetchQuestions(effectiveCalibratedLevel, 0, true);
+        void checkAndPrefetchQuestions(effectiveCalibratedLevel, 0, { isManualAction: false });
       }
       return;
     }
 
+    // Invalidar cualquier prefetch de fondo en vuelo para que no sobreescriba la calibración manual
+    prefetchRequestGenRef.current += 1;
+    setLoadingReason('settings');
+    setPrefetchError(null);
     setIsGeneratingTargeted(true);
 
     try {
@@ -1566,6 +1594,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           shuffleSeed,
         });
 
+        lastAttemptFailedWith429Ref.current = false;
+        setQuotaCooldownUntilMs(0);
+        setIsDailyQuotaExhausted(false);
         setTargetSuccessNotice(
           `Se generaron ${generated.length} preguntas de Nivel ${effectiveCalibratedLevel} listas para responder.`
         );
@@ -1574,20 +1605,89 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           setTargetSuccessNotice('');
         }, 3000);
       } else {
-        setTargetErrorNotice('No se pudieron generar preguntas para este tema. Intenta con otro término.');
+        const postGate = getGroqQuotaGateStatus(false);
+        if (postGate.allInCooldown && postGate.cooldownUntilMs > Date.now()) {
+          lastAttemptFailedWith429Ref.current = true;
+          setQuotaCooldownUntilMs(postGate.cooldownUntilMs);
+          setIsDailyQuotaExhausted(postGate.isDailyQuotaExhausted);
+          setTargetErrorNotice('La API de IA está en pausa temporal por cuota.');
+        } else {
+          setTargetErrorNotice('No se pudieron generar preguntas para este tema. Intenta con otro término.');
+        }
       }
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Error al generar preguntas calibradas.';
+      const is429 = /429|tasa|cuota|rate\s*limit|tokens?\s*per|TPD|TPM|RPD|RPM|quota/i.test(msg);
+      if (is429) {
+        lastAttemptFailedWith429Ref.current = true;
+        const gate = getGroqQuotaGateStatus(false);
+        const waitUntil = gate.cooldownUntilMs > Date.now()
+          ? gate.cooldownUntilMs
+          : Date.now() + parseGroqCooldownDurationMs(msg, 429);
+        setQuotaCooldownUntilMs(waitUntil);
+        setIsDailyQuotaExhausted(
+          gate.isDailyQuotaExhausted || /TPD|tokens per day|requests per day|RPD|daily/i.test(msg)
+        );
+      }
       setTargetErrorNotice(msg);
     } finally {
       setIsGeneratingTargeted(false);
     }
   };
 
-  // ── Generación Continua de Preguntas IA (Prefetching predictivo mientras avanzas) ──
+  // ── Generación Continua de Preguntas IA (Prefetching predictivo estilo Thea con semáforo single-flight) ──
   const isAutoGeneratingRef = useRef(false);
-  const lastPrefetchAtRef = useRef<number>(0);
+  const inFlightPrefetchPromiseRef = useRef<Promise<any> | null>(null);
+  const questionTransitionAbortRef = useRef<AbortController | null>(null);
+  const pendingAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPrefetchAttemptAtRef = useRef<number>(0);
+  const lastAttemptFailedWith429Ref = useRef<boolean>(false);
+  const autoBlocksGeneratedThisSessionRef = useRef<number>(0);
+  const prefetchRequestGenRef = useRef<number>(0);
   const recentPrefetchedSectionsRef = useRef<number[]>([]);
+  const typeFiltersRef = useRef<SmartStudyTypeFilters>(typeFilters);
+  typeFiltersRef.current = typeFilters;
+  const checkAndPrefetchQuestionsRef = useRef<
+    (
+      activeLevel: 1 | 2 | 3,
+      activeIndex: number,
+      optionsOrForceLookahead?: boolean | { forceLookahead?: boolean; isManualAction?: boolean }
+    ) => Promise<void>
+  >(async () => {});
+
+  // Reiniciar contadores de sesión al cambiar de kit (sincronizando enfriamiento global de Groq si aplica)
+  useEffect(() => {
+    autoBlocksGeneratedThisSessionRef.current = 0;
+    lastPrefetchAttemptAtRef.current = 0;
+    lastAttemptFailedWith429Ref.current = false;
+    socraticAiCountRef.current = 0;
+    lastSocraticAiAtRef.current = 0;
+    prefetchRequestGenRef.current += 1;
+    setPrefetchError(null);
+    setLoadingReason('initial');
+    const gate = getGroqQuotaGateStatus(false);
+    if (gate.allInCooldown && gate.cooldownUntilMs > Date.now()) {
+      setQuotaCooldownUntilMs(gate.cooldownUntilMs);
+      setIsDailyQuotaExhausted(gate.isDailyQuotaExhausted);
+    } else {
+      setQuotaCooldownUntilMs(0);
+      setIsDailyQuotaExhausted(false);
+    }
+  }, [kit.id]);
+
+  // AbortController para cancelar audio/micro-tareas obsoletas al cambiar pregunta o dificultad
+  useEffect(() => {
+    const controller = new AbortController();
+    questionTransitionAbortRef.current?.abort();
+    questionTransitionAbortRef.current = controller;
+    return () => {
+      controller.abort();
+      if (pendingAdvanceTimerRef.current !== null) {
+        clearTimeout(pendingAdvanceTimerRef.current);
+        pendingAdvanceTimerRef.current = null;
+      }
+    };
+  }, [currentIndex, activePracticeLevel]);
 
   const rawDocumentSections = React.useMemo(
     () => partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description),
@@ -1611,7 +1711,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const sectionTitleAttemptsRef = useRef<Map<string, { lastAt: number; count: number }>>(new Map());
   useEffect(() => {
     if (!kit?.id || !onUpdateKit || rawDocumentSections.length <= 1) return;
-    if (!hasDuplicateOrGenericSectionTitles(rawDocumentSections, kit.sectionTitles)) return;
+    const allTitlesExist = rawDocumentSections.every(
+      sec => typeof kit.sectionTitles?.[sec.index] === 'string' && kit.sectionTitles[sec.index].trim().length > 0
+    );
+    if (allTitlesExist || !hasDuplicateOrGenericSectionTitles(rawDocumentSections, kit.sectionTitles)) return;
+    if (getGroqQuotaGateStatus(false).allInCooldown) return;
     const now = Date.now();
     const record = sectionTitleAttemptsRef.current.get(kit.id) || { lastAt: 0, count: 0 };
     if (record.count >= 2 || now - record.lastAt < 25000) return;
@@ -1665,13 +1769,22 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   const checkAndPrefetchQuestions = useCallback(async (
     activeLevel: 1 | 2 | 3,
-    activeIndex: number,
-    forceLookahead: boolean = false
-  ) => {
-    // No competir con la hidratación inicial si hubiera alguna activa ni lanzar dos bloques en paralelo
-    if (isAutoGeneratingRef.current || isHydratingQuestions) return;
+    _activeIndex: number,
+    optionsOrForceLookahead?: boolean | { forceLookahead?: boolean; isManualAction?: boolean }
+  ): Promise<void> => {
+    // Semáforo single-flight estilo Thea: si ya hay una promesa en vuelo, reutilizarla sin duplicar peticiones
+    if (inFlightPrefetchPromiseRef.current) {
+      return inFlightPrefetchPromiseRef.current;
+    }
+    if (isHydratingQuestions) return;
 
-    const compliantQuestions = compliantKitQuestions;
+    // `forceLookahead` booleano heredado NUNCA salta enfriamiento ni espaciado; solo acciones manuales explícitas
+    const isManualAction =
+      typeof optionsOrForceLookahead === 'object' && optionsOrForceLookahead !== null
+        ? Boolean(optionsOrForceLookahead.isManualAction)
+        : false;
+
+    const compliantQuestions = compliantKitQuestionsRef.current;
     const adaptiveDiff = difficultyMode === 'auto'
       ? resolveAdaptiveDifficultyForMode('auto', Math.max(level, activeLevel), socraticProfile.activeComplexityLevel)
       : difficultyMode;
@@ -1693,21 +1806,42 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const currentPool = compliantQuestions.filter(
       q => (q.difficulty || 'easy') === targetDiff && isQuestionAllowedByFilters(q, typeFilters)
     );
-    const unmasteredInPool = currentPool.filter(q => !isQuestionCorrectlyAnswered(q.id));
     const unseenInPool = currentPool.filter(q => !isQuestionAnswered(q.id) && !isQuestionCorrectlyAnswered(q.id));
-    const remainingAhead = unmasteredInPool.length - (activeIndex + 1);
+    const isPoolCompletelyExhausted = currentPool.length === 0 || unseenInPool.length === 0;
     const now = Date.now();
-    const minSpacingElapsed = now - lastPrefetchAtRef.current >= 6000;
+    const msSinceLastPrefetchAttempt =
+      lastPrefetchAttemptAtRef.current > 0
+        ? Math.max(0, now - lastPrefetchAttemptAtRef.current)
+        : Infinity;
 
-    // Síntesis progresiva pura: al llevar ~40-50% del bloque actual (o durante el 1.er bloque de 6),
-    // sintetiza en segundo plano un bloque extenso y surtido de 10 preguntas con auditoría lógica.
-    const needsMoreInLevel = forceLookahead || unseenInPool.length <= 4 || remainingAhead <= 3 || unmasteredInPool.length < 6;
-    if (needsMoreInLevel && (forceLookahead || minSpacingElapsed)) {
-      const requestKitId = kit.id;
-      isAutoGeneratingRef.current = true;
-      lastPrefetchAtRef.current = now;
-      setPrefetchError(null);
+    const quotaGate = getGroqQuotaGateStatus(false);
+    if (quotaGate.allInCooldown && quotaGate.cooldownUntilMs > now) {
+      setQuotaCooldownUntilMs(prev => Math.max(prev, quotaGate.cooldownUntilMs));
+      setIsDailyQuotaExhausted(quotaGate.isDailyQuotaExhausted);
+    }
 
+    const shouldPrefetch = shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: unseenInPool.length,
+      isPoolCompletelyExhausted,
+      msSinceLastPrefetchAttempt,
+      allRoutesInCooldown: quotaGate.allInCooldown,
+      isManualAction,
+      autoBlocksGeneratedThisSession: autoBlocksGeneratedThisSessionRef.current,
+      isAlreadyInFlight: Boolean(inFlightPrefetchPromiseRef.current),
+      lastAttemptFailedWith429: lastAttemptFailedWith429Ref.current,
+    });
+
+    if (!shouldPrefetch) return;
+
+    const requestKitId = kit.id;
+    const requestGen = prefetchRequestGenRef.current;
+    isAutoGeneratingRef.current = true;
+    lastPrefetchAttemptAtRef.current = now;
+    setIsPrefetching(true);
+    setPrefetchError(null);
+
+    let runPromise: Promise<void> | null = null;
+    runPromise = (async () => {
       try {
         const blockSize = 6;
         const multiSelection = activeSections.length > 0
@@ -1813,7 +1947,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
         // Ceder el frame al navegador antes de procesar RAG, deduplicación y commit (cero lag)
         await new Promise((resolve) => setTimeout(resolve, 0));
-        if (kitRef.current.id !== requestKitId) return;
+        if (kitRef.current.id !== requestKitId || prefetchRequestGenRef.current !== requestGen) return;
 
         const generated = filterQuestionsByTypeFilters(rawGenerated, typeFilters);
 
@@ -1834,6 +1968,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             maxPerChunk: dynamicCap,
           });
           if (fresh.length > 0) {
+            lastAttemptFailedWith429Ref.current = false;
+            setQuotaCooldownUntilMs(0);
+            setIsDailyQuotaExhausted(false);
+            if (!isManualAction) {
+              autoBlocksGeneratedThisSessionRef.current += 1;
+            }
             setPrefetchError(null);
             const interleavedFresh = interleaveQuestionsBySectionAndChunk(
               fresh,
@@ -1848,44 +1988,104 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               });
             });
           } else {
+            const postGate = getGroqQuotaGateStatus(false);
+            if (postGate.allInCooldown && postGate.cooldownUntilMs > Date.now()) {
+              lastAttemptFailedWith429Ref.current = true;
+              setQuotaCooldownUntilMs(postGate.cooldownUntilMs);
+              setIsDailyQuotaExhausted(postGate.isDailyQuotaExhausted);
+            } else {
+              lastAttemptFailedWith429Ref.current = false;
+            }
             setPrefetchError('No llegaron preguntas distintas en este intento. Puedes reintentar para ampliar el banco.');
           }
         } else {
-          setPrefetchError('No llegaron preguntas nuevas en este intento. Pulsa reintentar para continuar.');
+          const postGate = getGroqQuotaGateStatus(false);
+          if (postGate.allInCooldown && postGate.cooldownUntilMs > Date.now()) {
+            lastAttemptFailedWith429Ref.current = true;
+            setQuotaCooldownUntilMs(postGate.cooldownUntilMs);
+            setIsDailyQuotaExhausted(postGate.isDailyQuotaExhausted);
+            setPrefetchError('La API de IA está en pausa temporal por cuota. Puedes continuar con tus preguntas actuales o esperar el reinicio.');
+          } else {
+            lastAttemptFailedWith429Ref.current = false;
+            setPrefetchError('No llegaron preguntas nuevas en este intento. Pulsa reintentar para continuar.');
+          }
         }
       } catch (err) {
+        if (kitRef.current.id !== requestKitId || prefetchRequestGenRef.current !== requestGen) return;
         console.warn('[SmartStudy Continuous Stream] Error en generación en segundo plano:', err);
         const msg = err instanceof Error ? err.message : String(err);
-        const friendly = /429|tasa|cuota/i.test(msg)
+        const is429 = /429|tasa|cuota|rate\s*limit|tokens?\s*per|TPD|TPM|RPD|RPM|quota/i.test(msg);
+        lastAttemptFailedWith429Ref.current = is429;
+        if (is429) {
+          const gate = getGroqQuotaGateStatus(false);
+          const waitUntil = gate.cooldownUntilMs > Date.now()
+            ? gate.cooldownUntilMs
+            : Date.now() + parseGroqCooldownDurationMs(msg, 429);
+          setQuotaCooldownUntilMs(waitUntil);
+          setIsDailyQuotaExhausted(
+            gate.isDailyQuotaExhausted || /TPD|tokens per day|requests per day|RPD|daily/i.test(msg)
+          );
+        }
+        const friendly = is429
           ? 'La API de IA está en pausa temporal por cuota. Espera unos segundos y pulsa reintentar.'
           : 'No se pudieron generar preguntas nuevas ahora mismo. Pulsa reintentar.';
         setPrefetchError(friendly);
       } finally {
-        isAutoGeneratingRef.current = false;
+        if (runPromise && inFlightPrefetchPromiseRef.current === runPromise) {
+          inFlightPrefetchPromiseRef.current = null;
+          isAutoGeneratingRef.current = false;
+          setIsPrefetching(false);
+        }
       }
-    }
-  }, [kit, compliantKitQuestions, isHydratingQuestions, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, typeFilters, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+    })();
 
-  // Disparar verificación y generación continua al cambiar de nivel o avanzar índice
+    inFlightPrefetchPromiseRef.current = runPromise;
+    return runPromise;
+  }, [kit.id, kit.chunks, kit.sourceText, kit.title, kit.category, isHydratingQuestions, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, typeFilters, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+
+  checkAndPrefetchQuestionsRef.current = checkAndPrefetchQuestions;
+
+  // Disparar verificación y generación continua solo cuando cambia el kit, nivel o índice
+  // (sin depender de la identidad de la función; no dispara al abrir en currentIndex === 0 si ya hay preguntas en el nivel activo)
   useEffect(() => {
-    checkAndPrefetchQuestions(activePracticeLevel, currentIndex);
-  }, [activePracticeLevel, currentIndex, checkAndPrefetchQuestions]);
+    if (currentIndex === 0) {
+      const activeDiff =
+        activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard';
+      const activeLevelCount = compliantKitQuestionsRef.current.filter(
+        q => (q.difficulty || 'easy') === activeDiff && isQuestionAllowedByFilters(q, typeFiltersRef.current)
+      ).length;
+      if (activeLevelCount > 0) return;
+    }
+    void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
+      isManualAction: false,
+    });
+  }, [kit.id, activePracticeLevel, currentIndex]);
 
-  // Pre-calentar en segundo plano el SIGUIENTE nivel antes de que termine el nivel actual (cero espera al subir de nivel)
+  // Pre-calentar en segundo plano el SIGUIENTE nivel solo con presupuesto/espaciado estricto
   useEffect(() => {
     if (activePracticeLevel !== level || level >= 3) return;
-    if (currentLevelCorrect < Math.max(1, levelTarget - 4)) return;
+    const hitsRemaining = levelTarget - currentLevelCorrect;
+    if (hitsRemaining > 2 || hitsRemaining < 0) return;
+
+    const quotaStatus = getGroqQuotaGateStatus(false);
+    if (quotaStatus.allInCooldown) return;
+
+    const msSinceLast =
+      lastPrefetchAttemptAtRef.current > 0
+        ? Date.now() - lastPrefetchAttemptAtRef.current
+        : Infinity;
+    if (msSinceLast < 25000) return;
 
     const nextLevel = (level + 1) as 1 | 2 | 3;
     const nextDiff = nextLevel === 2 ? 'medium' : 'hard';
-    const nextUnmasteredCount = kit.questions.filter(
-      q => (q.difficulty || 'easy') === nextDiff && !isQuestionCorrectlyAnswered(q.id)
+    const nextLevelCount = compliantKitQuestionsRef.current.filter(
+      q => (q.difficulty || 'easy') === nextDiff
     ).length;
 
-    if (nextUnmasteredCount < 5 && !isAutoGeneratingRef.current) {
-      void checkAndPrefetchQuestions(nextLevel, 0, true);
+    if (nextLevelCount < 2 && !isAutoGeneratingRef.current && !inFlightPrefetchPromiseRef.current) {
+      void checkAndPrefetchQuestionsRef.current(nextLevel, 0, { isManualAction: false });
     }
-  }, [level, activePracticeLevel, currentLevelCorrect, levelTarget, kit.questions, checkAndPrefetchQuestions, isQuestionCorrectlyAnswered]);
+  }, [level, activePracticeLevel, currentLevelCorrect, levelTarget]);
 
   // ── Socratic Active Recall & Question Selection Logic ─────────────────────
 
@@ -2534,9 +2734,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         questions: compliant,
       });
     }
-    if (compliant.length < 5 && purgedKitReplenishRef.current !== kit.id) {
+    if (compliant.length === 0 && purgedKitReplenishRef.current !== kit.id) {
       purgedKitReplenishRef.current = kit.id;
-      void checkAndPrefetchQuestions(activePracticeLevel, 0, true);
+      void checkAndPrefetchQuestions(activePracticeLevel, 0, { isManualAction: false });
     }
   }, [kit.id, isHydratingQuestions, compliantKitQuestions, onUpdateKit, activePracticeLevel, checkAndPrefetchQuestions]);
 
@@ -2659,6 +2859,87 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const currentQ: Question = useMemo(() => {
     return sanitizeQuestionStructure(currentQuestion, kit.questions);
   }, [currentQuestion]);
+
+  const isLoaderVisible = isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading';
+  const isQuotaPaused = quotaCooldownUntilMs > Date.now() && quotaRemainingMs > 0;
+
+  // Sincronizar enfriamiento global de Groq al entrar en la pantalla de carga o espera
+  useEffect(() => {
+    if (!isLoaderVisible) return;
+    const gate = getGroqQuotaGateStatus(false);
+    if (gate.allInCooldown && gate.cooldownUntilMs > Date.now()) {
+      setQuotaCooldownUntilMs(prev => Math.max(prev, gate.cooldownUntilMs));
+      setIsDailyQuotaExhausted(gate.isDailyQuotaExhausted);
+    }
+  }, [isLoaderVisible, kit.id]);
+
+  // Cuenta regresiva en vivo estilo OutOfQuestionsView (setTimeout + requestAnimationFrame, 0 jank)
+  useEffect(() => {
+    if (quotaCooldownUntilMs <= Date.now()) {
+      setQuotaRemainingMs(0);
+      return;
+    }
+    let rafId: number | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const tick = () => {
+      if (cancelled) return;
+      const remaining = Math.max(0, quotaCooldownUntilMs - Date.now());
+      setQuotaRemainingMs(remaining);
+      if (remaining <= 0) {
+        setQuotaCooldownUntilMs(0);
+        setIsDailyQuotaExhausted(false);
+        return;
+      }
+      const msToNextSecond = remaining % 1000 || 1000;
+      timeoutId = setTimeout(() => {
+        rafId = requestAnimationFrame(tick);
+      }, Math.min(1000, msToNextSecond));
+    };
+
+    tick();
+    return () => {
+      cancelled = true;
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [quotaCooldownUntilMs]);
+
+  // Progreso orbital suave 0% -> 94% (máximo 99% hasta resolver) acelerado por GPU
+  useEffect(() => {
+    if (!isLoaderVisible || isQuotaPaused || (prefetchError && !isGeneratingTargeted && !isPrefetching)) {
+      if (!isLoaderVisible) {
+        setLoaderProgress(0);
+      }
+      return;
+    }
+    let rafId = 0;
+    const startedAt = performance.now();
+
+    const step = (now: number) => {
+      const elapsedSec = Math.max(0, (now - startedAt) / 1000);
+      let pct: number;
+      if (elapsedSec <= 2.2) {
+        const t = elapsedSec / 2.2;
+        pct = 65 * (1 - Math.pow(1 - t, 3));
+      } else if (elapsedSec <= 10.5) {
+        const t = (elapsedSec - 2.2) / 8.3;
+        pct = 65 + 29 * (1 - Math.pow(1 - t, 2));
+      } else {
+        const tail = 1 - Math.exp(-(elapsedSec - 10.5) / 14);
+        pct = 94 + 5 * tail;
+      }
+      setLoaderProgress(Math.min(99, pct));
+      rafId = requestAnimationFrame(step);
+    };
+
+    setLoaderProgress(2);
+    rafId = requestAnimationFrame(step);
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [isLoaderVisible, isQuotaPaused, isGeneratingTargeted, isPrefetching, prefetchError]);
 
   // Si el usuario desactiva el modo de la pregunta actual en el Drawer, reemplazarla de inmediato y generar del formato activo
   useEffect(() => {
@@ -3692,6 +3973,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     overrideSelectedOption?: number | null,
     meta?: { score?: number; status?: AnswerGradeStatus; actionType?: 'answer' | 'give-up' }
   ) => {
+    if (isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading') return;
     const resolvedStatus: AnswerGradeStatus = meta?.status ?? (correct ? 'correct' : 'incorrect');
     const resolvedScore = typeof meta?.score === 'number' ? meta.score : correct ? 1 : 0;
     const actionType = meta?.actionType || 'answer';
@@ -3751,26 +4033,38 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     setSocraticProfile(updatedProfile);
 
     if (interventionScheduled) {
-      // Disparar generación socrática en segundo plano con IA para preparar la pregunta reformulada
-      const failedQ = currentQ;
-      generateSocraticReformulatedQuestion(
-        interventionScheduled.concept,
-        failedQ,
-        userAnswerText,
-        kit.chunks?.find(c => c.id === failedQ.sourceChunkId)?.text
-      ).then(reformulated => {
-        setSocraticProfile(prev => {
-          const nextInts = prev.interventions.map(item => {
-            if (item.id === interventionScheduled.id) {
-              return { ...item, reformulatedQuestion: reformulated, status: 'ready' as const };
-            }
-            return item;
+      const nowMs = Date.now();
+      const canCallSocraticAi =
+        socraticAiCountRef.current < 2 &&
+        nowMs - lastSocraticAiAtRef.current >= 45000 &&
+        !getGroqQuotaGateStatus(false).allInCooldown;
+
+      if (canCallSocraticAi) {
+        socraticAiCountRef.current += 1;
+        lastSocraticAiAtRef.current = nowMs;
+        // Disparar generación socrática en segundo plano con IA para preparar la pregunta reformulada
+        const failedQ = currentQ;
+        generateSocraticReformulatedQuestion(
+          interventionScheduled.concept,
+          failedQ,
+          userAnswerText,
+          kit.chunks?.find(c => c.id === failedQ.sourceChunkId)?.text
+        ).then(reformulated => {
+          setSocraticProfile(prev => {
+            const nextInts = prev.interventions.map(item => {
+              if (item.id === interventionScheduled.id) {
+                return { ...item, reformulatedQuestion: reformulated, status: 'ready' as const };
+              }
+              return item;
+            });
+            return { ...prev, interventions: nextInts };
           });
-          return { ...prev, interventions: nextInts };
+        }).catch(err => {
+          console.warn('[SmartStudy Socratic Recall] Error generando reformulación con IA:', err);
         });
-      }).catch(err => {
-        console.warn('[SmartStudy Socratic Recall] Error generando reformulación con IA:', err);
-      });
+      }
+      // Si se alcanza el límite de presupuesto o enfriamiento, el repaso espaciado local
+      // (errorQueue + scheduledErrorReviewsRef) cubre la retención con 0 tokens.
     }
 
     let nextLevelCorrectCount = currentLevelCorrect;
@@ -4268,7 +4562,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
    * "Mostrar respuesta" (GiveUp): revela la solución, explica por qué y agenda refuerzo socrático.
    */
   const handleGiveUp = () => {
-    if (isAnswered) return;
+    if (isAnswered || isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading') return;
     if (Date.now() - lastQuestionLoadTimeRef.current < 650 || isAdvancingRef.current) {
       return;
     }
@@ -4301,7 +4595,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
    * sin contaminar errorQueue ni motor socrático, registrándolo como saltada.
    */
   const handleSkipQuestion = () => {
-    if (isAnswered) return;
+    if (isAnswered || isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading') return;
     if (Date.now() - lastQuestionLoadTimeRef.current < 650 || isAdvancingRef.current) {
       return;
     }
@@ -4360,7 +4654,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       if (alt) {
         nextQ = alt;
       } else {
-        checkAndPrefetchQuestions(activePracticeLevel, nextIdx, true);
+        setLoadingReason('fast-advance');
+        void checkAndPrefetchQuestions(activePracticeLevel, nextIdx, { isManualAction: false });
         nextQ = {
           id: 'thea-placeholder-loading',
           question: 'Sintetizando nuevas preguntas variadas del documento...',
@@ -4374,7 +4669,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }
 
-    checkAndPrefetchQuestions(activePracticeLevel, nextIdx);
+    if (nextQ?.id === 'thea-placeholder-loading') {
+      setLoadingReason('fast-advance');
+    }
+
+    void checkAndPrefetchQuestions(activePracticeLevel, nextIdx, { isManualAction: false });
 
     if (nextQ) {
       hasUserInteractedRef.current = true;
@@ -4506,7 +4805,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   };
 
   const handleNext = () => {
-    if (isAdvancingRef.current) return;
+    if (isAdvancingRef.current || isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading') return;
 
     // Si la pregunta aún no está respondida y se pulsa el botón "Saltar pregunta", responderla automáticamente
     if (!isAnswered) {
@@ -4614,7 +4913,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       if (alt) {
         nextQ = alt;
       } else {
-        checkAndPrefetchQuestions(activePracticeLevel, nextSavedIndex, true);
+        setLoadingReason('fast-advance');
+        void checkAndPrefetchQuestions(activePracticeLevel, nextSavedIndex, { isManualAction: false });
         nextQ = {
           id: 'thea-placeholder-loading',
           question: 'Sintetizando nuevas preguntas variadas del documento...',
@@ -4626,6 +4926,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           type: 'multiple-choice',
         };
       }
+    }
+
+    if (nextQ?.id === 'thea-placeholder-loading') {
+      setLoadingReason('fast-advance');
     }
 
     // Actualizar de forma explícita y controlada la pregunta mostrada
@@ -4765,10 +5069,64 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         answeredQuestionIds: [],
       });
     }
-    setTimeout(() => {
-      void checkAndPrefetchQuestions(nextPracticeLvl, 0, true);
+    if (pendingAdvanceTimerRef.current !== null) {
+      clearTimeout(pendingAdvanceTimerRef.current);
+    }
+    const signal = questionTransitionAbortRef.current?.signal;
+    pendingAdvanceTimerRef.current = setTimeout(() => {
+      pendingAdvanceTimerRef.current = null;
+      if (signal?.aborted) return;
+      void checkAndPrefetchQuestionsRef.current(nextPracticeLvl, 0, { isManualAction: false });
     }, 260);
   };
+
+  // Repasar sin gasto de tokens las preguntas válidas existentes mientras la IA está en pausa
+  const handleReviewCurrentQuestions = useCallback(() => {
+    const allCompliant = compliantKitQuestionsRef.current;
+    if (allCompliant.length < 2) return;
+
+    const allowedCompliant = filterQuestionsByTypeFilters(allCompliant, typeFiltersRef.current);
+    const reviewPool = allowedCompliant.length >= 2 ? allowedCompliant : allCompliant;
+
+    if (allowedCompliant.length < 2) {
+      const nextFilters: SmartStudyTypeFilters = {
+        multipleChoice: reviewPool.some(q => getCategoryForQuestion(q) === 'multipleChoice'),
+        trueFalse: reviewPool.some(q => getCategoryForQuestion(q) === 'trueFalse'),
+        practical: reviewPool.some(q => getCategoryForQuestion(q) === 'practical'),
+        shortAnswer: reviewPool.some(q => getCategoryForQuestion(q) === 'shortAnswer'),
+      };
+      if (nextFilters.multipleChoice || nextFilters.trueFalse || nextFilters.practical || nextFilters.shortAnswer) {
+        setTypeFilters(nextFilters);
+        try {
+          safeLocalStorageSetItem(`thea_study_type_filters_${kitRef.current.id}`, JSON.stringify(nextFilters));
+        } catch {}
+      }
+    }
+
+    const newestFirstHistoryQIds = (historyRef.current || [])
+      .map(h => h?.questionId)
+      .filter(Boolean);
+    const excludeId =
+      lastQId.current && lastQId.current !== 'thea-placeholder-loading' ? lastQId.current : undefined;
+    const picked = pickLeastRecentlySeenQuestion(reviewPool, newestFirstHistoryQIds, excludeId) || reviewPool[0];
+    const sanitized = sanitizeQuestionStructure(picked, kitRef.current.questions);
+
+    setPrefetchError(null);
+    setTargetErrorNotice('');
+    setIsReinforcementMode(false);
+    hasUserInteractedRef.current = true;
+    skipNextQuestionResetRef.current = true;
+    setCurrentQuestion(sanitized);
+    lastQId.current = sanitized.id;
+    resetQuestionAnswerState(sanitized);
+
+    const nextDifficultyLevel: 1 | 2 | 3 =
+      sanitized.difficulty === 'hard' ? 3 : sanitized.difficulty === 'medium' ? 2 : 1;
+    if (difficultyMode !== 'auto' && nextDifficultyLevel !== activePracticeLevel) {
+      setActivePracticeLevel(nextDifficultyLevel);
+      setTargetLevel(nextDifficultyLevel);
+    }
+  }, [activePracticeLevel, difficultyMode, getCategoryForQuestion]);
 
   const activeReadAloudAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -4794,10 +5152,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       return;
     }
 
+    const signal = questionTransitionAbortRef.current?.signal;
     setIsReadAloudLoading(true);
     setIsSpeaking(true);
     try {
       const url = await synthesizeAzureEdgeSpeech(text, 'es-ES-ElviraNeural');
+      if (signal?.aborted) {
+        setIsReadAloudLoading(false);
+        setIsSpeaking(false);
+        return;
+      }
       const audio = new Audio(url);
       activeReadAloudAudioRef.current = audio;
       setIsReadAloudLoading(false);
@@ -4806,13 +5170,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         activeReadAloudAudioRef.current = null;
       };
       audio.onerror = () => {
-        setIsReadAloudLoading(false);
         setIsSpeaking(false);
+        setIsReadAloudLoading(false);
         activeReadAloudAudioRef.current = null;
         setReadAloudError('No se pudo reproducir el audio con Azure Neural. Verifica tu conexión e inténtalo de nuevo.');
       };
       await audio.play();
     } catch (e) {
+      if (signal?.aborted) return;
       console.warn('[SmartStudy] Fallo en síntesis Azure Neural:', e);
       activeReadAloudAudioRef.current = null;
       setIsReadAloudLoading(false);
@@ -5815,129 +6180,360 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             </div>
           )}
 
-          {/* ── ANIMACIÓN DE CARGA REDONDA LIGERA MIENTRAS SE GENERAN NUEVAS PREGUNTAS (120 FPS / ZERO JANK) ── */}
-          {isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading' ? (
-            <div
-              className={`w-full min-h-[380px] sm:min-h-[440px] flex flex-col items-center justify-center p-8 rounded-3xl border select-none my-4 animate-fadeIn ${
-                theme === 'light'
-                  ? 'bg-white/95 border-slate-200'
-                  : theme === 'kitty'
-                  ? 'bg-pink-50/95 border-pink-200'
-                  : 'bg-[#1a0a12] border-white/[0.08]'
-              }`}
-              style={{
-                boxShadow:
+          {/* ── PANTALLA DE CARGA ORBITAL ESTILO THEA / PAUSA POR CUOTA (120 FPS GPU / CERO BLUR) ── */}
+          {isLoaderVisible ? (
+            isQuotaPaused ? (
+              <div
+                className={`w-full min-h-[380px] sm:min-h-[440px] flex flex-col items-center justify-center p-7 sm:p-10 rounded-3xl border select-none my-4 animate-thea-loader-enter ${
                   theme === 'light'
-                    ? '0 1px 3px rgba(0,0,0,0.06), 0 20px 35px -10px rgba(0,0,0,0.08)'
+                    ? 'bg-white/95 border-slate-200/90'
                     : theme === 'kitty'
-                    ? '0 1px 3px rgba(236,72,153,0.1), 0 20px 35px -10px rgba(236,72,153,0.15)'
-                    : 'inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0,0,0,0.5), 0 24px 48px -12px rgba(0,0,0,0.7)',
-              }}
-            >
-              <div className="relative mb-5 flex items-center justify-center">
-                {/* Halo ambiental suave basado en gradiente radial GPU-nativo (sin blur-2xl costoso) */}
+                    ? 'bg-pink-50/95 border-pink-200/90'
+                    : 'bg-[#1a0a12]/95 border-white/[0.08]'
+                }`}
+                style={{
+                  boxShadow:
+                    theme === 'light'
+                      ? 'inset 0 1px 0 rgba(255,255,255,0.95), 0 1px 2px rgba(15,23,42,0.06), 0 18px 36px -8px rgba(15,23,42,0.1)'
+                      : theme === 'kitty'
+                      ? 'inset 0 1px 0 rgba(255,255,255,0.95), 0 1px 2px rgba(236,72,153,0.1), 0 18px 36px -8px rgba(236,72,153,0.16)'
+                      : 'inset 0 1px 0 rgba(255,255,255,0.12), 0 1px 2px rgba(0,0,0,0.5), 0 8px 24px -4px rgba(0,0,0,0.4)',
+                }}
+              >
                 <div
-                  className="absolute w-28 h-28 rounded-full pointer-events-none animate-pulse"
-                  style={{
-                    background:
-                      theme === 'light'
-                        ? 'radial-gradient(circle, rgba(14,165,233,0.18) 0%, rgba(14,165,233,0.04) 50%, transparent 70%)'
-                        : theme === 'kitty'
-                        ? 'radial-gradient(circle, rgba(236,72,153,0.22) 0%, rgba(236,72,153,0.05) 50%, transparent 70%)'
-                        : 'radial-gradient(circle, rgba(244,63,94,0.2) 0%, rgba(244,63,94,0.04) 50%, transparent 70%)',
-                  }}
-                />
+                  className={`w-14 h-14 rounded-2xl border flex items-center justify-center mb-5 ${
+                    theme === 'light'
+                      ? 'bg-amber-50 border-amber-200 text-amber-600'
+                      : theme === 'kitty'
+                      ? 'bg-pink-100 border-pink-300 text-pink-600'
+                      : 'bg-amber-500/12 border-amber-400/30 text-amber-300'
+                  }`}
+                >
+                  <Clock className="w-7 h-7" />
+                </div>
 
-                {/* Spinner circular de autor (ligero, redondo y a 120 FPS) */}
-                <div className="relative w-14 h-14 flex items-center justify-center">
-                  {/* Pista circular base ESTÁTICA (0 overhead de rotación) */}
-                  <svg
-                    className={`w-14 h-14 ${
+                <h3
+                  className={`text-lg sm:text-xl font-bold tracking-tight text-center ${
+                    theme === 'light' ? 'text-slate-900' : theme === 'kitty' ? 'text-pink-950' : 'text-white'
+                  }`}
+                >
+                  {isDailyQuotaExhausted
+                    ? 'Límite diario de IA alcanzado'
+                    : 'Pausa temporal por cuota de IA'}
+                </h3>
+
+                <p
+                  className={`text-xs sm:text-sm text-center mt-2 max-w-md leading-relaxed ${
+                    theme === 'light' ? 'text-slate-600' : theme === 'kitty' ? 'text-pink-900/75' : 'text-slate-400'
+                  }`}
+                >
+                  {isDailyQuotaExhausted
+                    ? 'Se alcanzó el cupo diario de generación. Puedes repasar tus preguntas actuales o estudiar Flashcards mientras se restablece el límite.'
+                    : 'Las rutas de IA están en enfriamiento breve para proteger tu cuota. Puedes continuar repasando sin esperar o reintentar cuando termine el temporizador.'}
+                </p>
+
+                <div
+                  className={`mt-5 px-6 py-3 rounded-2xl border flex items-center gap-3 ${
+                    theme === 'light'
+                      ? 'bg-slate-50 border-slate-200 text-slate-900'
+                      : theme === 'kitty'
+                      ? 'bg-white border-pink-200 text-pink-950'
+                      : 'bg-white/[0.04] border-white/[0.1] text-white'
+                  }`}
+                  style={{
+                    boxShadow:
+                      theme === 'dark'
+                        ? 'inset 0 1px 0 rgba(255,255,255,0.08)'
+                        : 'inset 0 1px 0 rgba(255,255,255,0.9)',
+                  }}
+                >
+                  <span
+                    className={`text-[11px] font-semibold uppercase tracking-wider ${
+                      theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-700/70' : 'text-slate-400'
+                    }`}
+                  >
+                    Disponible en
+                  </span>
+                  <span className="font-mono text-2xl sm:text-3xl font-extrabold tracking-tight tabular-nums">
+                    {formatQuotaCountdown(quotaRemainingMs)}
+                  </span>
+                </div>
+
+                <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5 w-full max-w-lg">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrefetchError(null);
+                      void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, { isManualAction: true });
+                    }}
+                    className={`px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer flex items-center justify-center gap-2 transition-[transform,background-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] ${
                       theme === 'light'
-                        ? 'text-sky-200'
+                        ? 'bg-sky-600 hover:bg-sky-500 text-white'
+                        : theme === 'kitty'
+                        ? 'bg-pink-600 hover:bg-pink-500 text-white'
+                        : 'bg-rose-600 hover:bg-rose-500 text-white'
+                    }`}
+                    style={{
+                      boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.18), 0 4px 12px -2px rgba(0,0,0,0.28)',
+                    }}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Reintentar generación</span>
+                  </button>
+
+                  {compliantKitQuestions.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={handleReviewCurrentQuestions}
+                      className={`px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer flex items-center justify-center gap-2 border transition-[transform,background-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] ${
+                        theme === 'light'
+                          ? 'bg-white hover:bg-slate-50 border-slate-300 text-slate-900'
+                          : theme === 'kitty'
+                          ? 'bg-white hover:bg-pink-100/70 border-pink-300 text-pink-900'
+                          : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/[0.14] text-white'
+                      }`}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Practicar repaso con preguntas actuales</span>
+                    </button>
+                  )}
+
+                  {onNavigate && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('flashcards')}
+                      className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer flex items-center justify-center gap-2 border transition-[transform,background-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] ${
+                        theme === 'light'
+                          ? 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-700'
+                          : theme === 'kitty'
+                          ? 'bg-pink-50 hover:bg-pink-100 border-pink-200 text-pink-800'
+                          : 'bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.1] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>Ir a Flashcards</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div
+                className={`w-full min-h-[380px] sm:min-h-[440px] flex flex-col items-center justify-center p-8 rounded-3xl border select-none my-4 animate-thea-loader-enter ${
+                  theme === 'light'
+                    ? 'bg-white/95 border-slate-200/90'
+                    : theme === 'kitty'
+                    ? 'bg-pink-50/95 border-pink-200/90'
+                    : 'bg-[#1a0a12]/95 border-white/[0.08]'
+                }`}
+                style={{
+                  boxShadow:
+                    theme === 'light'
+                      ? 'inset 0 1px 0 rgba(255,255,255,0.95), 0 1px 2px rgba(15,23,42,0.06), 0 18px 36px -8px rgba(15,23,42,0.1)'
+                      : theme === 'kitty'
+                      ? 'inset 0 1px 0 rgba(255,255,255,0.95), 0 1px 2px rgba(236,72,153,0.1), 0 18px 36px -8px rgba(236,72,153,0.16)'
+                      : 'inset 0 1px 0 rgba(255,255,255,0.12), 0 1px 2px rgba(0,0,0,0.5), 0 8px 24px -4px rgba(0,0,0,0.4)',
+                }}
+              >
+                {/* Anillo orbital concéntrico GPU (transform-only, cero blur-2xl) */}
+                <div className="relative w-24 h-24 mb-6 flex items-center justify-center">
+                  {/* Pista exterior estática */}
+                  <svg
+                    className={`w-24 h-24 ${
+                      theme === 'light'
+                        ? 'text-sky-100'
                         : theme === 'kitty'
                         ? 'text-pink-200'
-                        : 'text-rose-950/70'
+                        : 'text-white/[0.08]'
                     }`}
-                    viewBox="0 0 48 48"
+                    viewBox="0 0 96 96"
                     fill="none"
                     aria-hidden="true"
                   >
-                    <circle cx="24" cy="24" r="20" stroke="currentColor" strokeWidth="2.5" />
+                    <circle cx="48" cy="48" r="42" stroke="currentColor" strokeWidth="3" />
+                    <circle cx="48" cy="48" r="32" stroke="currentColor" strokeWidth="2" />
                   </svg>
-                  {/* Arco activo giratorio acelerado en contenedor con rotación centrada continua */}
-                  <div className="absolute inset-0 w-14 h-14 animate-spin origin-center pointer-events-none">
+
+                  {/* Órbita exterior activa (solo transform: rotate) */}
+                  <div className="absolute inset-0 w-24 h-24 animate-thea-orbit pointer-events-none">
                     <svg
-                      className={`w-14 h-14 ${
+                      className={`w-24 h-24 ${
                         theme === 'light'
                           ? 'text-sky-600'
                           : theme === 'kitty'
                           ? 'text-pink-600'
                           : 'text-rose-400'
                       }`}
-                      viewBox="0 0 48 48"
+                      viewBox="0 0 96 96"
                       fill="none"
                       aria-hidden="true"
                     >
                       <circle
-                        cx="24"
-                        cy="24"
-                        r="20"
+                        cx="48"
+                        cy="48"
+                        r="42"
                         stroke="currentColor"
-                        strokeWidth="2.5"
+                        strokeWidth="3.2"
                         strokeLinecap="round"
-                        strokeDasharray="32 100"
+                        strokeDasharray="68 200"
                       />
                     </svg>
                   </div>
-                  {/* Micro-icono Gemini de 4 puntas al centro con respiración suave */}
-                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none animate-pulse">
-                    <GeminiIcon
-                      className="w-5 h-5 drop-shadow-[0_0_8px_rgba(155,114,207,0.45)]"
-                      variant="gradient"
-                      duo={false}
-                    />
+
+                  {/* Órbita interior contra-rotativa (solo transform: rotate) */}
+                  <div className="absolute inset-0 w-24 h-24 animate-thea-orbit-reverse pointer-events-none opacity-75">
+                    <svg
+                      className={`w-24 h-24 ${
+                        theme === 'light'
+                          ? 'text-sky-400'
+                          : theme === 'kitty'
+                          ? 'text-pink-400'
+                          : 'text-amber-300'
+                      }`}
+                      viewBox="0 0 96 96"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        cx="48"
+                        cy="48"
+                        r="32"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeDasharray="36 168"
+                      />
+                    </svg>
+                  </div>
+
+                  {/* Porcentaje progresivo centrado (tabular-nums, cero jitter) */}
+                  <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+                    <span
+                      className={`text-lg font-extrabold tracking-tight tabular-nums leading-none ${
+                        theme === 'light'
+                          ? 'text-slate-900'
+                          : theme === 'kitty'
+                          ? 'text-pink-950'
+                          : 'text-white'
+                      }`}
+                    >
+                      {prefetchError && !isGeneratingTargeted && !isPrefetching
+                        ? '!'
+                        : `${Math.round(loaderProgress)}%`}
+                    </span>
                   </div>
                 </div>
-              </div>
 
-              <h3
-                className={`text-base sm:text-lg font-bold tracking-tight text-center ${
-                  theme === 'light' ? 'text-slate-900' : theme === 'kitty' ? 'text-pink-950' : 'text-white'
-                }`}
-              >
-                {prefetchError && !isGeneratingTargeted
-                  ? 'Esperando nuevas preguntas de IA'
-                  : 'Generando nuevas preguntas con IA'}
-              </h3>
-              <p
-                className={`text-xs text-center mt-1.5 max-w-sm ${
-                  theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-800/70' : 'text-slate-400'
-                }`}
-              >
-                {prefetchError && !isGeneratingTargeted
-                  ? prefetchError
-                  : `Preparando lote pedagógico adaptado a Nivel ${targetLevel}`}
-              </p>
-              {prefetchError && !isGeneratingTargeted && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPrefetchError(null);
-                    void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
-                  }}
-                  className={`mt-5 px-5 py-2.5 rounded-xl text-xs font-semibold cursor-pointer transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] ${
-                    theme === 'light'
-                      ? 'bg-sky-600 hover:bg-sky-500 text-white'
-                      : theme === 'kitty'
-                      ? 'bg-pink-600 hover:bg-pink-500 text-white'
-                      : 'bg-rose-600 hover:bg-rose-500 text-white'
+                <h3
+                  className={`text-base sm:text-lg font-bold tracking-tight text-center ${
+                    theme === 'light' ? 'text-slate-900' : theme === 'kitty' ? 'text-pink-950' : 'text-white'
                   }`}
                 >
-                  Reintentar generación
-                </button>
-              )}
-            </div>
+                  {prefetchError && !isGeneratingTargeted && !isPrefetching
+                    ? 'Esperando nuevas preguntas de IA'
+                    : loadingReason === 'settings'
+                    ? 'Aplicando configuración y generando preguntas...'
+                    : loadingReason === 'fast-advance'
+                    ? 'Preparando tus siguientes preguntas...'
+                    : 'Generando preguntas...'}
+                </h3>
+
+                <p
+                  className={`text-xs text-center mt-1.5 max-w-sm leading-relaxed ${
+                    theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-800/75' : 'text-slate-400'
+                  }`}
+                >
+                  {prefetchError && !isGeneratingTargeted && !isPrefetching
+                    ? prefetchError
+                    : `Sintetizando lote pedagógico adaptado a Nivel ${targetLevel}`}
+                </p>
+
+                {/* Barra de progreso GPU scaleX (cero width transition, cero transition: all) */}
+                {!(prefetchError && !isGeneratingTargeted && !isPrefetching) && (
+                  <div className="w-full max-w-xs mt-5">
+                    <div
+                      className={`w-full h-1.5 rounded-full overflow-hidden ${
+                        theme === 'light'
+                          ? 'bg-slate-200/80'
+                          : theme === 'kitty'
+                          ? 'bg-pink-200/80'
+                          : 'bg-white/[0.08]'
+                      }`}
+                    >
+                      <div
+                        className={`h-full w-full rounded-full ${
+                          theme === 'light'
+                            ? 'bg-sky-600'
+                            : theme === 'kitty'
+                            ? 'bg-pink-600'
+                            : 'bg-rose-500'
+                        }`}
+                        style={{
+                          transformOrigin: 'left center',
+                          transform: `scaleX(${Math.max(0.02, Math.min(0.99, loaderProgress / 100))})`,
+                          transition: 'transform 180ms cubic-bezier(0.23, 1, 0.32, 1)',
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {prefetchError && !isGeneratingTargeted && !isPrefetching && (
+                  <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPrefetchError(null);
+                        void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, { isManualAction: true });
+                      }}
+                      className={`px-5 py-2.5 rounded-xl text-xs font-semibold cursor-pointer transition-[transform,background-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 ${
+                        theme === 'light'
+                          ? 'bg-sky-600 hover:bg-sky-500 text-white'
+                          : theme === 'kitty'
+                          ? 'bg-pink-600 hover:bg-pink-500 text-white'
+                          : 'bg-rose-600 hover:bg-rose-500 text-white'
+                      }`}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Reintentar generación</span>
+                    </button>
+
+                    {compliantKitQuestions.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={handleReviewCurrentQuestions}
+                        className={`px-4 py-2.5 rounded-xl text-xs font-semibold cursor-pointer border transition-[transform,background-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 ${
+                          theme === 'light'
+                            ? 'bg-white hover:bg-slate-50 border-slate-300 text-slate-900'
+                            : theme === 'kitty'
+                            ? 'bg-white hover:bg-pink-100/70 border-pink-300 text-pink-900'
+                            : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/[0.14] text-white'
+                        }`}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Practicar repaso con preguntas actuales</span>
+                      </button>
+                    )}
+
+                    {onNavigate && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('flashcards')}
+                        className={`px-4 py-2.5 rounded-xl text-xs font-semibold cursor-pointer border transition-[transform,background-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 ${
+                          theme === 'light'
+                            ? 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-700'
+                            : theme === 'kitty'
+                            ? 'bg-pink-50 hover:bg-pink-100 border-pink-200 text-pink-800'
+                            : 'bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.1] text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        <span>Ir a Flashcards</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
           ) : (
             <>
           {/* Visual Diagram/Asset if strictly necessary */}
@@ -6346,10 +6942,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               <button
                 type="button"
                 onClick={handleGiveUp}
-                disabled={isAdvancing}
+                disabled={isAdvancing || isLoaderVisible}
                 title="Revela la respuesta correcta y agenda repaso de este concepto"
-                className={`active-press flex-1 sm:flex-none justify-center px-5 sm:px-6 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm shadow-sm transition-[background-color,border-color,transform,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer ${
-                  isAdvancing ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
+                className={`active-press flex-1 sm:flex-none justify-center px-5 sm:px-6 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm shadow-sm transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer ${
+                  isAdvancing || isLoaderVisible ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
                 } ${
                   theme === 'dark'
                     ? 'bg-slate-800/90 hover:bg-slate-700/90 border border-slate-600/80 hover:border-slate-500 text-white'
@@ -6364,10 +6960,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               <button
                 type="button"
                 onClick={handleSkipQuestion}
-                disabled={isAdvancing}
+                disabled={isAdvancing || isLoaderVisible}
                 title="Saltar pregunta ahora sin afectar tu precisión ni estadísticas"
-                className={`active-press justify-center px-5 sm:px-6 py-2.5 sm:py-3 rounded-2xl font-semibold text-xs sm:text-sm transition-[background-color,border-color,transform,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer border ${
-                  isAdvancing ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
+                className={`active-press justify-center px-5 sm:px-6 py-2.5 sm:py-3 rounded-2xl font-semibold text-xs sm:text-sm transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer border ${
+                  isAdvancing || isLoaderVisible ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
                 } ${
                   theme === 'dark'
                     ? 'bg-white/[0.03] hover:bg-white/[0.08] border-white/10 text-slate-300 hover:text-white'
@@ -6384,10 +6980,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             <button
               type="button"
               onClick={handleNext}
-              disabled={isAdvancing}
+              disabled={isAdvancing || isLoaderVisible}
               title="Avanzar a la siguiente pregunta"
-              className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-2xl font-bold text-sm sm:text-base shadow-md transition-[background-color,border-color,transform,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
-                isAdvancing ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
+              className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-2xl font-bold text-sm sm:text-base shadow-md transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
+                isAdvancing || isLoaderVisible ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
               } ${
                 currentLevelCorrect >= levelTarget
                   ? 'bg-gradient-to-r from-amber-400 to-amber-300 text-zinc-950 shadow-amber-500/20 font-extrabold hover:from-amber-300 hover:to-amber-200'

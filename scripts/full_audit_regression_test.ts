@@ -12,6 +12,7 @@ import {
   isNoisyOrGenericSectionTitle,
   pickLeastRecentlySeenQuestion,
   shouldDeferToPrefetchInsteadOfRepeating,
+  shouldTriggerSmartStudyPrefetch,
 } from '../src/engine/smartStudyPlanner';
 import { chunkDocument } from '../src/engine/chunker';
 import {
@@ -27,6 +28,8 @@ import {
   fitMessagesToGroqTpmBudget,
   buildCompactAuditReferenceText,
   isNonAcademicBoilerplateChunk,
+  normalizeRawAIQuestionItem,
+  getGroqQuotaGateStatus,
   GROQ_PRIMARY_MODEL,
   GROQ_SECONDARY_MODEL,
 } from '../src/services/aiService';
@@ -727,6 +730,244 @@ run('isNonAcademicBoilerplateChunk rejects author/copyright/editorial front-matt
     assetIds: [],
   };
   assert.equal(isNonAcademicBoilerplateChunk(clinicalChunk), false);
+});
+
+// 10. Unified normalizeRawAIQuestionItem & enhanced answer parsers
+run('normalizeRawAIQuestionItem resolves true-false despite noisy template placeholders and boolean/Verdadero/B answers', () => {
+  const ctx = {
+    requestedDifficulty: 'easy' as const,
+    topicFallback: 'Fisiología renal',
+  };
+
+  const tfBool = normalizeRawAIQuestionItem(
+    {
+      tipo: 'true-false',
+      pregunta: 'La filtración glomerular ocurre en el corpúsculo renal bajo presión hidrostática.',
+      respuesta_correcta: true,
+      oracion_plantilla: 'El {0} actúa sobre {1}.',
+      pares_emparejamiento: [{ izquierda: 'término 1', derecha: 'definición 1' }],
+      elementos_ordenados: ['Paso 1', 'Paso 2'],
+      explicacion: 'El glomérulo filtra el plasma.',
+    },
+    0,
+    ctx
+  );
+  assert.ok(tfBool);
+  assert.equal(tfBool.type, 'true-false');
+  assert.equal(tfBool.correctIndex, 0);
+  assert.equal(tfBool.templateSentence, undefined);
+  assert.equal(tfBool.matchingPairs, undefined);
+  assert.equal(tfBool.orderingItems, undefined);
+
+  const tfText = normalizeRawAIQuestionItem(
+    {
+      tipo: 'true-false',
+      pregunta: 'La hormona antidiurética disminuye la permeabilidad del túbulo colector al agua.',
+      respuesta_correcta: 'Falso',
+      oracion_plantilla: 'El {0} actúa sobre {1}.',
+      explicacion: 'La ADH aumenta la reabsorción de agua.',
+    },
+    1,
+    ctx
+  );
+  assert.ok(tfText);
+  assert.equal(tfText.type, 'true-false');
+  assert.equal(tfText.correctIndex, 1);
+
+  const tfLetterB = normalizeRawAIQuestionItem(
+    {
+      tipo: 'true-false',
+      pregunta: 'La reabsorción de glucosa se realiza exclusivamente en el túbulo colector medular.',
+      opciones: ['Verdadero', 'Falso'],
+      respuesta_correcta: 'B',
+      explicacion: 'Se reabsorbe en el túbulo contorneado proximal.',
+    },
+    2,
+    ctx
+  );
+  assert.ok(tfLetterB);
+  assert.equal(tfLetterB.type, 'true-false');
+  assert.equal(tfLetterB.correctIndex, 1);
+});
+
+run('normalizeRawAIQuestionItem preserves correct option after empty option C is filtered and handles Spanish prefixes', () => {
+  const ctx = {
+    requestedDifficulty: 'medium' as const,
+    topicFallback: 'Derecho penal',
+  };
+
+  const shifted = normalizeRawAIQuestionItem(
+    {
+      tipo: 'multiple-choice',
+      pregunta: '¿Qué principio impide aplicar analogía en perjuicio del procesado?',
+      opciones: ['Principio de oportunidad', 'Principio de celeridad', '', 'Principio de legalidad estricta'],
+      respuesta_correcta: 'D',
+      explicacion: 'La legalidad estricta prohíbe analogía in malam partem.',
+    },
+    0,
+    ctx
+  );
+  assert.ok(shifted);
+  assert.equal(shifted.type, 'multiple-choice');
+  assert.ok(shifted.correctIndex >= 0 && shifted.correctIndex < shifted.options.length);
+  assert.equal(shifted.options[shifted.correctIndex], 'Principio de legalidad estricta');
+
+  const opts = ['Primero', 'Segundo', 'Tercero', 'Cuarto'];
+  assert.equal(parseCorrectIndex('Literal B', opts), 1);
+  assert.equal(parseCorrectIndex('(C)', opts), 2);
+  assert.equal(parseCorrectIndex('B: Segundo', opts), 1);
+  assert.equal(parseCorrectIndex('Opción D', opts), 3);
+  assert.deepEqual(parseCorrectIndices(['A', 'C'], opts), [0, 2]);
+});
+
+run('normalizeRawAIQuestionItem discards truncated tail objects and malformed entries as null', () => {
+  const ctx = {
+    requestedDifficulty: 'easy' as const,
+    topicFallback: 'General',
+  };
+  assert.equal(normalizeRawAIQuestionItem(null, 0, ctx), null);
+  assert.equal(normalizeRawAIQuestionItem([], 0, ctx), null);
+  assert.equal(normalizeRawAIQuestionItem({ tipo: 'multiple-choice' }, 0, ctx), null);
+  assert.equal(
+    normalizeRawAIQuestionItem(
+      { tipo: 'multiple-choice', pregunta: '¿Qué', opciones: ['Solo una'] },
+      0,
+      ctx
+    ),
+    null
+  );
+});
+
+// 11. Pure prefetch decision gate (A1) & quota gate status
+run('shouldTriggerSmartStudyPrefetch enforces unseen<=2, 25s spacing, 8s exhausted floor, cooldown, manual & session cap', () => {
+  // unseen=3 -> never auto prefetch
+  assert.equal(
+    shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: 3,
+      isPoolCompletelyExhausted: false,
+      msSinceLastPrefetchAttempt: 60_000,
+      allRoutesInCooldown: false,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 0,
+    }),
+    false
+  );
+
+  // unseen=2 with <25s -> false
+  assert.equal(
+    shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: 2,
+      isPoolCompletelyExhausted: false,
+      msSinceLastPrefetchAttempt: 10_000,
+      allRoutesInCooldown: false,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 0,
+    }),
+    false
+  );
+
+  // unseen=2 with >=25s -> true
+  assert.equal(
+    shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: 2,
+      isPoolCompletelyExhausted: false,
+      msSinceLastPrefetchAttempt: 25_000,
+      allRoutesInCooldown: false,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 0,
+    }),
+    true
+  );
+
+  // allRoutesInCooldown && !isManualAction -> false
+  assert.equal(
+    shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: 0,
+      isPoolCompletelyExhausted: true,
+      msSinceLastPrefetchAttempt: 60_000,
+      allRoutesInCooldown: true,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 0,
+    }),
+    false
+  );
+
+  // Manual retry overrides cooldown unless already in flight
+  assert.equal(
+    shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: 0,
+      isPoolCompletelyExhausted: true,
+      msSinceLastPrefetchAttempt: 1_000,
+      allRoutesInCooldown: true,
+      isManualAction: true,
+      autoBlocksGeneratedThisSession: 12,
+      isAlreadyInFlight: false,
+    }),
+    true
+  );
+  assert.equal(
+    shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: 0,
+      isPoolCompletelyExhausted: true,
+      msSinceLastPrefetchAttempt: 60_000,
+      allRoutesInCooldown: false,
+      isManualAction: true,
+      autoBlocksGeneratedThisSession: 0,
+      isAlreadyInFlight: true,
+    }),
+    false
+  );
+
+  // Exhausted retry floor (8s)
+  assert.equal(
+    shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: 0,
+      isPoolCompletelyExhausted: true,
+      msSinceLastPrefetchAttempt: 4_000,
+      allRoutesInCooldown: false,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 0,
+      lastAttemptFailedWith429: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: 0,
+      isPoolCompletelyExhausted: true,
+      msSinceLastPrefetchAttempt: 8_000,
+      allRoutesInCooldown: false,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 0,
+      lastAttemptFailedWith429: true,
+    }),
+    true
+  );
+
+  // Session cap (default 12)
+  assert.equal(
+    shouldTriggerSmartStudyPrefetch({
+      unseenInPoolCount: 1,
+      isPoolCompletelyExhausted: false,
+      msSinceLastPrefetchAttempt: 60_000,
+      allRoutesInCooldown: false,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 12,
+    }),
+    false
+  );
+});
+
+run('getGroqQuotaGateStatus returns valid clean status in Node environment without crashing', () => {
+  const status = getGroqQuotaGateStatus(false);
+  assert.equal(typeof status.allInCooldown, 'boolean');
+  assert.equal(typeof status.hasAnyHealthyRoute, 'boolean');
+  assert.equal(typeof status.shortestWaitMs, 'number');
+  assert.equal(typeof status.cooldownUntilMs, 'number');
+  assert.equal(typeof status.isDailyQuotaExhausted, 'boolean');
+  assert.equal(status.allInCooldown, false);
+  assert.equal(status.shortestWaitMs, 0);
+  assert.equal(status.cooldownUntilMs, 0);
 });
 
 if (!process.exitCode) {

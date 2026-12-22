@@ -466,3 +466,44 @@ export function shouldDeferToPrefetchInsteadOfRepeating<T extends { id: string }
   if (fallbackPool.length === 1 && answeredIds?.has(fallbackPool[0].id)) return true;
   return false;
 }
+
+export interface PrefetchDecisionInput {
+  unseenInPoolCount: number;
+  isPoolCompletelyExhausted: boolean;
+  msSinceLastPrefetchAttempt: number;
+  allRoutesInCooldown: boolean;
+  isManualAction: boolean;
+  autoBlocksGeneratedThisSession: number;
+  maxAutoBlocksPerSession?: number; // default 12
+  minBackgroundSpacingMs?: number;  // default 25000
+  exhaustedRetryFloorMs?: number;   // default 8000
+  isAlreadyInFlight?: boolean;
+  lastAttemptFailedWith429?: boolean;
+}
+
+/**
+ * Compuerta pura estilo Thea para decidir cuándo disparar un lote de prefetch en Smart Study.
+ * Protege contra tormentas de llamadas al abrir kits frescos, ráfagas en estado agotado y
+ * solicitudes automáticas mientras todas las rutas de cuota están en enfriamiento.
+ */
+export function shouldTriggerSmartStudyPrefetch(input: PrefetchDecisionInput): boolean {
+  if (input.isAlreadyInFlight) return false;
+  if (input.allRoutesInCooldown && !input.isManualAction) return false;
+  if (input.isManualAction) return true;
+
+  const maxAutoBlocks = input.maxAutoBlocksPerSession ?? 12;
+  const minBackgroundSpacingMs = input.minBackgroundSpacingMs ?? 25000;
+  const exhaustedRetryFloorMs = input.exhaustedRetryFloorMs ?? 8000;
+
+  if (input.autoBlocksGeneratedThisSession >= maxAutoBlocks) return false;
+  if (!input.isPoolCompletelyExhausted && input.unseenInPoolCount > 2) return false;
+
+  if (input.isPoolCompletelyExhausted) {
+    if (input.lastAttemptFailedWith429) {
+      return input.msSinceLastPrefetchAttempt >= exhaustedRetryFloorMs;
+    }
+    return input.msSinceLastPrefetchAttempt >= exhaustedRetryFloorMs;
+  }
+
+  return input.msSinceLastPrefetchAttempt >= minBackgroundSpacingMs;
+}

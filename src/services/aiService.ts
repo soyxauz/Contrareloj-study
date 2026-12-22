@@ -1614,12 +1614,99 @@ export interface GroqRotationSummary {
   activeOralStep: GroqCascadeStepStatus | null;
 }
 
+export interface GroqQuotaGateStatus {
+  allInCooldown: boolean;
+  hasAnyHealthyRoute: boolean;
+  shortestWaitMs: number;
+  cooldownUntilMs: number;
+  isDailyQuotaExhausted: boolean;
+}
+
 interface GroqCooldownRecord {
   untilMs: number;
   status: number;
   model: string;
   reason: string;
   updatedAt: number;
+  isDaily?: boolean;
+}
+
+const DAILY_COOLDOWN_THRESHOLD_MS = 2 * 60 * 1000;
+const DAILY_QUOTA_ERROR_REGEX =
+  /(?:\bTPD\b|\bRPD\b|tokens\s+per\s+day|requests\s+per\s+day|daily\s+(?:limit|quota|tokens|requests))/i;
+
+function isDailyQuotaErrorText(errText?: string | null): boolean {
+  if (!errText) return false;
+  return DAILY_QUOTA_ERROR_REGEX.test(errText);
+}
+
+function isCooldownRecordDaily(rec: GroqCooldownRecord | undefined, now: number): boolean {
+  if (!rec) return false;
+  if (typeof rec.isDaily === 'boolean') return rec.isDaily;
+  if (rec.status !== 429) return false;
+  if (isDailyQuotaErrorText(rec.reason)) return true;
+  if (typeof rec.updatedAt === 'number' && rec.updatedAt > 0 && rec.untilMs - rec.updatedAt > DAILY_COOLDOWN_THRESHOLD_MS) {
+    return true;
+  }
+  return rec.untilMs - now > DAILY_COOLDOWN_THRESHOLD_MS;
+}
+
+function getAvailableStorage(kind: 'sessionStorage' | 'localStorage'): Storage | null {
+  try {
+    if (typeof globalThis === 'undefined') return null;
+    const candidate = (globalThis as Record<string, unknown>)[kind];
+    if (
+      candidate &&
+      typeof (candidate as Storage).getItem === 'function' &&
+      typeof (candidate as Storage).setItem === 'function' &&
+      typeof (candidate as Storage).removeItem === 'function'
+    ) {
+      return candidate as Storage;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeStoredCooldownEntry(
+  key: string,
+  rawVal: unknown,
+  now: number
+): { record: GroqCooldownRecord | null; expired: boolean } {
+  const inferredModel = key.split('|')[1] || ALL_MODELS_WILDCARD;
+  if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+    if (rawVal <= now) return { record: null, expired: true };
+    const isDaily = rawVal - now > DAILY_COOLDOWN_THRESHOLD_MS;
+    return {
+      expired: false,
+      record: {
+        untilMs: rawVal,
+        status: 429,
+        model: inferredModel,
+        reason: isDaily ? 'Cuota diaria agotada' : 'Límite temporal de tasa (HTTP 429)',
+        updatedAt: now,
+        isDaily,
+      },
+    };
+  }
+  if (rawVal && typeof rawVal === 'object') {
+    const rec = rawVal as Partial<GroqCooldownRecord>;
+    if (typeof rec.untilMs === 'number' && Number.isFinite(rec.untilMs)) {
+      if (rec.untilMs <= now) return { record: null, expired: true };
+      const normalized: GroqCooldownRecord = {
+        untilMs: rec.untilMs,
+        status: typeof rec.status === 'number' ? rec.status : 429,
+        model: typeof rec.model === 'string' && rec.model.trim() ? rec.model : inferredModel,
+        reason: typeof rec.reason === 'string' ? rec.reason : 'Límite temporal de tasa (HTTP 429)',
+        updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : now,
+        ...(typeof rec.isDaily === 'boolean' ? { isDaily: rec.isDaily } : {}),
+      };
+      normalized.isDaily = isCooldownRecordDaily(normalized, now);
+      return { record: normalized, expired: false };
+    }
+  }
+  return { record: null, expired: true };
 }
 
 const groqOutputCapMemory = new Map<string, number>();
@@ -1669,46 +1756,116 @@ function dispatchGroqRotationChanged(): void {
 }
 
 function syncGroqCooldownsFromStorage(): void {
+  const session = getAvailableStorage('sessionStorage');
+  const local = getAvailableStorage('localStorage');
+  if (!session && !local) return;
+
+  let sessionRaw: string | null = null;
+  let localRaw: string | null = null;
   try {
-    if (typeof sessionStorage === 'undefined') return;
-    const raw = sessionStorage.getItem(GROQ_KEY_COOLDOWN_STORAGE_KEY);
-    if (raw === lastSyncedCooldownRaw) return;
-    lastSyncedCooldownRaw = raw;
-    groqCooldownMemory.clear();
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Record<string, GroqCooldownRecord>;
-    const now = Date.now();
-    for (const [k, rec] of Object.entries(parsed || {})) {
-      if (rec && typeof rec.untilMs === 'number' && rec.untilMs > now) {
-        groqCooldownMemory.set(k, {
-          ...rec,
-          model: rec.model || ALL_MODELS_WILDCARD,
-        });
-      }
-    }
+    sessionRaw = session ? session.getItem(GROQ_KEY_COOLDOWN_STORAGE_KEY) : null;
   } catch {
-    // ignore storage errors
+    sessionRaw = null;
+  }
+  try {
+    localRaw = local ? local.getItem(GROQ_KEY_COOLDOWN_STORAGE_KEY) : null;
+  } catch {
+    localRaw = null;
+  }
+
+  const combinedRaw = `${sessionRaw ?? ''}\u0000${localRaw ?? ''}`;
+  if (combinedRaw === lastSyncedCooldownRaw) return;
+  lastSyncedCooldownRaw = combinedRaw;
+
+  groqCooldownMemory.clear();
+  if (!sessionRaw && !localRaw) return;
+
+  const now = Date.now();
+  let hadExpired = false;
+
+  const mergeFromRaw = (raw: string | null) => {
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        hadExpired = true;
+        return;
+      }
+      for (const [k, val] of Object.entries(parsed)) {
+        const { record, expired } = normalizeStoredCooldownEntry(k, val, now);
+        if (expired) {
+          hadExpired = true;
+          continue;
+        }
+        if (!record) continue;
+        const existing = groqCooldownMemory.get(k);
+        if (
+          !existing ||
+          record.untilMs > existing.untilMs ||
+          (record.untilMs === existing.untilMs && record.isDaily && !existing.isDaily)
+        ) {
+          groqCooldownMemory.set(k, record);
+        }
+      }
+    } catch {
+      hadExpired = true;
+    }
+  };
+
+  mergeFromRaw(sessionRaw);
+  mergeFromRaw(localRaw);
+
+  if (hadExpired || (session && local && sessionRaw !== localRaw)) {
+    persistGroqCooldowns();
   }
 }
 
 function persistGroqCooldowns(): void {
-  try {
-    if (typeof sessionStorage === 'undefined') return;
-    if (groqCooldownMemory.size === 0) {
-      sessionStorage.removeItem(GROQ_KEY_COOLDOWN_STORAGE_KEY);
-      lastSyncedCooldownRaw = null;
-      return;
-    }
+  const session = getAvailableStorage('sessionStorage');
+  const local = getAvailableStorage('localStorage');
+  if (!session && !local) return;
+
+  const serialized = (() => {
+    if (groqCooldownMemory.size === 0) return null;
     const obj: Record<string, GroqCooldownRecord> = {};
     for (const [k, rec] of groqCooldownMemory.entries()) {
       obj[k] = rec;
     }
-    const serialized = JSON.stringify(obj);
-    sessionStorage.setItem(GROQ_KEY_COOLDOWN_STORAGE_KEY, serialized);
-    lastSyncedCooldownRaw = serialized;
-  } catch {
-    // ignore storage errors
+    return JSON.stringify(obj);
+  })();
+
+  let sessionResult: string | null = null;
+  let localResult: string | null = null;
+
+  if (session) {
+    try {
+      if (serialized === null) {
+        session.removeItem(GROQ_KEY_COOLDOWN_STORAGE_KEY);
+        sessionResult = null;
+      } else {
+        session.setItem(GROQ_KEY_COOLDOWN_STORAGE_KEY, serialized);
+        sessionResult = serialized;
+      }
+    } catch {
+      // ignore storage errors
+    }
   }
+
+  if (local) {
+    try {
+      if (serialized === null) {
+        local.removeItem(GROQ_KEY_COOLDOWN_STORAGE_KEY);
+        localResult = null;
+      } else {
+        local.setItem(GROQ_KEY_COOLDOWN_STORAGE_KEY, serialized);
+        localResult = serialized;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  lastSyncedCooldownRaw = `${sessionResult ?? ''}\u0000${localResult ?? ''}`;
 }
 
 function pruneExpiredGroqCooldowns(now: number = Date.now()): boolean {
@@ -1786,12 +1943,14 @@ export function markGroqKeyCooldown(
     ? 'Límite diario RPD alcanzado'
     : 'Límite temporal de tasa (HTTP 429)';
 
+  const isDaily = status === 429 && (isDailyQuotaErrorText(reasonText) || durationMs > DAILY_COOLDOWN_THRESHOLD_MS);
   groqCooldownMemory.set(getGroqCooldownMapKey(cleanKey, targetModelKey), {
     untilMs,
     status,
     model: targetModelKey,
     reason: compactReason,
     updatedAt: now,
+    isDaily,
   });
   persistGroqCooldowns();
   dispatchGroqRotationChanged();
@@ -1845,12 +2004,12 @@ export function getGroqKeyCooldownInfo(
   apiKey: string,
   model?: string | number,
   nowArg?: number
-): { isInCooldown: boolean; remainingMs: number; untilMs: number; reason?: string } {
+): { isInCooldown: boolean; remainingMs: number; untilMs: number; reason?: string; isDaily?: boolean } {
   const resolvedModel = typeof model === 'string' ? model : undefined;
   const now = typeof model === 'number' ? model : (nowArg ?? Date.now());
   const cleanKey = (apiKey || '').trim();
   if (!cleanKey) {
-    return { isInCooldown: false, remainingMs: 0, untilMs: 0 };
+    return { isInCooldown: false, remainingMs: 0, untilMs: 0, isDaily: false };
   }
   pruneExpiredGroqCooldowns(now);
   const wildcardRec = groqCooldownMemory.get(getGroqCooldownMapKey(cleanKey, ALL_MODELS_WILDCARD));
@@ -1867,13 +2026,69 @@ export function getGroqKeyCooldownInfo(
   }
 
   if (!activeRec) {
-    return { isInCooldown: false, remainingMs: 0, untilMs: 0 };
+    return { isInCooldown: false, remainingMs: 0, untilMs: 0, isDaily: false };
   }
   return {
     isInCooldown: true,
     remainingMs: Math.max(0, activeRec.untilMs - now),
     untilMs: activeRec.untilMs,
     reason: activeRec.reason,
+    isDaily: isCooldownRecordDaily(activeRec, now),
+  };
+}
+
+/** Estado agregado de disponibilidad/cuota de todas las rutas Groq configuradas. */
+export function getGroqQuotaGateStatus(preferHighOutput: boolean = false): GroqQuotaGateStatus {
+  const settings = getAISettings();
+  const cleanBase = normalizeOpenAIBaseUrl(settings.baseUrl);
+  if (!cleanBase.includes('api.groq.com')) {
+    return {
+      allInCooldown: false,
+      hasAnyHealthyRoute: true,
+      shortestWaitMs: 0,
+      cooldownUntilMs: 0,
+      isDailyQuotaExhausted: false,
+    };
+  }
+
+  const now = Date.now();
+  pruneExpiredGroqCooldowns(now);
+  const routes = buildGroqCascadeRoutes('general', GROQ_PRIMARY_MODEL, undefined, preferHighOutput);
+  if (routes.length === 0) {
+    return {
+      allInCooldown: false,
+      hasAnyHealthyRoute: false,
+      shortestWaitMs: 0,
+      cooldownUntilMs: 0,
+      isDailyQuotaExhausted: false,
+    };
+  }
+
+  const infos = routes.map(r => getGroqKeyCooldownInfo(r.apiKey, r.model, now));
+  const hasAnyHealthyRoute = infos.some(cd => !cd.isInCooldown);
+  if (hasAnyHealthyRoute) {
+    return {
+      allInCooldown: false,
+      hasAnyHealthyRoute: true,
+      shortestWaitMs: 0,
+      cooldownUntilMs: 0,
+      isDailyQuotaExhausted: false,
+    };
+  }
+
+  let shortestWaitMs = infos[0].remainingMs;
+  for (let i = 1; i < infos.length; i++) {
+    if (infos[i].remainingMs < shortestWaitMs) {
+      shortestWaitMs = infos[i].remainingMs;
+    }
+  }
+  const isDailyQuotaExhausted = infos.every(cd => Boolean(cd.isDaily));
+  return {
+    allInCooldown: true,
+    hasAnyHealthyRoute: false,
+    shortestWaitMs,
+    cooldownUntilMs: now + shortestWaitMs,
+    isDailyQuotaExhausted,
   };
 }
 
@@ -2589,6 +2804,7 @@ async function executeGroqAwareCompletion(
 
     let response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
     lastErrorText = '';
+    let markedCooldownOnCurrentAttempt = false;
 
     const recoverFromGroq400IfNeeded = async () => {
       if (response.status !== 400 || !isGroqEndpoint) return;
@@ -2626,22 +2842,34 @@ async function executeGroqAwareCompletion(
         const failedStatus = response.status;
         lastErrorText = await response.clone().text().catch(() => '');
         const limitInfo = parseGroqTokenLimitInfo(lastErrorText);
+        const isDailyQuota429 = failedStatus === 429 && isDailyQuotaErrorText(lastErrorText);
         const isStaticOutputClamp =
-          isPureStaticGroqOutputLimit(failedStatus, limitInfo) ||
-          (failedStatus === 413 && sameRouteRetryIdx === 0);
+          !isDailyQuota429 && (
+            isPureStaticGroqOutputLimit(failedStatus, limitInfo) ||
+            (failedStatus === 413 && sameRouteRetryIdx === 0)
+          );
 
         const nextHealthyRoute = selectNextGroqRoute(candidateRoutes, triedRouteKeys);
         const cooldownMs = parseGroqCooldownDurationMs(lastErrorText, failedStatus);
 
+        // Cuota diaria agotada (TPD/RPD): failover instantáneo con 0 reintentos en la misma ruta
+        if (isDailyQuota429) {
+          markGroqKeyCooldown(activeKey, lastErrorText, failedStatus, activeModel);
+          markedCooldownOnCurrentAttempt = true;
+          break;
+        }
+
         // Si se agotó cuota/tasa (no es simple rechazo estático de max_tokens) y existe siguiente etapa en la cascada, avanzar en 0ms
         if (!isStaticOutputClamp && nextHealthyRoute) {
           markGroqKeyCooldown(activeKey, lastErrorText, failedStatus, activeModel);
+          markedCooldownOnCurrentAttempt = true;
           break;
         }
 
         // Si ya no hay más etapas listas y Groq pide espera larga multi-minuto (TPD/RPD), marcar pausa y no congelar la UI
         if (!isStaticOutputClamp && !nextHealthyRoute && cooldownMs > 68000) {
           markGroqKeyCooldown(activeKey, lastErrorText, failedStatus, activeModel);
+          markedCooldownOnCurrentAttempt = true;
           break;
         }
 
@@ -2668,6 +2896,7 @@ async function executeGroqAwareCompletion(
           const waitMs = parseGroqRetryWaitMs(lastErrorText);
           if (typeof options?.maxRetryWaitMs === 'number' && waitMs > options.maxRetryWaitMs) {
             markGroqKeyCooldown(activeKey, lastErrorText, failedStatus, activeModel);
+            markedCooldownOnCurrentAttempt = true;
             break;
           }
           options?.onRetryWait?.(waitMs, failedStatus, sameRouteRetryIdx + 1);
@@ -2729,7 +2958,9 @@ async function executeGroqAwareCompletion(
       if (!lastErrorText) {
         lastErrorText = await response.clone().text().catch(() => '');
       }
-      markGroqKeyCooldown(activeKey, lastErrorText, response.status, activeModel);
+      if (!markedCooldownOnCurrentAttempt) {
+        markGroqKeyCooldown(activeKey, lastErrorText, response.status, activeModel);
+      }
       const nextRoute = selectNextGroqRoute(candidateRoutes, triedRouteKeys);
       if (nextRoute) {
         console.warn(`[aiService] Cascada Groq (${preferredRole}) Paso ${activeRoute.stage}/${activeRoute.totalStages} (${activeRoute.roleLabel} · ${activeModel}) recibió HTTP ${response.status}; avanzando a Paso ${nextRoute.stage}/${nextRoute.totalStages} (${nextRoute.roleLabel} · ${nextRoute.model}).`);
@@ -3277,151 +3508,308 @@ export async function executeStructuredPrompt<T = any>(
   return parsed;
 }
 
+const ANSWER_MATCH_STOPWORDS = new Set([
+  'de', 'la', 'el', 'los', 'las', 'en', 'y', 'e', 'o', 'u', 'a', 'que', 'un', 'una', 'unos', 'unas',
+  'por', 'para', 'con', 'del', 'al', 'se', 'es', 'son', 'su', 'sus', 'como', 'sin', 'no', 'si',
+]);
+
+function normalizeOptionMatchText(text: string): string {
+  return String(text ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/^(?:literal|opcion|alternativa|inciso|respuesta)\s+[a-e1-5]\s*[:.\-\)\/]\s*/i, '')
+    .replace(/^(?:\([a-e1-5]\)|\[[a-e1-5]\]|[a-e1-5][\).:\-])\s*/i, '')
+    .replace(/[«»“”"'`]/g, '')
+    .replace(/[.,;:!?()[\]{}]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractAnswerMatchTokens(text: string): string[] {
+  const norm = normalizeOptionMatchText(text);
+  if (!norm) return [];
+  return norm
+    .split(/\s+/)
+    .filter(tok => tok.length >= 3 && !ANSWER_MATCH_STOPWORDS.has(tok));
+}
+
+function extractAnswerLetterOrDigitToken(raw: string): {
+  kind: 'letter' | 'digit';
+  letter?: string;
+  rawIndex: number;
+  isOneBased: boolean;
+  remainder: string;
+} | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^\*{1,2}(.*?)\*{1,2}$/, '$1')
+    .trim();
+  if (!cleaned) return null;
+
+  // 1) Spanish explicit prefix: "Literal B", "Opción A", "Inciso C", "Alternativa D", "Respuesta B", "Opción 2"
+  const prefixMatch = cleaned.match(
+    /^(?:literal|opci[oó]n|alternativa|inciso|respuesta)\s+([a-e1-5])(?:\s*[:.\-\)\/]\s*(.*)|\s+(.*)|$)/i
+  );
+  if (prefixMatch) {
+    const tok = prefixMatch[1].toUpperCase();
+    const remainder = String(prefixMatch[2] ?? prefixMatch[3] ?? '').trim();
+    if (/^[A-E]$/.test(tok)) {
+      return { kind: 'letter', letter: tok, rawIndex: tok.charCodeAt(0) - 65, isOneBased: false, remainder };
+    }
+    const num = parseInt(tok, 10);
+    return { kind: 'digit', rawIndex: num - 1, isOneBased: true, remainder };
+  }
+
+  // 2) Wrapped token: "(C)", "[B]", "(2)"
+  const wrappedMatch = cleaned.match(/^[\(\[]\s*([a-e1-5])\s*[\)\]](?:\s*[:.\-\)\/]\s*(.*)|\s+(.*)|$)/i);
+  if (wrappedMatch) {
+    const tok = wrappedMatch[1].toUpperCase();
+    const remainder = String(wrappedMatch[2] ?? wrappedMatch[3] ?? '').trim();
+    if (/^[A-E]$/.test(tok)) {
+      return { kind: 'letter', letter: tok, rawIndex: tok.charCodeAt(0) - 65, isOneBased: false, remainder };
+    }
+    const num = parseInt(tok, 10);
+    return { kind: 'digit', rawIndex: num - 1, isOneBased: true, remainder };
+  }
+
+  // 3) Bare single letter or letter + delimiter: "A", "B.", "C)", "D:", "B: texto", "A - texto"
+  const letterMatch = cleaned.match(/^([a-e])(?:\s*[\).:\-\/]\s*(.*)|$)/i);
+  if (letterMatch) {
+    const tok = letterMatch[1].toUpperCase();
+    return {
+      kind: 'letter',
+      letter: tok,
+      rawIndex: tok.charCodeAt(0) - 65,
+      isOneBased: false,
+      remainder: String(letterMatch[2] ?? '').trim(),
+    };
+  }
+
+  // 4) Bare digit or digit + delimiter: "0", "1", "2", "3", "4", "1)", "2."
+  const bareDigitMatch = cleaned.match(/^([0-4])$/);
+  if (bareDigitMatch) {
+    return { kind: 'digit', rawIndex: parseInt(bareDigitMatch[1], 10), isOneBased: false, remainder: '' };
+  }
+  const delimitedDigitMatch = cleaned.match(/^([1-5])\s*[\).:\-\/]\s*(.*)$/);
+  if (delimitedDigitMatch) {
+    return {
+      kind: 'digit',
+      rawIndex: parseInt(delimitedDigitMatch[1], 10) - 1,
+      isOneBased: true,
+      remainder: String(delimitedDigitMatch[2] ?? '').trim(),
+    };
+  }
+
+  return null;
+}
+
+function matchAnswerTextAgainstOptions(rawText: string, options: string[]): number {
+  if (!options || options.length === 0) return -1;
+  const normAns = normalizeOptionMatchText(rawText);
+  if (!normAns) return -1;
+
+  const normOptions = options.map(o => normalizeOptionMatchText(o));
+  const exactIdx = normOptions.findIndex(o => o === normAns);
+  if (exactIdx !== -1) return exactIdx;
+
+  if (normAns.length >= 4) {
+    const partialMatches = normOptions
+      .map((o, i) => ({
+        i,
+        match: o.length > 0 && (o.includes(normAns) || normAns.includes(o)),
+      }))
+      .filter(x => x.match);
+    if (partialMatches.length === 1) return partialMatches[0].i;
+  }
+
+  const ansTokens = extractAnswerMatchTokens(rawText);
+  if (ansTokens.length === 0) return -1;
+  const ansSet = new Set(ansTokens);
+
+  const scored = options.map((opt, i) => {
+    const optTokens = extractAnswerMatchTokens(opt);
+    if (optTokens.length === 0) return { i, score: 0, shared: 0 };
+    const optSet = new Set(optTokens);
+    let shared = 0;
+    for (const tok of ansSet) {
+      if (optSet.has(tok)) shared++;
+    }
+    if (shared === 0) return { i, score: 0, shared: 0 };
+    const union = new Set([...ansSet, ...optSet]).size;
+    const containment = shared / Math.min(ansSet.size, optSet.size);
+    const jaccard = shared / union;
+    const score = Math.max(jaccard, containment * 0.85);
+    return { i, score, shared };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const best = scored[0];
+  const second = scored[1];
+  const singleDecisive = ansSet.size === 1 && ansTokens[0].length >= 5 && best.shared === 1;
+  if (
+    best &&
+    best.score >= 0.6 &&
+    (best.shared >= 2 || singleDecisive) &&
+    (!second || best.score - second.score >= 0.15)
+  ) {
+    return best.i;
+  }
+
+  return -1;
+}
+
 /** Normalizador ultra-robusto del índice correcto para preguntas de opción múltiple y V/F */
 export function parseCorrectIndex(
   rawAnswer: unknown,
   options: string[] = [],
   qType: string = 'multiple-choice'
 ): number {
-  const str = String(rawAnswer ?? '').trim();
-  const upper = str.toUpperCase();
-
   if (qType === 'true-false') {
+    if (typeof rawAnswer === 'boolean') return rawAnswer ? 0 : 1;
     if (typeof rawAnswer === 'number' && !isNaN(rawAnswer)) {
       if (rawAnswer === 0 || rawAnswer === 1) return rawAnswer;
       return -1;
     }
-    const tfCleanUpper = upper.replace(/[.!?,;:()"'«»“”]+$/g, '').trim();
-    if (
-      upper === 'A' ||
-      upper.startsWith('A)') ||
-      upper.startsWith('A.') ||
-      upper.startsWith('OPCIÓN A') ||
-      upper.startsWith('OPCION A') ||
-      tfCleanUpper === 'VERDADERO' ||
-      tfCleanUpper.startsWith('VERDADERO') ||
-      tfCleanUpper === 'TRUE' ||
-      tfCleanUpper.startsWith('TRUE') ||
-      upper === 'V' ||
-      str === '0'
-    ) {
-      return 0;
+    const str = String(rawAnswer ?? '').trim();
+    if (!str) return -1;
+    const normFull = normalizeOptionMatchText(str);
+    const token = extractAnswerLetterOrDigitToken(str);
+
+    const resolveTfWord = (txt: string): number => {
+      const n = normalizeOptionMatchText(txt);
+      if (/^(?:verdadero|verdadera|true|veridico|veridica|cierto|cierta|correcto|correcta|si|v)\b/.test(n)) return 0;
+      if (/^(?:falso|falsa|false|incorrecto|incorrecta|erroneo|erronea|no|f)\b/.test(n)) return 1;
+      return -1;
+    };
+
+    const wordFromRemainder = token?.remainder ? resolveTfWord(token.remainder) : -1;
+    const wordFromFull = resolveTfWord(normFull);
+    if (token) {
+      let tokenIdx = -1;
+      if (token.kind === 'letter') {
+        if (token.letter === 'A') tokenIdx = 0;
+        else if (token.letter === 'B') tokenIdx = 1;
+      } else if (token.rawIndex === 0 || token.rawIndex === 1) {
+        tokenIdx = token.rawIndex;
+      }
+      if (tokenIdx !== -1 && wordFromRemainder !== -1 && wordFromRemainder !== tokenIdx) {
+        return -1;
+      }
+      if (tokenIdx !== -1) return tokenIdx;
+      if (wordFromRemainder !== -1) return wordFromRemainder;
     }
-    if (
-      upper === 'B' ||
-      upper.startsWith('B)') ||
-      upper.startsWith('B.') ||
-      upper.startsWith('OPCIÓN B') ||
-      upper.startsWith('OPCION B') ||
-      tfCleanUpper === 'FALSO' ||
-      tfCleanUpper.startsWith('FALSO') ||
-      tfCleanUpper === 'FALSE' ||
-      tfCleanUpper.startsWith('FALSE') ||
-      upper === 'F' ||
-      str === '1'
-    ) {
-      return 1;
+    return wordFromFull;
+  }
+
+  if (typeof rawAnswer === 'boolean') {
+    if (options.length > 0) {
+      const target = rawAnswer ? 'verdadero' : 'falso';
+      const idx = options.findIndex(o => normalizeOptionMatchText(o) === target);
+      if (idx !== -1) return idx;
     }
     return -1;
   }
 
-  if (typeof rawAnswer === 'number' && !isNaN(rawAnswer) && Number.isInteger(rawAnswer) && rawAnswer >= 0 && (options.length === 0 || rawAnswer < options.length)) {
+  if (
+    typeof rawAnswer === 'number' &&
+    !isNaN(rawAnswer) &&
+    Number.isInteger(rawAnswer) &&
+    rawAnswer >= 0 &&
+    (options.length === 0 || rawAnswer < options.length)
+  ) {
     return rawAnswer;
   }
 
-  // Dígito numérico directo "0", "1", "2", "3"
-  if (/^[0-3]$/.test(str)) {
-    const num = parseInt(str, 10);
-    if (options.length === 0 || num < options.length) return num;
-  }
+  const str = String(rawAnswer ?? '').trim();
+  if (!str) return -1;
 
-  // Mapeos de letras o palabras frecuentes devueltas por modelos de IA
-  if (
-    upper === 'A' ||
-    upper.startsWith('A)') ||
-    upper.startsWith('A.') ||
-    upper.startsWith('OPCIÓN A') ||
-    upper.startsWith('OPCION A') ||
-    upper.startsWith('OPCIÓN 1') ||
-    upper.startsWith('OPCION 1') ||
-    upper.startsWith('1)') ||
-    upper.startsWith('1.')
-  ) {
-    return 0;
-  }
-  if (
-    upper === 'B' ||
-    upper.startsWith('B)') ||
-    upper.startsWith('B.') ||
-    upper.startsWith('OPCIÓN B') ||
-    upper.startsWith('OPCION B') ||
-    upper.startsWith('OPCIÓN 2') ||
-    upper.startsWith('OPCION 2') ||
-    upper.startsWith('2)') ||
-    upper.startsWith('2.')
-  ) {
-    return options.length === 0 || 1 < options.length ? 1 : -1;
-  }
-  if (
-    upper === 'C' ||
-    upper.startsWith('C)') ||
-    upper.startsWith('C.') ||
-    upper.startsWith('OPCIÓN C') ||
-    upper.startsWith('OPCION C') ||
-    upper.startsWith('OPCIÓN 3') ||
-    upper.startsWith('OPCION 3') ||
-    upper.startsWith('3)') ||
-    upper.startsWith('3.')
-  ) {
-    return options.length === 0 || 2 < options.length ? 2 : -1;
-  }
-  if (
-    upper === 'D' ||
-    upper.startsWith('D)') ||
-    upper.startsWith('D.') ||
-    upper.startsWith('OPCIÓN D') ||
-    upper.startsWith('OPCION D') ||
-    upper.startsWith('OPCIÓN 4') ||
-    upper.startsWith('OPCION 4') ||
-    upper.startsWith('4)') ||
-    upper.startsWith('4.') ||
-    upper === '4'
-  ) {
-    return options.length === 0 || 3 < options.length ? 3 : -1;
-  }
-
-  // Coincidencia exacta o parcial única con el texto de las opciones (solo para cadenas >= 4 chars)
-  if (options && options.length > 0 && str.length > 0) {
-    const exactIdx = options.findIndex(o => o.toLowerCase().trim() === str.toLowerCase());
-    if (exactIdx !== -1) return exactIdx;
-    if (str.length >= 4) {
-      const partialMatches = options
-        .map((o, i) => ({ i, match: o.toLowerCase().includes(str.toLowerCase()) || str.toLowerCase().includes(o.toLowerCase()) }))
-        .filter(x => x.match);
-      if (partialMatches.length === 1) return partialMatches[0].i;
+  const token = extractAnswerLetterOrDigitToken(str);
+  if (token) {
+    let idx = token.rawIndex;
+    if (token.kind === 'digit' && !token.isOneBased && str === '4' && options.length === 4) {
+      idx = 3;
+    }
+    if (idx >= 0 && (options.length === 0 || idx < options.length)) {
+      return idx;
+    }
+    if (token.remainder && options.length > 0) {
+      const remainderIdx = matchAnswerTextAgainstOptions(token.remainder, options);
+      if (remainderIdx !== -1) return remainderIdx;
     }
   }
 
-  return -1;
+  return matchAnswerTextAgainstOptions(str, options);
+}
+
+function splitRawMultiIndexItems(rawIndices: unknown): unknown[] {
+  if (Array.isArray(rawIndices)) return rawIndices;
+  if (typeof rawIndices === 'string') {
+    const trimmed = rawIndices.trim();
+    if (!trimmed) return [];
+    if (trimmed.includes(',') || trimmed.includes(';')) {
+      return trimmed.split(/[,;]+/).map(s => s.trim()).filter(Boolean);
+    }
+    if (/^[a-e0-4](?:\s*(?:\/|\||\by\b|\be\b|\band\b)\s*[a-e0-4])+$/i.test(trimmed)) {
+      return trimmed.split(/\s*(?:\/|\||\by\b|\be\b|\band\b)\s*/i).map(s => s.trim()).filter(Boolean);
+    }
+    return [trimmed];
+  }
+  return [];
 }
 
 /** Normalizador estricto de índices correctos para preguntas de selección múltiple (sin fabricar [0,1] ante entrada inválida) */
 export function parseCorrectIndices(
   rawIndices: unknown,
-  options: string[] = []
+  options: string[] = [],
+  origToFilteredMap?: Map<number, number>,
+  letterToFilteredMap?: Map<string, number>
 ): number[] {
-  if (!Array.isArray(rawIndices) || rawIndices.length === 0) {
-    return [];
-  }
+  const items = splitRawMultiIndexItems(rawIndices);
+  if (items.length === 0) return [];
+  const hasOrigMap = Boolean(origToFilteredMap && origToFilteredMap.size > 0);
+  const hasLetterMap = Boolean(letterToFilteredMap && letterToFilteredMap.size > 0);
+
   const result: number[] = [];
-  for (const item of rawIndices) {
-    if (typeof item === 'number' && !isNaN(item) && Number.isInteger(item) && item >= 0 && (options.length === 0 || item < options.length)) {
-      if (!result.includes(item)) result.push(item);
-    } else {
-      const idx = parseCorrectIndex(item, options, 'multi-select');
-      if (idx >= 0 && (options.length === 0 || idx < options.length) && !result.includes(idx)) {
-        result.push(idx);
+  for (const item of items) {
+    let resolved = -1;
+    if (typeof item === 'number' && !isNaN(item) && Number.isInteger(item)) {
+      if (hasOrigMap) {
+        resolved = origToFilteredMap!.has(item) ? origToFilteredMap!.get(item)! : -1;
+      } else if (item >= 0 && (options.length === 0 || item < options.length)) {
+        resolved = item;
       }
+    } else {
+      const str = String(item ?? '').trim();
+      const token = str ? extractAnswerLetterOrDigitToken(str) : null;
+      if (token) {
+        if (token.kind === 'letter' && token.letter) {
+          if (hasLetterMap) {
+            resolved = letterToFilteredMap!.has(token.letter) ? letterToFilteredMap!.get(token.letter)! : -1;
+            if (resolved === -1 && token.remainder) {
+              resolved = matchAnswerTextAgainstOptions(token.remainder, options);
+            }
+          } else if (options.length === 0 || token.rawIndex < options.length) {
+            resolved = token.rawIndex;
+          }
+        } else if (token.kind === 'digit') {
+          let rawIdx = token.rawIndex;
+          if (!token.isOneBased && str === '4' && options.length === 4 && !hasOrigMap) {
+            rawIdx = 3;
+          }
+          if (hasOrigMap) {
+            resolved = origToFilteredMap!.has(rawIdx) ? origToFilteredMap!.get(rawIdx)! : -1;
+          } else if (rawIdx >= 0 && (options.length === 0 || rawIdx < options.length)) {
+            resolved = rawIdx;
+          }
+        }
+      } else {
+        resolved = matchAnswerTextAgainstOptions(str, options);
+      }
+    }
+
+    if (resolved >= 0 && (options.length === 0 || resolved < options.length) && !result.includes(resolved)) {
+      result.push(resolved);
     }
   }
   return result;
@@ -5476,6 +5864,685 @@ export function isQuestionGroundedInSourceText(q: Question, sourceText: string):
   return qTokens.size < 5 && matches >= 1;
 }
 
+export interface RawAIQuestionNormalizeContext {
+  requestedDifficulty: 'easy' | 'medium' | 'hard' | 'mixed';
+  assignedSlot?: { slotNumber: number; chunk: DocumentChunk; difficulty: 'easy' | 'medium' | 'hard' };
+  scheduledType?: Question['type'];
+  topicFallback: string;
+  effectiveChunks?: DocumentChunk[];
+  allowShortAnswer?: boolean;
+}
+
+function isTemplatePlaceholderTemplateSentence(text?: string): boolean {
+  if (!text) return true;
+  const norm = text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  if (!norm) return true;
+  return (
+    /^el\s+\{0\}\s+actua\s+sobre\s+\{1\}\.?$/.test(norm) ||
+    /^\{0\}\s+(?:actua|es|son|corresponde|indica)\s+\{1\}\.?$/.test(norm) ||
+    /^oracion\s+con\s+\{0\}/.test(norm)
+  );
+}
+
+function isTemplatePlaceholderToken(text?: string): boolean {
+  if (!text) return true;
+  const norm = text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  if (!norm) return true;
+  return /^(?:termino|concepto|definicion|paso|etapa|afirmacion|alternativa|distractor|texto|punto|clave|opcion)(?:\s+(?:completa|correcto|correcta|\d+|[a-e]))?$/.test(norm);
+}
+
+function isTemplatePlaceholderShortAnswerText(ideal: string, keyPoints: string[]): boolean {
+  const norm = ideal
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  const idealIsPlaceholder =
+    !norm ||
+    /^1-3\s+frases\s+claras\.?$/.test(norm) ||
+    /^respuesta\s+modelo\s+concisa/.test(norm);
+  const pointsAllPlaceholder = keyPoints.length === 0 || keyPoints.every(kp => isTemplatePlaceholderToken(kp));
+  return idealIsPlaceholder && pointsAllPlaceholder;
+}
+
+function resolveExplicitAIQuestionType(rawType: string): Question['type'] | null {
+  const t = rawType.toLowerCase().trim();
+  if (!t) return null;
+  if (
+    t === 'true-false' ||
+    t === 'true_false' ||
+    t === 'true/false' ||
+    t === 'verdadero-falso' ||
+    t === 'verdadero_falso' ||
+    t === 'verdadero/falso' ||
+    t === 'v/f' ||
+    t.includes('true-false') ||
+    t.includes('verdadero')
+  ) {
+    return 'true-false';
+  }
+  if (
+    t === 'multi-select' ||
+    t === 'multi_select' ||
+    t === 'seleccion-multiple' ||
+    t === 'seleccion_multiple' ||
+    t.includes('multi-select')
+  ) {
+    return 'multi-select';
+  }
+  if (
+    t === 'multiple-choice' ||
+    t === 'multiple_choice' ||
+    t === 'opcion-multiple' ||
+    t === 'opcion_multiple' ||
+    t === 'mcq' ||
+    t.includes('multiple-choice')
+  ) {
+    return 'multiple-choice';
+  }
+  if (t === 'matching' || t === 'emparejamiento' || t.includes('matching') || t.includes('emparej')) {
+    return 'matching';
+  }
+  if (
+    t === 'ordering' ||
+    t === 'order' ||
+    t === 'ordenamiento' ||
+    t === 'secuencia' ||
+    t.includes('order') ||
+    t.includes('orden') ||
+    t.includes('secuenc')
+  ) {
+    return 'ordering';
+  }
+  if (
+    t === 'drag-drop' ||
+    t === 'drag_drop' ||
+    t === 'fill-blank' ||
+    t === 'fill_blank' ||
+    t === 'fill-in-the-blank' ||
+    t === 'huecos' ||
+    t === 'completar' ||
+    t.includes('drag') ||
+    t.includes('fill-blank') ||
+    t.includes('fill_blank') ||
+    t.includes('hueco') ||
+    t.includes('completar') ||
+    t.includes('blank')
+  ) {
+    return 'drag-drop';
+  }
+  if (isExplicitShortAnswerType(t)) {
+    return 'short-answer';
+  }
+  if (t.includes('image') || t.includes('labeling')) {
+    return 'image-labeling';
+  }
+  return null;
+}
+
+function isTrueFalseOptionPair(opts: string[]): boolean {
+  if (opts.length !== 2) return false;
+  const norms = opts.map(o => normalizeOptionMatchText(o));
+  return norms.includes('verdadero') && norms.includes('falso');
+}
+
+function isTruncatedOrDummyStem(rawStem: string): boolean {
+  const trimmed = rawStem.trim();
+  if (!trimmed || trimmed.length < 8) return true;
+  if (/^[.\s…¿?¡!:\-,;()\[\]{}"']+$/.test(trimmed)) return true;
+  const norm = trimmed
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  if (
+    norm === 'enunciado completo con **termino clave** resaltado' ||
+    norm === 'pregunta analitica o concepto especifico' ||
+    norm === '¿pregunta analitica o concepto especifico?' ||
+    norm === 'pregunta...' ||
+    norm === 'pregunta'
+  ) {
+    return true;
+  }
+  if (/[\\({[]\s*$/.test(trimmed)) return true;
+  return false;
+}
+
+function parseRawStringList(val: unknown): string[] | undefined {
+  if (Array.isArray(val)) {
+    const out = val.map(v => String(v ?? '').trim()).filter(Boolean);
+    return out.length > 0 ? out : undefined;
+  }
+  if (typeof val === 'string' && val.trim()) {
+    const out = val.split(',').map(s => s.trim()).filter(Boolean);
+    return out.length > 0 ? out : undefined;
+  }
+  return undefined;
+}
+
+interface RawOptionsWithMaps {
+  rawSlots: Array<{ origIdx: number; letter: string | null; text: string }>;
+  filteredOptions: string[];
+  origToFilteredMap: Map<number, number>;
+  letterToFilteredMap: Map<string, number>;
+}
+
+function extractOptionsWithIndexMaps(p: any, preferMultiSelect: boolean): RawOptionsWithMaps {
+  const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
+  const rawSlots: Array<{ origIdx: number; letter: string | null; text: string }> = [];
+
+  const multiArr: string[] | null = Array.isArray(p?.opciones_multiples)
+    ? p.opciones_multiples.map((o: any) => String(o ?? ''))
+    : null;
+  const multiIsReal = Boolean(multiArr && multiArr.length >= 2 && !multiArr.every(o => isTemplatePlaceholderToken(o)));
+  const optsObj = p?.opciones ?? p?.options;
+
+  const pushFromArray = (arr: unknown[]) => {
+    arr.forEach((item, idx) => {
+      rawSlots.push({
+        origIdx: idx,
+        letter: letters[idx] ?? null,
+        text: String(item ?? ''),
+      });
+    });
+  };
+
+  const pushFromObject = (obj: Record<string, any>) => {
+    letters.forEach((letter, idx) => {
+      const lower = letter.toLowerCase();
+      const hasKey = letter in obj || lower in obj;
+      if (idx < 4 || hasKey) {
+        rawSlots.push({
+          origIdx: idx,
+          letter,
+          text: String(obj[letter] ?? obj[lower] ?? ''),
+        });
+      }
+    });
+  };
+
+  if (preferMultiSelect && multiIsReal && multiArr) {
+    pushFromArray(multiArr);
+  } else if (Array.isArray(optsObj) && optsObj.length >= 2) {
+    pushFromArray(optsObj);
+  } else if (optsObj && typeof optsObj === 'object' && !Array.isArray(optsObj)) {
+    pushFromObject(optsObj as Record<string, any>);
+  } else if (multiIsReal && multiArr) {
+    pushFromArray(multiArr);
+  }
+
+  const filteredOptions: string[] = [];
+  const origToFilteredMap = new Map<number, number>();
+  const letterToFilteredMap = new Map<string, number>();
+
+  for (const slot of rawSlots) {
+    const cleanedOpt = slot.text.replace(/«/g, '"').replace(/»/g, '"').trim();
+    const isEmptyOrTrailingColon =
+      !cleanedOpt ||
+      /^(?:las|los)\s+siguientes:?$/i.test(cleanedOpt) ||
+      (cleanedOpt.endsWith(':') && cleanedOpt.length < 35);
+    if (isEmptyOrTrailingColon) continue;
+
+    const filteredIdx = filteredOptions.length;
+    origToFilteredMap.set(slot.origIdx, filteredIdx);
+    if (slot.letter) letterToFilteredMap.set(slot.letter, filteredIdx);
+    filteredOptions.push(cleanedOpt);
+  }
+
+  return { rawSlots, filteredOptions, origToFilteredMap, letterToFilteredMap };
+}
+
+/**
+ * Normaliza un objeto crudo de pregunta devuelto por la IA en un `Question` válido (o `null` si está truncado/malformado).
+ * Resuelve `tipo` una sola vez ignorando campos de plantilla de ejemplo, preserva mapas letra/índice antes de filtrar
+ * opciones vacías o terminadas en ':', y evita mutaciones tardías a `true-false` tras barajar opciones.
+ */
+export function normalizeRawAIQuestionItem(
+  rawItem: any,
+  idx: number,
+  ctx: RawAIQuestionNormalizeContext
+): Question | null {
+  if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+    return null;
+  }
+  const p = rawItem;
+
+  const hasExplicitValidDiff =
+    typeof (p.dificultad ?? p.difficulty) === 'string' &&
+    String(p.dificultad ?? p.difficulty).trim().length > 0;
+  const questionDifficulty =
+    ctx.requestedDifficulty === 'mixed' && ctx.assignedSlot && !hasExplicitValidDiff
+      ? ctx.assignedSlot.difficulty
+      : resolveQuestionDifficulty(p.dificultad ?? p.difficulty, ctx.requestedDifficulty, idx);
+
+  const rawTypeStr = String(p.tipo ?? p.type ?? '').toLowerCase().trim();
+  const explicitType = resolveExplicitAIQuestionType(rawTypeStr);
+
+  // Limpiar payloads auxiliares descartando valores de plantilla de ejemplo del prompt
+  const { idealAnswer: rawIdeal, keyPoints: rawKeyPoints } = parseShortAnswerPayload(p);
+  const shortAnswerIsReal = !isTemplatePlaceholderShortAnswerText(rawIdeal, rawKeyPoints);
+  const idealAnswerRaw = shortAnswerIsReal ? rawIdeal : '';
+  const keyPointsRaw = shortAnswerIsReal ? rawKeyPoints.filter(kp => !isTemplatePlaceholderToken(kp)) : [];
+
+  const rawTpl = String(p.oracion_plantilla ?? p.templateSentence ?? '').trim();
+  let templateSentence: string | undefined =
+    rawTpl && !isTemplatePlaceholderTemplateSentence(rawTpl) ? rawTpl : undefined;
+
+  const rawBlanksParsed = parseRawStringList(p.huecos_correctos ?? p.blanksCorrect);
+  let blanksCorrect: string[] | undefined =
+    rawBlanksParsed && !rawBlanksParsed.every(b => isTemplatePlaceholderToken(b))
+      ? rawBlanksParsed
+      : undefined;
+
+  const rawBankParsed = parseRawStringList(p.banco_palabras ?? p.wordBank);
+  let wordBank: string[] | undefined = rawBankParsed
+    ? rawBankParsed.filter(w => !isTemplatePlaceholderToken(w))
+    : undefined;
+  if (wordBank && wordBank.length === 0) wordBank = undefined;
+
+  const rawMatchingSanitized = sanitizeRawMatchingPairs(p.pares_emparejamiento ?? p.matchingPairs);
+  const matchingPairsClean =
+    rawMatchingSanitized &&
+    !rawMatchingSanitized.every(
+      pair => isTemplatePlaceholderToken(pair.term) || isTemplatePlaceholderToken(pair.definition)
+    )
+      ? rawMatchingSanitized
+      : undefined;
+
+  const rawOrderingSanitized = sanitizeRawOrderingItems(
+    p.elementos_ordenados ?? p.orderingItems ?? p.pasos_ordenados
+  );
+  const orderingItemsClean =
+    rawOrderingSanitized && !rawOrderingSanitized.every(it => isTemplatePlaceholderToken(it))
+      ? rawOrderingSanitized
+      : undefined;
+
+  const orderingHint =
+    typeof (p.pista_orden ?? p.orderingHint) === 'string' && String(p.pista_orden ?? p.orderingHint).trim().length > 0
+      ? String(p.pista_orden ?? p.orderingHint).trim()
+      : undefined;
+
+  const rawDiagramPairs = Array.isArray(p.etiquetas_diagrama)
+    ? p.etiquetas_diagrama
+        .map((h: any) => ({
+          term: String(h?.etiqueta ?? h?.label ?? '').trim(),
+          definition: String(h?.pista ?? h?.hint ?? '').trim(),
+        }))
+        .filter(
+          (pair: { term: string; definition: string }) =>
+            !isPlaceholderMatchingValue(pair.term, 'term') &&
+            !isPlaceholderMatchingValue(pair.definition, 'definition')
+        )
+    : [];
+
+  const rawStemText = String(p.pregunta ?? p.question ?? '').trim();
+  const hasRealDragDropTemplate = Boolean(templateSentence && /\{\d+\}|_{3,}/.test(templateSentence));
+  const hasStemPlaceholders = Boolean(rawStemText && /\{\d+\}/.test(rawStemText));
+
+  // Descartar objetos truncados al final del JSON (sin enunciado ni plantilla fill-blank real)
+  if (isTruncatedOrDummyStem(rawStemText) && !hasRealDragDropTemplate) {
+    return null;
+  }
+
+  // Extraer opciones preservando mapas letra/índice ANTES de filtrar vacías o terminadas en ':'
+  const preferMultiFlag = explicitType === 'multi-select';
+  const extractedOpts = extractOptionsWithIndexMaps(p, preferMultiFlag);
+  const hasMultipleRealOptions =
+    extractedOpts.filteredOptions.length >= 3 &&
+    !extractedOpts.filteredOptions.every(o => isTemplatePlaceholderToken(o));
+  const isTfPairOptions = isTrueFalseOptionPair(extractedOpts.filteredOptions);
+  const isSelectionPrompt =
+    /\b(cu[aá]l(es)? de (las|los)|selecciona|indica|señala (la|el|cu[aá]l)|de las siguientes|de los siguientes|de las alternativas|todas las siguientes)\b/i.test(
+      rawStemText
+    );
+
+  const hasValidMatching = Boolean(matchingPairsClean && matchingPairsClean.length >= 2);
+  const hasValidOrdering = Boolean(orderingItemsClean && orderingItemsClean.length >= 3);
+  const hasValidDragDrop = Boolean(
+    (hasRealDragDropTemplate && blanksCorrect && blanksCorrect.length > 0) ||
+    (hasStemPlaceholders && blanksCorrect && blanksCorrect.length > 0)
+  );
+  const hasValidShortAnswer = Boolean(idealAnswerRaw.length >= 5 || keyPointsRaw.length > 0);
+  const rawMultiIndices = p.indices_correctos ?? p.respuestas_correctas ?? p.correctIndices;
+
+  // Resolver qType UNA SOLA VEZ: explicit tipo/type manda; heurísticas estructurales solo si falta tipo
+  let qType: Question['type'] | null = null;
+  let diagramMatchingOverride: { term: string; definition: string }[] | undefined = undefined;
+
+  if (explicitType === 'true-false') {
+    qType = !hasMultipleRealOptions && !isSelectionPrompt ? 'true-false' : 'multiple-choice';
+  } else if (explicitType === 'matching') {
+    if (hasValidMatching) qType = 'matching';
+    else if (hasMultipleRealOptions) qType = 'multiple-choice';
+  } else if (explicitType === 'ordering') {
+    if (hasValidOrdering) qType = 'ordering';
+    else if (hasMultipleRealOptions) qType = 'multiple-choice';
+  } else if (explicitType === 'drag-drop') {
+    if (hasValidDragDrop || hasRealDragDropTemplate) qType = 'drag-drop';
+    else if (hasMultipleRealOptions) qType = 'multiple-choice';
+  } else if (explicitType === 'multi-select') {
+    if (extractedOpts.filteredOptions.length >= 3) qType = 'multi-select';
+  } else if (explicitType === 'short-answer') {
+    if (ctx.allowShortAnswer === false) {
+      qType = hasMultipleRealOptions ? 'multiple-choice' : null;
+    } else if (hasValidShortAnswer) {
+      qType = 'short-answer';
+    } else if (hasMultipleRealOptions) {
+      qType = 'multiple-choice';
+    }
+  } else if (explicitType === 'multiple-choice') {
+    if (isTfPairOptions && !isSelectionPrompt) {
+      qType = 'true-false';
+    } else if (extractedOpts.filteredOptions.length >= 2) {
+      qType = 'multiple-choice';
+    }
+  } else if (explicitType === 'image-labeling') {
+    if (rawDiagramPairs.length >= 2) {
+      qType = 'matching';
+      diagramMatchingOverride = rawDiagramPairs;
+    } else if (hasMultipleRealOptions) {
+      qType = 'multiple-choice';
+    }
+  } else {
+    // Sin tipo explícito: inferir solo desde payloads reales NO-placeholder
+    if (hasValidMatching) qType = 'matching';
+    else if (hasValidOrdering) qType = 'ordering';
+    else if (hasValidDragDrop) qType = 'drag-drop';
+    else if (Array.isArray(rawMultiIndices) && rawMultiIndices.length > 1 && hasMultipleRealOptions) qType = 'multi-select';
+    else if (ctx.allowShortAnswer !== false && hasValidShortAnswer && !hasMultipleRealOptions) qType = 'short-answer';
+    else if (isTfPairOptions && !isSelectionPrompt) qType = 'true-false';
+    else if (extractedOpts.filteredOptions.length >= 2) qType = 'multiple-choice';
+    else if (ctx.scheduledType === 'true-false' && p.respuesta_correcta !== undefined && p.respuesta_correcta !== null) {
+      qType = 'true-false';
+    }
+  }
+
+  if (!qType) {
+    return null;
+  }
+
+  // Re-extraer opciones con preferencia correcta si quedó multi-select desde fallback
+  const optsInfo = qType === 'multi-select' && !preferMultiFlag
+    ? extractOptionsWithIndexMaps(p, true)
+    : extractedOpts;
+  const optionsArray =
+    qType === 'true-false'
+      ? ['Verdadero', 'Falso']
+      : qType === 'multiple-choice' || qType === 'multi-select'
+      ? optsInfo.filteredOptions
+      : [];
+
+  if ((qType === 'multiple-choice' && optionsArray.length < 2) || (qType === 'multi-select' && optionsArray.length < 3)) {
+    return null;
+  }
+
+  // Resolver correctIndex usando los mapas originales letra->filtrado e índice->filtrado
+  const rawAnswerVal = p.respuesta_correcta ?? p.indice_correcto ?? p.correctAnswer;
+  let correctIndex = 0;
+  if (qType === 'true-false') {
+    correctIndex = parseCorrectIndex(rawAnswerVal, ['Verdadero', 'Falso'], 'true-false');
+  } else if (qType === 'multiple-choice') {
+    if (typeof rawAnswerVal === 'number' && Number.isInteger(rawAnswerVal)) {
+      correctIndex = optsInfo.origToFilteredMap.has(rawAnswerVal)
+        ? optsInfo.origToFilteredMap.get(rawAnswerVal)!
+        : -1;
+    } else if (typeof rawAnswerVal === 'boolean') {
+      correctIndex = parseCorrectIndex(rawAnswerVal, optionsArray, 'multiple-choice');
+    } else {
+      const ansStr = String(rawAnswerVal ?? '').trim();
+      const token = ansStr ? extractAnswerLetterOrDigitToken(ansStr) : null;
+      if (token) {
+        if (token.kind === 'letter' && token.letter) {
+          if (optsInfo.letterToFilteredMap.has(token.letter)) {
+            correctIndex = optsInfo.letterToFilteredMap.get(token.letter)!;
+          } else if (token.remainder) {
+            correctIndex = matchAnswerTextAgainstOptions(token.remainder, optionsArray);
+          } else {
+            correctIndex = -1;
+          }
+        } else {
+          let rawIdx = token.rawIndex;
+          if (!token.isOneBased && ansStr === '4' && optsInfo.rawSlots.length === 4) {
+            rawIdx = 3;
+          }
+          correctIndex = optsInfo.origToFilteredMap.has(rawIdx)
+            ? optsInfo.origToFilteredMap.get(rawIdx)!
+            : token.remainder
+            ? matchAnswerTextAgainstOptions(token.remainder, optionsArray)
+            : -1;
+        }
+      } else {
+        correctIndex = matchAnswerTextAgainstOptions(ansStr, optionsArray);
+      }
+    }
+  }
+
+  // Resolver correctIndices para multi-select preservando mapas letra/índice
+  let correctIndices: number[] | undefined = undefined;
+  if (qType === 'multi-select') {
+    const sourceMultiIndices = rawMultiIndices !== undefined ? rawMultiIndices : p.respuesta_correcta;
+    const rawItems = splitRawMultiIndexItems(sourceMultiIndices);
+    const rawDistinctCount = new Set(rawItems.map(x => String(x ?? '').trim().toLowerCase())).size;
+    const mappedIndices = parseCorrectIndices(
+      sourceMultiIndices,
+      optionsArray,
+      optsInfo.origToFilteredMap,
+      optsInfo.letterToFilteredMap
+    );
+    // Si algún índice correcto fue filtrado por estar vacío/inválido, invalidar para que el validador lo rechace
+    correctIndices =
+      rawDistinctCount > 0 && mappedIndices.length < rawDistinctCount
+        ? [-1]
+        : mappedIndices;
+  }
+
+  // Barajar opciones ÚNICAMENTE para multiple-choice (jamás mutar qType a true-false después de esto)
+  let finalOptions = optionsArray;
+  let finalCorrectIndex = correctIndex;
+  if (qType === 'multiple-choice') {
+    const balanced = shuffleOptionsWithEqualProbability(optionsArray, correctIndex);
+    finalOptions = balanced.options;
+    finalCorrectIndex = balanced.correctIndex;
+  }
+
+  let rawPregunta = stripMetaDocumentReferences(
+    rawStemText
+      .replace(/[•●▪]/g, '')
+      .replace(/«/g, '"')
+      .replace(/»/g, '"')
+      .replace(/^Análisis Crítico:\s*Evalúa la rigurosidad conceptual de la siguiente proposición:\s*/i, '')
+      .replace(/^Análisis Crítico:\s*Evalúa si la siguiente proposición es fidedigna o incurre en error conceptual:\s*/i, '')
+      .replace(/^Evalúa la veracidad de la siguiente afirmación fundamental(?:\s+según el texto)?:\s*/i, '')
+      .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
+  );
+
+  if (qType === 'true-false') {
+    const match = rawPregunta.match(
+      /^(?:¿\s*)?(?:cu[aá]l de las siguientes opciones\s+describe con mayor precisi[oó]n a|es verdadero o falso que|es correcto afirmar que)\s*["“](.+?)["”]\s*\??$/i
+    );
+    if (match && match[1] && match[1].trim().length >= 24 && match[1].trim().split(/\s+/).length >= 5) {
+      rawPregunta = `"${match[1].trim()}"`;
+    }
+  } else if (qType === 'multiple-choice' && !rawPregunta.includes('?')) {
+    const stemWords = rawPregunta.split(/\s+/).filter(Boolean);
+    const endsWithPunct = /[.!?:]\s*$/.test(rawPregunta);
+    const startsWithDirectiveOrQuestion =
+      /^(identifica|identifique|selecciona|seleccione|indica|indique|señala|señale|determina|determine|marca|marque|elige|elija|empareja|ordena|completa|explica|explique|menciona|mencione|describe|describa|compara|compare|analiza|analice|evalúa|evalua|cuál|cual|qué|que|cómo|como|dónde|donde|por qué|por que|cuándo|cuando|en qué|de qué|a qué|respecto|acerca|sobre|en relación|con relación)\b/i.test(
+        rawPregunta
+      );
+    if (stemWords.length <= 9 && !endsWithPunct && !startsWithDirectiveOrQuestion && rawPregunta.length > 0) {
+      rawPregunta = `¿Cuál de las siguientes opciones describe con mayor precisión a ${rawPregunta}?`;
+    }
+  }
+
+  const contexto = stripMetaDocumentReferences(
+    String(p.contexto_o_enunciado || '').trim()
+      .replace(/[•●▪]/g, '')
+      .replace(/«/g, '"')
+      .replace(/»/g, '"')
+  );
+  const isCase = Boolean(
+    p.longitud_enunciado === 'extenso_caso' ||
+    p.longitud_enunciado === 'medio_largo' ||
+    p.es_caso ||
+    p.es_caso_o_escenario ||
+    /\b(caso\s+(clínico|práctico|jurídico|real)|supuesto\s+de\s+hecho|paciente\s+de|viñeta\s+clínica|escenario\s+práctico)\b/i.test(`${contexto} ${rawPregunta}`)
+  );
+
+  let fullQuestion = combineCaseContextAndQuestion(contexto, rawPregunta, isCase);
+
+  // Normalización específica exclusivamente para drag-drop
+  if (qType === 'drag-drop') {
+    if (!templateSentence && /\{\d+\}/.test(fullQuestion)) {
+      templateSentence = fullQuestion;
+    }
+    if (!fullQuestion || /\{\d+\}/.test(fullQuestion)) {
+      const topicLabel = p.concepto_evaluado ? ` sobre **${String(p.concepto_evaluado).trim()}**` : '';
+      fullQuestion = `Completa los espacios en blanco${topicLabel} del siguiente enunciado:`;
+    }
+    if (templateSentence) {
+      const slotMatches = templateSentence.match(/\{\d+\}/g);
+      const numSlots = slotMatches ? slotMatches.length : 0;
+      if (numSlots > 0) {
+        if (!blanksCorrect || blanksCorrect.length === 0) {
+          if (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= numSlots) {
+            blanksCorrect = p.opciones_multiples.slice(0, numSlots).map((x: any) => String(x).trim());
+          }
+        } else if (blanksCorrect.length === 1 && numSlots > 1) {
+          blanksCorrect = Array(numSlots).fill(blanksCorrect[0]);
+        } else if (blanksCorrect.length < numSlots) {
+          while (blanksCorrect.length < numSlots) {
+            blanksCorrect.push(blanksCorrect[blanksCorrect.length - 1]);
+          }
+        }
+      }
+    }
+
+    const initialBank: string[] = Array.isArray(wordBank) ? [...wordBank] : [];
+    const finalWordBank: string[] = [];
+
+    const neededCounts = new Map<string, number>();
+    (blanksCorrect || []).forEach(b => {
+      if (b) {
+        const key = String(b).trim().toLowerCase();
+        neededCounts.set(key, (neededCounts.get(key) || 0) + 1);
+      }
+    });
+
+    const initialCounts = new Map<string, number>();
+    initialBank.forEach(item => {
+      if (item) {
+        const key = String(item).trim().toLowerCase();
+        initialCounts.set(key, (initialCounts.get(key) || 0) + 1);
+        finalWordBank.push(String(item).trim());
+      }
+    });
+
+    neededCounts.forEach((needed, key) => {
+      const current = initialCounts.get(key) || 0;
+      if (current < needed) {
+        const originalVal = (blanksCorrect || []).find(b => b && String(b).trim().toLowerCase() === key) || key;
+        for (let i = 0; i < (needed - current); i++) {
+          finalWordBank.push(String(originalVal).trim());
+        }
+      }
+    });
+
+    const distractorsPool = ['ninguno de los anteriores', 'caso especial', 'excepción teórica', 'condición previa'];
+    for (const dist of distractorsPool) {
+      if (finalWordBank.length >= ((blanksCorrect?.length || 2) + 2)) break;
+      if (!finalWordBank.some(w => w.toLowerCase() === dist.toLowerCase())) {
+        finalWordBank.push(dist);
+      }
+    }
+    wordBank = finalWordBank.sort(() => Math.random() - 0.5);
+  } else {
+    // Limpiar campos ajenos para evitar contaminación entre tipos
+    templateSentence = undefined;
+    blanksCorrect = undefined;
+    wordBank = undefined;
+  }
+
+  fullQuestion = enforceQuestionLengthLimit(fullQuestion, isCase);
+
+  const finalMatchingPairs =
+    qType === 'matching' ? (diagramMatchingOverride ?? matchingPairsClean) : undefined;
+  const finalOrderingItems = qType === 'ordering' ? orderingItemsClean : undefined;
+  const finalOrderingHint = qType === 'ordering' ? orderingHint : undefined;
+  const finalIdealAnswer = qType === 'short-answer' ? idealAnswerRaw : undefined;
+  const finalKeyPoints = qType === 'short-answer' && keyPointsRaw.length > 0 ? keyPointsRaw : undefined;
+
+  const correctAnswerString = buildFormatAwareAnswerSummary({
+    qType,
+    options: finalOptions,
+    correctIndex: finalCorrectIndex,
+    correctIndices,
+    matchingPairs: finalMatchingPairs,
+    orderingItems: finalOrderingItems,
+    templateSentence,
+    blanksCorrect,
+    rawCorrectFlag: rawAnswerVal,
+    idealAnswer: finalIdealAnswer,
+  });
+
+  const sourceExcerpt: string | undefined =
+    typeof p.cita_textual_exacta === 'string' && p.cita_textual_exacta.trim().length >= 10
+      ? p.cita_textual_exacta.trim()
+      : undefined;
+
+  const query = String(
+    p.retroalimentacion?.busqueda_google?.consulta ||
+    (p.concepto_evaluado ? `${p.concepto_evaluado}` : rawStemText || ctx.topicFallback || 'Fundamento conceptual')
+  ).trim();
+
+  const distractors = finalOptions ? finalOptions.filter((_, i) => i !== finalCorrectIndex) : [];
+
+  const { explanation, googleOverview } = formatTheaSearchOverview(p.retroalimentacion, query, {
+    question: fullQuestion,
+    correctAnswer: correctAnswerString,
+    topic: ctx.topicFallback,
+    concept: p.concepto_evaluado,
+    sourceExcerpt,
+    distractors,
+    options: finalOptions,
+    type: qType,
+  });
+
+  return bindQuestionRagMetadata(
+    {
+      id: `q-pedagogical-${questionDifficulty}-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      type: qType,
+      difficulty: questionDifficulty,
+      topic: String(p.concepto_evaluado || ctx.topicFallback).trim(),
+      question: fullQuestion || 'Pregunta pedagógica de evaluación.',
+      options: qType === 'true-false' ? ['Verdadero', 'Falso'] : (qType === 'multiple-choice' || qType === 'multi-select') ? finalOptions : [],
+      correctIndex: finalCorrectIndex,
+      correctIndices,
+      matchingPairs: finalMatchingPairs,
+      orderingItems: finalOrderingItems,
+      orderingHint: finalOrderingHint,
+      templateSentence,
+      blanksCorrect,
+      wordBank,
+      idealAnswer: finalIdealAnswer,
+      keyPoints: finalKeyPoints,
+      explanation,
+      googleOverview,
+      sourceChunkId: p.chunk_id_origen || ctx.assignedSlot?.chunk.id || undefined,
+      sourceExcerpt,
+    },
+    ctx.effectiveChunks
+  );
+}
+
 export async function generateAIPedagogicalQuestions(
   rawText: string,
   count: number = 10,
@@ -5556,6 +6623,23 @@ export async function generateAIPedagogicalQuestions(
   if (allowSA) allowedList.push('"short-answer"');
   const activeTypeNames = allowedList.length > 0 ? allowedList.join(' | ').replace(/"/g, '') : 'multiple-choice';
 
+  const typeFieldSchemas: string[] = [];
+  if (allowMC) {
+    typeFieldSchemas.push('   - Si tipo="multiple-choice": añade SOLO "opciones": {"A":"...","B":"...","C":"...","D":"..."} y "respuesta_correcta": "A"|"B"|"C"|"D".');
+  }
+  if (allowTF) {
+    typeFieldSchemas.push('   - Si tipo="true-false": añade SOLO "opciones": {"A":"Verdadero","B":"Falso"} y "respuesta_correcta": "A"|"B".');
+  }
+  if (allowPractical) {
+    typeFieldSchemas.push('   - Si tipo="multi-select": añade SOLO "opciones_multiples": ["...","...","...","..."] e "indices_correctos": [0, 2].');
+    typeFieldSchemas.push('   - Si tipo="matching": añade SOLO "pares_emparejamiento": [{"termino":"...","definicion":"..."}].');
+    typeFieldSchemas.push('   - Si tipo="drag-drop": añade SOLO "oracion_plantilla" (con {0} y {1}), "huecos_correctos": ["...","..."] y "banco_palabras": ["..."].');
+    typeFieldSchemas.push('   - Si tipo="ordering": añade SOLO "elementos_ordenados": ["...","...","..."] y "pista_orden": "...".');
+  }
+  if (allowSA) {
+    typeFieldSchemas.push('   - Si tipo="short-answer": añade SOLO "respuesta_modelo": "..." y "puntos_clave": ["...","..."].');
+  }
+
   const systemPrompt = `Eres el motor pedagógico de ContraReloj Study. Analiza el texto fuente y genera preguntas académicas precisas, variadas y fieles al material.
 
 ${translationDirective}
@@ -5574,6 +6658,9 @@ ${formatSpecs.join('\n')}
       : ''
   }
 
+CAMPOS POR TIPO (CRÍTICO: incluye ÚNICAMENTE los campos específicos del "tipo" elegido; PROHIBIDO rellenar "oracion_plantilla", "pares_emparejamiento", "elementos_ordenados", "opciones_multiples", etc. en preguntas de otro tipo):
+${typeFieldSchemas.join('\n')}
+
 JSON ESTRICTO (sin texto fuera del JSON):
 {
   "analisis_del_documento": { "disciplina_detectada": "...", "tema_central": "..." },
@@ -5585,19 +6672,9 @@ JSON ESTRICTO (sin texto fuera del JSON):
       "angulo_cognitivo": "definicion | mecanismo | caso_practico | comparacion | dato_exacto | excepcion | secuencia",
       "tipo": "${activeTypeNames}",
       "concepto_evaluado": "Subtema específico y distinto",
-      "pregunta": "Enunciado completo con **término clave** resaltado",
-      "opciones": { "A": "Texto A", "B": "Texto B", "C": "Texto C", "D": "Texto D" },
+      "pregunta": "Enunciado completo directo en español",
+      "opciones": { "A": "...", "B": "...", "C": "...", "D": "..." },
       "respuesta_correcta": "A",
-      "opciones_multiples": ["Afirmación 1", "Afirmación 2", "Afirmación 3", "Afirmación 4"],
-      "indices_correctos": [0, 2],
-      "pares_emparejamiento": [{ "termino": "Término", "definicion": "Definición completa" }],
-      "oracion_plantilla": "El {0} actúa sobre {1}.",
-      "huecos_correctos": ["término 1", "término 2"],
-      "banco_palabras": ["término 1", "término 2", "distractor 1", "distractor 2"],${
-        allowSA ? '\n      "respuesta_modelo": "1-3 frases claras.",\n      "puntos_clave": ["Punto 1", "Punto 2"],' : ''
-      }
-      "elementos_ordenados": ["Paso 1", "Paso 2", "Paso 3"],
-      "pista_orden": "Criterio breve de orden",
       "cita_textual_exacta": "Oración literal exacta del documento que sustenta esta pregunta.",
       "verificacion_fidelidad": "Confirmación breve de coincidencia y polaridad.",
       "retroalimentacion": {
@@ -5695,7 +6772,7 @@ Genera el JSON estricto:`;
     let finalParsed = parsed;
     let parsedQuestions = extractParsedQuestionsArray(parsed);
 
-    if (!parsedQuestions) {
+    if (!parsedQuestions && !getGroqQuotaGateStatus(effectiveCount >= 4).allInCooldown) {
       const recoveryRaw = await queryAICompletion(
         [
           { role: 'system', content: systemPrompt },
@@ -5722,320 +6799,17 @@ Genera el JSON estricto:`;
 
     const topicFallback = finalParsed?.analisis_del_documento?.tema_central || 'Conceptos Fundamentales';
 
-    const mappedQuestions: Question[] = parsedQuestions.map((p: any, idx: number) => {
-      const assignedSlot = hasSlotPlan ? slotPlan!.slots[idx] : undefined;
-      const detectedType = (p.tipo || p.type || '').toLowerCase();
-      const hasExplicitValidDiff = typeof (p.dificultad ?? p.difficulty) === 'string' && String(p.dificultad ?? p.difficulty).trim().length > 0;
-      const questionDifficulty = difficulty === 'mixed' && assignedSlot && !hasExplicitValidDiff
-        ? assignedSlot.difficulty
-        : resolveQuestionDifficulty(p.dificultad ?? p.difficulty, difficulty, idx);
-      const { idealAnswer: idealAnswerRaw, keyPoints: keyPointsRaw } = parseShortAnswerPayload(p);
-      let templateSentence = p.oracion_plantilla || p.templateSentence || undefined;
-      let blanksCorrect: string[] | undefined = Array.isArray(p.huecos_correctos)
-        ? p.huecos_correctos.map((h: any) => String(h).trim())
-        : (typeof p.huecos_correctos === 'string' && p.huecos_correctos.trim()
-            ? p.huecos_correctos.split(',').map((h: string) => h.trim())
-            : undefined);
-
-      let wordBank: string[] | undefined = Array.isArray(p.banco_palabras)
-        ? p.banco_palabras.map((w: any) => String(w).trim())
-        : (typeof p.banco_palabras === 'string' && p.banco_palabras.trim()
-            ? p.banco_palabras.split(',').map((w: string) => w.trim())
-            : undefined);
-
-      const hasPlaceholders = Boolean(
-        (p.pregunta && /\{\d+\}/.test(p.pregunta)) ||
-        (templateSentence && /\{\d+\}/.test(templateSentence))
-      );
-
-      let qType: Question['type'] = 'multiple-choice';
-
-      const orderingItems = sanitizeRawOrderingItems(
-        p.elementos_ordenados ?? p.orderingItems ?? p.pasos_ordenados
-      );
-      const orderingHint =
-        typeof (p.pista_orden ?? p.orderingHint) === 'string' && String(p.pista_orden ?? p.orderingHint).trim().length > 0
-          ? String(p.pista_orden ?? p.orderingHint).trim()
-          : undefined;
-      const isExplicitOrdering =
-        detectedType.includes('order') ||
-        detectedType.includes('orden') ||
-        detectedType.includes('secuenc');
-      const hasValidOrdering = Boolean(orderingItems && orderingItems.length >= 3);
-
-      const hasValidMatching = Array.isArray(p.pares_emparejamiento) && p.pares_emparejamiento.length >= 2;
-      const hasValidDragDrop = Boolean(
-        (templateSentence && blanksCorrect && blanksCorrect.length > 0 && /\{\d+\}/.test(templateSentence)) ||
-        (hasPlaceholders && blanksCorrect && blanksCorrect.length > 0)
-      );
-
-      if (isExplicitOrdering && hasValidOrdering) {
-        qType = 'ordering';
-      } else if (hasValidMatching) {
-        qType = 'matching';
-      } else if (hasValidDragDrop) {
-        qType = 'drag-drop';
-      } else if (detectedType.includes('multi-select') || (Array.isArray(p.indices_correctos) && p.indices_correctos.length > 1)) {
-        qType = 'multi-select';
-      } else if (isExplicitShortAnswerType(detectedType) && (idealAnswerRaw.length >= 5 || keyPointsRaw.length > 0)) {
-        qType = 'short-answer';
-      } else if (hasValidOrdering && (!Array.isArray(p.opciones_multiples) || detectedType === '')) {
-        qType = 'ordering';
-      } else if (detectedType.includes('image') || detectedType.includes('labeling') || (Array.isArray(p.etiquetas_diagrama) && p.etiquetas_diagrama.length >= 2)) {
-        if (Array.isArray(p.etiquetas_diagrama) && p.etiquetas_diagrama.length >= 2) {
-          const validDiagramPairs = p.etiquetas_diagrama
-            .map((h: any) => ({
-              termino: String(h?.etiqueta ?? h?.label ?? '').trim(),
-              definicion: String(h?.pista ?? h?.hint ?? '').trim(),
-            }))
-            .filter((pair: any) => !isPlaceholderMatchingValue(pair.termino, 'term') && !isPlaceholderMatchingValue(pair.definicion, 'definition'));
-          if (validDiagramPairs.length >= 2) {
-            qType = 'matching';
-            p.pares_emparejamiento = validDiagramPairs;
-          } else {
-            qType = 'multiple-choice';
-          }
-        } else {
-          qType = 'multiple-choice';
-        }
-      } else {
-        // Si no cumple formatos estructurados, degradación segura a multiple-choice
-        qType = 'multiple-choice';
-      }
-
-      // Preparación de opciones estándar seguras (garantizar 4 literales completos siempre)
-      const optsObj = p.opciones || {};
-      let optionsArray: string[] = [];
-      if (qType !== 'short-answer' && qType !== 'ordering') {
-        if (Array.isArray(p.opciones) && p.opciones.length >= 2) {
-          optionsArray = p.opciones.map((o: any) => String(o).trim()).filter(Boolean);
-        } else if (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= 2) {
-          optionsArray = p.opciones_multiples.map((o: any) => String(o).trim()).filter(Boolean);
-        } else if (optsObj && typeof optsObj === 'object') {
-          const candidateOpts = [
-            String(optsObj.A || optsObj['a'] || '').trim(),
-            String(optsObj.B || optsObj['b'] || '').trim(),
-            String(optsObj.C || optsObj['c'] || '').trim(),
-            String(optsObj.D || optsObj['d'] || '').trim(),
-          ].filter(Boolean);
-          if (candidateOpts.length >= 2) {
-            optionsArray = candidateOpts;
-          }
-        }
-      }
-
-      // Si no hay opciones válidas estructuradas, la pregunta será filtrada por filterCompliantQuestions
-
-      const hasMultipleOptions = (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= 3) ||
-        Boolean(optsObj.C || optsObj['c'] || optsObj.D || optsObj['d']);
-      const isSelectionPrompt = /\b(cu[aá]l(es)? de (las|los)|selecciona|indica|señala (la|el|cu[aá]l)|de las siguientes|de los siguientes|de las alternativas|todas las siguientes)\b/i.test(String(p.pregunta || ''));
-
-      // Solo clasificar como true-false si es declarativa directa, sin 4 opciones y sin enunciado de selección
-      if (
-        qType !== 'short-answer' &&
-        qType !== 'ordering' &&
-        (detectedType === 'true-false' || detectedType === 'verdadero-falso' || detectedType === 'true/false' || detectedType === 'verdadero_falso') &&
-        !hasMultipleOptions &&
-        !isSelectionPrompt
-      ) {
-        qType = 'true-false';
-      }
-
-      const correctIndex = qType === 'short-answer' || qType === 'ordering' ? 0 : parseCorrectIndex(p.respuesta_correcta, optionsArray, qType);
-
-      let finalOptions = optionsArray;
-      let finalCorrectIndex = correctIndex;
-      if (qType === 'multiple-choice') {
-        const balanced = shuffleOptionsWithEqualProbability(optionsArray, correctIndex);
-        finalOptions = balanced.options;
-        finalCorrectIndex = balanced.correctIndex;
-      }
-
-      let rawPregunta = stripMetaDocumentReferences(
-        String(p.pregunta || '').trim()
-          .replace(/[•●▪]/g, '')
-          .replace(/«/g, '"')
-          .replace(/»/g, '"')
-          .replace(/^Análisis Crítico:\s*Evalúa la rigurosidad conceptual de la siguiente proposición:\s*/i, '')
-          .replace(/^Análisis Crítico:\s*Evalúa si la siguiente proposición es fidedigna o incurre en error conceptual:\s*/i, '')
-          .replace(/^Evalúa la veracidad de la siguiente afirmación fundamental(?:\s+según el texto)?:\s*/i, '')
-          .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
-      );
-
-      if (qType === 'true-false' || (qType !== 'short-answer' && qType !== 'ordering' && (detectedType.includes('true-false') || detectedType.includes('verdadero')))) {
-        qType = 'true-false';
-        const match = rawPregunta.match(
-          /^(?:¿\s*)?(?:cu[aá]l de las siguientes opciones\s+describe con mayor precisi[oó]n a|es verdadero o falso que|es correcto afirmar que)\s*["“](.+?)["”]\s*\??$/i
-        );
-        if (match && match[1] && match[1].trim().length >= 24 && match[1].trim().split(/\s+/).length >= 5) {
-          rawPregunta = `"${match[1].trim()}"`;
-        }
-      } else if (qType === 'multiple-choice' && !rawPregunta.includes('?')) {
-        const stemWords = rawPregunta.split(/\s+/).filter(Boolean);
-        const endsWithPunct = /[.!?:]\s*$/.test(rawPregunta);
-        const startsWithDirectiveOrQuestion =
-          /^(identifica|identifique|selecciona|seleccione|indica|indique|señala|señale|determina|determine|marca|marque|elige|elija|empareja|ordena|completa|explica|explique|menciona|mencione|describe|describa|compara|compare|analiza|analice|evalúa|evalua|cuál|cual|qué|que|cómo|como|dónde|donde|por qué|por que|cuándo|cuando|en qué|de qué|a qué|respecto|acerca|sobre|en relación|con relación)\b/i.test(
-            rawPregunta
-          );
-        if (stemWords.length <= 9 && !endsWithPunct && !startsWithDirectiveOrQuestion && rawPregunta.length > 0) {
-          rawPregunta = `¿Cuál de las siguientes opciones describe con mayor precisión a ${rawPregunta}?`;
-        }
-      }
-
-      const contexto = stripMetaDocumentReferences(
-        String(p.contexto_o_enunciado || '').trim()
-          .replace(/[•●▪]/g, '')
-          .replace(/«/g, '"')
-          .replace(/»/g, '"')
-      );
-      const isCase = Boolean(
-        p.longitud_enunciado === 'extenso_caso' ||
-        p.longitud_enunciado === 'medio_largo' ||
-        p.es_caso ||
-        p.es_caso_o_escenario ||
-        /\b(caso\s+(clínico|práctico|jurídico|real)|supuesto\s+de\s+hecho|paciente\s+de|viñeta\s+clínica|escenario\s+práctico)\b/i.test(`${contexto} ${rawPregunta}`)
-      );
-
-      let fullQuestion = combineCaseContextAndQuestion(contexto, rawPregunta, isCase);
-
-      // Normalización pedagógica para preguntas drag-drop
-      if (qType === 'drag-drop') {
-        if (!templateSentence && /\{\d+\}/.test(fullQuestion)) {
-          templateSentence = fullQuestion;
-        }
-        if (/\{\d+\}/.test(fullQuestion)) {
-          const topicLabel = p.concepto_evaluado ? ` sobre **${String(p.concepto_evaluado).trim()}**` : '';
-          fullQuestion = `Completa los espacios en blanco${topicLabel} del siguiente enunciado:`;
-        }
-        // Rescatar y normalizar huecos para templateSentence garantizando cardinalidad completa
-        if (templateSentence) {
-          const slotMatches = templateSentence.match(/\{\d+\}/g);
-          const numSlots = slotMatches ? slotMatches.length : 0;
-          if (numSlots > 0) {
-            if (!blanksCorrect || blanksCorrect.length === 0) {
-              if (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= numSlots) {
-                blanksCorrect = p.opciones_multiples.slice(0, numSlots);
-              }
-            } else if (blanksCorrect.length === 1 && numSlots > 1) {
-              // Un solo valor repetido para todos los huecos (ej: "10" en la regla de los 10)
-              blanksCorrect = Array(numSlots).fill(blanksCorrect[0]);
-            } else if (blanksCorrect.length < numSlots) {
-              while (blanksCorrect.length < numSlots) {
-                blanksCorrect.push(blanksCorrect[blanksCorrect.length - 1]);
-              }
-            }
-          }
-        }
-        // Banco de palabras enriquecido con distractores garantizando la multiplicidad de blanksCorrect
-        const initialBank: string[] = Array.isArray(wordBank) ? [...wordBank] : [];
-        const finalWordBank: string[] = [];
-
-        const neededCounts = new Map<string, number>();
-        (blanksCorrect || []).forEach((b: string) => {
-          if (b) {
-            const key = String(b).trim().toLowerCase();
-            neededCounts.set(key, (neededCounts.get(key) || 0) + 1);
-          }
-        });
-
-        const initialCounts = new Map<string, number>();
-        initialBank.forEach((item: string) => {
-          if (item) {
-            const key = String(item).trim().toLowerCase();
-            initialCounts.set(key, (initialCounts.get(key) || 0) + 1);
-            finalWordBank.push(String(item).trim());
-          }
-        });
-
-        neededCounts.forEach((needed, key) => {
-          const current = initialCounts.get(key) || 0;
-          if (current < needed) {
-            const originalVal = (blanksCorrect || []).find((b: string) => b && String(b).trim().toLowerCase() === key) || key;
-            for (let i = 0; i < (needed - current); i++) {
-              finalWordBank.push(String(originalVal).trim());
-            }
-          }
-        });
-
-        const distractorsPool = ['ninguno de los anteriores', 'caso especial', 'excepción teórica', 'condición previa'];
-        for (const dist of distractorsPool) {
-          if (finalWordBank.length >= ((blanksCorrect?.length || 2) + 2)) break;
-          if (!finalWordBank.some(w => w.toLowerCase() === dist.toLowerCase())) {
-            finalWordBank.push(dist);
-          }
-        }
-        wordBank = finalWordBank.sort(() => Math.random() - 0.5);
-      }
-
-      fullQuestion = enforceQuestionLengthLimit(fullQuestion, isCase);
-
-      const matchingPairs = sanitizeRawMatchingPairs(p.pares_emparejamiento);
-
-      const correctIndices = Array.isArray(p.indices_correctos)
-        ? parseCorrectIndices(p.indices_correctos, optionsArray)
-        : undefined;
-
-      const correctAnswerString = buildFormatAwareAnswerSummary({
-        qType,
-        options: finalOptions,
-        correctIndex: finalCorrectIndex,
-        correctIndices,
-        matchingPairs,
-        orderingItems: qType === 'ordering' ? orderingItems : undefined,
-        templateSentence,
-        blanksCorrect,
-        rawCorrectFlag: p.respuesta_correcta,
-        idealAnswer: qType === 'short-answer' ? idealAnswerRaw : undefined,
-      });
-
-      const sourceExcerpt: string | undefined = typeof p.cita_textual_exacta === 'string' && p.cita_textual_exacta.trim().length >= 10
-        ? p.cita_textual_exacta.trim()
-        : undefined;
-
-      const query = String(
-        p.retroalimentacion?.busqueda_google?.consulta ||
-        (p.concepto_evaluado ? `${p.concepto_evaluado}` : p.pregunta || topicFallback || 'Fundamento conceptual')
-      ).trim();
-
-      const distractors = finalOptions ? finalOptions.filter((_, idx) => idx !== finalCorrectIndex) : [];
-
-      const { explanation, googleOverview } = formatTheaSearchOverview(p.retroalimentacion, query, {
-        question: fullQuestion,
-        correctAnswer: correctAnswerString,
-        topic: topicFallback,
-        concept: p.concepto_evaluado,
-        sourceExcerpt,
-        distractors,
-        options: finalOptions,
-        type: qType,
-      });
-
-      return bindQuestionRagMetadata(
-        {
-          id: `q-pedagogical-${questionDifficulty}-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-          type: qType,
-          difficulty: questionDifficulty,
-          topic: String(p.concepto_evaluado || topicFallback).trim(),
-          question: fullQuestion || 'Pregunta pedagógica de evaluación.',
-          options: qType === 'true-false' ? ['Verdadero', 'Falso'] : (qType === 'short-answer' || qType === 'ordering') ? [] : finalOptions,
-          correctIndex: finalCorrectIndex,
-          correctIndices,
-          matchingPairs,
-          orderingItems: qType === 'ordering' ? orderingItems : undefined,
-          orderingHint: qType === 'ordering' ? orderingHint : undefined,
-          templateSentence,
-          blanksCorrect,
-          wordBank,
-          idealAnswer: qType === 'short-answer' ? idealAnswerRaw : undefined,
-          keyPoints: qType === 'short-answer' && keyPointsRaw.length > 0 ? keyPointsRaw : undefined,
-          explanation,
-          googleOverview,
-          sourceChunkId: p.chunk_id_origen || assignedSlot?.chunk.id || undefined,
-          sourceExcerpt,
-        },
-        effectiveChunks
-      );
-    });
+    const mappedQuestions: Question[] = parsedQuestions
+      .map((p: any, idx: number) =>
+        normalizeRawAIQuestionItem(p, idx, {
+          requestedDifficulty: difficulty,
+          assignedSlot: hasSlotPlan ? slotPlan!.slots[idx] : undefined,
+          topicFallback,
+          effectiveChunks,
+          allowShortAnswer: allowSA,
+        })
+      )
+      .filter((q): q is Question => q !== null);
 
     // Garantizar que un lote mixto con plan de slots no quede monocorde en una sola dificultad
     if (difficulty === 'mixed' && hasSlotPlan && mappedQuestions.length >= 3) {
@@ -6050,26 +6824,22 @@ Genera el JSON estricto:`;
       }
     }
 
-    // Auditoría determinista + Auditoría semántica/lógica con IA sobre todo el bloque
+    // Auditoría determinista + Auditoría semántica/lógica condicional (A2: solo cuando hay rechazos, escasez o cuota sana)
     const preAudit = auditAndFilterGeneratedQuestions(mappedQuestions);
-    const auditedQuestions =
-      customOptions?.enableSemanticAudit !== false && mappedQuestions.length > 0
-        ? await verifyAndRefineQuestionBatchWithAI(
-            preAudit.valid,
-            preAudit.rejected,
-            sourceRepresentation,
-            difficulty === 'mixed' ? 'medium' : difficulty,
-            effectiveChunks,
-            customOptions?.allowedTypes
-          )
-        : preAudit.valid.length >= Math.min(2, effectiveCount)
-        ? preAudit.valid
-        : await auditAndSelfCorrectQuestionsWithSameAI(
-            mappedQuestions,
-            sourceRepresentation,
-            difficulty === 'mixed' ? 'medium' : difficulty,
-            effectiveChunks
-          );
+    const shouldRunSemanticAudit =
+      customOptions?.enableSemanticAudit !== false &&
+      (preAudit.rejected.length > 0 || preAudit.valid.length < Math.min(3, Math.ceil(effectiveCount * 0.6))) &&
+      !getGroqQuotaGateStatus(false).allInCooldown;
+    const auditedQuestions = shouldRunSemanticAudit
+      ? await verifyAndRefineQuestionBatchWithAI(
+          preAudit.valid,
+          preAudit.rejected,
+          sourceRepresentation,
+          difficulty === 'mixed' ? 'medium' : difficulty,
+          effectiveChunks,
+          customOptions?.allowedTypes
+        )
+      : preAudit.valid;
     const groundingSource = `${sourceRepresentation}\n${(effectiveChunks || []).map(c => c.text).join('\n')}`;
     const groundedQuestions = auditedQuestions.filter(q => {
       const ok = isQuestionGroundedInSourceText(q, groundingSource);
@@ -6392,7 +7162,7 @@ export async function generateInitialFastKitBatch(
 
   onProgress?.('Sintetizando y auditando primer bloque de preguntas de alta calidad...');
 
-  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard', 'easy', 'medium', 'hard'];
+  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'easy', 'easy', 'medium', 'medium', 'hard'];
   const slotPlan = poolChunks.length > 0
     ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 5400)
     : undefined;
@@ -6420,17 +7190,24 @@ export async function generateInitialFastKitBatch(
     }
   );
 
-  // Garantía de mínimo saludable (top-up anti-1-pregunta cuando el 1.er lote queda truncado o filtrado)
-  const minHealthyInitial = Math.min(4, initialCount);
-  for (let topUpPass = 0; topUpPass < 2 && safeInitial.length < minHealthyInitial; topUpPass++) {
-    const missingCount = Math.min(4, initialCount - safeInitial.length);
+  // Garantía de mínimo saludable: máximo 1 pasada de refuerzo y SOLO si quedan < 3 preguntas y hay ruta Groq sana
+  for (let topUpPass = 0; topUpPass < 1 && safeInitial.length < 3 && !getGroqQuotaGateStatus(true).allInCooldown; topUpPass++) {
+    const missingCount = Math.min(4, Math.max(1, initialCount - safeInitial.length));
+    const countDiffNow = (d: 'easy' | 'medium' | 'hard') =>
+      safeInitial.filter(q => (q.difficulty || 'easy') === d).length;
+    const topUpSchedule: Array<'easy' | 'medium' | 'hard'> = [];
+    for (let k = countDiffNow('easy'); k < 3 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('easy');
+    for (let k = countDiffNow('medium'); k < 2 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('medium');
+    for (let k = countDiffNow('hard'); k < 1 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('hard');
+    while (topUpSchedule.length < missingCount) topUpSchedule.push('easy');
+
     const coveredNow = new Set<string>(
       safeInitial.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
     );
     const existingTopics = safeInitial.map(q => q.topic).filter(Boolean);
     const existingStems = safeInitial.map(q => q.question.slice(0, 90)).filter(Boolean);
     const topUpPlan = poolChunks.length > 0
-      ? buildPerQuestionChunkPlan(poolChunks, missingCount, coveredNow, ['easy', 'medium', 'hard'], 4200)
+      ? buildPerQuestionChunkPlan(poolChunks, missingCount, coveredNow, topUpSchedule, 4200)
       : undefined;
 
     onProgress?.(`Completando bloque inicial (${safeInitial.length}/${initialCount} preguntas válidas)...`);
@@ -6469,47 +7246,50 @@ export async function generateInitialFastKitBatch(
     }
   }
 
-  // Equilibrar niveles cuando el bloque tiene >= 4 preguntas (evita Nivel 1 con 1 sola pregunta)
-  if (safeInitial.length >= 6) {
+  // Rebalanceo final sin duplicar: >=3 easy / >=2 medium / >=1 hard (>=6 preguntas) o >=3 easy / >=1 medium (4-5 preguntas)
+  const rebalanceInitialDifficulties = (
+    items: Question[],
+    targetMin: Record<'easy' | 'medium' | 'hard', number>
+  ): Question[] => {
+    const out = items.map(q => ({ ...q }));
     const levels: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
-    const counts = () => ({
-      easy: safeInitial.filter(q => (q.difficulty || 'easy') === 'easy').length,
-      medium: safeInitial.filter(q => q.difficulty === 'medium').length,
-      hard: safeInitial.filter(q => q.difficulty === 'hard').length,
-    });
-    const minPerLevel = 2;
-    for (const missingLevel of levels) {
-      while (counts()[missingLevel] < minPerLevel) {
-        const current = counts();
-        const donor = levels.reduce((a, b) => (current[a] >= current[b] ? a : b));
-        if (current[donor] <= minPerLevel) break;
-        const donorIdx = safeInitial.findIndex(q => (q.difficulty || 'easy') === donor);
-        if (donorIdx === -1) break;
-        safeInitial[donorIdx].difficulty = missingLevel;
-      }
-    }
-  } else if (safeInitial.length >= 4) {
-    const countDiff = (d: 'easy' | 'medium' | 'hard') =>
-      safeInitial.filter(q => (q.difficulty || 'easy') === d).length;
-    while (countDiff('easy') < 2) {
-      const donorIdx = safeInitial.findIndex(q => (q.difficulty || 'easy') === (countDiff('hard') >= countDiff('medium') ? 'hard' : 'medium'));
-      if (donorIdx === -1) break;
-      safeInitial[donorIdx].difficulty = 'easy';
-    }
-    if (countDiff('medium') < 1) {
-      const donorIdx = safeInitial.findIndex(q => (q.difficulty || 'easy') === 'hard');
-      if (donorIdx !== -1) {
-        safeInitial[donorIdx].difficulty = 'medium';
-      }
-    }
-  }
+    const donorPreference: Array<'easy' | 'medium' | 'hard'> = ['hard', 'medium', 'easy'];
+    const countOf = (lvl: 'easy' | 'medium' | 'hard') =>
+      out.filter(q => (q.difficulty || 'easy') === lvl).length;
 
-  const coveredChunkIds = safeInitial
+    for (const neededLevel of levels) {
+      while (countOf(neededLevel) < targetMin[neededLevel]) {
+        let bestDonorLevel: 'easy' | 'medium' | 'hard' | null = null;
+        let bestSurplus = 0;
+        for (const candidate of donorPreference) {
+          const surplus = countOf(candidate) - targetMin[candidate];
+          if (surplus > bestSurplus) {
+            bestSurplus = surplus;
+            bestDonorLevel = candidate;
+          }
+        }
+        if (!bestDonorLevel) break;
+        const donorIdx = out.findIndex(q => (q.difficulty || 'easy') === bestDonorLevel);
+        if (donorIdx === -1) break;
+        out[donorIdx].difficulty = neededLevel;
+      }
+    }
+    return out;
+  };
+
+  const balancedInitial =
+    safeInitial.length >= 6
+      ? rebalanceInitialDifficulties(safeInitial, { easy: 3, medium: 2, hard: 1 })
+      : safeInitial.length >= 4
+      ? rebalanceInitialDifficulties(safeInitial, { easy: 3, medium: 1, hard: 0 })
+      : safeInitial;
+
+  const coveredChunkIds = balancedInitial
     .map(q => q.sourceChunkId)
     .filter((id): id is string => Boolean(id));
 
   return {
-    questions: safeInitial,
+    questions: balancedInitial,
     sections,
     coveredChunkIds,
   };
@@ -8942,6 +9722,15 @@ ${
     : `   - Expansión Fiel Inspirada en el Tema "${topicQuery.trim()}": El tema solicitado tiene escasa mención literal en el extracto. Formula preguntas y escenarios aplicados inspirados en "${topicQuery.trim()}" manteniendo coherencia absoluta con la disciplina, terminología, principios y postura del documento base, SIN contradecir ninguna afirmación del material ni derivar hacia materias ajenas.`
 }
 
+CAMPOS POR TIPO (CRÍTICO: incluye ÚNICAMENTE los campos específicos del "tipo" elegido; PROHIBIDO rellenar "oracion_plantilla", "pares_emparejamiento", "elementos_ordenados", "opciones_multiples", etc. en preguntas de otro tipo):
+   - Si tipo="multiple-choice": añade SOLO "opciones": {"A":"...","B":"...","C":"...","D":"..."} y "respuesta_correcta": "A"|"B"|"C"|"D".
+   - Si tipo="true-false": añade SOLO "opciones": {"A":"Verdadero","B":"Falso"} y "respuesta_correcta": "A"|"B".
+   - Si tipo="multi-select": añade SOLO "opciones_multiples": ["...","...","...","..."] e "indices_correctos": [0, 2].
+   - Si tipo="matching": añade SOLO "pares_emparejamiento": [{"termino":"...","definicion":"..."}].
+   - Si tipo="drag-drop": añade SOLO "oracion_plantilla" (con {0} y {1}), "huecos_correctos": ["...","..."] y "banco_palabras": ["..."].
+   - Si tipo="ordering": añade SOLO "elementos_ordenados": ["...","...","..."] y "pista_orden": "...".
+   - Si tipo="short-answer": añade SOLO "respuesta_modelo": "..." y "puntos_clave": ["...","..."].
+
 FORMATO DE SALIDA (JSON ÚNICAMENTE):
 {
   "tema_calibrado": "${topicQuery.trim() || 'Subtema evaluado'}",
@@ -8954,43 +9743,20 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
       "longitud_enunciado": "corto | medio_largo",
       "concepto_evaluado": "Subconcepto específico y granular evaluado (no repetir el tema general)",
       "contexto_o_enunciado": "Planteamiento del escenario o premisa.",
-      "pregunta": "¿Pregunta analítica o concepto específico?",
-      "opciones": {
-        "A": "Texto completo y sustantivo de la opción A",
-        "B": "Texto completo y sustantivo de la opción B",
-        "C": "Texto completo y sustantivo de la opción C",
-        "D": "Texto completo y sustantivo de la opción D"
-      },
+      "pregunta": "Enunciado completo directo en español",
+      "opciones": { "A": "...", "B": "...", "C": "...", "D": "..." },
       "respuesta_correcta": "A",
-      "opciones_multiples": [
-        "Texto detallado de la primera alternativa",
-        "Texto detallado de la segunda alternativa",
-        "Texto detallado de la tercera alternativa",
-        "Texto detallado de la cuarta alternativa"
-      ],
-      "indices_correctos": [0, 2],
-      "pares_emparejamiento": [
-        { "termino": "Concepto 1", "definicion": "Definición 1" },
-        { "termino": "Concepto 2", "definicion": "Definición 2" }
-      ],
-      "oracion_plantilla": "El {0} actúa sobre {1}.",
-      "huecos_correctos": ["término 1", "término 2"],
-      "banco_palabras": ["término 1", "término 2", "distractor 1", "distractor 2"],
-      "respuesta_modelo": "Respuesta modelo concisa (obligatoria si tipo es short-answer).",
-      "puntos_clave": ["Concepto clave 1", "Concepto clave 2"],
-      "elementos_ordenados": ["Paso 1 correcto", "Paso 2 correcto", "Paso 3 correcto"],
-      "pista_orden": "Criterio breve de ordenamiento (si tipo es ordering).",
       "cita_textual_exacta": "Oración o pasaje textual exacto del documento que sustenta la respuesta (o principio afín de referencia si el tema es complementario).",
       "verificacion_fidelidad": "Verificación explícita de que la respuesta marcada coincide con el documento y su polaridad (Verdadero/Falso o negativa) es coherente.",
       "retroalimentacion": {
         "busqueda_google": {
-          "consulta": "Ubicación del órgano de Corti y membrana basilar",
+          "consulta": "Consulta factual natural sobre el concepto",
           "tres_vinetas": [
-            "El órgano de Corti se ubica en la rampa media coclear directamente sobre la membrana basilar.",
-            "Sus células ciliadas internas y externas transforman las ondas líquidas de la endolinfa en impulsos acústicos.",
-            "No debe confundirse con la membrana tectoria (acoplada en la superficie superior) ni con el laberinto vestibular."
+            "Confirmación científica directa de la respuesta.",
+            "Principio causal o mecanismo que la sustenta.",
+            "Por qué fallan los distractores o errores comunes."
           ],
-          "termino_imagen": "Organ of Corti cochlea basilar membrane"
+          "termino_imagen": "palabras clave diagrama web"
         }
       }
     }
@@ -9001,6 +9767,7 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
   // Una sola pasada de calidad con asignación 1-a-1 por fragmento (evita 2 llamadas secuenciales lentas)
   const effectiveCount = hasSlotPlan ? slotPlan!.slots.length : targetTotal;
   const collectedQuestions: Question[] = [];
+  const loopRejected: Array<{ question: Question; reason: string }> = [];
   const accumulatedTopics: string[] = Array.from(new Set(excludedTopics || []));
   const accumulatedStems: string[] = Array.from(new Set(options?.existingStems || []));
 
@@ -9084,294 +9851,33 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
               ? parsed.items
               : null;
       if (parsedQuestions && parsedQuestions.length > 0) {
+        const inspiredExpansionAnchor =
+          !hasDirectMatch && topicQuery.trim()
+            ? `\n${topicQuery.trim()} ${options?.kitTitle || ''} ${options?.kitCategory || ''}`
+            : '';
+        const groundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}${inspiredExpansionAnchor}`;
+
         for (let pIdx = 0; pIdx < parsedQuestions.length; pIdx++) {
           const p = parsedQuestions[pIdx];
-          const detectedType = (p.tipo || p.type || '').toLowerCase();
-          const { idealAnswer: idealAnswerRaw, keyPoints: keyPointsRaw } = parseShortAnswerPayload(p);
-          let templateSentence = p.oracion_plantilla || p.templateSentence || undefined;
-          let blanksCorrect: string[] | undefined = Array.isArray(p.huecos_correctos)
-            ? p.huecos_correctos.map((h: any) => String(h).trim())
-            : (typeof p.huecos_correctos === 'string' && p.huecos_correctos.trim()
-                ? p.huecos_correctos.split(',').map((h: string) => h.trim())
-                : undefined);
-
-          let wordBank: string[] | undefined = Array.isArray(p.banco_palabras)
-            ? p.banco_palabras.map((w: any) => String(w).trim())
-            : (typeof p.banco_palabras === 'string' && p.banco_palabras.trim()
-                ? p.banco_palabras.split(',').map((w: string) => w.trim())
-                : undefined);
-
-          const hasPlaceholders = Boolean(
-            (p.pregunta && /\{\d+\}/.test(p.pregunta)) ||
-            (templateSentence && /\{\d+\}/.test(templateSentence))
-          );
-
-          const orderingItems = sanitizeRawOrderingItems(
-            p.elementos_ordenados ?? p.orderingItems ?? p.pasos_ordenados
-          );
-          const orderingHint =
-            typeof (p.pista_orden ?? p.orderingHint) === 'string' && String(p.pista_orden ?? p.orderingHint).trim().length > 0
-              ? String(p.pista_orden ?? p.orderingHint).trim()
-              : undefined;
-          const isExplicitOrdering =
-            detectedType.includes('order') ||
-            detectedType.includes('orden') ||
-            detectedType.includes('secuenc');
-
-          let qType: Question['type'] = 'multiple-choice';
-
-          if (isExplicitOrdering && orderingItems && orderingItems.length >= 3) {
-            qType = 'ordering';
-          } else if (detectedType.includes('matching') || (Array.isArray(p.pares_emparejamiento) && p.pares_emparejamiento.length >= 2)) {
-            qType = 'matching';
-          } else if (
-            detectedType.includes('drag') ||
-            detectedType.includes('blanks') ||
-            detectedType.includes('huecos') ||
-            detectedType.includes('completar') ||
-            (templateSentence && blanksCorrect && blanksCorrect.length > 0) ||
-            (hasPlaceholders && (blanksCorrect || wordBank || detectedType.includes('drag')))
-          ) {
-            qType = 'drag-drop';
-          } else if (detectedType.includes('multi-select') || (Array.isArray(p.indices_correctos) && p.indices_correctos.length > 1)) {
-            qType = 'multi-select';
-          } else if (isExplicitShortAnswerType(detectedType) && (idealAnswerRaw.length >= 5 || keyPointsRaw.length > 0)) {
-            qType = 'short-answer';
-          } else if (orderingItems && orderingItems.length >= 3 && !Array.isArray(p.opciones_multiples)) {
-            qType = 'ordering';
-          } else {
-            qType = 'multiple-choice';
-          }
-
-          const optsObj = p.opciones || {};
-          const rawOptionsArray: string[] = qType === 'short-answer' || qType === 'ordering'
-            ? []
-            : Array.isArray(p.opciones_multiples) && p.opciones_multiples.length > 0
-              ? p.opciones_multiples.map((o: any) => String(o).trim())
-              : [
-                  String(optsObj.A || optsObj['a'] || '').trim(),
-                  String(optsObj.B || optsObj['b'] || '').trim(),
-                  String(optsObj.C || optsObj['c'] || '').trim(),
-                  String(optsObj.D || optsObj['d'] || '').trim(),
-                ].filter(o => o.length > 0);
-
-          const parsedRawCorrectIndex = qType === 'short-answer' || qType === 'ordering'
-            ? 0
-            : parseCorrectIndex(p.respuesta_correcta, rawOptionsArray, qType);
-
-          const filteredIndexMap = new Map<number, number>();
-          const optionsArray: string[] = [];
-          rawOptionsArray.forEach((rawOpt, origIdx) => {
-            const cleanedOpt = rawOpt.replace(/«/g, '"').replace(/»/g, '"').trim();
-            if (cleanedOpt && !/^(?:las|los)\s+siguientes:?$/i.test(cleanedOpt) && !cleanedOpt.endsWith(':')) {
-              filteredIndexMap.set(origIdx, optionsArray.length);
-              optionsArray.push(cleanedOpt);
-            }
+          const normalized = normalizeRawAIQuestionItem(p, pIdx, {
+            requestedDifficulty: difficulty,
+            assignedSlot: hasSlotPlan ? slotPlan!.slots[pIdx] : undefined,
+            scheduledType: currentBatchTypes[pIdx],
+            topicFallback: defaultTopic,
+            effectiveChunks,
+            allowShortAnswer: options?.allowShortAnswer === true,
           });
+          if (!normalized) continue;
 
-          const hasMultipleOptions = (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= 3) ||
-            Boolean(optsObj.C || optsObj['c'] || optsObj.D || optsObj['d']);
-          const isSelectionPrompt = /\b(cu[aá]l(es)? de (las|los)|selecciona|indica|señala (la|el|cu[aá]l)|de las siguientes|de los siguientes|de las alternativas|todas las siguientes)\b/i.test(String(p.pregunta || ''));
+          const repairedQ: Question = {
+            ...normalized,
+            id: `q-calibrated-lvl${level}-${Date.now()}-${collectedQuestions.length}-${Math.random().toString(36).slice(2, 6)}`,
+            difficulty,
+          };
 
-          if (
-            qType !== 'short-answer' &&
-            qType !== 'ordering' &&
-            (detectedType === 'true-false' || detectedType === 'verdadero-falso' || detectedType === 'true/false' || detectedType === 'verdadero_falso') &&
-            !hasMultipleOptions &&
-            !isSelectionPrompt
-          ) {
-            qType = 'true-false';
-          }
-
-          const correctIndex = qType === 'short-answer' || qType === 'ordering'
-            ? 0
-            : qType === 'true-false'
-            ? parseCorrectIndex(p.respuesta_correcta, ['Verdadero', 'Falso'], 'true-false')
-            : parsedRawCorrectIndex >= 0 && filteredIndexMap.has(parsedRawCorrectIndex)
-            ? filteredIndexMap.get(parsedRawCorrectIndex)!
-            : -1;
-
-          let finalOptions = optionsArray;
-          let finalCorrectIndex = correctIndex;
-          if (qType === 'multiple-choice') {
-            const balanced = shuffleOptionsWithEqualProbability(optionsArray, correctIndex);
-            finalOptions = balanced.options;
-            finalCorrectIndex = balanced.correctIndex;
-          }
-
-          let rawPregunta = stripMetaDocumentReferences(
-            String(p.pregunta || '').trim()
-              .replace(/«/g, '"')
-              .replace(/»/g, '"')
-              .replace(/^Análisis Crítico:\s*Evalúa la rigurosidad conceptual de la siguiente proposición:\s*/i, '')
-              .replace(/^Análisis Crítico:\s*Evalúa si la siguiente proposición es fidedigna o incurre en error conceptual:\s*/i, '')
-              .replace(/^Evalúa la veracidad de la siguiente afirmación fundamental(?:\s+según el texto)?:\s*/i, '')
-              .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
-          );
-
-          if (qType === 'true-false') {
-            const match = rawPregunta.match(/¿Cuál de las siguientes opciones describe con mayor precisión a\s*["“](.+?)["”]\??/i);
-            if (match && match[1]) {
-              rawPregunta = `"${match[1].trim()}"`;
-            }
-          }
-
-          const contexto = stripMetaDocumentReferences(
-            String(p.contexto_o_enunciado || '').trim()
-              .replace(/«/g, '"')
-              .replace(/»/g, '"')
-          );
-
-          const isCase = Boolean(
-            p.longitud_enunciado === 'extenso_caso' ||
-            p.longitud_enunciado === 'medio_largo' ||
-            /\b(caso\s+(clínico|práctico|jurídico|real)|supuesto\s+de\s+hecho|paciente\s+de|viñeta\s+clínica|escenario\s+práctico)\b/i.test(`${contexto} ${rawPregunta}`)
-          );
-
-          let fullQuestion = combineCaseContextAndQuestion(contexto, rawPregunta, isCase);
-
-          if (qType === 'drag-drop') {
-            if (!templateSentence && /\{\d+\}/.test(fullQuestion)) {
-              templateSentence = fullQuestion;
-            }
-            if (/\{\d+\}/.test(fullQuestion)) {
-              const topicLabel = p.concepto_evaluado ? ` sobre **${String(p.concepto_evaluado).trim()}**` : '';
-              fullQuestion = `Completa los espacios en blanco${topicLabel} del siguiente enunciado:`;
-            }
-            if (templateSentence) {
-              const slotMatches = templateSentence.match(/\{\d+\}/g);
-              const numSlots = slotMatches ? slotMatches.length : 0;
-              if (numSlots > 0) {
-                if (!blanksCorrect || blanksCorrect.length === 0) {
-                  if (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= numSlots) {
-                    blanksCorrect = p.opciones_multiples.slice(0, numSlots);
-                  }
-                } else if (blanksCorrect.length === 1 && numSlots > 1) {
-                  blanksCorrect = Array(numSlots).fill(blanksCorrect[0]);
-                } else if (blanksCorrect.length < numSlots) {
-                  while (blanksCorrect.length < numSlots) {
-                    blanksCorrect.push(blanksCorrect[blanksCorrect.length - 1]);
-                  }
-                }
-              }
-            }
-            const initialBank: string[] = Array.isArray(wordBank) ? [...wordBank] : [];
-            const finalWordBank: string[] = [];
-
-            const neededCounts = new Map<string, number>();
-            (blanksCorrect || []).forEach(b => {
-              if (b) {
-                const key = String(b).trim().toLowerCase();
-                neededCounts.set(key, (neededCounts.get(key) || 0) + 1);
-              }
-            });
-
-            const initialCounts = new Map<string, number>();
-            initialBank.forEach(item => {
-              if (item) {
-                const key = String(item).trim().toLowerCase();
-                initialCounts.set(key, (initialCounts.get(key) || 0) + 1);
-                finalWordBank.push(String(item).trim());
-              }
-            });
-
-            neededCounts.forEach((needed, key) => {
-              const current = initialCounts.get(key) || 0;
-              if (current < needed) {
-                const originalVal = (blanksCorrect || []).find(b => b && String(b).trim().toLowerCase() === key) || key;
-                for (let i = 0; i < (needed - current); i++) {
-                  finalWordBank.push(String(originalVal).trim());
-                }
-              }
-            });
-
-            const distractorsPool = ['primario', 'secundario', 'crónico', 'agudo', 'sistémico', 'local', 'benigno', 'patológico'];
-            for (const dist of distractorsPool) {
-              if (finalWordBank.length >= ((blanksCorrect?.length || 2) + 2)) break;
-              if (!finalWordBank.some(w => w.toLowerCase() === dist.toLowerCase())) {
-                finalWordBank.push(dist);
-              }
-            }
-            wordBank = finalWordBank.sort(() => Math.random() - 0.5);
-          }
-
-          fullQuestion = enforceQuestionLengthLimit(fullQuestion, isCase);
-
-          const matchingPairs = sanitizeRawMatchingPairs(p.pares_emparejamiento);
-
-          const correctIndices = Array.isArray(p.indices_correctos)
-            ? parseCorrectIndices(p.indices_correctos, optionsArray)
-            : undefined;
-
-          const correctAnswerString = buildFormatAwareAnswerSummary({
-            qType,
-            options: finalOptions,
-            correctIndex: finalCorrectIndex,
-            correctIndices,
-            matchingPairs,
-            orderingItems: qType === 'ordering' ? orderingItems : undefined,
-            templateSentence,
-            blanksCorrect,
-            rawCorrectFlag: p.respuesta_correcta,
-            idealAnswer: qType === 'short-answer' ? idealAnswerRaw : undefined,
-          });
-
-          const sourceExcerpt: string | undefined = typeof p.cita_textual_exacta === 'string' && p.cita_textual_exacta.trim().length >= 10
-            ? p.cita_textual_exacta.trim()
-            : undefined;
-
-          const query = String(
-            p.retroalimentacion?.busqueda_google?.consulta ||
-            (p.concepto_evaluado ? `${p.concepto_evaluado}` : p.pregunta || defaultTopic || 'Fundamento conceptual')
-          ).trim();
-
-          const distractors = finalOptions ? finalOptions.filter((_, idx) => idx !== finalCorrectIndex) : [];
-
-          const { explanation, googleOverview } = formatTheaSearchOverview(p.retroalimentacion, query, {
-            question: fullQuestion,
-            correctAnswer: correctAnswerString,
-            topic: defaultTopic,
-            concept: p.concepto_evaluado,
-            sourceExcerpt,
-            distractors,
-            options: finalOptions,
-            type: qType,
-          });
-
-          const repairedQ = bindQuestionRagMetadata(
-            {
-              id: `q-calibrated-lvl${level}-${Date.now()}-${collectedQuestions.length}-${Math.random().toString(36).slice(2, 6)}`,
-              type: qType,
-              difficulty,
-              topic: String(p.concepto_evaluado || defaultTopic).trim(),
-              question: fullQuestion || 'Pregunta calibrada de alta exigencia.',
-              options: qType === 'true-false' ? ['Verdadero', 'Falso'] : (qType === 'short-answer' || qType === 'ordering') ? [] : finalOptions,
-              correctIndex: finalCorrectIndex,
-              correctIndices,
-              matchingPairs,
-              orderingItems: qType === 'ordering' ? orderingItems : undefined,
-              orderingHint: qType === 'ordering' ? orderingHint : undefined,
-              templateSentence,
-              blanksCorrect,
-              wordBank,
-              idealAnswer: qType === 'short-answer' ? idealAnswerRaw : undefined,
-              keyPoints: qType === 'short-answer' && keyPointsRaw.length > 0 ? keyPointsRaw : undefined,
-              explanation,
-              googleOverview,
-              sourceChunkId: p.chunk_id_origen || (hasSlotPlan ? slotPlan!.slots[pIdx]?.chunk.id : undefined) || undefined,
-              sourceExcerpt,
-            },
-            effectiveChunks
-          );
-
-          const auditedSingle = auditAndFilterGeneratedQuestions([repairedQ]).valid;
-          const inspiredExpansionAnchor =
-            !hasDirectMatch && topicQuery.trim()
-              ? `\n${topicQuery.trim()} ${options?.kitTitle || ''} ${options?.kitCategory || ''}`
-              : '';
-          const groundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}${inspiredExpansionAnchor}`;
-          if (auditedSingle.length > 0) {
-            const candidateValid = auditedSingle[0];
+          const singleAudit = auditAndFilterGeneratedQuestions([repairedQ]);
+          if (singleAudit.valid.length > 0) {
+            const candidateValid = singleAudit.valid[0];
             if (isQuestionGroundedInSourceText(candidateValid, groundingSource)) {
               collectedQuestions.push(candidateValid);
               if (candidateValid.topic) accumulatedTopics.push(candidateValid.topic);
@@ -9381,6 +9887,8 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
             } else {
               console.warn(`[generateTargetedPedagogicalQuestions] Pregunta descartada por falta de anclaje con la materia (${candidateValid.id}): ${candidateValid.question}`);
             }
+          } else if (singleAudit.rejected.length > 0) {
+            loopRejected.push(...singleAudit.rejected);
           }
         }
       }
@@ -9393,7 +9901,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
     }
   }
 
-  if (collectedQuestions.length === 0) {
+  if (collectedQuestions.length === 0 && (loopRejected.length === 0 || getGroqQuotaGateStatus(false).allInCooldown)) {
     throw new Error('El modelo de IA no devolvió preguntas válidas en el formato esperado.');
   }
 
@@ -9409,29 +9917,26 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
   const candidatesForAudit = targetTypes.length > 0 ? targetTypes : collectedQuestions;
 
   const preAudit = auditAndFilterGeneratedQuestions(candidatesForAudit);
-  const auditedBatch =
-    options?.enableSemanticAudit !== false && candidatesForAudit.length > 0
-      ? await verifyAndRefineQuestionBatchWithAI(
-          preAudit.valid,
-          preAudit.rejected,
-          sourceRepresentation,
-          difficultyMap[level],
-          effectiveChunks,
-          {
-            multipleChoice: options?.allowMultipleChoice !== false,
-            trueFalse: options?.allowTrueFalse !== false,
-            practical: options?.allowPractical !== false,
-            shortAnswer: options?.allowShortAnswer === true,
-          }
-        )
-      : preAudit.valid.length >= Math.min(3, targetTotal)
-      ? preAudit.valid
-      : await auditAndSelfCorrectQuestionsWithSameAI(
-          candidatesForAudit,
-          sourceRepresentation,
-          difficultyMap[level],
-          effectiveChunks
-        );
+  const combinedRejected = [...preAudit.rejected, ...loopRejected];
+  const shouldRunSemanticAudit =
+    options?.enableSemanticAudit !== false &&
+    (combinedRejected.length > 0 || preAudit.valid.length < Math.min(3, Math.ceil(effectiveCount * 0.6))) &&
+    !getGroqQuotaGateStatus(false).allInCooldown;
+  const auditedBatch = shouldRunSemanticAudit
+    ? await verifyAndRefineQuestionBatchWithAI(
+        preAudit.valid,
+        combinedRejected,
+        sourceRepresentation,
+        difficultyMap[level],
+        effectiveChunks,
+        {
+          multipleChoice: options?.allowMultipleChoice !== false,
+          trueFalse: options?.allowTrueFalse !== false,
+          practical: options?.allowPractical !== false,
+          shortAnswer: options?.allowShortAnswer === true,
+        }
+      )
+    : preAudit.valid;
   const finalInspiredAnchor =
     !hasDirectMatch && topicQuery.trim()
       ? `\n${topicQuery.trim()} ${options?.kitTitle || ''} ${options?.kitCategory || ''}`
