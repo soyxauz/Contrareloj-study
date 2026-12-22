@@ -1,4 +1,4 @@
-import type { StudyKit, DocumentAsset, User, PodcastEpisode, PodcastSettings, SmartStudySessionState, FlashcardProgressState, Question } from '../types';
+import type { StudyKit, DocumentAsset, User, PodcastEpisode, PodcastSettings, SmartStudySessionState, FlashcardProgressState } from '../types';
 import { authService } from './authService';
 import { flashcardProgressService } from './flashcardProgressService';
 import {
@@ -20,6 +20,7 @@ import {
   registerDriveAssetDownloader,
   safeLocalStorageSetItem,
   hydrateKitAssets,
+  stripAssetDataUrlsFromKit,
   unrecordDeletedKitId
 } from './storageService';
 import { isSmoothScrollActive } from '../utils/smoothScroll';
@@ -36,8 +37,17 @@ import {
   type CustomMateria
 } from './materiaService';
 import { getStoredTheme, getStoredThemeUpdatedAt, setStoredTheme } from './themeService';
-import { compressAssetsForSharing } from '../utils/imageCompressor';
-import { sanitizeImportedKit } from '../utils/urlSafety';
+import {
+  SHARED_KIT_SCHEMA_VERSION,
+  MAX_ASSET_ZIP_PART_BYTES,
+  buildCleanBaseKitPayload,
+  packAssetsIntoZipParts,
+  unpackAssetZipParts,
+  parseOfflineCrkitFile,
+  reconstructBaseKitForRecipient,
+  type SharedKitManifestV3,
+  type SharePackageStats,
+} from '../utils/kitSharePackage';
 
 export type DriveSyncStatus = 'idle' | 'syncing' | 'synced' | 'error' | 'unlinked' | 'needs_client_id' | 'needs_reauth';
 
@@ -2081,6 +2091,122 @@ export const googleDriveService = {
   },
 
   /**
+   * Sube o actualiza un archivo binario (ej. paquete ZIP de imágenes) en Google Drive.
+   */
+  async uploadOrUpdateBinary(
+    token: string,
+    folderId: string,
+    fileName: string,
+    bytes: Uint8Array,
+    mimeType: string = 'application/zip'
+  ): Promise<string> {
+    const existing = await this.findFileInFolder(token, folderId, fileName);
+    const payloadBlob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: mimeType });
+
+    if (existing) {
+      const updateUrl = `https://www.googleapis.com/upload/drive/v3/files/${existing.id}?uploadType=media&fields=id,modifiedTime`;
+      const res = await fetch(updateUrl, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': mimeType,
+        },
+        body: payloadBlob,
+      });
+
+      if (!res.ok) {
+        if (res.status === 401) {
+          this.clearAccessToken();
+          throw new Error('TOKEN_EXPIRED_401');
+        }
+        throw new Error(`Error al actualizar binario ${fileName} en Drive (${res.status})`);
+      }
+      try {
+        const resData = await res.json();
+        recordUploadServerModifiedTime(resData?.modifiedTime);
+      } catch {}
+      return existing.id;
+    }
+
+    const metadata = {
+      name: fileName,
+      parents: [folderId],
+      mimeType,
+    };
+
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json; charset=UTF-8' }));
+    form.append('file', payloadBlob, fileName);
+
+    const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body: form,
+    });
+
+    if (!res.ok) {
+      if (res.status === 401) {
+        this.clearAccessToken();
+        throw new Error('TOKEN_EXPIRED_401');
+      }
+      throw new Error(`Error al subir binario ${fileName} a Drive (${res.status})`);
+    }
+
+    const data = await res.json();
+    recordUploadServerModifiedTime(data?.modifiedTime);
+    return data.id;
+  },
+
+  /**
+   * Asigna permiso público de solo lectura (anyone: reader) a un archivo compartido en Drive.
+   */
+  async setFilePublicReadable(token: string, fileId: string): Promise<boolean> {
+    try {
+      const permRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions?supportsAllDrives=true`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          role: 'reader',
+          type: 'anyone',
+          allowFileDiscovery: false,
+        }),
+      });
+      if (!permRes.ok) {
+        console.warn('[GoogleDriveService] Aviso de permiso público de Drive:', await permRes.text());
+        return false;
+      }
+      return true;
+    } catch (permErr) {
+      console.warn('[GoogleDriveService] Aviso asignando permiso público de Drive:', permErr);
+      return false;
+    }
+  },
+
+  /**
+   * Descarga un archivo binario desde Google Drive con el token OAuth activo.
+   */
+  async downloadBinaryFromDrive(token: string, fileId: string): Promise<Uint8Array> {
+    const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      if (res.status === 401) {
+        this.clearAccessToken();
+        throw new Error('TOKEN_EXPIRED_401');
+      }
+      throw new Error(`Error descargando binario de Drive (${res.status})`);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  },
+
+  /**
    * Sube una imagen individual a la subcarpeta 'assets/' de Drive de forma directa sin búsquedas redundantes.
    */
   async uploadAssetDirectly(token: string, assetsFolderId: string, asset: DocumentAsset, retries = 2): Promise<string | null> {
@@ -3825,22 +3951,17 @@ export const googleDriveService = {
   },
 
   /**
-   * Sube un kit de estudio a Google Drive con permisos públicos de lectura y genera un enlace
-   * jerárquico compartible para cualquier otro usuario de ContraReloj+.
-   * Comparte exclusivamente el contenido base en el cual está basado el kit (documentos, apuntes,
-   * fragmentos, imágenes y flashcards), excluyendo la guía de estudio pre-redactada y las preguntas
-   * previas de Smart Study.
-   *
-   * Además incorpora doble canal resiliente: comprime el contenido base e inserta el parámetro &sk=
-   * en la URL para garantizar importación instantánea (0ms) inmune a errores 404 o restricciones
-   * corporativas/universitarias de Google Workspace.
+   * Sube la base limpia de un kit (sin preguntas/guía/podcast previos) como paquete dividido en Google Drive:
+   * - Manifiesto JSON ligero (esquema v3, solo metadatos de activos).
+   * - Partes binarias ZIP WebP/JPEG (<= 3.0 MB c/u) con todas las imágenes comprimidas.
+   * Devuelve el enlace corto `/s/:fileId` y estadísticas del paquete.
    */
   async shareKitPublicly(
     kit: StudyKit,
     _mode?: string,
     _subtopic?: string,
     onProgress?: (statusText: string) => void
-  ): Promise<{ shareUrl: string; fileId: string }> {
+  ): Promise<{ shareUrl: string; fileId: string; stats: SharePackageStats }> {
     onProgress?.('Verificando acceso a Google Drive...');
     let token = this.getValidAccessToken();
     if (!token && this.isLinked()) {
@@ -3858,8 +3979,8 @@ export const googleDriveService = {
     const rootFolderId = await this.getOrCreateFolder(token, DRIVE_ROOT_FOLDER);
     const sharedFolderId = await this.getOrCreateFolder(token, 'shared_kits', rootFolderId);
 
-    // 2. Preparar el payload del kit basado exclusivamente en su contenido original con imágenes hidratadas
-    onProgress?.('Preparando material y documentos...');
+    // 2. Hidratar imágenes desde IndexedDB/Drive antes de empaquetar
+    onProgress?.('Preparando material base e imágenes...');
     let hydratedKit = kit;
     try {
       hydratedKit = await hydrateKitAssets(kit);
@@ -3867,70 +3988,76 @@ export const googleDriveService = {
       console.warn('[GoogleDriveService] Aviso hidratando activos para compartir:', e);
     }
 
-    let sharedAssets = hydratedKit.assets || kit.assets || [];
-    if (sharedAssets.length > 0) {
-      onProgress?.(`Optimizando ${sharedAssets.length} imágenes para enlace rápido...`);
-      try {
-        sharedAssets = await compressAssetsForSharing(sharedAssets, (done, total) => {
-          onProgress?.(`Optimizando imágenes para compartir (${done}/${total})...`);
-        });
-      } catch (compErr) {
-        console.warn('[GoogleDriveService] Aviso optimizando imágenes para compartir:', compErr);
+    const now = Date.now();
+    const { kit: cleanBaseKit } = buildCleanBaseKitPayload(hydratedKit, now);
+    const rawAssets = Array.isArray(hydratedKit.assets) ? hydratedKit.assets : [];
+
+    // 3. Comprimir y empaquetar imágenes en partes ZIP binarias (<= 3.0 MB c/u)
+    let assetPackFileIds: string[] = [];
+    let packedTotalBytes = 0;
+    let packedAssetCount = 0;
+    let partCount = 0;
+
+    if (rawAssets.some((a) => a?.dataUrl)) {
+      onProgress?.(`Optimizando ${rawAssets.length} imágenes para enlace ligero...`);
+      const packed = await packAssetsIntoZipParts(rawAssets, MAX_ASSET_ZIP_PART_BYTES, (done, total) => {
+        onProgress?.(`Comprimiendo imágenes (${done}/${total})...`);
+      });
+
+      cleanBaseKit.assets = packed.manifestAssetMeta;
+      packedTotalBytes = packed.totalBytes;
+      packedAssetCount = packed.packedAssetCount;
+      partCount = packed.parts.length;
+
+      if (packed.parts.length > 0) {
+        assetPackFileIds = new Array(packed.parts.length);
+        let nextIdx = 0;
+        let uploadedParts = 0;
+        const UPLOAD_CONCURRENCY = 3;
+
+        const uploadWorker = async () => {
+          while (nextIdx < packed.parts.length) {
+            const idx = nextIdx++;
+            const partBytes = packed.parts[idx];
+            const partName = `contrareloj_shared_assets_${kit.id}_p${idx + 1}.zip`;
+            const partFileId = await this.uploadOrUpdateBinary(token, sharedFolderId, partName, partBytes, 'application/zip');
+            await this.setFilePublicReadable(token, partFileId);
+            assetPackFileIds[idx] = partFileId;
+            uploadedParts++;
+            onProgress?.(`Subiendo paquete de imágenes (${uploadedParts}/${packed.parts.length})...`);
+          }
+        };
+
+        await Promise.all(
+          Array.from({ length: Math.min(UPLOAD_CONCURRENCY, packed.parts.length) }, () => uploadWorker())
+        );
       }
     }
 
-    const contentBasedKit: StudyKit = {
-      id: kit.id,
-      title: kit.title,
-      description: kit.description,
-      category: kit.category,
-      icon: kit.icon,
-      color: kit.color,
-      sourceText: kit.sourceText,
-      sourceMaterials: kit.sourceMaterials,
-      chunks: kit.chunks,
-      assets: sharedAssets,
-      flashcards: kit.flashcards,
-      podcast: null,
-      updatedAt: kit.updatedAt || Date.now(),
-      // Preservar guía de estudio y preguntas pedagógicas generadas con sus justificaciones ricas
-      studyGuideMarkdown: kit.studyGuideMarkdown || '',
-      questions: kit.questions || [],
+    // 4. Construir manifiesto JSON ligero v3 (sin base64 de imágenes)
+    const manifest: SharedKitManifestV3 = {
+      version: SHARED_KIT_SCHEMA_VERSION,
+      kit: cleanBaseKit,
+      sharedAt: now,
+      ownerName: currentState.userName || 'Usuario de ContraReloj+',
+      baseOnly: true,
+      assetCount: packedAssetCount,
+      assetPackFileIds,
+      assetPackPartCount: partCount,
+      embeddedPartNames: [],
+      totalAssetBytes: packedTotalBytes,
     };
+
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest)).length;
     const fileName = `contrareloj_shared_kit_${kit.id}.json`;
 
-    // 3. Subir o actualizar el kit compartido
-    onProgress?.('Subiendo kit optimizado a Google Drive...');
-    const fileId = await this.uploadOrUpdateJson(token, sharedFolderId, fileName, {
-      version: 2,
-      kit: contentBasedKit,
-      sharedAt: Date.now(),
-      ownerName: currentState.userName || 'Usuario de ContraReloj+',
-    });
+    onProgress?.('Subiendo manifiesto ligero del kit...');
+    const fileId = await this.uploadOrUpdateJson(token, sharedFolderId, fileName, manifest);
 
-    // 4. Asignar permiso público en Drive (role: reader, type: anyone) con supportsAllDrives
-    onProgress?.('Generando permisos públicos en Google Drive...');
-    try {
-      const permRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions?supportsAllDrives=true`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          role: 'reader',
-          type: 'anyone',
-          allowFileDiscovery: false,
-        }),
-      });
-      if (!permRes.ok) {
-        console.warn('[GoogleDriveService] Aviso de permiso de Drive:', await permRes.text());
-      }
-    } catch (permErr) {
-      console.warn('[GoogleDriveService] Aviso asignando permiso público de Drive:', permErr);
-    }
+    onProgress?.('Habilitando acceso público al enlace...');
+    await this.setFilePublicReadable(token, fileId);
 
-    // 5. Registrar kit en el proxy de Vercel para resolución instantánea del enlace corto
+    // 5. Registrar manifiesto en caché del proxy para resolución instantánea
     onProgress?.('Sincronizando enlace corto rápido...');
     try {
       await fetch('/api/drive/shared', {
@@ -3941,35 +4068,141 @@ export const googleDriveService = {
         },
         body: JSON.stringify({
           fileId,
-          data: {
-            version: 2,
-            kit: contentBasedKit,
-            sharedAt: Date.now(),
-            ownerName: currentState.userName || 'Usuario de ContraReloj+',
-          },
+          data: manifest,
         }),
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(4500),
       });
     } catch (regErr) {
       console.warn('[GoogleDriveService] Aviso registrando kit en caché del proxy:', regErr);
     }
 
-    // 6. Construir el enlace corto nativo limpio: /s/:fileId
     const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173';
     const shareUrl = `${origin}/s/${fileId}`;
 
-    return { shareUrl, fileId };
+    return {
+      shareUrl,
+      fileId,
+      stats: {
+        manifestBytes,
+        assetCount: packedAssetCount,
+        assetZipParts: partCount,
+        totalAssetBytes: packedTotalBytes,
+        totalBytes: manifestBytes + packedTotalBytes,
+      },
+    };
   },
 
   /**
-   * Descarga o descomprime un kit de estudio compartido desde Google Drive o el payload de enlace seguro.
-   * Inicializa su progreso a 0% limpio (Nivel 1, 0 aciertos) y lo guarda en su biblioteca local.
-   * Soporta 3 capas de resiliencia:
-   * 1. Descompresión instantánea del parámetro URL 'sk' o hash '#sk=' (0ms, inmune a 404 y CORS).
-   * 2. Proxy de descarga segura sin CORS (/api/drive/shared?fileId=...).
-   * 3. Descarga directa con el token del usuario receptor (sin popups bloqueados).
+   * Finaliza la importación de un kit base independiente:
+   * - Remapea IDs y garantiza estado limpio al 0%.
+   * - Espera a que TODAS las imágenes se persistan en IndexedDB antes de devolver el kit.
+   * - Intenta generar de forma no bloqueante el primer lote de preguntas Smart Study si la IA está disponible.
+   * - NO llama pushKitImmediately internamente (el caller coordina una única subida con estado fresco).
    */
-  async importSharedKitFromDrive(fileId: string, currentUserId: string | null, compressedPayload?: string | null): Promise<StudyKit> {
+  async finalizeImportedBaseKit(
+    rawKit: unknown,
+    unpackedAssets: DocumentAsset[],
+    currentUserId: string | null,
+    onProgress?: (statusText: string) => void
+  ): Promise<StudyKit> {
+    const importedKit = reconstructBaseKitForRecipient(rawKit, unpackedAssets, { forceBaseOnly: true });
+    const now = importedKit.updatedAt || Date.now();
+    try {
+      unrecordDeletedKitId(importedKit.id);
+    } catch {}
+
+    const normalizedUserId = (!currentUserId || currentUserId === 'guest') ? null : currentUserId;
+
+    // 1. Resetear progreso de flashcards y SmartStudy a 0% limpio
+    try {
+      flashcardProgressService.saveFlashcardProgress(normalizedUserId, importedKit.id, {
+        version: 1,
+        kitId: importedKit.id,
+        masteryMap: {},
+        currentIdx: 0,
+        resetAt: now,
+        updatedAt: now,
+      });
+      authService.clearSmartStudySession(normalizedUserId, importedKit.id);
+    } catch (progErr) {
+      console.warn('[GoogleDriveService] Error reseteando progreso del kit importado:', progErr);
+    }
+
+    // 2. Persistir TODAS las imágenes en IndexedDB con await antes de retornar (elimina condición de carrera)
+    if (Array.isArray(importedKit.assets) && importedKit.assets.length > 0) {
+      const assetsWithData = importedKit.assets.filter((a) => Boolean(a.dataUrl));
+      if (assetsWithData.length > 0) {
+        onProgress?.(`Guardando ${assetsWithData.length} imágenes en tu biblioteca local...`);
+        await saveAssetsToIndexedDB(assetsWithData);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('thea_assets_synced'));
+        }
+      }
+    }
+
+    // 3. Generación inicial no fatal de Smart Study (si hay IA operativa y no está en pausa de cuota)
+    const hasUsableSource =
+      (importedKit.sourceText && importedKit.sourceText.trim().length >= 80) ||
+      (Array.isArray(importedKit.chunks) && importedKit.chunks.some((c) => c.text && c.text.trim().length >= 40));
+
+    if (hasUsableSource) {
+      try {
+        const aiMod = await import('./aiService');
+        const quota = aiMod.getGroqQuotaGateStatus(true);
+        if (aiMod.isAIWorking() && !quota.allInCooldown) {
+          onProgress?.('Preparando tus primeras preguntas personalizadas...');
+          const batchRes = await Promise.race([
+            aiMod.generateInitialFastKitBatch(
+              importedKit.sourceText || '',
+              importedKit.chunks,
+              undefined,
+              { title: importedKit.title, category: importedKit.category }
+            ),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 22000)),
+          ]);
+          if (batchRes && Array.isArray(batchRes.questions) && batchRes.questions.length > 0) {
+            importedKit.questions = batchRes.questions;
+          }
+        }
+      } catch (aiErr) {
+        console.warn('[GoogleDriveService] Aviso generando lote inicial de Smart Study (continuando con kit base):', aiErr);
+      }
+    }
+
+    // 4. Guardar localmente sin dataUrl pesados (las imágenes ya residen en IndexedDB)
+    const strippedForStorage = stripAssetDataUrlsFromKit(importedKit, false);
+    const existingKits = authService.getUserKits(normalizedUserId);
+    const nextKits = [strippedForStorage, ...existingKits.filter((k) => k.id !== importedKit.id)];
+    authService.saveUserKits(normalizedUserId, nextKits);
+    await authService.saveUserKitsAsync(normalizedUserId, nextKits);
+
+    return importedKit;
+  },
+
+  /**
+   * Importa un kit base compartido desde un archivo `.crkit` offline portátil.
+   */
+  async importKitFromCrkitFile(
+    file: File | Blob,
+    currentUserId: string | null,
+    onProgress?: (statusText: string) => void
+  ): Promise<StudyKit> {
+    onProgress?.('Leyendo paquete offline .crkit...');
+    const { manifest, unpackedAssets } = await parseOfflineCrkitFile(file);
+    return this.finalizeImportedBaseKit(manifest.kit, unpackedAssets, currentUserId, onProgress);
+  },
+
+  /**
+   * Descarga un kit de estudio compartido desde Google Drive o el payload de enlace seguro.
+   * Reconstruye la base limpia al 0% (con imágenes de partes ZIP binarias si existen).
+   */
+  async importSharedKitFromDrive(
+    fileId: string,
+    currentUserId: string | null,
+    compressedPayload?: string | null,
+    onProgress?: (statusText: string) => void
+  ): Promise<StudyKit> {
+    let rawManifest: Partial<SharedKitManifestV3> | null = null;
     let rawKit: StudyKit | null = null;
 
     // Obtener payload desde argumento, hash de la ventana o query search
@@ -3989,6 +4222,7 @@ export const googleDriveService = {
     // Capa 1: Si viene payload comprimido en la URL o hash, descomprimir inmediatamente (0ms)
     if (targetPayload && targetPayload.trim()) {
       try {
+        onProgress?.('Leyendo enlace rápido...');
         let base64 = decodeURIComponent(targetPayload.trim()).replace(/-/g, '+').replace(/_/g, '/');
         while (base64.length % 4 !== 0) {
           base64 += '=';
@@ -4003,6 +4237,7 @@ export const googleDriveService = {
           const text = await new Response(stream).text();
           const parsed = JSON.parse(text);
           if (parsed?.kit && parsed.kit.title) {
+            rawManifest = parsed;
             rawKit = parsed.kit;
           } else if (parsed?.title) {
             rawKit = parsed;
@@ -4013,11 +4248,12 @@ export const googleDriveService = {
       }
     }
 
-    // Capa 2: Si no vino payload comprimido o falló, consultar proxy de servidor sin restricciones de CORS (/api/drive/shared)
+    // Capa 2: Proxy de servidor sin restricciones de CORS (/api/drive/shared)
     if (!rawKit && fileId) {
       try {
+        onProgress?.('Descargando base del kit compartido...');
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000);
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
         const proxyRes = await fetch(`/api/drive/shared?fileId=${encodeURIComponent(fileId)}`, {
           signal: controller.signal,
         });
@@ -4026,7 +4262,12 @@ export const googleDriveService = {
           const proxyJson = await proxyRes.json();
           if (proxyJson?.success && proxyJson?.data) {
             const data = proxyJson.data;
-            rawKit = data.kit || data;
+            if (data?.kit) {
+              rawManifest = data;
+              rawKit = data.kit;
+            } else {
+              rawKit = data;
+            }
           }
         }
       } catch (proxyErr) {
@@ -4034,19 +4275,26 @@ export const googleDriveService = {
       }
     }
 
-    // Capa 3: Fallback con el token del usuario actual (NUNCA disparar popup interactivo en segundo plano)
+    // Capa 3: Fallback con el token del usuario actual (sin popups en segundo plano)
+    let cachedToken: string | null = null;
     if (!rawKit && fileId) {
-      let token = this.getValidAccessToken();
-      if (!token && this.isLinked()) {
+      cachedToken = this.getValidAccessToken();
+      if (!cachedToken && this.isLinked()) {
         try {
-          token = await this.attemptSilentTokenRefresh();
+          cachedToken = await this.attemptSilentTokenRefresh();
         } catch {}
       }
 
-      if (token) {
+      if (cachedToken) {
         try {
-          const rawData = await this.readJsonFromDrive<any>(token, fileId);
-          rawKit = rawData?.kit || rawData;
+          onProgress?.('Descargando manifiesto desde tu sesión de Google Drive...');
+          const rawData = await this.readJsonFromDrive<any>(cachedToken, fileId);
+          if (rawData?.kit) {
+            rawManifest = rawData;
+            rawKit = rawData.kit;
+          } else {
+            rawKit = rawData;
+          }
         } catch (readErr: any) {
           console.warn('[GoogleDriveService] Descarga directa de Drive falló:', readErr);
         }
@@ -4057,81 +4305,67 @@ export const googleDriveService = {
       throw new Error('No se pudo acceder al kit de Google Drive (código 404 o acceso restringido).');
     }
 
-    // Saneamiento estricto contra XSS/prototype pollution antes de persistir en biblioteca local o Drive
-    rawKit = sanitizeImportedKit(rawKit);
-
-    // 2. Asociar al usuario actual preservando las preguntas de alta calidad del kit compartido
-    const now = Date.now();
-    let questions: Question[] = Array.isArray(rawKit.questions) && rawKit.questions.length > 0
-      ? [...rawKit.questions]
+    // Descargar y desempaquetar partes binarias ZIP de imágenes si el manifiesto v3 las referencia
+    let unpackedAssets: DocumentAsset[] = [];
+    const partIds = Array.isArray(rawManifest?.assetPackFileIds)
+      ? rawManifest.assetPackFileIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
       : [];
 
-    // Solo generar preguntas si el kit compartido venía sin banco de preguntas
-    if (questions.length === 0) {
-      try {
-        const { generateKitQuestions } = await import('../engine/contentProcessor');
-        questions = generateKitQuestions(rawKit, 25);
-      } catch (genErr) {
-        console.warn('[GoogleDriveService] Aviso generando preguntas de kit:', genErr);
+    if (partIds.length > 0) {
+      onProgress?.(`Descargando imágenes (0/${partIds.length})...`);
+      const partBuffers: Array<Uint8Array | null> = new Array(partIds.length).fill(null);
+      let nextIdx = 0;
+      let doneCount = 0;
+      const DL_CONCURRENCY = 3;
+
+      const downloadWorker = async () => {
+        while (nextIdx < partIds.length) {
+          const i = nextIdx++;
+          const partId = partIds[i];
+          try {
+            const proxyRes = await fetch(`/api/drive/shared?fileId=${encodeURIComponent(partId)}&binary=1`, {
+              signal: AbortSignal.timeout(15000),
+            });
+            if (proxyRes.ok) {
+              const arr = new Uint8Array(await proxyRes.arrayBuffer());
+              if (arr.length > 4) {
+                partBuffers[i] = arr;
+              }
+            }
+          } catch (binErr) {
+            console.warn(`[GoogleDriveService] Proxy binario falló para parte ${i + 1}:`, binErr);
+          }
+
+          if (!partBuffers[i]) {
+            try {
+              if (!cachedToken) {
+                cachedToken = this.getValidAccessToken() || (this.isLinked() ? await this.attemptSilentTokenRefresh().catch(() => null) : null);
+              }
+              if (cachedToken) {
+                partBuffers[i] = await this.downloadBinaryFromDrive(cachedToken, partId);
+              }
+            } catch (drvErr) {
+              console.warn(`[GoogleDriveService] Fallback Drive binario falló para parte ${i + 1}:`, drvErr);
+            }
+          }
+
+          doneCount++;
+          onProgress?.(`Descargando imágenes (${doneCount}/${partIds.length})...`);
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(DL_CONCURRENCY, partIds.length) }, () => downloadWorker())
+      );
+
+      const validBuffers = partBuffers.filter((b): b is Uint8Array => Boolean(b));
+      if (validBuffers.length > 0) {
+        onProgress?.('Desempaquetando imágenes del kit...');
+        unpackedAssets = await unpackAssetZipParts(validBuffers);
       }
     }
 
-    // Generar un ID único nuevo e independiente para el receptor
-    const newKitId = `kit-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
-    try {
-      unrecordDeletedKitId(newKitId);
-    } catch {}
-
-    const importedKit: StudyKit = {
-      ...rawKit,
-      id: newKitId,
-      studyGuideMarkdown: rawKit.studyGuideMarkdown || '',
-      questions,
-      updatedAt: now,
-      isImported: true,
-    };
-
-    const normalizedUserId = (!currentUserId || currentUserId === 'guest') ? null : currentUserId;
-
-    // 3. Resetear el progreso de flashcards y SmartStudy a 0% limpio
-    try {
-      flashcardProgressService.saveFlashcardProgress(normalizedUserId, importedKit.id, {
-        version: 1,
-        kitId: importedKit.id,
-        masteryMap: {},
-        currentIdx: 0,
-        resetAt: now,
-        updatedAt: now,
-      });
-      authService.clearSmartStudySession(normalizedUserId, importedKit.id);
-    } catch (progErr) {
-      console.warn('[GoogleDriveService] Error reseteando progreso del kit importado:', progErr);
-    }
-
-    // 4. Guardar activos si existen en IndexedDB y notificar a la galería
-    if (Array.isArray(importedKit.assets) && importedKit.assets.length > 0) {
-      saveAssetsToIndexedDB(importedKit.assets).then(() => {
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('thea_assets_synced'));
-        }
-      }).catch(() => {});
-    }
-
-    // 5. Guardar en los kits del usuario receptor asegurando disponibilidad inmediata y persistencia
-    const existingKits = authService.getUserKits(normalizedUserId);
-    const nextKits = [importedKit, ...existingKits.filter(k => k.id !== importedKit.id)];
-    authService.saveUserKits(normalizedUserId, nextKits);
-    await authService.saveUserKitsAsync(normalizedUserId, nextKits);
-
-    // 6. Sincronizar automáticamente hacia su propio Google Drive
-    if (normalizedUserId) {
-      this.pushKitImmediately(normalizedUserId, importedKit, nextKits).catch((err) => {
-        console.warn('[GoogleDriveService] Error sincronizando kit importado en Drive:', err);
-      });
-      this.scheduleAutoSync(normalizedUserId, nextKits, 200);
-    }
-
-    return importedKit;
+    return this.finalizeImportedBaseKit(rawKit, unpackedAssets, currentUserId, onProgress);
   },
 
   /**

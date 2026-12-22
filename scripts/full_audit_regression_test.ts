@@ -36,6 +36,16 @@ import {
 import { cleanConceptTerm } from '../src/components/flashcards/flashcardSanitizer';
 import { extractGlossaryConcepts } from '../src/utils/glossaryExtractor';
 import { getCachedAccurateDefinitionSync } from '../src/services/conceptDefinitionService';
+import { sanitizeImportedKit } from '../src/utils/urlSafety';
+import {
+  buildCleanBaseKitPayload,
+  packAssetsIntoZipParts,
+  unpackAssetZipParts,
+  buildOfflineCrkitBlob,
+  parseOfflineCrkitFile,
+  reconstructBaseKitForRecipient,
+} from '../src/utils/kitSharePackage';
+import { buildStudyGuidePrintHtml, buildPdfFilename } from '../src/utils/studyGuidePdfExporter';
 import {
   estimateTurnDurationSecs,
   computeDialogueDurationSecs,
@@ -970,6 +980,206 @@ run('getGroqQuotaGateStatus returns valid clean status in Node environment witho
   assert.equal(status.cooldownUntilMs, 0);
 });
 
-if (!process.exitCode) {
-  console.log('\nALL FULL AUDIT REGRESSION TESTS PASSED');
+run('sanitizeImportedKit respects allowMetadataOnlyAssets flag and preserves chunks/sectionTitles', () => {
+  const raw = {
+    id: 'kit-meta-1',
+    title: 'Anatomía Cardíaca',
+    category: 'Anatomía',
+    sourceLanguage: 'es',
+    sectionTitles: { 0: 'Válvulas cardíacas' },
+    chunks: [{ id: 'c1', chunkIndex: 0, text: 'Las válvulas auriculoventriculares regulan el flujo.', tokenCount: 8, assetIds: ['img-1'] }],
+    assets: [{ id: 'img-1', type: 'image', caption: 'Válvula mitral' }],
+    flashcards: [],
+    questions: [],
+    studyGuideMarkdown: '',
+  };
+
+  const strict = sanitizeImportedKit(raw);
+  assert.equal(strict.assets?.length, 0);
+
+  const metaAllowed = sanitizeImportedKit(raw, { allowMetadataOnlyAssets: true });
+  assert.equal(metaAllowed.assets?.length, 1);
+  assert.equal(metaAllowed.assets?.[0].id, 'img-1');
+  assert.equal(metaAllowed.sourceLanguage, 'es');
+  assert.equal(metaAllowed.sectionTitles?.[0], 'Válvulas cardíacas');
+  assert.equal(metaAllowed.chunks?.length, 1);
+});
+
+run('buildCleanBaseKitPayload strips derived state, embeddings, dataUrls, and resets flashcard mastery', () => {
+  const kit: any = {
+    id: 'kit-sender-1',
+    title: 'Cardiología Clínica',
+    category: 'Medicina',
+    description: 'Base del curso',
+    icon: '❤️',
+    color: 'rose',
+    sourceText: 'Texto duplicado que debe omitirse porque chunks ya existe',
+    sourceMaterials: [{ id: 'm1', name: 'apunte.pdf', size: 1200, rawText: 'raw duplicado' }],
+    chunks: [
+      { id: 'c1', chunkIndex: 0, text: 'El gasto cardíaco es frecuencia por volumen sistólico.', tokenCount: 10, assetIds: ['a1'], embedding: [0.1, 0.2, 0.3] },
+    ],
+    assets: [
+      { id: 'a1', type: 'image', caption: 'Curva PV', dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' },
+    ],
+    flashcards: [
+      { id: 'f1', term: 'Gasto cardíaco', definition: 'FC x VS', mastery: 'mastered', sourceAsset: { id: 'a1', type: 'image', dataUrl: 'data:image/png;base64,AAAA' } },
+    ],
+    archivedFlashcards: [{ id: 'af1', term: 'Arch', definition: 'Old', mastery: 'known' }],
+    questions: [{ id: 'q1', question: 'Pregunta previa', difficulty: 'easy', topic: 'GC', explanation: 'Exp' }],
+    studyGuideMarkdown: '# Guía previa larga',
+    studyGuideDepth: 'ultra',
+    podcast: { id: 'p1', title: 'Pod', duration: '5:00', hosts: [], dialogue: [] },
+  };
+
+  const { kit: clean, assetIds } = buildCleanBaseKitPayload(kit, 1700000000000);
+  assert.deepEqual(assetIds, ['a1']);
+  assert.equal(clean.questions.length, 0);
+  assert.equal(clean.studyGuideMarkdown, '');
+  assert.equal(clean.podcast, null);
+  assert.equal((clean as any).studyGuideDepth, undefined);
+  assert.equal((clean as any).archivedFlashcards, undefined);
+  assert.equal(clean.sourceText, undefined);
+  assert.equal((clean.chunks?.[0] as any).embedding, undefined);
+  assert.equal((clean.sourceMaterials?.[0] as any).rawText, undefined);
+  assert.equal(clean.assets?.[0].dataUrl, undefined);
+  assert.equal(clean.flashcards[0].mastery, 'to-learn');
+  assert.equal(clean.flashcards[0].sourceAsset?.dataUrl, undefined);
+});
+
+run('buildStudyGuidePrintHtml escapes metadata, includes A4 guards, and safely filters appendix figures', () => {
+  assert.equal(buildPdfFilename('Fisiología: Sistema Nervioso / 2026'), 'Guia_Fisiologia_Sistema_Nervioso_2026');
+
+  const html = buildStudyGuidePrintHtml({
+    title: 'Neuro <script>alert(1)</script>',
+    category: 'Medicina & Salud',
+    depthLabel: 'Guía Completa (2x)',
+    bodyHtml: '<h2>Sinapsis</h2><p>Texto limpio con <span class="katex">E=mc^2</span>.</p>',
+    includeFigures: true,
+    assets: [
+      { id: 'img-ok', type: 'image', caption: 'Figura <b>segura</b>', dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', pageOrSlide: 3 },
+      { id: 'img-bad', type: 'image', caption: 'Maliciosa', dataUrl: 'javascript:alert(1)' },
+    ],
+  });
+
+  assert.equal(html.includes('<script>alert(1)</script>'), false);
+  assert.equal(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), true);
+  assert.equal(html.includes('javascript:alert(1)'), false);
+  assert.equal(html.includes('@page'), true);
+  assert.equal(html.includes('break-after: avoid'), true);
+  assert.equal(html.includes('break-inside: avoid'), true);
+  assert.equal(html.includes('Apéndice Visual: Figuras y Diagramas (1)'), true);
+  assert.equal(html.includes('katex'), true);
+});
+
+async function runAsyncSharePackageTests() {
+  const samplePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const sampleSvg = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>');
+  const assets = [
+    { id: 'old-a1', type: 'image' as const, caption: 'Pixel PNG', dataUrl: samplePng, pageOrSlide: 1 },
+    { id: 'old-a2', type: 'image' as const, caption: 'Vector SVG', dataUrl: sampleSvg, pageOrSlide: 2 },
+  ];
+
+  // 1. Pack & unpack roundtrip
+  const packed = await packAssetsIntoZipParts(assets, 3_000_000);
+  assert.equal(packed.parts.length, 1);
+  assert.equal(packed.packedAssetCount, 2);
+  assert.equal(packed.manifestAssetMeta[0].dataUrl, undefined);
+
+  const unpacked = await unpackAssetZipParts(packed.parts);
+  assert.equal(unpacked.length, 2);
+  assert.ok(unpacked.find((a) => a.id === 'old-a1')?.dataUrl?.startsWith('data:image/png;base64,'));
+  assert.ok(unpacked.find((a) => a.id === 'old-a2')?.dataUrl?.startsWith('data:image/svg+xml;base64,'));
+
+  // 2. Offline .crkit build & parse roundtrip + reconstructBaseKitForRecipient
+  const fullKit: any = {
+    id: 'kit-origin-xyz',
+    title: 'Inmunología Básica',
+    category: 'Inmunología',
+    description: 'Kit completo de prueba',
+    icon: '🧬',
+    color: 'emerald',
+    sourceText: '',
+    chunks: [
+      { id: 'chk-1', chunkIndex: 0, text: 'La inmunidad innata actúa de forma inmediata.', tokenCount: 8, assetIds: ['old-a1'] },
+      { id: 'chk-2', chunkIndex: 1, text: 'Los linfocitos B producen anticuerpos específicos.', tokenCount: 7, assetIds: ['old-a2'] },
+    ],
+    assets,
+    flashcards: [
+      { id: 'fc-orig-1', term: 'Inmunidad innata', definition: 'Primera línea de defensa', mastery: 'mastered', sourceAsset: { id: 'old-a1', type: 'image', dataUrl: samplePng } },
+    ],
+    questions: [{ id: 'q-old', question: 'Debe desaparecer', difficulty: 'hard', topic: 'Old', explanation: 'Old' }],
+    studyGuideMarkdown: '# Guía que debe desaparecer',
+    podcast: { id: 'pod-old', title: 'Old', duration: '4:00', hosts: [], dialogue: [] },
+  };
+
+  const { blob, fileName, stats } = await buildOfflineCrkitBlob(fullKit, 'Tester');
+  assert.equal(fileName, 'Inmunologia_Basica.crkit');
+  assert.equal(stats.assetCount, 2);
+  assert.equal(stats.assetZipParts, 1);
+
+  const parsed = await parseOfflineCrkitFile(blob);
+  assert.equal(parsed.manifest.version, 3);
+  assert.equal(parsed.manifest.baseOnly, true);
+  assert.equal(parsed.unpackedAssets.length, 2);
+
+  const reconstructed = reconstructBaseKitForRecipient(parsed.manifest.kit, parsed.unpackedAssets, { forceBaseOnly: true });
+  assert.notEqual(reconstructed.id, 'kit-origin-xyz');
+  assert.equal(reconstructed.isImported, true);
+  assert.equal(reconstructed.questions.length, 0);
+  assert.equal(reconstructed.studyGuideMarkdown, '');
+  assert.equal(reconstructed.podcast, null);
+  assert.equal(reconstructed.flashcards[0].mastery, 'to-learn');
+  assert.equal(reconstructed.assets?.length, 2);
+  assert.notEqual(reconstructed.assets?.[0].id, 'old-a1');
+  assert.ok(reconstructed.assets?.[0].dataUrl?.startsWith('data:image/'));
+  assert.equal(reconstructed.chunks?.[0].assetIds?.[0], reconstructed.assets?.[0].id);
+  assert.equal(reconstructed.flashcards[0].sourceAsset?.id, reconstructed.assets?.[0].id);
+  assert.equal(reconstructed.flashcards[0].sourceAsset?.dataUrl, undefined);
+  assert.ok(reconstructed.sourceText?.includes('inmunidad innata'));
+
+  // 3. Multi-part ZIP split under strict byte cap (3 x ~160 KB under 240 KB cap -> >= 2 parts)
+  const makeSizedPngDataUrl = (seed: number, byteLen: number) => {
+    const raw = new Uint8Array(byteLen);
+    // PNG signature + deterministic pseudo-random bytes so STORE parts exceed 160 KB each
+    raw[0] = 0x89; raw[1] = 0x50; raw[2] = 0x4e; raw[3] = 0x47;
+    raw[4] = 0x0d; raw[5] = 0x0a; raw[6] = 0x1a; raw[7] = 0x0a;
+    for (let i = 8; i < byteLen; i++) {
+      raw[i] = (i * 31 + seed * 17) & 0xff;
+    }
+    return `data:image/png;base64,${Buffer.from(raw).toString('base64')}`;
+  };
+
+  const largeAssets = [
+    { id: 'big-1', type: 'image' as const, caption: 'Grande 1', dataUrl: makeSizedPngDataUrl(1, 160_000), pageOrSlide: 1 },
+    { id: 'big-2', type: 'image' as const, caption: 'Grande 2', dataUrl: makeSizedPngDataUrl(2, 160_000), pageOrSlide: 2 },
+    { id: 'big-3', type: 'image' as const, caption: 'Grande 3', dataUrl: makeSizedPngDataUrl(3, 160_000), pageOrSlide: 3 },
+  ];
+  const multiCap = 240_000;
+  const multiPacked = await packAssetsIntoZipParts(largeAssets, multiCap);
+  assert.ok(multiPacked.parts.length >= 2, `Expected >= 2 ZIP parts, got ${multiPacked.parts.length}`);
+  assert.equal(multiPacked.packedAssetCount, 3);
+  for (let i = 0; i < multiPacked.parts.length; i++) {
+    assert.ok(
+      multiPacked.parts[i].length <= multiCap,
+      `Part ${i + 1} (${multiPacked.parts[i].length}) exceeds cap ${multiCap}`
+    );
+  }
+  const multiUnpacked = await unpackAssetZipParts(multiPacked.parts);
+  assert.equal(multiUnpacked.length, 3);
+  assert.equal(multiUnpacked.find((a) => a.id === 'big-1')?.dataUrl, largeAssets[0].dataUrl);
+  assert.equal(multiUnpacked.find((a) => a.id === 'big-2')?.dataUrl, largeAssets[1].dataUrl);
+  assert.equal(multiUnpacked.find((a) => a.id === 'big-3')?.dataUrl, largeAssets[2].dataUrl);
+
+  console.log('PASS: async share package (.zip split + multiparte + .crkit + reconstructBaseKitForRecipient) roundtrip');
 }
+
+runAsyncSharePackageTests()
+  .then(() => {
+    if (!process.exitCode) {
+      console.log('\nALL FULL AUDIT REGRESSION TESTS PASSED');
+    }
+  })
+  .catch((err) => {
+    console.error('FAIL: async share package tests', err);
+    process.exitCode = 1;
+  });

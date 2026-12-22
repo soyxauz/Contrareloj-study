@@ -5538,25 +5538,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     );
   }
 
-  // Salvaguarda: si el kit aún no tiene preguntas disponibles o se están cargando
-  if (!kit.questions || kit.questions.length === 0 || !currentQ) {
+  // Salvaguarda: si el kit aún no tiene preguntas disponibles (evitar cortocircuitar el loader orbital o aviso de cuota)
+  if ((!kit.questions || kit.questions.length === 0 || !currentQ) && !isPrefetching && !isGeneratingTargeted && !isQuotaPaused) {
     const handleManualGenerate = () => {
-      setIsAutoGeneratingQuestions(true);
-      setTimeout(() => {
-        try {
-          const fresh = generateKitQuestions(kit);
-          if (fresh && fresh.length > 0) {
-            if (onUpdateKit) {
-              onUpdateKit({ ...kit, questions: fresh });
-            }
-            setCurrentQuestion(fresh[0]);
-          }
-        } catch (e) {
-          console.warn('[SmartStudyView] Error generando preguntas:', e);
-        } finally {
-          setIsAutoGeneratingQuestions(false);
-        }
-      }, 50);
+      void checkAndPrefetchQuestions(activePracticeLevel, 0, { isManualAction: true });
     };
 
     return (

@@ -56,6 +56,7 @@ import {
   LogIn,
   Mic,
   Share2,
+  Upload,
 } from 'lucide-react';
 import { getGlobalRealStats, getBookRealStats } from '../services/statsService';
 import {
@@ -165,6 +166,7 @@ interface HomeViewProps {
   onDeleteKitsBatch?: (kitIds: string[]) => void;
   onChangeCategoryBatch?: (kitIds: string[], newCategory: string) => void;
   onShareKit?: (kit: StudyKit) => void;
+  onImportCrkitFile?: (file: File) => void;
 }
 
 const QUICK_ACTIONS: {
@@ -236,10 +238,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onDeleteKitsBatch,
   onChangeCategoryBatch,
   onShareKit,
+  onImportCrkitFile,
 }) => {
   const { theme } = useTheme();
   const actionsDragScroll = useDragScroll<HTMLDivElement>();
   const materiaDragScroll = useDragScroll<HTMLDivElement>();
+  const importCrkitInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [selectedMateria, setSelectedMateria] = React.useState<string>('all');
   const [materiaVersion, setMateriaVersion] = React.useState<number>(0);
@@ -672,6 +676,38 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               actionsDragScroll.isDragging ? 'cursor-grabbing [&_*]:cursor-grabbing' : 'cursor-grab'
             }`}
           >
+            {/* Botón importar paquete offline (.crkit) */}
+            {onImportCrkitFile && (
+              <>
+                <input
+                  ref={importCrkitInputRef}
+                  type="file"
+                  accept=".crkit,.zip"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      onImportCrkitFile(file);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => importCrkitInputRef.current?.click()}
+                  className={`active-press text-xs flex items-center gap-1.5 px-3 py-1.5 rounded-lg border transition-colors cursor-pointer font-medium shrink-0 ${
+                    theme === 'dark'
+                      ? 'text-[#c9bfc6] hover:text-[#f6f2f4] bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.08] hover:border-white/15'
+                      : 'thea-glass-pill thea-glass-pill-hover text-slate-700 hover:text-zinc-950'
+                  }`}
+                  title="Importar kit desde paquete offline (.crkit)"
+                >
+                  <Upload className={`w-3.5 h-3.5 ${theme === 'kitty' ? 'text-pink-600/80' : 'text-slate-400'}`} strokeWidth={1.5} />
+                  <span>Importar</span>
+                </button>
+              </>
+            )}
+
             {/* Botones secundarios tranquilos (el CTA principal + Crear Kit está arriba en la barra superior) */}
             <button
               type="button"

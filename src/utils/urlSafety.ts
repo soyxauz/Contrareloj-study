@@ -171,10 +171,14 @@ export function stripPrototypePollution<T>(input: T, depth = 0): T {
 /**
  * Valida y sanea un StudyKit importado desde enlace compartido o Google Drive antes de persistirlo.
  */
-export function sanitizeImportedKit(raw: unknown): StudyKit {
+export function sanitizeImportedKit(
+  raw: unknown,
+  options?: { allowMetadataOnlyAssets?: boolean }
+): StudyKit {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Formato de kit compartido no válido.');
   }
+  const allowMetadataOnly = options?.allowMetadataOnlyAssets === true;
   const cleanObj = stripPrototypePollution(raw as Record<string, any>);
   const title = typeof cleanObj.title === 'string' ? cleanObj.title.trim().slice(0, 240) : '';
   if (!title) {
@@ -186,18 +190,28 @@ export function sanitizeImportedKit(raw: unknown): StudyKit {
         .filter((a: any) => a && typeof a === 'object')
         .map((a: any, idx: number): DocumentAsset | null => {
           const safeUrl = safeImageSrc(a.dataUrl);
-          if (!safeUrl && !a.driveFileId) return null;
+          const hasId = typeof a.id === 'string' && a.id.trim().length > 0;
+          if (!safeUrl && !a.driveFileId && !(allowMetadataOnly && hasId)) return null;
           return {
             ...a,
-            id: typeof a.id === 'string' && a.id.trim() ? a.id.slice(0, 120) : `asset-imp-${idx}`,
+            id: hasId ? a.id.slice(0, 120) : `asset-imp-${idx}`,
             type: a.type === 'table' || a.type === 'diagram' ? a.type : 'image',
-            dataUrl: safeUrl,
+            ...(safeUrl ? { dataUrl: safeUrl } : { dataUrl: undefined }),
             caption: typeof a.caption === 'string' ? a.caption.slice(0, 500) : '',
             contextNearby: typeof a.contextNearby === 'string' ? a.contextNearby.slice(0, 800) : '',
           };
         })
         .filter((a: DocumentAsset | null): a is DocumentAsset => Boolean(a))
     : [];
+
+  const cleanSectionTitles =
+    cleanObj.sectionTitles && typeof cleanObj.sectionTitles === 'object' && !Array.isArray(cleanObj.sectionTitles)
+      ? Object.fromEntries(
+          Object.entries(cleanObj.sectionTitles)
+            .filter(([k, v]) => /^\d+$/.test(k) && typeof v === 'string')
+            .map(([k, v]) => [Number(k), String(v).slice(0, 160)])
+        )
+      : undefined;
 
   return {
     ...(cleanObj as StudyKit),
@@ -208,6 +222,10 @@ export function sanitizeImportedKit(raw: unknown): StudyKit {
     icon: typeof cleanObj.icon === 'string' ? cleanObj.icon.slice(0, 16) : '📘',
     color: typeof cleanObj.color === 'string' ? cleanObj.color.slice(0, 64) : 'violet',
     flashcards: Array.isArray(cleanObj.flashcards) ? cleanObj.flashcards : [],
+    chunks: Array.isArray(cleanObj.chunks) ? cleanObj.chunks : [],
+    sourceMaterials: Array.isArray(cleanObj.sourceMaterials) ? cleanObj.sourceMaterials : undefined,
+    ...(typeof cleanObj.sourceLanguage === 'string' ? { sourceLanguage: cleanObj.sourceLanguage.slice(0, 32) } : {}),
+    ...(cleanSectionTitles ? { sectionTitles: cleanSectionTitles } : {}),
     questions: Array.isArray(cleanObj.questions)
       ? cleanObj.questions.map((q: any) => {
           if (!q || typeof q !== 'object') return q;

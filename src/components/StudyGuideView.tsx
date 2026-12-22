@@ -19,9 +19,9 @@ import {
   BookOpen,
   RotateCcw,
   AlertCircle,
-  Share2,
 } from 'lucide-react';
 import { safeImageSrc } from '../utils/urlSafety';
+import { exportStudyGuideToPdf } from '../utils/studyGuidePdfExporter';
 
 export const DEPTH_OPTIONS: Array<{
   id: StudyGuideDepth;
@@ -88,12 +88,17 @@ import { syncBrowserHierarchicalUrl } from '../utils/hierarchicalLink';
 interface StudyGuideViewProps {
   kit: StudyKit;
   onUpdateKit?: (updatedKit: StudyKit) => void;
-  onShareKit?: (kit: StudyKit) => void;
 }
 
-export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit, onShareKit }) => {
+export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit }) => {
   const { theme } = useTheme();
   const [currentKitState, setCurrentKitState] = useState<StudyKit>(kit);
+  const guideContentRef = useRef<HTMLDivElement>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+  const [showExportMenu, setShowExportMenu] = useState(false);
+  const [exportMenuAlign, setExportMenuAlign] = useState<'left' | 'right'>('left');
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'guide' | 'gallery'>('guide');
   const [selectedAsset, setSelectedAsset] = useState<DocumentAsset | null>(null);
   const [markdown, setMarkdown] = useState(() =>
@@ -117,6 +122,57 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
   });
 
   const cleanedMarkdown = useMemo(() => stripExecutiveSummaryPreamble(markdown), [markdown]);
+
+  useEffect(() => {
+    if (!showExportMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setShowExportMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowExportMenu(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showExportMenu]);
+
+  const handleExportPdf = useCallback(async (includeFigures: boolean) => {
+    setShowExportMenu(false);
+    if (!guideContentRef.current) {
+      setExportError('Genera primero la guía de estudio antes de exportar a PDF.');
+      return;
+    }
+    setExportError(null);
+    setIsExportingPdf(true);
+    try {
+      const depthLabel =
+        currentKitState.studyGuideDepth === 'ultra'
+          ? 'Guía Ultra-Exhaustiva (3x)'
+          : currentKitState.studyGuideDepth === 'complete'
+          ? 'Guía Completa (2x)'
+          : currentKitState.studyGuideDepth === 'essential'
+          ? 'Guía Esencial (1x)'
+          : 'Guía Adaptativa';
+      await exportStudyGuideToPdf({
+        title: currentKitState.title,
+        category: currentKitState.category,
+        depthLabel,
+        contentElement: guideContentRef.current,
+        includeFigures,
+        assets: includeFigures ? (currentKitState.assets || []) : [],
+      });
+    } catch (err: any) {
+      console.warn('[StudyGuideView] Error exportando PDF:', err);
+      setExportError(err?.message || 'No se pudo exportar la guía a PDF.');
+    } finally {
+      setIsExportingPdf(false);
+    }
+  }, [currentKitState]);
 
   // Conceptos glosario interactivo para subrayado punteado y popover de definición
   const glossaryConcepts = useMemo(() => {
@@ -503,17 +559,95 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
         <div className="flex flex-wrap items-center gap-2 max-w-full min-w-0">
           {activeTab === 'guide' && (
             <>
-              {/* Botón Compartir Kit */}
-              {onShareKit && (
-                <button
-                  type="button"
-                  onClick={() => onShareKit(currentKitState)}
-                  className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-xs font-semibold text-sky-400 hover:text-sky-300 transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer shadow-sm active:scale-[0.97]"
-                  title="Compartir contenido base de este kit con enlace público de Google Drive"
-                >
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>Compartir Kit</span>
-                </button>
+              {/* Botón Exportar PDF vectorial (con opción de apéndice de figuras si existen) */}
+              {cleanedMarkdown.trim().length > 0 && (
+                <div className="relative shrink-0" ref={exportMenuRef}>
+                  <button
+                    type="button"
+                    disabled={isExportingPdf || isGenerating}
+                    onClick={() => {
+                      const count = currentKitState.assets?.length || 0;
+                      if (count > 0) {
+                        if (!showExportMenu && exportMenuRef.current) {
+                          const rect = exportMenuRef.current.getBoundingClientRect();
+                          const menuWidth = 240;
+                          const roomOnLeft = rect.right - menuWidth >= 12;
+                          const roomOnRight = rect.left + menuWidth <= window.innerWidth - 12;
+                          setExportMenuAlign(roomOnRight || !roomOnLeft ? 'left' : 'right');
+                        }
+                        setShowExportMenu((prev) => !prev);
+                      } else {
+                        void handleExportPdf(false);
+                      }
+                    }}
+                    className={`whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] disabled:opacity-50 ${
+                      theme === 'light'
+                        ? 'bg-white hover:bg-[#f4eeec] border-[#e2d8d5] text-[#181215]'
+                        : theme === 'kitty'
+                        ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-900'
+                        : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.1] text-[#f6f2f4] hover:text-white'
+                    }`}
+                    title="Exportar esta guía de estudio en formato PDF vectorial"
+                    aria-expanded={showExportMenu}
+                    aria-haspopup={(currentKitState.assets?.length || 0) > 0 ? 'menu' : undefined}
+                  >
+                    {isExportingPdf ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-current" strokeWidth={1.5} />
+                    ) : (
+                      <Download className="w-3.5 h-3.5 text-current" strokeWidth={1.5} />
+                    )}
+                    <span>{isExportingPdf ? 'Preparando PDF...' : 'Exportar PDF'}</span>
+                  </button>
+
+                  {showExportMenu && (
+                    <div
+                      role="menu"
+                      className={`absolute ${exportMenuAlign === 'left' ? 'left-0' : 'right-0'} mt-2 w-60 max-w-[calc(100vw-1.5rem)] rounded-2xl border p-1.5 z-50 animate-fadeIn ${
+                        theme === 'light'
+                          ? 'bg-white border-[#e2d8d5] text-[#181215] shadow-[0_12px_32px_-8px_rgba(24,18,21,0.16)]'
+                          : theme === 'kitty'
+                          ? 'bg-white border-pink-200 text-pink-950 shadow-[0_12px_32px_-8px_rgba(236,72,153,0.18)]'
+                          : 'bg-[#171117] border-white/[0.12] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_12px_32px_-8px_rgba(0,0,0,0.65)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void handleExportPdf(false)}
+                        className={`w-full text-left flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium transition-[background-color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] cursor-pointer ${
+                          theme === 'light'
+                            ? 'hover:bg-[#f6f1ef]'
+                            : theme === 'kitty'
+                            ? 'hover:bg-pink-50'
+                            : 'hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        <FileText className="w-3.5 h-3.5 opacity-75 shrink-0" strokeWidth={1.5} />
+                        <span>Solo Guía de Estudio (PDF)</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void handleExportPdf(true)}
+                        className={`w-full text-left flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium transition-[background-color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] cursor-pointer ${
+                          theme === 'light'
+                            ? 'hover:bg-[#f6f1ef]'
+                            : theme === 'kitty'
+                            ? 'hover:bg-pink-50'
+                            : 'hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <ImageIcon className="w-3.5 h-3.5 opacity-75 shrink-0" strokeWidth={1.5} />
+                          <span className="truncate">Guía + Figuras (PDF)</span>
+                        </span>
+                        <span className="text-[11px] opacity-65 tabular-nums shrink-0">
+                          {currentKitState.assets?.length || 0}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* Opción de Rehacer la Guía con Diferente Extensión */}
@@ -579,6 +713,29 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
           )}
         </div>
       </div>
+
+      {exportError && activeTab === 'guide' && (
+        <div className={`mb-4 px-3.5 py-2.5 rounded-2xl border text-xs flex items-center justify-between gap-3 animate-fadeIn ${
+          theme === 'dark'
+            ? 'bg-rose-950/35 border-rose-500/35 text-rose-200'
+            : theme === 'kitty'
+            ? 'bg-rose-50 border-rose-200 text-rose-900'
+            : 'bg-rose-50 border-rose-200 text-rose-800'
+        }`}>
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" strokeWidth={1.5} />
+            <span className="truncate font-medium">{exportError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setExportError(null)}
+            className="p-1 rounded-lg opacity-70 hover:opacity-100 cursor-pointer"
+            aria-label="Cerrar aviso"
+          >
+            <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+          </button>
+        </div>
+      )}
 
       {audioError && activeTab === 'guide' && (
         <div className={`mb-4 px-3.5 py-2.5 rounded-2xl border text-xs flex items-center justify-between gap-3 animate-fadeIn ${
@@ -834,11 +991,14 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
             </div>
           ) : (
             <div className="space-y-4 w-full max-w-full min-w-0">
-              <div className={`w-full max-w-full overflow-hidden break-words rounded-2xl sm:rounded-3xl p-4 sm:p-8 md:p-10 border ${
-                theme === 'dark'
-                  ? 'bg-[#0e0b16]/95 border-white/[0.08] shadow-[0_12px_40px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.08)]'
-                  : 'thea-glass-card text-zinc-950'
-              }`}>
+              <div
+                ref={guideContentRef}
+                className={`w-full max-w-full overflow-hidden break-words rounded-2xl sm:rounded-3xl p-4 sm:p-8 md:p-10 border ${
+                  theme === 'dark'
+                    ? 'bg-[#0e0b16]/95 border-white/[0.08] shadow-[0_12px_40px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.08)]'
+                    : 'thea-glass-card text-zinc-950'
+                }`}
+              >
                 <FormattedText
                   text={cleanedMarkdown}
                   glossary={glossaryConcepts}

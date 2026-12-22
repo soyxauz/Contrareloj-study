@@ -26,6 +26,11 @@ import type { InputTab } from './components/CreateStudyKitView';
 import { restoreCustomMateriasAsync } from './services/materiaService';
 import { initUltraLightSmoothScroll, resetUltraLightSmoothScroll } from './utils/smoothScroll';
 import { useTheme, initTheme } from './services/themeService';
+import {
+  savePendingShareIntent,
+  peekPendingShareIntent,
+  clearPendingShareIntent,
+} from './utils/kitSharePackage';
 
 const resolveStudyModeFromPathname = (path: string): StudyMode => {
   if (path.startsWith('/kit/') || path.startsWith('/s/') || path.startsWith('/smartStudy/')) return 'smart-study';
@@ -172,7 +177,9 @@ export const App: React.FC = () => {
       const hashParams = new URLSearchParams(hash);
       id = hashParams.get('shared_drive_id') || hashParams.get('d') || hashParams.get('id');
     }
-    return id;
+    if (id) return id;
+    // 3. Recuperar intención pendiente guardada antes del inicio de sesión con Google
+    return peekPendingShareIntent()?.fileId || null;
   });
   const [sharedPayload, setSharedPayload] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -183,9 +190,11 @@ export const App: React.FC = () => {
       const hashParams = new URLSearchParams(hash);
       sk = hashParams.get('sk') || hashParams.get('payload');
     }
-    return sk;
+    if (sk) return sk;
+    return peekPendingShareIntent()?.payload || null;
   });
   const [isImportingSharedKit, setIsImportingSharedKit] = useState(false);
+  const [importProgressText, setImportProgressText] = useState<string>('');
   const [toastNotification, setToastNotification] = useState<string | null>(null);
   const [kitToShare, setKitToShare] = useState<{ kit: StudyKit } | null>(null);
 
@@ -246,85 +255,127 @@ export const App: React.FC = () => {
     };
   }, [sharedFileId, sharedPayload]);
 
+  // Helper unificado para activar un kit importado (enlace Drive o archivo .crkit) y sincronizarlo una sola vez
+  const completeKitImport = useCallback((imported: StudyKit, effectiveUserId: string | null, assetCount: number) => {
+    unrecordDeletedKitId(imported.id);
+    const strippedImported = stripAssetDataUrlsFromKit(imported, true);
+    const storedKits = authService.getUserKits(effectiveUserId);
+    const syncList = [strippedImported, ...storedKits.filter(k => k.id !== imported.id)];
+
+    try {
+      authService.saveUserKits(effectiveUserId, syncList);
+      authService.saveUserKitsAsync(effectiveUserId, syncList).catch(() => {});
+    } catch (e) {
+      console.error('[App] Error al persistir kit importado:', e);
+    }
+
+    setKits(prev => [strippedImported, ...prev.filter(k => k.id !== imported.id)]);
+
+    setCurrentKit(strippedImported);
+    safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, imported.id);
+
+    // Sincronización única con lista fresca (evita duplicados y race de React 18)
+    if (effectiveUserId) {
+      googleDriveService.pushKitImmediately(effectiveUserId, imported, syncList).catch(() => {});
+      googleDriveService.scheduleAutoSync(effectiveUserId, syncList, 400);
+    }
+
+    try {
+      window.history.replaceState({
+        mode: 'smart-study',
+        kitId: imported.id,
+        modal: null,
+      }, '', `/smartStudy/${imported.id}`);
+    } catch {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('shared_drive_id');
+        url.searchParams.delete('d');
+        url.searchParams.delete('sk');
+        url.hash = '';
+        window.history.replaceState({
+          mode: 'smart-study',
+          kitId: imported.id,
+          modal: null,
+        }, '', url.pathname + (url.search ? url.search : ''));
+      } catch {}
+    }
+
+    clearPendingShareIntent();
+    setSharedFileId(null);
+    setSharedPayload(null);
+
+    const imgNote = assetCount > 0 ? ` (${assetCount} ${assetCount === 1 ? 'imagen' : 'imágenes'})` : '';
+    setToastNotification(`¡Kit "${imported.title}" importado${imgNote} al 0% y listo para estudiar!`);
+    setTimeout(() => setToastNotification(null), 5000);
+
+    setCurrentMode('smart-study');
+  }, []);
+
+  const handleImportCrkitFile = useCallback(async (file: File) => {
+    const activeUser = currentUser || authService.getCurrentUser();
+    const effectiveUserId = activeUser ? activeUser.id : null;
+    setIsImportingSharedKit(true);
+    setImportProgressText('Leyendo paquete offline .crkit...');
+    try {
+      const imported = await googleDriveService.importKitFromCrkitFile(file, effectiveUserId, (status) => {
+        setImportProgressText(status);
+      });
+      const assetCount = Array.isArray(imported.assets) ? imported.assets.filter(a => Boolean(a?.dataUrl)).length : 0;
+      completeKitImport(imported, effectiveUserId, assetCount);
+    } catch (err: any) {
+      console.error('[App] Error al importar archivo .crkit:', err);
+      setToastNotification(`Error al importar paquete: ${err?.message || 'Archivo .crkit inválido'}`);
+      setTimeout(() => setToastNotification(null), 6000);
+    } finally {
+      setIsImportingSharedKit(false);
+      setImportProgressText('');
+    }
+  }, [currentUser, completeKitImport]);
+
   // Importación reactiva de kit de estudio compartido desde Google Drive o payload directo
   useEffect(() => {
     if (!sharedFileId && !sharedPayload) return;
 
-    const currentImportKey = `${sharedFileId || ''}::${sharedPayload ? sharedPayload.slice(0, 32) : ''}`;
-    if (activeImportKeyRef.current === currentImportKey) return;
+    // Si aún no está autenticado con Google Drive, persistir la intención para retomarla justo después del login
+    if (!isDriveLinked) {
+      savePendingShareIntent(sharedFileId, sharedPayload);
+      return;
+    }
 
     const activeUser = currentUser || authService.getCurrentUser();
     const effectiveUserId = activeUser ? activeUser.id : null;
+    if (!effectiveUserId) return;
+
+    const currentImportKey = `${effectiveUserId}::${sharedFileId || ''}::${sharedPayload ? sharedPayload.slice(0, 32) : ''}`;
+    if (activeImportKeyRef.current === currentImportKey) return;
 
     activeImportKeyRef.current = currentImportKey;
     setIsImportingSharedKit(true);
+    setImportProgressText('Descargando base del kit compartido...');
 
-    // Timeout de seguridad estricto de 12s que garantiza que NUNCA quede congelado en bucle
+    // Timeout de seguridad ampliado (90s) para kits con múltiples partes ZIP de imágenes e IA inicial
     const safetyTimer = setTimeout(() => {
       setIsImportingSharedKit(false);
+      setImportProgressText('');
+      clearPendingShareIntent();
       setSharedFileId(null);
       setSharedPayload(null);
-    }, 12000);
+      setToastNotification('La importación tardó demasiado. Intenta nuevamente o usa el paquete offline .crkit.');
+      setTimeout(() => setToastNotification(null), 6000);
+    }, 90000);
 
     (async () => {
       try {
-        const imported = await googleDriveService.importSharedKitFromDrive(sharedFileId || '', effectiveUserId, sharedPayload);
-
+        const imported = await googleDriveService.importSharedKitFromDrive(
+          sharedFileId || '',
+          effectiveUserId,
+          sharedPayload,
+          (status) => setImportProgressText(status)
+        );
         clearTimeout(safetyTimer);
-        unrecordDeletedKitId(imported.id);
-        const strippedImported = stripAssetDataUrlsFromKit(imported, true);
-
-        // 1. Guardar y persistir inmediatamente en el estado y en el almacén local del receptor
-        setKits(prev => {
-          const updated = [strippedImported, ...prev.filter(k => k.id !== imported.id)];
-          try {
-            authService.saveUserKits(effectiveUserId, updated);
-            authService.saveUserKitsAsync(effectiveUserId, updated).catch(() => {});
-          } catch (e) {
-            console.error('[App] Error al persistir kit importado:', e);
-          }
-          return updated;
-        });
-
-        setCurrentKit(strippedImported);
-        safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, imported.id);
-
-        // 2. Sincronizar inmediatamente a Google Drive si el usuario está conectado
-        if (effectiveUserId) {
-          googleDriveService.pushKitImmediately(effectiveUserId, imported, [imported, ...kits.filter(k => k.id !== imported.id)]).catch(() => {});
-          googleDriveService.scheduleAutoSync(effectiveUserId, [imported, ...kits.filter(k => k.id !== imported.id)], 200);
-        }
-
-        // 3. Limpiar la URL de importación reemplazándola limpiamente por la ruta directa de Smart Study (/smartStudy/:id)
-        try {
-          window.history.replaceState({
-            mode: 'smart-study',
-            kitId: imported.id,
-            modal: null,
-          }, '', `/smartStudy/${imported.id}`);
-        } catch {
-          try {
-            const url = new URL(window.location.href);
-            url.searchParams.delete('shared_drive_id');
-            url.searchParams.delete('d');
-            url.searchParams.delete('sk');
-            url.hash = '';
-            window.history.replaceState({
-              mode: 'smart-study',
-              kitId: imported.id,
-              modal: null,
-            }, '', url.pathname + (url.search ? url.search : ''));
-          } catch {}
-        }
-
-        setSharedFileId(null);
-        setSharedPayload(null);
-
-        setToastNotification(`¡Kit "${imported.title}" importado con éxito y sincronizado!`);
-        setTimeout(() => setToastNotification(null), 5000);
-
-        // 4. Redirigir directa y limpiamente a Smart Study
-        handleSelectMode('smart-study', false);
+        const assetCount = Array.isArray(imported.assets) ? imported.assets.filter(a => Boolean(a?.dataUrl)).length : 0;
+        completeKitImport(imported, effectiveUserId, assetCount);
       } catch (err: any) {
         clearTimeout(safetyTimer);
         console.error('[App] Error al importar kit compartido:', err);
@@ -344,18 +395,20 @@ export const App: React.FC = () => {
           }
         } catch {}
 
+        clearPendingShareIntent();
         setSharedFileId(null);
         setSharedPayload(null);
       } finally {
         clearTimeout(safetyTimer);
         setIsImportingSharedKit(false);
+        setImportProgressText('');
       }
     })();
 
     return () => {
       clearTimeout(safetyTimer);
     };
-  }, [sharedFileId, sharedPayload, currentUser?.id]);
+  }, [sharedFileId, sharedPayload, currentUser?.id, isDriveLinked, completeKitImport]);
 
   // Motor de scroll inercial suave ultraligero (0 dependencias, 0% CPU en reposo)
   useEffect(() => {
@@ -1482,6 +1535,7 @@ export const App: React.FC = () => {
               onOpenAISettings={handleOpenAIModal}
               onOpenAuth={handleOpenAuthModal}
               onShareKit={(k) => setKitToShare({ kit: k })}
+              onImportCrkitFile={handleImportCrkitFile}
             />
           </React.Suspense>
         )}
@@ -1492,6 +1546,7 @@ export const App: React.FC = () => {
               initialTab={createInitialTab}
               onOpenAISettings={handleOpenAIModal}
               userId={currentUser?.id || authService.getCurrentUser()?.id || null}
+              onImportCrkitFile={handleImportCrkitFile}
             />
           </React.Suspense>
         )}
@@ -1520,12 +1575,14 @@ export const App: React.FC = () => {
             <p className={`text-sm max-w-xs mx-auto leading-relaxed mb-6 ${
               theme === 'kitty' ? 'text-pink-800 font-medium' : theme === 'light' ? 'text-zinc-700 font-medium' : 'text-slate-400'
             }`}>
-              Preparando el contenido base y configurando tu espacio de estudio con progreso 0% limpio.
+              {importProgressText || 'Preparando el contenido base y configurando tu espacio de estudio con progreso 0% limpio.'}
             </p>
             <button
               type="button"
               onClick={() => {
+                clearPendingShareIntent();
                 setIsImportingSharedKit(false);
+                setImportProgressText('');
                 setSharedFileId(null);
                 setSharedPayload(null);
               }}
@@ -1558,7 +1615,6 @@ export const App: React.FC = () => {
                 key={currentKit.id}
                 kit={currentKit}
                 onUpdateKit={handleUpdateKit}
-                onShareKit={(k) => setKitToShare({ kit: k })}
               />
             )}
             {currentMode === 'images' && (
@@ -1745,11 +1801,13 @@ export const App: React.FC = () => {
               ? 'border-sky-300 border-t-sky-700'
               : 'border-sky-400/40 border-t-sky-300'
           }`} />
-          <span className="tracking-tight">Descargando e importando kit de estudio desde Google Drive...</span>
+          <span className="tracking-tight">{importProgressText || 'Descargando e importando kit de estudio...'}</span>
           <button
             type="button"
             onClick={() => {
+              clearPendingShareIntent();
               setIsImportingSharedKit(false);
+              setImportProgressText('');
               setSharedFileId(null);
               setSharedPayload(null);
             }}

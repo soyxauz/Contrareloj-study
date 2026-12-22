@@ -717,6 +717,50 @@ function imageSearchPlugin(): Plugin {
 }
 
 const devDriveCache = new Map<string, { data: any; cachedAt: number }>();
+const devDriveBinaryCache = new Map<string, { bytes: Buffer; cachedAt: number }>();
+const MAX_DEV_BINARY_CACHE_ENTRIES = 40;
+const MAX_DEV_BINARY_CACHE_BYTES = 40 * 1024 * 1024;
+let devDriveBinaryCacheBytes = 0;
+
+function isValidDevZipBytes(buf: Buffer): boolean {
+  if (!buf || buf.length < 4 || buf.length > MAX_PROXY_BODY_BYTES) return false;
+  return buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07);
+}
+
+function setDevDriveBinaryCache(fileId: string, bytes: Buffer): void {
+  const prev = devDriveBinaryCache.get(fileId);
+  if (prev) {
+    devDriveBinaryCacheBytes = Math.max(0, devDriveBinaryCacheBytes - prev.bytes.length);
+    devDriveBinaryCache.delete(fileId);
+  }
+  while (
+    devDriveBinaryCache.size >= MAX_DEV_BINARY_CACHE_ENTRIES ||
+    (devDriveBinaryCacheBytes + bytes.length > MAX_DEV_BINARY_CACHE_BYTES && devDriveBinaryCache.size > 0)
+  ) {
+    const oldest = devDriveBinaryCache.keys().next().value;
+    if (!oldest) break;
+    const oldEntry = devDriveBinaryCache.get(oldest);
+    if (oldEntry) {
+      devDriveBinaryCacheBytes = Math.max(0, devDriveBinaryCacheBytes - oldEntry.bytes.length);
+    }
+    devDriveBinaryCache.delete(oldest);
+  }
+  if (bytes.length <= MAX_DEV_BINARY_CACHE_BYTES) {
+    devDriveBinaryCache.set(fileId, { bytes, cachedAt: Date.now() });
+    devDriveBinaryCacheBytes += bytes.length;
+  }
+}
+
+function getDevDriveBinaryCache(fileId: string): Buffer | null {
+  const entry = devDriveBinaryCache.get(fileId);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > CACHE_TTL_MS) {
+    devDriveBinaryCacheBytes = Math.max(0, devDriveBinaryCacheBytes - entry.bytes.length);
+    devDriveBinaryCache.delete(fileId);
+    return null;
+  }
+  return entry.bytes;
+}
 
 function setDevDriveCache(fileId: string, data: any): void {
   if (devDriveCache.has(fileId)) devDriveCache.delete(fileId);
@@ -816,11 +860,85 @@ function driveSharedPlugin(env: Record<string, string>): Plugin {
         try {
           const parsedUrl = new URL(req.url || '', 'http://localhost');
           const fileId = String(parsedUrl.searchParams.get('fileId') || parsedUrl.searchParams.get('id') || '').trim();
+          const isBinary = parsedUrl.searchParams.get('binary') === '1';
 
           if (!fileId || !FILE_ID_PATTERN.test(fileId)) {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ success: false, error: 'Identificador de archivo no válido.' }));
+            return;
+          }
+
+          const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+
+          if (isBinary) {
+            const cachedBin = getDevDriveBinaryCache(fileId);
+            if (cachedBin) {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/zip');
+              res.setHeader('Content-Length', String(cachedBin.length));
+              res.setHeader('X-Cache-Status', 'HIT');
+              res.end(cachedBin);
+              return;
+            }
+
+            const sendZipIfValid = async (response: Response): Promise<boolean> => {
+              if (!response.ok) return false;
+              const ab = await response.arrayBuffer();
+              const buf = Buffer.from(ab);
+              if (!isValidDevZipBytes(buf)) return false;
+              setDevDriveBinaryCache(fileId, buf);
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/zip');
+              res.setHeader('Content-Length', String(buf.length));
+              res.setHeader('X-Cache-Status', 'MISS-FETCHED');
+              res.end(buf);
+              return true;
+            };
+
+            try {
+              const r1 = await fetch(`https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`, {
+                headers: { 'User-Agent': userAgent },
+                redirect: 'follow',
+                signal: AbortSignal.timeout(12000),
+              });
+              if (await sendZipIfValid(r1)) return;
+            } catch {}
+
+            try {
+              const r2 = await fetch(`https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`, {
+                headers: { 'User-Agent': userAgent },
+                redirect: 'manual',
+                signal: AbortSignal.timeout(12000),
+              });
+              const loc = r2.headers.get('location');
+              const cookie = r2.headers.get('set-cookie') || '';
+              if (loc) {
+                const r2Redir = await fetch(loc, {
+                  headers: { 'User-Agent': userAgent, Cookie: cookie },
+                  redirect: 'follow',
+                  signal: AbortSignal.timeout(12000),
+                });
+                if (await sendZipIfValid(r2Redir)) return;
+              } else if (await sendZipIfValid(r2)) {
+                return;
+              }
+            } catch {}
+
+            const binApiKey = env.GOOGLE_API_KEY || env.VITE_GOOGLE_API_KEY || env.GEMINI_API_KEY;
+            if (binApiKey) {
+              try {
+                const r3 = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&key=${binApiKey}`, {
+                  headers: { 'User-Agent': userAgent },
+                  signal: AbortSignal.timeout(12000),
+                });
+                if (await sendZipIfValid(r3)) return;
+              } catch {}
+            }
+
+            res.statusCode = 404;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ success: false, error: 'No se pudo descargar el paquete binario de imágenes.' }));
             return;
           }
 
@@ -831,8 +949,6 @@ function driveSharedPlugin(env: Record<string, string>): Plugin {
             res.end(JSON.stringify({ success: true, data: cached }));
             return;
           }
-
-          const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
           const tryParseValidJson = (raw: string) => {
             const t = raw.replace(/^\uFEFF/, '').trim();
             if (!t.startsWith('{') || t.length > MAX_PROXY_BODY_BYTES) return null;

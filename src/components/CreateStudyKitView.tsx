@@ -51,6 +51,7 @@ interface CreateStudyKitViewProps {
   initialTab?: InputTab;
   onOpenAISettings?: () => void;
   userId?: string | null;
+  onImportCrkitFile?: (file: File) => void;
 }
 
 const SUGGESTED_TOPICS = [
@@ -85,6 +86,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
   initialTab = 'topic',
   onOpenAISettings,
   userId = null,
+  onImportCrkitFile,
 }) => {
   const [activeTab, setActiveTab] = useState<InputTab>(initialTab);
 
@@ -317,6 +319,13 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
   const handleProcessFileSelection = async (files: FileList | File[] | File) => {
     const filesArray: File[] = files instanceof File ? [files] : Array.from(files);
     if (filesArray.length === 0) return;
+
+    // Detectar paquetes offline .crkit de ContraReloj y enrutarlos al importador directo
+    const crkitFile = filesArray.find((f) => f.name.toLowerCase().endsWith('.crkit'));
+    if (crkitFile && onImportCrkitFile) {
+      onImportCrkitFile(crkitFile);
+      return;
+    }
 
     const currentCount = uploadedMaterials.length;
     if (currentCount >= MAX_UPLOADED_FILES) {
@@ -1027,7 +1036,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xlsm,.xls,.odt,.odp,.ods,.epub,.html,.htm,.txt,.xml,.csv,.json,.md,.rtf,.text,.png,.jpg,.jpeg,.webp,.svg,.gif,.bmp,.avif,.tiff,image/*"
+              accept=".crkit,.pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xlsm,.xls,.odt,.odp,.ods,.epub,.html,.htm,.txt,.xml,.csv,.json,.md,.rtf,.text,.png,.jpg,.jpeg,.webp,.svg,.gif,.bmp,.avif,.tiff,image/*"
               className="hidden"
               disabled={uploadedMaterials.length >= MAX_UPLOADED_FILES}
               onChange={(e) => {

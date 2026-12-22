@@ -1,10 +1,56 @@
 // Caché serverless en memoria de alta velocidad para respuesta instantánea (<10ms)
 const kitCache = new Map<string, { data: any; cachedAt: number }>();
+const binaryCache = new Map<string, { bytes: Buffer; cachedAt: number }>();
 const MAX_CACHE_ENTRIES = 200;
+const MAX_BINARY_CACHE_ENTRIES = 40;
+const MAX_BINARY_CACHE_TOTAL_BYTES = 40 * 1024 * 1024;
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_KIT_BYTES = 4 * 1024 * 1024;
 const FILE_ID_PATTERN = /^[-_a-zA-Z0-9]{15,70}$/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const isValidZipBytes = (buf: Buffer): boolean => {
+  if (!buf || buf.length < 4 || buf.length > MAX_KIT_BYTES) return false;
+  // Firma mágica ZIP: PK\x03\x04 (archivo estándar) o PK\x05\x06 (archivo vacío) o PK\x07\x08 (spanned)
+  return buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07);
+};
+
+let binaryCacheTotalBytes = 0;
+
+const setCachedBinary = (fileId: string, bytes: Buffer): void => {
+  const prev = binaryCache.get(fileId);
+  if (prev) {
+    binaryCacheTotalBytes = Math.max(0, binaryCacheTotalBytes - prev.bytes.length);
+    binaryCache.delete(fileId);
+  }
+  while (
+    binaryCache.size >= MAX_BINARY_CACHE_ENTRIES ||
+    (binaryCacheTotalBytes + bytes.length > MAX_BINARY_CACHE_TOTAL_BYTES && binaryCache.size > 0)
+  ) {
+    const oldestKey = binaryCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldEntry = binaryCache.get(oldestKey);
+    if (oldEntry) {
+      binaryCacheTotalBytes = Math.max(0, binaryCacheTotalBytes - oldEntry.bytes.length);
+    }
+    binaryCache.delete(oldestKey);
+  }
+  if (bytes.length <= MAX_BINARY_CACHE_TOTAL_BYTES) {
+    binaryCache.set(fileId, { bytes, cachedAt: Date.now() });
+    binaryCacheTotalBytes += bytes.length;
+  }
+};
+
+const getCachedBinary = (fileId: string): Buffer | null => {
+  const entry = binaryCache.get(fileId);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > CACHE_TTL_MS) {
+    binaryCacheTotalBytes = Math.max(0, binaryCacheTotalBytes - entry.bytes.length);
+    binaryCache.delete(fileId);
+    return null;
+  }
+  return entry.bytes;
+};
 
 const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
   if (!origin) return true;
@@ -160,12 +206,14 @@ export default async function handler(req: any, res: any) {
     }
   }
 
-  // Descarga y resolución de kit compartido (GET)
+  // Descarga y resolución de kit compartido o paquete binario ZIP (GET)
   let fileId = String(req.query?.fileId || req.query?.id || '').trim();
-  if (!fileId && req.url) {
+  let isBinary = String(req.query?.binary || '') === '1';
+  if ((!fileId || !isBinary) && req.url) {
     try {
       const u = new URL(req.url, 'http://localhost');
-      fileId = String(u.searchParams.get('fileId') || u.searchParams.get('id') || '').trim();
+      if (!fileId) fileId = String(u.searchParams.get('fileId') || u.searchParams.get('id') || '').trim();
+      if (!isBinary) isBinary = u.searchParams.get('binary') === '1';
     } catch {}
   }
 
@@ -179,6 +227,90 @@ export default async function handler(req: any, res: any) {
     return;
   }
 
+  const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+  // Flujo binario optimizado para partes ZIP de imágenes (?fileId=...&binary=1)
+  if (isBinary) {
+    const cachedBin = getCachedBinary(fileId);
+    if (cachedBin) {
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', String(cachedBin.length));
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-Cache-Status', 'HIT');
+      res.status(200).send(cachedBin);
+      return;
+    }
+
+    const sendZipIfValid = async (response: Response): Promise<boolean> => {
+      if (!response.ok) return false;
+      const ab = await response.arrayBuffer();
+      const buf = Buffer.from(ab);
+      if (!isValidZipBytes(buf)) return false;
+      setCachedBinary(fileId, buf);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', String(buf.length));
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-Cache-Status', 'MISS-FETCHED');
+      res.status(200).send(buf);
+      return true;
+    };
+
+    // 1. drive.usercontent.google.com (más directo para binarios públicos)
+    try {
+      const r1 = await fetch(`https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`, {
+        headers: { 'User-Agent': userAgent },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(12000),
+      });
+      if (await sendZipIfValid(r1)) return;
+    } catch (e1) {
+      console.warn('[api/drive/shared] Binario intento 1 (usercontent) falló:', e1);
+    }
+
+    // 2. drive.google.com/uc con redirección manual
+    try {
+      const r2 = await fetch(`https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`, {
+        headers: { 'User-Agent': userAgent },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(12000),
+      });
+      const loc = r2.headers.get('location');
+      const cookie = r2.headers.get('set-cookie') || '';
+      if (loc) {
+        const r2Redir = await fetch(loc, {
+          headers: { 'User-Agent': userAgent, Cookie: cookie },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(12000),
+        });
+        if (await sendZipIfValid(r2Redir)) return;
+      } else if (await sendZipIfValid(r2)) {
+        return;
+      }
+    } catch (e2) {
+      console.warn('[api/drive/shared] Binario intento 2 (uc redirect) falló:', e2);
+    }
+
+    // 3. API oficial de Drive v3 con API key
+    const binApiKey = process.env.GOOGLE_API_KEY || process.env.VITE_GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
+    if (binApiKey) {
+      try {
+        const r3 = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&key=${binApiKey}`, {
+          headers: { 'User-Agent': userAgent },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (await sendZipIfValid(r3)) return;
+      } catch (e3) {
+        console.warn('[api/drive/shared] Binario intento 3 (API key) falló:', e3);
+      }
+    }
+
+    res.status(404).json({
+      success: false,
+      error: 'No se pudo descargar el paquete binario de imágenes desde Google Drive.',
+    });
+    return;
+  }
+
   // 0. Comprobar si ya reside en la caché en memoria del servidor
   const cachedData = getCachedKit(fileId);
   if (cachedData) {
@@ -188,8 +320,6 @@ export default async function handler(req: any, res: any) {
     res.status(200).json({ success: true, data: cachedData });
     return;
   }
-
-  const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
   const tryParseSharedJson = (rawText: string) => {
     const text = rawText.replace(/^\uFEFF/, '').trim();
