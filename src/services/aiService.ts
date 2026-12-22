@@ -8609,6 +8609,9 @@ export async function generateTargetedPedagogicalQuestions(
     allowPractical?: boolean;
     customDirections?: string;
     revisitRound?: number;
+    existingStems?: string[];
+    coveredChunkIds?: string[];
+    enableSemanticAudit?: boolean;
   }
 ): Promise<Question[]> {
   const settings = getAISettings();
@@ -8626,12 +8629,28 @@ export async function generateTargetedPedagogicalQuestions(
   // RAG Filtrado y Cobertura Estratificada tolerante a tildes y raíces léxicas
   const { chunks: relevantChunks, hasDirectMatch } = selectTargetedDocumentChunks(chunks, topicQuery);
 
+  const targetTotal = Math.max(1, Math.min(10, count || 6));
+  const coveredSet = new Set<string>(options?.coveredChunkIds || []);
+  const slotPlan = relevantChunks.length > 0
+    ? buildPerQuestionChunkPlan(
+        relevantChunks,
+        targetTotal,
+        coveredSet,
+        Array<'easy' | 'medium' | 'hard'>(targetTotal).fill(difficulty),
+        targetTotal >= 8 ? 10500 : 8600
+      )
+    : undefined;
+  const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
+  const effectiveChunks = hasSlotPlan ? slotPlan!.selectedChunks : relevantChunks;
+
   const cleanedRawText = stripNonAcademicSlideNoise(rawText);
   let sourceRepresentation = '';
-  if (relevantChunks.length > 0) {
+  if (hasSlotPlan) {
+    sourceRepresentation = slotPlan!.compactSourceText;
+  } else if (relevantChunks.length > 0) {
     sourceRepresentation = formatChunksWithinBudget(relevantChunks, 9000);
   } else {
-    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 8500);
+    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 8600);
   }
 
   const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
@@ -8772,12 +8791,11 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
 }`;
 
   const defaultTopic = topicQuery.trim() || 'Calibración Personalizada';
-  const BATCH_SIZE = 5;
-  const targetTotal = count || 10;
-  const numBatches = Math.ceil(targetTotal / BATCH_SIZE);
+  // Una sola pasada de calidad con asignación 1-a-1 por fragmento (evita 2 llamadas secuenciales lentas)
+  const effectiveCount = hasSlotPlan ? slotPlan!.slots.length : targetTotal;
   const collectedQuestions: Question[] = [];
-  const accumulatedTopics: string[] = [...(excludedTopics || [])];
-  const accumulatedStems: string[] = [];
+  const accumulatedTopics: string[] = Array.from(new Set(excludedTopics || []));
+  const accumulatedStems: string[] = Array.from(new Set(options?.existingStems || []));
 
   // Planificación determinista de tipos respetando las preferencias activas (tuerca de Smart Study)
   const allowMC = options?.allowMultipleChoice !== false;
@@ -8788,7 +8806,7 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
 
   let nonMcIndex = 0;
   const scheduledTypes: Array<Question['type']> = [];
-  for (let i = 0; i < targetTotal; i++) {
+  for (let i = 0; i < effectiveCount; i++) {
     if (!allowMC && nonMcRotation.length > 0) {
       scheduledTypes.push(nonMcRotation[nonMcIndex % nonMcRotation.length]);
       nonMcIndex++;
@@ -8806,10 +8824,10 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
     }
   }
 
-  for (let b = 0; b < numBatches && collectedQuestions.length < targetTotal; b++) {
-    const batchCount = Math.min(BATCH_SIZE, targetTotal - collectedQuestions.length);
-    const startIdx = collectedQuestions.length;
-    const currentBatchTypes = scheduledTypes.slice(startIdx, startIdx + batchCount);
+  for (let b = 0; b < 1 && collectedQuestions.length < effectiveCount; b++) {
+    const batchCount = effectiveCount;
+    const currentBatchTypes = scheduledTypes.slice(0, batchCount);
+    const slotPlanDirective = hasSlotPlan ? slotPlan!.promptDirective : '';
 
     const userPrompt = `MATERIAL DE ESTUDIO DE REFERENCIA:
 ${sourceRepresentation}
@@ -8817,7 +8835,7 @@ ${sourceRepresentation}
 PARÁMETROS DE GENERACIÓN:
 - Subtema concreto solicitado: ${topicQuery.trim() || 'General del documento'}
 - Nivel de dificultad: Nivel ${level} (${level === 3 ? 'MÁXIMA EXIGENCIA - OPCIONES SIMILARES' : level === 2 ? 'INTERMEDIO' : 'BÁSICO'})
-- Cantidad de preguntas a generar en este micro-lote: ${batchCount}
+- Cantidad de preguntas a generar en este lote: ${batchCount}${slotPlanDirective}
 - TIPOS OBLIGATORIOS PARA ESTE LOTE (PROPORCIÓN ~45% OPCIÓN MÚLTIPLE / ~55% ESTILOS INTERACTIVOS VARIADOS):
 ${currentBatchTypes.map((t, idx) => `  * Pregunta ${idx + 1}: DEBE ser tipo '${t}'${
   t === 'multiple-choice'
@@ -8833,7 +8851,7 @@ ${currentBatchTypes.map((t, idx) => `  * Pregunta ${idx + 1}: DEBE ser tipo '${t
     : t === 'short-answer'
     ? ' (Respuesta corta abierta que incluya "respuesta_modelo" de 1 a 3 frases y "puntos_clave" con 2 a 4 criterios esenciales)'
     : ' (Selección múltiple con "opciones_multiples" de 4 alternativas e "indices_correctos" con exactamente 2 respuestas correctas)'
-}`).join('\n')}${buildCustomDirectionsDirective(options?.customDirections, options?.revisitRound)}${accumulatedTopics.length > 0 ? `\n- CONCEPTOS YA EVALUADOS (NO REPETIR): ${accumulatedTopics.slice(-40).join(', ')}` : ''}${accumulatedStems.length > 0 ? `\n- ENUNCIADOS RECIENTES (NO REFORMULAR): ${accumulatedStems.slice(-15).map(s => `"${s}"`).join(' | ')}` : ''}
+}`).join('\n')}${buildCustomDirectionsDirective(options?.customDirections, options?.revisitRound)}${accumulatedTopics.length > 0 ? `\n- CONCEPTOS YA EVALUADOS (PROHIBIDO REPETIR): ${accumulatedTopics.slice(-40).join(', ')}` : ''}${accumulatedStems.length > 0 ? `\n- ENUNCIADOS RECIENTES (PROHIBIDO REFORMULAR): ${accumulatedStems.slice(-24).map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, 85)}"`).join(' | ')}` : ''}
 - DISTRIBUCIÓN DE EXTENSIÓN (RELACIÓN 1:8 CORTAS vs DENSAS): La gran mayoría (~80%-85%) DEBEN ser enunciados CORTOS Y DIRECTOS (entre 8 y 22 palabras, 1 o 2 líneas sin preámbulos). Máximo 1 de cada 8 preguntas puede ser un caso clínico más extenso (35-50 palabras).
 - PROHIBICIÓN TOTAL DE PREÁMBULOS: CERO preámbulos como "Análisis Crítico:", "Evalúa la rigurosidad...", etc. El enunciado debe nombrar directamente la patología, fármaco o concepto central con su contexto fáctico.
 - CERO TÍTULOS SUELTOS: El enunciado de la pregunta DEBE ser una interrogación gramaticalmente completa con signos de interrogación ¿?, NUNCA un título copiado de diapositiva o frase nominal huérfana.
@@ -8849,12 +8867,15 @@ ${currentBatchTypes.map((t, idx) => `  * Pregunta ${idx + 1}: DEBE ser tipo '${t
 Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
 
     try {
+      const targetMaxTokens = effectiveCount >= 8 ? 4096 : 3400;
       const rawResponse = await queryAICompletion(
         [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
         ],
-        true
+        true,
+        undefined,
+        { max_tokens: targetMaxTokens }
       );
 
       const parsed = safeParseAIJSON<any>(rawResponse);
@@ -9142,10 +9163,10 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
               keyPoints: qType === 'short-answer' && keyPointsRaw.length > 0 ? keyPointsRaw : undefined,
               explanation,
               googleOverview,
-              sourceChunkId: p.chunk_id_origen || undefined,
+              sourceChunkId: p.chunk_id_origen || (hasSlotPlan ? slotPlan!.slots[pIdx]?.chunk.id : undefined) || undefined,
               sourceExcerpt,
             },
-            chunks
+            effectiveChunks
           );
 
           const auditedSingle = auditAndFilterGeneratedQuestions([repairedQ]).valid;
@@ -9192,14 +9213,30 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
   );
   const candidatesForAudit = targetTypes.length > 0 ? targetTypes : collectedQuestions;
 
-  const auditedBatch = candidatesForAudit.length >= Math.min(3, targetTotal)
-    ? auditAndFilterGeneratedQuestions(candidatesForAudit).valid
-    : await auditAndSelfCorrectQuestionsWithSameAI(
-        candidatesForAudit,
-        sourceRepresentation,
-        difficultyMap[level],
-        chunks
-      );
+  const preAudit = auditAndFilterGeneratedQuestions(candidatesForAudit);
+  const auditedBatch =
+    options?.enableSemanticAudit !== false && candidatesForAudit.length > 0
+      ? await verifyAndRefineQuestionBatchWithAI(
+          preAudit.valid,
+          preAudit.rejected,
+          sourceRepresentation,
+          difficultyMap[level],
+          effectiveChunks,
+          {
+            multipleChoice: options?.allowMultipleChoice !== false,
+            trueFalse: options?.allowTrueFalse !== false,
+            practical: options?.allowPractical !== false,
+            shortAnswer: options?.allowShortAnswer === true,
+          }
+        )
+      : preAudit.valid.length >= Math.min(3, targetTotal)
+      ? preAudit.valid
+      : await auditAndSelfCorrectQuestionsWithSameAI(
+          candidatesForAudit,
+          sourceRepresentation,
+          difficultyMap[level],
+          effectiveChunks
+        );
   const finalInspiredAnchor =
     !hasDirectMatch && topicQuery.trim()
       ? `\n${topicQuery.trim()} ${options?.kitTitle || ''} ${options?.kitCategory || ''}`
@@ -9214,7 +9251,17 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
     practical: options?.allowPractical !== false,
     shortAnswer: options?.allowShortAnswer === true,
   });
-  return finalTyped.length > 0 ? finalTyped : finalValid;
+  const poolToReturn = finalTyped.length > 0 ? finalTyped : finalValid;
+  const maxPerChunk = (effectiveChunks?.length || 0) >= effectiveCount ? 1 : 2;
+  const deduped = deduplicateAndDiversifyQuestions(poolToReturn, [], {
+    kitTitle: options?.kitTitle,
+    maxPerChunk,
+  });
+  return interleaveQuestionsBySectionAndChunk(
+    deduped,
+    (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
+    { randomizeBucketOrder: true }
+  );
 }
 
 export interface DocumentClassification {

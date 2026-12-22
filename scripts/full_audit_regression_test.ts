@@ -7,7 +7,7 @@ import {
   repairQuestionStructure,
 } from '../src/utils/questionValidator';
 import { sanitizeExtractedText } from '../src/engine/contentProcessor';
-import { isNoisyOrGenericSectionTitle } from '../src/engine/smartStudyPlanner';
+import { isNoisyOrGenericSectionTitle, pickLeastRecentlySeenQuestion } from '../src/engine/smartStudyPlanner';
 import {
   safeParseAIJSON,
   parseCorrectIndex,
@@ -454,6 +454,25 @@ run('applySemanticAuditVerdicts preserves ok RAG, repairs corregir, drops descar
   );
   assert.equal(allDropped.length, 1);
   assert.equal(allDropped[0].id, 'q-ok');
+});
+
+run('pickLeastRecentlySeenQuestion uses newest-first history and avoids immediate repeat loops', () => {
+  const mk = (id: string) => ({ id });
+  const pool = [mk('q-just-answered'), mk('q-prev'), mk('q-oldest')];
+  // historyRef is stored newest-first: index 0 = just answered!
+  const newestFirstHistory = ['q-just-answered', 'q-prev', 'q-oldest'];
+
+  const picked = pickLeastRecentlySeenQuestion(pool, newestFirstHistory, 'q-just-answered');
+  assert.equal(picked?.id, 'q-oldest');
+
+  // Even without excludeId, never pick index 0 over index 2
+  const pickedNoExclude = pickLeastRecentlySeenQuestion(pool, newestFirstHistory);
+  assert.equal(pickedNoExclude?.id, 'q-oldest');
+
+  // Unseen question gets top priority over all history entries
+  const poolWithUnseen = [...pool, mk('q-fresh')];
+  const pickedUnseen = pickLeastRecentlySeenQuestion(poolWithUnseen, newestFirstHistory, 'q-just-answered');
+  assert.equal(pickedUnseen?.id, 'q-fresh');
 });
 
 if (!process.exitCode) {

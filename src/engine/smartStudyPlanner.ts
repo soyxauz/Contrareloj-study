@@ -419,3 +419,35 @@ export function resolveAdaptiveDifficultyForMode(
   }
   return socraticComplexityLevel >= 2 ? 'medium' : 'easy';
 }
+
+/**
+ * Selecciona la pregunta menos recientemente vista usando un historial ordenado
+ * del más reciente al más antiguo (`newestFirstHistoryIds[0]` = última respondida).
+ * Evita el bucle de repetir justo la pregunta recién respondida.
+ */
+export function pickLeastRecentlySeenQuestion<T extends { id: string }>(
+  candidates: T[],
+  newestFirstHistoryIds: string[],
+  excludeId?: string,
+  seenIds?: Set<string>
+): T | null {
+  if (!candidates || candidates.length === 0) return null;
+  const filtered = excludeId ? candidates.filter(c => c.id !== excludeId) : candidates;
+  const pool = filtered.length > 0 ? filtered : candidates;
+
+  const unseenPool = seenIds ? pool.filter(c => !seenIds.has(c.id)) : [];
+  const evalPool = unseenPool.length > 0 ? unseenPool : pool;
+
+  let best = evalPool[0];
+  let maxDistance = -1;
+  for (const candidate of evalPool) {
+    const idx = newestFirstHistoryIds.indexOf(candidate.id);
+    // -1 significa que nunca aparece en el historial reciente -> máxima prioridad
+    const distance = idx === -1 ? Number.MAX_SAFE_INTEGER : idx;
+    if (distance > maxDistance) {
+      maxDistance = distance;
+      best = candidate;
+    }
+  }
+  return best;
+}

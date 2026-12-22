@@ -113,6 +113,7 @@ import {
   createDeterministicDerangedOrder,
   computeLevelProgressSummary,
   resolveAdaptiveDifficultyForMode,
+  pickLeastRecentlySeenQuestion,
   type AnswerGradeStatus,
 } from '../engine/smartStudyPlanner';
 import { synthesizeAzureEdgeSpeech } from '../services/azureEdgeTtsService';
@@ -877,7 +878,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     return Math.min(3, Math.max(1, Number(raw) || 1)) as 1 | 2 | 3;
   });
   const [targetLevel, setTargetLevel] = useState<1 | 2 | 3>(() => activePracticeLevel);
-  const targetCount = 10;
   const [isGeneratingTargeted, setIsGeneratingTargeted] = useState(false);
   const [targetSuccessNotice, setTargetSuccessNotice] = useState('');
   const [targetErrorNotice, setTargetErrorNotice] = useState('');
@@ -1226,27 +1226,167 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   const handleGenerateTargetedQuestions = async () => {
     if (isGeneratingTargeted) return;
-    setIsGeneratingTargeted(true);
     setTargetErrorNotice('');
     setTargetSuccessNotice('');
     // Cierre inmediato del panel lateral conforme a la solicitud del usuario
     setShowConfigDrawer(false);
 
-    try {
-      const effectiveModeDiff = resolveAdaptiveDifficultyForMode(
-        difficultyMode,
-        difficultyMode === 'auto' ? level : targetLevel,
-        socraticProfile.activeComplexityLevel
+    const effectiveModeDiff = resolveAdaptiveDifficultyForMode(
+      difficultyMode,
+      difficultyMode === 'auto' ? level : targetLevel,
+      socraticProfile.activeComplexityLevel
+    );
+    const effectiveCalibratedLevel: 1 | 2 | 3 =
+      effectiveModeDiff === 'easy' ? 1 : effectiveModeDiff === 'medium' ? 2 : 3;
+    const targetDiff: 'easy' | 'medium' | 'hard' = effectiveModeDiff;
+    const hasCustomDirections = Boolean(customDirections.trim());
+
+    // Cambio instantáneo (0ms) cuando ya existen preguntas frescas del nivel y secciones elegidas
+    const existingCompliant = compliantKitQuestionsRef.current;
+    const matchingFreshPool = existingCompliant.filter(q => {
+      if ((q.difficulty || 'easy') !== targetDiff) return false;
+      if (!isQuestionAllowedByFilters(q, typeFilters)) return false;
+      if (isQuestionAnswered(q.id) || isQuestionCorrectlyAnswered(q.id) || skippedQuestionIdsRef.current.has(q.id)) {
+        return false;
+      }
+      if (selectedSectionIndices.length > 0 && !selectedSectionIndices.includes(getQuestionSectionIndex(q))) {
+        return false;
+      }
+      return true;
+    });
+
+    if (!hasCustomDirections && matchingFreshPool.length >= 2) {
+      const scoredFresh = [...matchingFreshPool].sort((a, b) => {
+        const penA = calculateInterleavingPenalty(
+          a,
+          extractQuestionStemTokens(a, kit.title),
+          extractQuestionSemanticTokens(a, kit.title),
+          deriveGranularSubtopic(a, kit.title),
+          recentSignaturesRef.current,
+          5,
+          {
+            sourceChunkId: a.sourceChunkId,
+            sectionIndex: getQuestionSectionIndex(a),
+            pageOrSlide: a.sourcePageOrSlide,
+          }
+        );
+        const penB = calculateInterleavingPenalty(
+          b,
+          extractQuestionStemTokens(b, kit.title),
+          extractQuestionSemanticTokens(b, kit.title),
+          deriveGranularSubtopic(b, kit.title),
+          recentSignaturesRef.current,
+          5,
+          {
+            sourceChunkId: b.sourceChunkId,
+            sectionIndex: getQuestionSectionIndex(b),
+            pageOrSlide: b.sourcePageOrSlide,
+          }
+        );
+        return penA - penB;
+      });
+      const instantQ = sanitizeQuestionStructure(
+        scoredFresh.find(q => q.id !== currentQuestion?.id && !seenQuestionIdsRef.current.has(q.id)) ||
+          scoredFresh.find(q => q.id !== currentQuestion?.id) ||
+          scoredFresh[0],
+        kit.questions
       );
-      const effectiveCalibratedLevel: 1 | 2 | 3 =
-        effectiveModeDiff === 'easy' ? 1 : effectiveModeDiff === 'medium' ? 2 : 3;
-      const targetDiff: 'easy' | 'medium' | 'hard' = effectiveModeDiff;
-      const masteredTopics = Array.from(
+
+      setActivePracticeLevel(effectiveCalibratedLevel);
+      setCurrentIndex(0);
+      setIsReinforcementMode(false);
+      resetQuestionAnswerState(instantQ);
+      if (instantQ.type === 'ordering' && instantQ.orderingItems && instantQ.orderingItems.length >= 3) {
+        setOrderingOrder(createDeterministicDerangedOrder(instantQ.orderingItems, instantQ.id));
+      }
+      questionStartTimeRef.current = Date.now();
+      hasUserInteractedRef.current = true;
+      setCurrentQuestion(instantQ);
+      lastQId.current = instantQ.id;
+      seenQuestionIdsRef.current.add(instantQ.id);
+      recentSignaturesRef.current = [
+        ...recentSignaturesRef.current.slice(-12),
+        {
+          id: instantQ.id,
+          topic: instantQ.topic || 'General',
+          subtopic: deriveGranularSubtopic(instantQ, kit.title),
+          stemTokens: extractQuestionStemTokens(instantQ, kit.title),
+          allTokens: extractQuestionSemanticTokens(instantQ, kit.title),
+          sourceChunkId: instantQ.sourceChunkId,
+          sectionIndex: getQuestionSectionIndex(instantQ),
+          pageOrSlide: instantQ.sourcePageOrSlide,
+        },
+      ];
+
+      persistSessionSnapshot({
+        currentIndex: 0,
+        level,
+        activePracticeLevel: effectiveCalibratedLevel,
+        targetTopic: undefined,
+        difficultyMode,
+        selectedSectionIndices,
+        customDirections: undefined,
+        currentQuestionId: instantQ.id,
+        currentQuestion: instantQ,
+        levelCorrectCount: currentLevelCorrect,
+        levelCorrectCounts,
+        errorQueue: [],
+        isReinforcementMode: false,
+        selectedOption: null,
+        selectedMultiIndices: [],
+        matchingPairsMap: {},
+        matchingChecked: false,
+        placedChips: [],
+        dragDropChecked: false,
+        orderingOrder:
+          instantQ.type === 'ordering' && instantQ.orderingItems && instantQ.orderingItems.length >= 3
+            ? createDeterministicDerangedOrder(instantQ.orderingItems, instantQ.id)
+            : [],
+        orderingChecked: false,
+        isAnswered: false,
+        isCurrentCorrect: null,
+        shortAnswerInput: '',
+        activeTab,
+        history: history.slice(0, 50),
+        historyFilter,
+        historyLevelFilter,
+        questionsAnsweredTotal,
+        totalErrorsReinforced,
+        socraticProfile,
+        revealedQuestionIds,
+        answeredQuestionIds: Array.from(answeredQuestionIdsRef.current),
+        seenQuestionIds: Array.from(seenQuestionIdsRef.current),
+        skippedQuestionIds: Array.from(skippedQuestionIdsRef.current),
+        shuffleSeed,
+      });
+
+      if (matchingFreshPool.length < 6) {
+        void checkAndPrefetchQuestions(effectiveCalibratedLevel, 0, true);
+      }
+      return;
+    }
+
+    setIsGeneratingTargeted(true);
+
+    try {
+      const requestKitId = kit.id;
+      const existingTopics = Array.from(
         new Set(
-          (kit.questions || [])
-            .filter(q => (q.difficulty || 'easy') === targetDiff && isQuestionCorrectlyAnswered(q.id))
+          existingCompliant
             .map(q => q.topic || deriveGranularSubtopic(q, kit.title))
             .filter(Boolean)
+        )
+      );
+      const existingStems = existingCompliant
+        .slice(-24)
+        .map(q => q.question)
+        .filter(Boolean);
+      const coveredChunkIds = Array.from(
+        new Set(
+          existingCompliant
+            .filter(q => (q.difficulty || 'easy') === targetDiff)
+            .map(q => q.sourceChunkId)
+            .filter((id): id is string => Boolean(id))
         )
       );
 
@@ -1265,13 +1405,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               .join('\n\n')
           : '';
 
+      // 1 sola pasada rápida y auditada de 6 preguntas (en lugar de 2 llamadas lentas de 5)
+      const switchBatchSize = 6;
       const rawTargeted = await generateTargetedPedagogicalQuestions(
         focusedSourceText || kit.sourceText || kit.description,
         '',
         effectiveCalibratedLevel,
-        targetCount,
+        switchBatchSize,
         targetChunksPool,
-        masteredTopics,
+        existingTopics,
         {
           kitTitle: kit.title,
           kitCategory: kit.category,
@@ -1280,14 +1422,26 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           allowTrueFalse: typeFilters.trueFalse,
           allowPractical: typeFilters.practical,
           customDirections: customDirections.trim() || undefined,
+          existingStems,
+          coveredChunkIds,
+          enableSemanticAudit: true,
         }
       );
+
+      if (kitRef.current.id !== requestKitId) return;
+
       const generated = filterQuestionsByTypeFilters(rawTargeted, typeFilters);
+      const latestKit = kitRef.current;
+      const latestCompliant = compliantKitQuestionsRef.current;
+      if (generated.length > 0 && (latestKit.chunks?.length || latestKit.assets?.length)) {
+        for (const q of generated) {
+          attachQuestionRagMetadata(q, latestKit.chunks || [], latestKit.assets || []);
+        }
+      }
 
       if (generated && generated.length > 0) {
-        // Se adopta la dificultad seleccionada para la práctica
+        // Se adopta la dificultad seleccionada para la práctica sin borrar historial visto ni respondido
         setActivePracticeLevel(effectiveCalibratedLevel);
-        setShuffleSeed(1);
         setCurrentIndex(0);
         setIsReinforcementMode(false);
         setSelectedOption(null);
@@ -1308,8 +1462,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         setIsCurrentCorrect(null);
         setFeedbackGiven(null);
 
-        // La primera pregunta del nuevo bloque calibrado pasa a ser la pregunta activa
-        const firstTargetedQ = generated[0];
+        const firstTargetedQ = sanitizeQuestionStructure(generated[0], latestKit.questions);
         if (firstTargetedQ.type === 'ordering' && firstTargetedQ.orderingItems && firstTargetedQ.orderingItems.length >= 3) {
           setOrderingOrder(createDeterministicDerangedOrder(firstTargetedQ.orderingItems, firstTargetedQ.id));
         }
@@ -1318,41 +1471,57 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         setCurrentQuestion(firstTargetedQ);
         lastQId.current = firstTargetedQ.id;
 
-        // Conservar preguntas ya respondidas de otros niveles y las ya dominadas del nivel actual
-        const preservedAnswered = new Set<string>();
-        answeredQuestionIdsRef.current.forEach(qId => {
-          if (isQuestionCorrectlyAnswered(qId)) {
-            preservedAnswered.add(qId);
-          } else {
-            const existingQ = kit.questions?.find(item => item.id === qId);
-            if (existingQ && (existingQ.difficulty || 'easy') !== targetDiff) {
-              preservedAnswered.add(qId);
-            }
-          }
-        });
-        seenQuestionIdsRef.current = new Set([firstTargetedQ.id]);
-        answeredQuestionIdsRef.current = preservedAnswered;
+        seenQuestionIdsRef.current.add(firstTargetedQ.id);
+        recentSignaturesRef.current = [
+          ...recentSignaturesRef.current.slice(-12),
+          {
+            id: firstTargetedQ.id,
+            topic: firstTargetedQ.topic || 'General',
+            subtopic: deriveGranularSubtopic(firstTargetedQ, latestKit.title),
+            stemTokens: extractQuestionStemTokens(firstTargetedQ, latestKit.title),
+            allTokens: extractQuestionSemanticTokens(firstTargetedQ, latestKit.title),
+            sourceChunkId: firstTargetedQ.sourceChunkId,
+            sectionIndex: getQuestionSectionIndex(firstTargetedQ),
+            pageOrSlide: firstTargetedQ.sourcePageOrSlide,
+          },
+        ];
 
         try {
-          localStorage.removeItem(`thea_study_target_topic_${kit.id}`);
+          localStorage.removeItem(`thea_study_target_topic_${latestKit.id}`);
         } catch {}
 
-        // Reemplazar solo las preguntas pendientes del nivel/enfoque seleccionado, preservando los demás niveles y las ya dominadas
-        const updatedQuestions = mergeRecalibratedLevelQuestions(
-          kit.questions || [],
-          generated,
-          targetDiff,
-          isQuestionCorrectlyAnswered
-        );
+        // Fusión NO destructiva al cambiar dificultad; solo reemplaza pendientes cuando hay instrucciones personalizadas
+        let updatedQuestions: Question[];
+        if (hasCustomDirections) {
+          updatedQuestions = mergeRecalibratedLevelQuestions(
+            latestCompliant,
+            generated,
+            targetDiff,
+            isQuestionCorrectlyAnswered
+          );
+        } else {
+          const freshUnique = deduplicateAndDiversifyQuestions(generated, latestCompliant, {
+            kitTitle: latestKit.title,
+            maxPerChunk: 2,
+          });
+          const interleavedFresh = interleaveQuestionsBySectionAndChunk(
+            freshUnique.length > 0 ? freshUnique : generated,
+            (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
+            { randomizeBucketOrder: true }
+          );
+          updatedQuestions = [...latestCompliant, ...interleavedFresh];
+        }
+
         if (onUpdateKit) {
-          onUpdateKit({
-            ...kit,
-            targetTopic: undefined,
-            questions: updatedQuestions,
+          startTransition(() => {
+            onUpdateKit({
+              ...latestKit,
+              targetTopic: undefined,
+              questions: updatedQuestions,
+            });
           });
         }
 
-        // Guardar de inmediato en la sesión activa para persistencia total al cambiar de pestaña
         persistSessionSnapshot({
           currentIndex: 0,
           level,
@@ -1389,10 +1558,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           totalErrorsReinforced,
           socraticProfile,
           revealedQuestionIds,
-          answeredQuestionIds: Array.from(preservedAnswered),
-          seenQuestionIds: [firstTargetedQ.id],
+          answeredQuestionIds: Array.from(answeredQuestionIdsRef.current),
+          seenQuestionIds: Array.from(seenQuestionIdsRef.current),
           skippedQuestionIds: Array.from(skippedQuestionIdsRef.current),
-          shuffleSeed: 1,
+          shuffleSeed,
         });
 
         setTargetSuccessNotice(
@@ -1739,6 +1908,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     // Helper interno para sellar y registrar la firma de la pregunta elegida (Intercalado Thea Engine)
     const finalizeQuestionSelection = (q: Question): Question => {
       const sanitized = sanitizeQuestionStructure(q, kit.questions);
+      seenQuestionIdsRef.current.add(sanitized.id);
       const subtopic = deriveGranularSubtopic(sanitized, kit.title);
       const stemTokens = extractQuestionStemTokens(sanitized, kit.title);
       const allTokens = extractQuestionSemanticTokens(sanitized, kit.title);
@@ -1900,6 +2070,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       };
     }
     const targetDiff = targetLevel === 1 ? 'easy' : targetLevel === 2 ? 'medium' : 'hard';
+    const isFixedDifficulty = difficultyMode !== 'auto';
     const levelQuestions = compliantKit.filter(q => (q.difficulty || 'easy') === targetDiff);
     const focusedLevelPool =
       selectedSectionIndices.length > 0
@@ -1909,7 +2080,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       q => !skippedQuestionIdsRef.current.has(q.id) && !isQuestionAnswered(q.id) && !isQuestionCorrectlyAnswered(q.id)
     );
     const baseLevelPool = focusedLevelPool.length > 0 && focusedHasFresh ? focusedLevelPool : levelQuestions;
-    const pool = baseLevelPool.length > 0 ? baseLevelPool : compliantKit;
+    const pool = isFixedDifficulty ? baseLevelPool : (baseLevelPool.length > 0 ? baseLevelPool : compliantKit);
 
     // Frecuencia moderada y aleatoria de afirmaciones falsas (~15% - 20%): solo ocasionalmente y de forma impredecible
     const shouldPreferFalseConcept = (targetCat === 'multipleChoice') && (Math.random() < 0.18);
@@ -2004,32 +2175,38 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }
 
-    // Prioridad 1: Buscar una pregunta no respondida ni dominada de este nivel que coincida con el tipo deseado
-    for (const i of shuffledIndices) {
-      const candidate = pool[i];
-      if (
-        candidate.id !== excludeQuestionId &&
-        !skippedQuestionIdsRef.current.has(candidate.id) &&
-        !isQuestionAnswered(candidate.id) &&
-        !isConceptOrQuestionMastered(candidate) &&
-        getCategoryForQuestion(candidate) === targetCat &&
-        (!shouldPreferFalseConcept ? !isFalseConceptQuestion(candidate) : true)
-      ) {
-        return finalizeQuestionSelection(candidate);
+    // Prioridad 1: Buscar una pregunta NO vista, no respondida ni dominada de este nivel que coincida con el tipo deseado
+    for (const passUnseenOnly of [true, false]) {
+      for (const i of shuffledIndices) {
+        const candidate = pool[i];
+        if (
+          candidate.id !== excludeQuestionId &&
+          !skippedQuestionIdsRef.current.has(candidate.id) &&
+          (!passUnseenOnly || !seenQuestionIdsRef.current.has(candidate.id)) &&
+          !isQuestionAnswered(candidate.id) &&
+          !isConceptOrQuestionMastered(candidate) &&
+          getCategoryForQuestion(candidate) === targetCat &&
+          (!shouldPreferFalseConcept ? !isFalseConceptQuestion(candidate) : true)
+        ) {
+          return finalizeQuestionSelection(candidate);
+        }
       }
     }
 
     // Prioridad 1b: Si no había afirmativa de ese tipo, aceptar cualquier pregunta no respondida ni dominada del tipo deseado
-    for (const i of shuffledIndices) {
-      const candidate = pool[i];
-      if (
-        candidate.id !== excludeQuestionId &&
-        !skippedQuestionIdsRef.current.has(candidate.id) &&
-        !isQuestionAnswered(candidate.id) &&
-        !isConceptOrQuestionMastered(candidate) &&
-        getCategoryForQuestion(candidate) === targetCat
-      ) {
-        return finalizeQuestionSelection(candidate);
+    for (const passUnseenOnly of [true, false]) {
+      for (const i of shuffledIndices) {
+        const candidate = pool[i];
+        if (
+          candidate.id !== excludeQuestionId &&
+          !skippedQuestionIdsRef.current.has(candidate.id) &&
+          (!passUnseenOnly || !seenQuestionIdsRef.current.has(candidate.id)) &&
+          !isQuestionAnswered(candidate.id) &&
+          !isConceptOrQuestionMastered(candidate) &&
+          getCategoryForQuestion(candidate) === targetCat
+        ) {
+          return finalizeQuestionSelection(candidate);
+        }
       }
     }
 
@@ -2040,16 +2217,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     }
 
     // Prioridad 2: Buscar cualquier no respondida ni dominada del nivel que coincida con ALGUNA de las categorías activas
-    for (const i of shuffledIndices) {
-      const candidate = pool[i];
-      if (
-        candidate.id !== excludeQuestionId &&
-        !skippedQuestionIdsRef.current.has(candidate.id) &&
-        !isQuestionAnswered(candidate.id) &&
-        !isConceptOrQuestionMastered(candidate) &&
-        safeActiveCategories.includes(getCategoryForQuestion(candidate))
-      ) {
-        return finalizeQuestionSelection(candidate);
+    for (const passUnseenOnly of [true, false]) {
+      for (const i of shuffledIndices) {
+        const candidate = pool[i];
+        if (
+          candidate.id !== excludeQuestionId &&
+          !skippedQuestionIdsRef.current.has(candidate.id) &&
+          (!passUnseenOnly || !seenQuestionIdsRef.current.has(candidate.id)) &&
+          !isQuestionAnswered(candidate.id) &&
+          !isConceptOrQuestionMastered(candidate) &&
+          safeActiveCategories.includes(getCategoryForQuestion(candidate))
+        ) {
+          return finalizeQuestionSelection(candidate);
+        }
       }
     }
 
@@ -2067,42 +2247,46 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }
 
-    // Prioridad 3: Si ya se respondieron/dominaron todas las de este nivel, activar prefetch IA y buscar en OTROS niveles preguntas no dominadas
-    checkAndPrefetchQuestions(targetLevel, targetIndex);
-    const unmasteredAnywhere = compliantKit.filter(
-      q => q.id !== excludeQuestionId && !isConceptOrQuestionMastered(q) && isCategoryAllowed(q)
-    );
-    if (unmasteredAnywhere.length > 0) {
-      unmasteredAnywhere.sort((a, b) => {
-        const penA = calculateInterleavingPenalty(
-          a,
-          extractQuestionStemTokens(a, kit.title),
-          extractQuestionSemanticTokens(a, kit.title),
-          deriveGranularSubtopic(a, kit.title),
-          recentSignaturesRef.current,
-          5,
-          {
-            sourceChunkId: a.sourceChunkId,
-            sectionIndex: getQuestionSectionIndex(a),
-            pageOrSlide: a.sourcePageOrSlide,
-          }
-        );
-        const penB = calculateInterleavingPenalty(
-          b,
-          extractQuestionStemTokens(b, kit.title),
-          extractQuestionSemanticTokens(b, kit.title),
-          deriveGranularSubtopic(b, kit.title),
-          recentSignaturesRef.current,
-          5,
-          {
-            sourceChunkId: b.sourceChunkId,
-            sectionIndex: getQuestionSectionIndex(b),
-            pageOrSlide: b.sourcePageOrSlide,
-          }
-        );
-        return penA - penB;
-      });
-      return finalizeQuestionSelection(unmasteredAnywhere[0]);
+    // Prioridad 3: Si ya se respondieron/dominaron todas las de este nivel:
+    // - En modo fijo (Nivel 1/2/3), NO mezclar preguntas de otros niveles: forzar recarga y elegir solo dentro de `targetDiff` si hay pendientes.
+    // - En modo Auto, permitir buscar preguntas no dominadas de otros niveles.
+    checkAndPrefetchQuestions(targetLevel, targetIndex, true);
+    if (!isFixedDifficulty) {
+      const unmasteredAnywhere = compliantKit.filter(
+        q => q.id !== excludeQuestionId && !isConceptOrQuestionMastered(q) && isCategoryAllowed(q)
+      );
+      if (unmasteredAnywhere.length > 0) {
+        unmasteredAnywhere.sort((a, b) => {
+          const penA = calculateInterleavingPenalty(
+            a,
+            extractQuestionStemTokens(a, kit.title),
+            extractQuestionSemanticTokens(a, kit.title),
+            deriveGranularSubtopic(a, kit.title),
+            recentSignaturesRef.current,
+            5,
+            {
+              sourceChunkId: a.sourceChunkId,
+              sectionIndex: getQuestionSectionIndex(a),
+              pageOrSlide: a.sourcePageOrSlide,
+            }
+          );
+          const penB = calculateInterleavingPenalty(
+            b,
+            extractQuestionStemTokens(b, kit.title),
+            extractQuestionSemanticTokens(b, kit.title),
+            deriveGranularSubtopic(b, kit.title),
+            recentSignaturesRef.current,
+            5,
+            {
+              sourceChunkId: b.sourceChunkId,
+              sectionIndex: getQuestionSectionIndex(b),
+              pageOrSlide: b.sourcePageOrSlide,
+            }
+          );
+          return penA - penB;
+        });
+        return finalizeQuestionSelection(unmasteredAnywhere[0]);
+      }
     }
 
     // Prioridad 4: Todas las preguntas del nivel/kit han sido dominadas al menos una vez.
@@ -2180,25 +2364,31 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     // Disparar recarga en segundo plano sin abrir el modal de "Nivel Superado" hasta cumplir el objetivo real del nivel
     checkAndPrefetchQuestions(targetLevel, targetIndex, true);
 
-    // Retorno seguro con la pregunta menos reciente solo para mantener el render mientras carga el nuevo lote
-    const recentHistoryQIds = (historyRef.current || [])
+    // En modo fijo, si se agotaron las preguntas de esta dificultad mientras carga el nuevo lote, esperar al lote fresco en vez de repetir
+    if (isFixedDifficulty && allowedInPool.length === 0) {
+      return {
+        id: 'thea-placeholder-loading',
+        question: `Preparando nuevas preguntas de Nivel ${targetLevel}...`,
+        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+        correctIndex: 0,
+        explanation: 'Preparando preguntas del nivel seleccionado.',
+        difficulty: targetDiff,
+        topic: 'General',
+        type: 'multiple-choice',
+      };
+    }
+
+    // Retorno seguro con la pregunta MENOS recientemente vista (history está ordenado newest-first: índice 0 = última respondida)
+    const newestFirstHistoryQIds = (historyRef.current || [])
       .map((h: any) => h?.questionId)
       .filter(Boolean);
 
-    let bestCandidate = fallbackPool[0];
-    let maxDistance = -1;
-    for (const candidate of fallbackPool) {
-      if (candidate.id === excludeQuestionId) continue;
-      const lastIndexInHistory = recentHistoryQIds.lastIndexOf(candidate.id);
-      const distance = lastIndexInHistory === -1 ? 9999 : (recentHistoryQIds.length - 1 - lastIndexInHistory);
-      if (distance > maxDistance) {
-        maxDistance = distance;
-        bestCandidate = candidate;
-      }
-    }
+    const bestCandidate =
+      pickLeastRecentlySeenQuestion(fallbackPool, newestFirstHistoryQIds, excludeQuestionId, seenQuestionIdsRef.current) ||
+      fallbackPool[0];
 
     return finalizeQuestionSelection(bestCandidate);
-  }, [kit.questions, kit.title, socraticProfile, typeFilters, selectedSectionIndices, isCategoryAllowed, getCategoryForQuestion, getQuestionSectionIndex, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+  }, [kit.questions, kit.title, difficultyMode, socraticProfile, typeFilters, selectedSectionIndices, isCategoryAllowed, getCategoryForQuestion, getQuestionSectionIndex, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Pregunta activa fijada en estado: NUNCA cambia por efectos secundarios en segundo plano
   const [currentQuestion, setCurrentQuestion] = useState<Question>(() => {
@@ -4117,8 +4307,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     setCurrentIndex(nextIdx);
     let nextQ = resolveNextQuestion(activePracticeLevel, nextIdx, isReinforcementMode, errorQueue, currentQ.id);
     if (nextQ && nextQ.id === currentQ.id && kit.questions.length > 1) {
-      const alt = kit.questions.find(q => q.id !== currentQ.id && isCategoryAllowed(q) && !skippedQuestionIdsRef.current.has(q.id))
-        || kit.questions.find(q => q.id !== currentQ.id && isCategoryAllowed(q));
+      const targetDiffForSkip = activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard';
+      const skipCandidates = kit.questions.filter(q =>
+        q.id !== currentQ.id &&
+        isCategoryAllowed(q) &&
+        (difficultyMode === 'auto' || (q.difficulty || 'easy') === targetDiffForSkip)
+      );
+      const alt =
+        skipCandidates.find(q => !seenQuestionIdsRef.current.has(q.id) && !skippedQuestionIdsRef.current.has(q.id)) ||
+        skipCandidates.find(q => !skippedQuestionIdsRef.current.has(q.id)) ||
+        skipCandidates[0];
       if (alt) nextQ = alt;
     }
 
