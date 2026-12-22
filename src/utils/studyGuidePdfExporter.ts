@@ -1,5 +1,6 @@
 import type { DocumentAsset } from '../types';
 import { escapeHtml, safeImageSrc } from './urlSafety';
+import { cleanHeadingDisplayText } from './markdownHeadingSanitizer';
 import { getAssetById, hydrateKitAssets } from '../services/storageService';
 
 export interface BuildStudyGuidePrintHtmlOptions {
@@ -90,6 +91,25 @@ export function sanitizeGuideDomForPrint(rootEl: HTMLElement): string {
       const span = document.createElement('span');
       span.textContent = text;
       btn.replaceWith(span);
+    }
+  });
+
+  // Limpieza defensiva de hashes Markdown residuales (ej. "2.### ") en encabezados impresos
+  clone.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((heading) => {
+    const walker = document.createTreeWalker(heading, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let current = walker.nextNode();
+    while (current) {
+      if (current.nodeType === Node.TEXT_NODE) {
+        textNodes.push(current as Text);
+      }
+      current = walker.nextNode();
+    }
+    for (const node of textNodes) {
+      const val = node.nodeValue || '';
+      if (/#{2,6}/.test(val)) {
+        node.nodeValue = cleanHeadingDisplayText(val);
+      }
     }
   });
 
@@ -263,7 +283,9 @@ export function buildStudyGuidePrintHtml(options: BuildStudyGuidePrintHtmlOption
     .guide-body h1,
     .guide-body h2,
     .guide-body h3,
-    .guide-body h4 {
+    .guide-body h4,
+    .guide-body h5,
+    .guide-body h6 {
       color: #181215 !important;
       font-weight: 700 !important;
       letter-spacing: -0.015em;
@@ -271,6 +293,11 @@ export function buildStudyGuidePrintHtml(options: BuildStudyGuidePrintHtmlOption
       page-break-after: avoid !important;
       margin-top: 1.25em;
       margin-bottom: 0.45em;
+    }
+
+    .guide-body h5,
+    .guide-body h6 {
+      font-size: 9.8pt;
     }
 
     .guide-body h1 {

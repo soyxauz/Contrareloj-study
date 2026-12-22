@@ -5,6 +5,7 @@ import { useTheme } from '../services/themeService';
 import type { GlossaryConcept } from '../utils/glossaryExtractor';
 import { buildGlossaryMatcherRegex } from '../utils/glossaryExtractor';
 import { escapeHtml, safeExternalHref } from '../utils/urlSafety';
+import { cleanHeadingDisplayText, sanitizeMarkdownHeadings } from '../utils/markdownHeadingSanitizer';
 
 export type { GlossaryConcept };
 
@@ -297,8 +298,9 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       return match;
     });
 
-    // Limpiar marcas Markdown de encabezado sueltas (#, ##, ###) que hayan quedado embebidas dentro de negritas o texto corrido
+    // Limpiar marcas Markdown de encabezado sueltas (#, ##, ###) dentro de negritas y normalizar encabezados anidados (ej. 2.###)
     out = out.replace(/(\*{1,2}|_{1,2})#{1,6}\s*/g, (_m, p1) => p1);
+    out = sanitizeMarkdownHeadings(out);
 
     return out;
   }, [text]);
@@ -986,7 +988,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
             theme === 'light' ? 'text-zinc-950' : theme === 'kitty' ? 'text-pink-600' : 'text-amber-300'
           }`}
         >
-          {renderInline(trimmed.replace(/^#\s+/, ''), `h1-${i}`, false)}
+          {renderInline(cleanHeadingDisplayText(trimmed.replace(/^#\s+/, '')), `h1-${i}`, false)}
         </h1>
       );
       continue;
@@ -1005,7 +1007,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
               : 'text-violet-300 border-thea-border/40'
           }`}
         >
-          {renderInline(trimmed.replace(/^##\s+/, ''), `h2-${i}`, false)}
+          {renderInline(cleanHeadingDisplayText(trimmed.replace(/^##\s+/, '')), `h2-${i}`, false)}
         </h2>
       );
       continue;
@@ -1020,7 +1022,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
             theme === 'dark' ? 'text-white' : 'text-zinc-900 font-extrabold'
           }`}
         >
-          {renderInline(trimmed.replace(/^###\s+/, ''), `h3-${i}`, false)}
+          {renderInline(cleanHeadingDisplayText(trimmed.replace(/^###\s+/, '')), `h3-${i}`, false)}
         </h3>
       );
       continue;
@@ -1035,8 +1037,38 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
             theme === 'dark' ? 'text-slate-200' : 'text-zinc-800 font-bold'
           }`}
         >
-          {renderInline(trimmed.replace(/^####\s+/, ''), `h4-${i}`, false)}
+          {renderInline(cleanHeadingDisplayText(trimmed.replace(/^####\s+/, '')), `h4-${i}`, false)}
         </h4>
+      );
+      continue;
+    }
+
+    if (trimmed.startsWith('##### ')) {
+      if (currentList) flushList(`list-${i}`);
+      blocks.push(
+        <h5
+          key={`h5-${i}`}
+          className={`block text-xs sm:text-sm font-semibold mt-2.5 mb-1 ${
+            theme === 'dark' ? 'text-slate-200' : 'text-zinc-800 font-bold'
+          }`}
+        >
+          {renderInline(cleanHeadingDisplayText(trimmed.replace(/^#####\s+/, '')), `h5-${i}`, false)}
+        </h5>
+      );
+      continue;
+    }
+
+    if (trimmed.startsWith('###### ')) {
+      if (currentList) flushList(`list-${i}`);
+      blocks.push(
+        <h6
+          key={`h6-${i}`}
+          className={`block text-xs font-semibold uppercase tracking-wide mt-2 mb-1 ${
+            theme === 'dark' ? 'text-slate-300' : 'text-zinc-700'
+          }`}
+        >
+          {renderInline(cleanHeadingDisplayText(trimmed.replace(/^######\s+/, '')), `h6-${i}`, false)}
+        </h6>
       );
       continue;
     }

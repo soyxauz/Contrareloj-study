@@ -21,6 +21,7 @@ import {
   parseCorrectIndices,
   isQuestionGroundedInSourceText,
   normalizeStudyGuideBullets,
+  stripExecutiveSummaryPreamble,
   selectDiverseChunksForProgressiveBlock,
   applySemanticAuditVerdicts,
   partitionDocumentIntoSections,
@@ -46,6 +47,7 @@ import {
   reconstructBaseKitForRecipient,
 } from '../src/utils/kitSharePackage';
 import { buildStudyGuidePrintHtml, buildPdfFilename } from '../src/utils/studyGuidePdfExporter';
+import { cleanHeadingDisplayText, sanitizeMarkdownHeadings } from '../src/utils/markdownHeadingSanitizer';
 import {
   estimateTurnDurationSecs,
   computeDialogueDurationSecs,
@@ -1069,6 +1071,49 @@ run('buildStudyGuidePrintHtml escapes metadata, includes A4 guards, and safely f
   assert.equal(html.includes('break-inside: avoid'), true);
   assert.equal(html.includes('Apéndice Visual: Figuras y Diagramas (1)'), true);
   assert.equal(html.includes('katex'), true);
+});
+
+run('markdownHeadingSanitizer strips nested/malformed hashes like 2.### while preserving C#, #1, Figura #1, and code blocks', () => {
+  assert.equal(
+    cleanHeadingDisplayText('2.### Clasificación y Criterios de Determinación del Conflicto Armado No Internacional'),
+    '2. Clasificación y Criterios de Determinación del Conflicto Armado No Internacional'
+  );
+  assert.equal(cleanHeadingDisplayText('2. ### Subtema'), '2. Subtema');
+  assert.equal(cleanHeadingDisplayText('### Título ###'), 'Título');
+  assert.equal(cleanHeadingDisplayText('Introducción a C# y Figura #1'), 'Introducción a C# y Figura #1');
+
+  const md = [
+    '## 2.### Clasificación y Criterios de Determinación del Conflicto Armado No Internacional',
+    '## 2. ### Subtema',
+    '### ### Título ###',
+    '##2.###Título',
+    '2.### Clasificación',
+    '##### Nivel 5',
+    'Texto con #1 y Figura #1 y C# intactos.',
+    '```python',
+    '### comment inside code block stays untouched',
+    '```',
+  ].join('\n');
+
+  const cleaned = sanitizeMarkdownHeadings(md);
+  const lines = cleaned.split('\n');
+  assert.equal(lines[0], '## 2. Clasificación y Criterios de Determinación del Conflicto Armado No Internacional');
+  assert.equal(lines[1], '## 2. Subtema');
+  assert.equal(lines[2], '### Título');
+  assert.equal(lines[3], '## 2. Título');
+  assert.equal(lines[4], '### 2. Clasificación');
+  assert.equal(lines[5], '##### Nivel 5');
+  assert.equal(lines[6], 'Texto con #1 y Figura #1 y C# intactos.');
+  assert.equal(lines[8], '### comment inside code block stays untouched');
+
+  const throughPreamble = stripExecutiveSummaryPreamble(
+    '## 2.### Clasificación y Criterios de Determinación del Conflicto Armado No Internacional\n\nTexto académico válido.'
+  );
+  assert.equal(
+    throughPreamble.startsWith('## 2. Clasificación y Criterios de Determinación del Conflicto Armado No Internacional'),
+    true,
+    `Unexpected preamble output: ${throughPreamble}`
+  );
 });
 
 async function runAsyncSharePackageTests() {

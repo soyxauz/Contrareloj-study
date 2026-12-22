@@ -3,6 +3,7 @@ import { detectDocumentLanguage, getSpanishTranslationDirective } from './langua
 import { safeLocalStorageSetItem } from './storageService';
 import { isLocalHostUrl } from '../utils/urlSafety';
 import { sanitizePodcastText } from '../utils/podcastTextSanitizer';
+import { sanitizeMarkdownHeadings } from '../utils/markdownHeadingSanitizer';
 import {
   auditAndFilterGeneratedQuestions,
   explainStrictGeneratedQuestionLogicalDefect,
@@ -8221,6 +8222,7 @@ export function stripExecutiveSummaryPreamble(markdownText: string): string {
   cleaned = normalizeStudyGuideBullets(cleaned);
   cleaned = sanitizeRepetitionLoops(cleaned);
   cleaned = stripStudyGuideEmojis(cleaned);
+  cleaned = sanitizeMarkdownHeadings(cleaned);
   cleaned = cleaned.replace(/\bPerlas?\s+Claves?\b\s*:/gi, 'Nota:');
 
   // 4. Prohibido mencionar la palabra "diapositiva" en la guía de estudio
