@@ -567,7 +567,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
   const globalAccuracyPct = Math.round(Math.max(0, Math.min(100, globalStats.overallAccuracy || 0)));
 
   return (
-    <div className="w-full max-w-6xl mx-auto px-2.5 sm:px-5 lg:px-6 py-3 sm:py-6 min-w-0 overflow-x-hidden">
+    <div className="w-full max-w-[1680px] mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 py-3 sm:py-5 min-w-0 overflow-x-hidden">
 
       {/* ── Hero Cinematográfico Opción A (Oscuro, Claro y Kitty con su paleta rosa pastel) ── */}
       <section aria-label="Resumen de sesión" className="mb-5 sm:mb-7 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
@@ -613,7 +613,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
             {firstUserName ? `${heroGreeting}, ${firstUserName}` : heroGreeting}
           </h1>
 
-          <div className="flex items-center gap-3 max-w-md pt-0.5">
+          <div className="flex items-center gap-3 max-w-xl pt-0.5">
             <span
               className={`text-[12px] whitespace-nowrap ${
                 theme === 'dark' ? 'text-[#a89ca4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
@@ -973,7 +973,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
             </button>
           </div>
         ) : (
-          <div className="w-full max-w-full min-w-0 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-6">
+          <div className="w-full max-w-full min-w-0 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-4 xl:gap-5">
             {/* Tarjetas de kits con fondo tintado distintivo y espaciado amplio Studio Space */}
             {filteredKits.map((kit, index) => {
               const isActive = currentKit?.id === kit.id;
@@ -1026,7 +1026,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                       : `${mTheme.hex}38`,
                     animationDelay: `${Math.min(index * 25, 200)}ms`,
                   }}
-                  className={`animate-stagger-item study-kit-card glass-specular group relative text-left p-3.5 sm:p-6 md:p-7 rounded-2xl sm:rounded-[26px] border cursor-pointer overflow-hidden flex flex-col justify-between min-h-[145px] sm:min-h-[185px] transition-transform duration-160 ease-out hover:scale-[1.015] hover:-translate-y-1 active:scale-[0.985] ${
+                  className={`animate-stagger-item study-kit-card glass-specular group relative text-left p-4 sm:p-5 rounded-2xl sm:rounded-[22px] border cursor-pointer overflow-hidden flex flex-col justify-between min-h-[148px] sm:min-h-[172px] transition-transform duration-160 ease-out hover:scale-[1.015] hover:-translate-y-1 active:scale-[0.985] ${
                     isSelectionMode && isKitSelected
                       ? 'ring-2 ring-white/50 border-white shadow-2xl'
                       : isActive
@@ -1097,14 +1097,14 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
 
                     <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
                       {isActive && (
-                        <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border shadow-sm ${
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shadow-sm whitespace-nowrap ${
                           theme === 'dark'
                             ? 'bg-white/15 text-white border-white/25'
                             : theme === 'kitty'
                             ? 'bg-pink-100 text-pink-700 border-pink-200'
                             : 'bg-slate-100 text-slate-800 border-slate-200'
                         }`}>
-                          Último abierto
+                          Activo
                         </span>
                       )}
 
@@ -1156,7 +1156,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                   </div>
 
                   {/* Bottom Area: Estadísticas + Micro-barra de progreso con respiración amplia */}
-                  <div className="mt-5 sm:mt-7 relative z-10 space-y-2.5 sm:space-y-3 w-full max-w-full min-w-0">
+                  <div className="mt-4 sm:mt-5 relative z-10 space-y-2 sm:space-y-2.5 w-full max-w-full min-w-0">
                     {/* Estadísticas del kit */}
                     <div className={`flex items-center gap-2.5 sm:gap-4 text-[11px] sm:text-xs font-semibold flex-wrap tabular-nums w-full max-w-full min-w-0 ${
                       theme === 'dark' ? 'text-white/90' : 'text-slate-800'
@@ -1200,7 +1200,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
             {/* Create New Kit Card con feedback táctil elástico y respiración amplia */}
             <button
               onClick={() => onNavigate('create')}
-              className={`group flex flex-col items-center justify-center p-5 sm:p-7 rounded-2xl sm:rounded-[26px] border border-dashed transition-transform duration-160 ease-out hover:scale-[1.015] hover:-translate-y-1 active:scale-[0.985] min-h-[190px] sm:min-h-[220px] cursor-pointer ${
+              className={`group flex flex-col items-center justify-center p-4 sm:p-5 rounded-2xl sm:rounded-[22px] border border-dashed transition-transform duration-160 ease-out hover:scale-[1.015] hover:-translate-y-1 active:scale-[0.985] min-h-[148px] sm:min-h-[172px] cursor-pointer ${
                 theme === 'dark'
                   ? 'border-white/15 hover:border-white/35 bg-white/[0.02] hover:bg-white/[0.05] glass-specular'
                   : theme === 'kitty'

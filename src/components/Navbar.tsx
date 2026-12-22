@@ -108,7 +108,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   return (
     <header className="sticky top-0 z-50 w-full max-w-full overflow-hidden bg-thea-surface/95 border-b border-thea-border/60 shadow-sm backdrop-blur-md thea-glass-chrome">
       {/* Top Brand & Status Bar */}
-      <div className="w-full max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-1.5 sm:gap-4 min-w-0">
+      <div className="w-full max-w-[1680px] mx-auto px-2.5 sm:px-6 lg:px-8 xl:px-10 h-14 flex items-center justify-between gap-1.5 sm:gap-4 min-w-0">
         {/* Left Side: Logo & Minimal Wordmark + 3-Button Theme Switcher */}
         <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
           <button
@@ -376,7 +376,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         <nav
           {...navTabsDragScroll.dragProps}
           aria-label="Modos de estudio"
-          className={`w-full max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 flex items-center gap-1.5 sm:gap-2 overflow-x-auto py-2 sm:py-2.5 scrollbar-none border-t border-thea-border/40 text-xs sm:text-sm font-medium touch-pan-x min-w-0 select-none ${
+          className={`w-full max-w-[1680px] mx-auto px-2.5 sm:px-6 lg:px-8 xl:px-10 flex items-center gap-1.5 sm:gap-2 overflow-x-auto py-2 sm:py-2.5 scrollbar-none border-t border-thea-border/40 text-xs sm:text-sm font-medium touch-pan-x min-w-0 select-none ${
             navTabsDragScroll.isDragging ? 'cursor-grabbing [&_*]:cursor-grabbing' : 'cursor-grab'
           }`}
         >
