@@ -7,7 +7,12 @@ import {
   repairQuestionStructure,
 } from '../src/utils/questionValidator';
 import { sanitizeExtractedText } from '../src/engine/contentProcessor';
-import { isNoisyOrGenericSectionTitle, pickLeastRecentlySeenQuestion } from '../src/engine/smartStudyPlanner';
+import {
+  isNoisyOrGenericSectionTitle,
+  pickLeastRecentlySeenQuestion,
+  shouldDeferToPrefetchInsteadOfRepeating,
+} from '../src/engine/smartStudyPlanner';
+import { chunkDocument } from '../src/engine/chunker';
 import {
   safeParseAIJSON,
   parseCorrectIndex,
@@ -17,6 +22,11 @@ import {
   selectDiverseChunksForProgressiveBlock,
   applySemanticAuditVerdicts,
   partitionDocumentIntoSections,
+  buildGroqCascadeRoutes,
+  fitMessagesToGroqTpmBudget,
+  buildCompactAuditReferenceText,
+  GROQ_PRIMARY_MODEL,
+  GROQ_SECONDARY_MODEL,
 } from '../src/services/aiService';
 import { cleanConceptTerm } from '../src/components/flashcards/flashcardSanitizer';
 import { extractGlossaryConcepts } from '../src/utils/glossaryExtractor';
@@ -473,6 +483,82 @@ run('pickLeastRecentlySeenQuestion uses newest-first history and avoids immediat
   const poolWithUnseen = [...pool, mk('q-fresh')];
   const pickedUnseen = pickLeastRecentlySeenQuestion(poolWithUnseen, newestFirstHistory, 'q-just-answered');
   assert.equal(pickedUnseen?.id, 'q-fresh');
+});
+
+run('chunkDocument splits oversized continuous text without double newlines into >= 6 chunks', () => {
+  const baseSentence =
+    'La fisiopatología cardiovascular involucra la regulación endotelial, la presión arterial sistémica y el gasto cardíaco adaptativo.';
+  // ~4,000 palabras en prosa continua sin \n\n
+  const singleGiantParagraph = Array.from({ length: 270 }, (_, i) => `${baseSentence} Caso clínico ${i + 1}.`).join(' ');
+  const chunks = chunkDocument(singleGiantParagraph);
+  assert.ok(chunks.length >= 6, `Expected >= 6 chunks for large text without \\n\\n, got ${chunks.length}`);
+  const uniqueIds = new Set(chunks.map(c => c.id));
+  assert.equal(uniqueIds.size, chunks.length);
+});
+
+run('buildGroqCascadeRoutes prioritizes gpt-oss-120b when preferHighOutput is true', () => {
+  const defaultRoutes = buildGroqCascadeRoutes('general', GROQ_PRIMARY_MODEL, 'gsk_testkey_1234567890abcdef', false);
+  const highOutputRoutes = buildGroqCascadeRoutes('general', GROQ_PRIMARY_MODEL, 'gsk_testkey_1234567890abcdef', true);
+  assert.ok(defaultRoutes.length >= 2);
+  assert.ok(highOutputRoutes.length >= 2);
+  assert.equal(defaultRoutes[0].model, GROQ_PRIMARY_MODEL);
+  assert.equal(highOutputRoutes[0].model, GROQ_SECONDARY_MODEL);
+  assert.equal(highOutputRoutes[highOutputRoutes.length - 1].model, GROQ_PRIMARY_MODEL);
+});
+
+run('fitMessagesToGroqTpmBudget clamps oversized gpt-oss-120b payload under 7300 total tokens', () => {
+  const giantUserContent = 'Contenido clínico detallado sobre diagnóstico diferencial y farmacología. '.repeat(220); // > 15,000 chars
+  const messages = [
+    { role: 'system' as const, content: 'Eres un evaluador académico estricto.' },
+    { role: 'user' as const, content: giantUserContent },
+  ];
+  const fitted = fitMessagesToGroqTpmBudget(messages, GROQ_SECONDARY_MODEL, 4096);
+  const totalChars = fitted.messages.reduce((sum, m) => sum + m.content.length, 0);
+  const estInputTokens = Math.ceil(totalChars / 3.0);
+  const totalTokens = estInputTokens + (fitted.maxTokens ?? 0);
+  assert.ok(
+    totalTokens <= 7300,
+    `Expected total estimated tokens <= 7300 to avoid HTTP 413, got ${totalTokens} (input=${estInputTokens}, max=${fitted.maxTokens})`
+  );
+  // Non gpt-oss models remain untouched
+  const qwenFitted = fitMessagesToGroqTpmBudget(messages, GROQ_PRIMARY_MODEL, 900);
+  assert.equal(qwenFitted.maxTokens, 900);
+});
+
+run('buildCompactAuditReferenceText caps reference text at <= 2200 chars even for 50k docs', () => {
+  const hugeDoc = 'Información médica extensa sobre patología vascular. '.repeat(1000); // > 50,000 chars
+  const chunks: DocumentChunk[] = Array.from({ length: 12 }, (_, i) => ({
+    id: `chk-${i}`,
+    chunkIndex: i,
+    pageOrSlide: i + 1,
+    heading: `Tema ${i + 1}`,
+    text: `Extracto extenso del tema ${i + 1}. `.repeat(40),
+    tokenCount: 250,
+    assetIds: [],
+  }));
+  const questions: Question[] = chunks.map((c, i) => ({
+    id: `q-${i}`,
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: `Tema ${i + 1}`,
+    question: `¿Qué caracteriza al tema ${i + 1}?`,
+    options: ['A', 'B', 'C', 'D'],
+    correctIndex: 0,
+    explanation: 'Explicación',
+    sourceChunkId: c.id,
+  }));
+  const compact = buildCompactAuditReferenceText(questions, chunks, hugeDoc, 2200);
+  assert.ok(compact.length > 0 && compact.length <= 2200, `Expected <= 2200 chars, got ${compact.length}`);
+});
+
+run('shouldDeferToPrefetchInsteadOfRepeating blocks 1-question infinite loops', () => {
+  const q1 = { id: 'q-only' };
+  const q2 = { id: 'q-other' };
+
+  assert.equal(shouldDeferToPrefetchInsteadOfRepeating([], 'q-only', new Set()), true);
+  assert.equal(shouldDeferToPrefetchInsteadOfRepeating([q1], 'q-only', new Set()), true);
+  assert.equal(shouldDeferToPrefetchInsteadOfRepeating([q1], undefined, new Set(['q-only'])), true);
+  assert.equal(shouldDeferToPrefetchInsteadOfRepeating([q1, q2], 'q-only', new Set(['q-only'])), false);
 });
 
 if (!process.exitCode) {

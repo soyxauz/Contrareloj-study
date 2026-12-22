@@ -451,3 +451,18 @@ export function pickLeastRecentlySeenQuestion<T extends { id: string }>(
   }
   return best;
 }
+
+/**
+ * Determina si Smart Study debe esperar a que la IA genere un nuevo lote en lugar de
+ * repetir en bucle la única pregunta disponible (o una pregunta ya respondida).
+ */
+export function shouldDeferToPrefetchInsteadOfRepeating<T extends { id: string }>(
+  fallbackPool: T[],
+  excludeQuestionId?: string,
+  answeredIds?: Set<string>
+): boolean {
+  if (!fallbackPool || fallbackPool.length === 0) return true;
+  if (excludeQuestionId && fallbackPool.every(q => q.id === excludeQuestionId)) return true;
+  if (fallbackPool.length === 1 && answeredIds?.has(fallbackPool[0].id)) return true;
+  return false;
+}

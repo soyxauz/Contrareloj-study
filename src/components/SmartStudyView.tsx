@@ -114,6 +114,7 @@ import {
   computeLevelProgressSummary,
   resolveAdaptiveDifficultyForMode,
   pickLeastRecentlySeenQuestion,
+  shouldDeferToPrefetchInsteadOfRepeating,
   type AnswerGradeStatus,
 } from '../engine/smartStudyPlanner';
 import { synthesizeAzureEdgeSpeech } from '../services/azureEdgeTtsService';
@@ -879,6 +880,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   });
   const [targetLevel, setTargetLevel] = useState<1 | 2 | 3>(() => activePracticeLevel);
   const [isGeneratingTargeted, setIsGeneratingTargeted] = useState(false);
+  const [prefetchError, setPrefetchError] = useState<string | null>(null);
   const [targetSuccessNotice, setTargetSuccessNotice] = useState('');
   const [targetErrorNotice, setTargetErrorNotice] = useState('');
 
@@ -1704,9 +1706,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       const requestKitId = kit.id;
       isAutoGeneratingRef.current = true;
       lastPrefetchAtRef.current = now;
+      setPrefetchError(null);
 
       try {
-        const blockSize = 10;
+        const blockSize = 6;
         const multiSelection = activeSections.length > 0
           ? selectDiverseChunksForProgressiveBlock(
               activeSections,
@@ -1780,7 +1783,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               blockSize,
               levelCoveredChunkIds,
               schedule,
-              10500
+              5400
             )
           : undefined;
 
@@ -1804,7 +1807,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             revisitRound: dynamicCap,
             allowedTypes: typeFilters,
             enableSemanticAudit: true,
-            maxTokens: 4096,
+            maxTokens: 2500,
           }
         );
 
@@ -1831,6 +1834,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             maxPerChunk: dynamicCap,
           });
           if (fresh.length > 0) {
+            setPrefetchError(null);
             const interleavedFresh = interleaveQuestionsBySectionAndChunk(
               fresh,
               (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
@@ -1843,10 +1847,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 questions: [...latestCompliant, ...interleavedFresh],
               });
             });
+          } else {
+            setPrefetchError('No llegaron preguntas distintas en este intento. Puedes reintentar para ampliar el banco.');
           }
+        } else {
+          setPrefetchError('No llegaron preguntas nuevas en este intento. Pulsa reintentar para continuar.');
         }
       } catch (err) {
         console.warn('[SmartStudy Continuous Stream] Error en generación en segundo plano:', err);
+        const msg = err instanceof Error ? err.message : String(err);
+        const friendly = /429|tasa|cuota/i.test(msg)
+          ? 'La API de IA está en pausa temporal por cuota. Espera unos segundos y pulsa reintentar.'
+          : 'No se pudieron generar preguntas nuevas ahora mismo. Pulsa reintentar.';
+        setPrefetchError(friendly);
       } finally {
         isAutoGeneratingRef.current = false;
       }
@@ -2379,13 +2392,35 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     }
 
     // Retorno seguro con la pregunta MENOS recientemente vista (history está ordenado newest-first: índice 0 = última respondida)
+    // Si solo existe la misma pregunta o 1 pregunta ya respondida, esperar al nuevo lote en vez de entrar en bucle
+    const nonSameFallback = excludeQuestionId
+      ? fallbackPool.filter(q => q.id !== excludeQuestionId)
+      : fallbackPool;
+
+    if (
+      nonSameFallback.length === 0 ||
+      shouldDeferToPrefetchInsteadOfRepeating(fallbackPool, excludeQuestionId, answeredQuestionIdsRef.current)
+    ) {
+      checkAndPrefetchQuestions(targetLevel, targetIndex, true);
+      return {
+        id: 'thea-placeholder-loading',
+        question: 'Sintetizando nuevas preguntas variadas del documento...',
+        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+        correctIndex: 0,
+        explanation: 'Preparando preguntas nuevas del documento.',
+        difficulty: targetDiff,
+        topic: 'General',
+        type: 'multiple-choice',
+      };
+    }
+
     const newestFirstHistoryQIds = (historyRef.current || [])
       .map((h: any) => h?.questionId)
       .filter(Boolean);
 
     const bestCandidate =
-      pickLeastRecentlySeenQuestion(fallbackPool, newestFirstHistoryQIds, excludeQuestionId, seenQuestionIdsRef.current) ||
-      fallbackPool[0];
+      pickLeastRecentlySeenQuestion(nonSameFallback, newestFirstHistoryQIds, excludeQuestionId, seenQuestionIdsRef.current) ||
+      nonSameFallback[0];
 
     return finalizeQuestionSelection(bestCandidate);
   }, [kit.questions, kit.title, difficultyMode, socraticProfile, typeFilters, selectedSectionIndices, isCategoryAllowed, getCategoryForQuestion, getQuestionSectionIndex, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionAnswered, isQuestionCorrectlyAnswered]);
@@ -2579,10 +2614,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
         const pool = compliantHydratedPool.filter(q => (q.difficulty || 'easy') === targetDiff);
         const finalPool = pool.length > 0 ? pool : compliantHydratedPool;
-        const unans = finalPool.find(q => !isQuestionAnswered(q.id));
-        const first = unans || finalPool[0];
-        if (first) {
-          setCurrentQuestion(sanitizeQuestionStructure(first, kit.questions));
+        const excludePrevId = lastQId.current && lastQId.current !== 'thea-placeholder-loading' ? lastQId.current : undefined;
+        const nonSamePool = excludePrevId ? finalPool.filter(q => q.id !== excludePrevId) : finalPool;
+        const unans = nonSamePool.find(q => !isQuestionAnswered(q.id));
+        const safeCandidate =
+          unans ||
+          nonSamePool[0] ||
+          (excludePrevId && isQuestionAnswered(excludePrevId) ? null : finalPool[0]);
+        if (safeCandidate) {
+          setCurrentQuestion(sanitizeQuestionStructure(safeCandidate, kit.questions));
         }
       }
     }
@@ -4306,7 +4346,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const nextIdx = currentIndex + 1;
     setCurrentIndex(nextIdx);
     let nextQ = resolveNextQuestion(activePracticeLevel, nextIdx, isReinforcementMode, errorQueue, currentQ.id);
-    if (nextQ && nextQ.id === currentQ.id && kit.questions.length > 1) {
+    if (nextQ && nextQ.id === currentQ.id) {
       const targetDiffForSkip = activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard';
       const skipCandidates = kit.questions.filter(q =>
         q.id !== currentQ.id &&
@@ -4317,7 +4357,21 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         skipCandidates.find(q => !seenQuestionIdsRef.current.has(q.id) && !skippedQuestionIdsRef.current.has(q.id)) ||
         skipCandidates.find(q => !skippedQuestionIdsRef.current.has(q.id)) ||
         skipCandidates[0];
-      if (alt) nextQ = alt;
+      if (alt) {
+        nextQ = alt;
+      } else {
+        checkAndPrefetchQuestions(activePracticeLevel, nextIdx, true);
+        nextQ = {
+          id: 'thea-placeholder-loading',
+          question: 'Sintetizando nuevas preguntas variadas del documento...',
+          options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+          correctIndex: 0,
+          explanation: 'Preparando preguntas nuevas del documento.',
+          difficulty: targetDiffForSkip,
+          topic: 'General',
+          type: 'multiple-choice',
+        };
+      }
     }
 
     checkAndPrefetchQuestions(activePracticeLevel, nextIdx);
@@ -4325,7 +4379,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     if (nextQ) {
       hasUserInteractedRef.current = true;
       setCurrentQuestion(nextQ);
-      lastQId.current = nextQ.id;
+      if (nextQ.id !== 'thea-placeholder-loading') {
+        lastQId.current = nextQ.id;
+      }
       resetQuestionAnswerState(nextQ);
       persistSessionSnapshot({
         currentIndex: nextIdx,
@@ -4412,7 +4468,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   ) => {
     hasUserInteractedRef.current = true;
     setCurrentQuestion(nextQ);
-    lastQId.current = nextQ.id;
+    if (nextQ.id !== 'thea-placeholder-loading') {
+      lastQId.current = nextQ.id;
+    }
 
     const initialOrdering =
       nextQ.type === 'ordering' && nextQ.orderingItems && nextQ.orderingItems.length >= 3
@@ -4543,12 +4601,30 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         checkAndPrefetchQuestions(activePracticeLevel, nextIdx);
       }
 
-    // Salvaguarda final: NUNCA permitir que nextQ sea la misma pregunta actual si el kit tiene más preguntas
-    if (nextQ && nextQ.id === currentQ.id && kit.questions.length > 1) {
-      const alt = kit.questions.find(q => q.id !== currentQ.id && isCategoryAllowed(q) && !isQuestionAnswered(q.id))
-        || kit.questions.find(q => q.id !== currentQ.id && isCategoryAllowed(q));
+    // Salvaguarda final: NUNCA permitir que nextQ sea la misma pregunta actual en bucle
+    if (nextQ && nextQ.id === currentQ.id) {
+      const targetDiffForNext = activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard';
+      const altPool = kit.questions.filter(
+        q => q.id !== currentQ.id && isCategoryAllowed(q) && (difficultyMode === 'auto' || (q.difficulty || 'easy') === targetDiffForNext)
+      );
+      const alt =
+        altPool.find(q => !isQuestionAnswered(q.id)) ||
+        altPool[0] ||
+        (difficultyMode === 'auto' ? kit.questions.find(q => q.id !== currentQ.id && isCategoryAllowed(q)) : undefined);
       if (alt) {
         nextQ = alt;
+      } else {
+        checkAndPrefetchQuestions(activePracticeLevel, nextSavedIndex, true);
+        nextQ = {
+          id: 'thea-placeholder-loading',
+          question: 'Sintetizando nuevas preguntas variadas del documento...',
+          options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+          correctIndex: 0,
+          explanation: 'Preparando preguntas nuevas del documento.',
+          difficulty: targetDiffForNext,
+          topic: 'General',
+          type: 'multiple-choice',
+        };
       }
     }
 
@@ -5830,15 +5906,37 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                   theme === 'light' ? 'text-slate-900' : theme === 'kitty' ? 'text-pink-950' : 'text-white'
                 }`}
               >
-                Generando nuevas preguntas con IA
+                {prefetchError && !isGeneratingTargeted
+                  ? 'Esperando nuevas preguntas de IA'
+                  : 'Generando nuevas preguntas con IA'}
               </h3>
               <p
                 className={`text-xs text-center mt-1.5 max-w-sm ${
                   theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-800/70' : 'text-slate-400'
                 }`}
               >
-                {`Preparando lote pedagógico adaptado a Nivel ${targetLevel}`}
+                {prefetchError && !isGeneratingTargeted
+                  ? prefetchError
+                  : `Preparando lote pedagógico adaptado a Nivel ${targetLevel}`}
               </p>
+              {prefetchError && !isGeneratingTargeted && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrefetchError(null);
+                    void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
+                  }}
+                  className={`mt-5 px-5 py-2.5 rounded-xl text-xs font-semibold cursor-pointer transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] ${
+                    theme === 'light'
+                      ? 'bg-sky-600 hover:bg-sky-500 text-white'
+                      : theme === 'kitty'
+                      ? 'bg-pink-600 hover:bg-pink-500 text-white'
+                      : 'bg-rose-600 hover:bg-rose-500 text-white'
+                  }`}
+                >
+                  Reintentar generación
+                </button>
+              )}
             </div>
           ) : (
             <>

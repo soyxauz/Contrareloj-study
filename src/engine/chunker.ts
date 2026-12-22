@@ -36,6 +36,97 @@ function countWords(text: string): number {
   return trimmed.split(/\s+/).length;
 }
 
+/**
+ * Subdivide bloques lógicos demasiado grandes (p. ej. PDFs sin saltos de párrafo `\n\n`)
+ * para evitar que un documento extenso colapse en un único fragmento gigante.
+ */
+function splitOversizedLogicalBlocks(blocks: string[], maxWordsPerBlock: number): string[] {
+  const result: string[] = [];
+  const safeMax = Math.max(80, maxWordsPerBlock);
+  const groupTarget = Math.max(60, Math.floor(safeMax * 0.8));
+  const wordChunkSize = Math.max(50, Math.floor(safeMax * 0.75));
+
+  const pushWordSlices = (text: string) => {
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    for (let i = 0; i < words.length; i += wordChunkSize) {
+      const slice = words.slice(i, i + wordChunkSize).join(' ').trim();
+      if (slice) result.push(slice);
+    }
+  };
+
+  const pushSentenceGroups = (text: string) => {
+    const sentences = text.split(/(?<=[.!?])\s+/).map(s => s.trim()).filter(Boolean);
+    if (sentences.length <= 1) {
+      pushWordSlices(text);
+      return;
+    }
+    let acc: string[] = [];
+    let accWords = 0;
+    for (const s of sentences) {
+      const w = countWords(s);
+      if (w > safeMax) {
+        if (acc.length > 0) {
+          result.push(acc.join(' ').trim());
+          acc = [];
+          accWords = 0;
+        }
+        pushWordSlices(s);
+        continue;
+      }
+      if (acc.length > 0 && accWords + w > groupTarget) {
+        result.push(acc.join(' ').trim());
+        acc = [s];
+        accWords = w;
+      } else {
+        acc.push(s);
+        accWords += w;
+      }
+    }
+    if (acc.length > 0) {
+      result.push(acc.join(' ').trim());
+    }
+  };
+
+  for (const block of blocks) {
+    if (countWords(block) <= safeMax) {
+      result.push(block);
+      continue;
+    }
+    const lines = block.split(/\n+/).map(l => l.trim()).filter(Boolean);
+    if (lines.length > 1) {
+      let lineAcc: string[] = [];
+      let lineAccWords = 0;
+      for (const line of lines) {
+        const w = countWords(line);
+        if (w > safeMax) {
+          if (lineAcc.length > 0) {
+            result.push(lineAcc.join('\n').trim());
+            lineAcc = [];
+            lineAccWords = 0;
+          }
+          pushSentenceGroups(line);
+          continue;
+        }
+        if (lineAcc.length > 0 && lineAccWords + w > groupTarget) {
+          result.push(lineAcc.join('\n').trim());
+          lineAcc = [line];
+          lineAccWords = w;
+        } else {
+          lineAcc.push(line);
+          lineAccWords += w;
+        }
+      }
+      if (lineAcc.length > 0) {
+        result.push(lineAcc.join('\n').trim());
+      }
+    } else {
+      pushSentenceGroups(block);
+    }
+  }
+
+  return result;
+}
+
 export function chunkDocument(
   rawText: string,
   assets: DocumentAsset[] = [],
@@ -58,6 +149,10 @@ export function chunkDocument(
   // En diapositivas usar tamaño de chunk más ágil (180 palabras) para que cada diapositiva conserve su identidad
   const effectiveTargetWords = hasSlideOrPageStructure ? Math.min(targetWordCount, 180) : targetWordCount;
   const effectiveMinWords = hasSlideOrPageStructure ? 60 : 150;
+  const boundedBlocks = splitOversizedLogicalBlocks(
+    logicalBlocks,
+    Math.max(180, Math.floor(effectiveTargetWords * 1.25))
+  );
 
   const chunks: DocumentChunk[] = [];
   let currentBlocks: string[] = [];
@@ -97,7 +192,7 @@ export function chunkDocument(
     chunkIndex++;
   };
 
-  for (const block of logicalBlocks) {
+  for (const block of boundedBlocks) {
     // Detectar si el bloque define un nuevo encabezado
     const headingMatch =
       block.match(/^#{1,3}\s+(.+)$/m) ||

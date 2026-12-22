@@ -1936,13 +1936,16 @@ export function getGroqKeyPool(
 export function buildGroqCascadeRoutes(
   preferredRole: GroqKeyRole = 'general',
   primaryModel: string = GROQ_PRIMARY_MODEL,
-  explicitPrimaryKey?: string
+  explicitPrimaryKey?: string,
+  preferHighOutput: boolean = false
 ): GroqCascadeRoute[] {
   const pool = getGroqKeyPool(preferredRole, explicitPrimaryKey);
   if (pool.length === 0) return [];
 
   const cleanPrimary = (primaryModel || '').trim() || GROQ_PRIMARY_MODEL;
-  const modelSequence = /qwen/i.test(cleanPrimary)
+  const modelSequence = preferHighOutput
+    ? [GROQ_SECONDARY_MODEL, GROQ_PRIMARY_MODEL]
+    : /qwen/i.test(cleanPrimary)
     ? [cleanPrimary, GROQ_SECONDARY_MODEL]
     : [cleanPrimary];
 
@@ -1972,7 +1975,8 @@ export function buildGroqCascadeRoutes(
 export function pickActiveGroqRoute(
   preferredRole: GroqKeyRole = 'general',
   primaryModel: string = GROQ_PRIMARY_MODEL,
-  explicitPrimaryKey?: string
+  explicitPrimaryKey?: string,
+  preferHighOutput: boolean = false
 ): {
   route: GroqCascadeRoute;
   allInCooldown: boolean;
@@ -1981,7 +1985,7 @@ export function pickActiveGroqRoute(
 } {
   const now = Date.now();
   pruneExpiredGroqCooldowns(now);
-  const routes = buildGroqCascadeRoutes(preferredRole, primaryModel, explicitPrimaryKey);
+  const routes = buildGroqCascadeRoutes(preferredRole, primaryModel, explicitPrimaryKey, preferHighOutput);
   if (routes.length === 0) {
     return {
       route: {
@@ -2386,8 +2390,49 @@ interface QueryCompletionOptions {
   frequency_penalty?: number;
   presence_penalty?: number;
   preferredRole?: GroqKeyRole;
+  preferHighOutputModel?: boolean;
   maxRetryWaitMs?: number;
   onRetryWait?: (waitMs: number, status: number, attempt: number) => void;
+}
+
+/**
+ * Guardia preventiva pre-vuelo para modelos Groq con techo TPM estricto (p. ej. gpt-oss-120b: 8,000 TPM).
+ * Compacta mensajes y acota `max_tokens` antes de enviar la petición para impedir HTTP 413 (`Requested > 8000`).
+ */
+export function fitMessagesToGroqTpmBudget(
+  messages: ChatMessage[],
+  model: string,
+  maxTokens?: number
+): { messages: ChatMessage[]; maxTokens?: number } {
+  if (!/gpt-oss/i.test(model || '')) {
+    return { messages, maxTokens };
+  }
+
+  const SAFE_TOTAL_TPM = 7300;
+  const estimateInputTokens = (msgs: ChatMessage[]): number => {
+    const totalChars = msgs.reduce((sum, m) => sum + (m.content?.length || 0), 0);
+    return Math.ceil(totalChars / 3.0);
+  };
+
+  let fittedMessages = messages;
+  let boundedMaxTokens = typeof maxTokens === 'number' ? Math.min(maxTokens, 2800) : 2400;
+  const initialInputTokens = estimateInputTokens(fittedMessages);
+
+  if (initialInputTokens + boundedMaxTokens > SAFE_TOTAL_TPM) {
+    const allowedInputTokens = Math.max(1800, SAFE_TOTAL_TPM - boundedMaxTokens);
+    const maxUserChars = Math.floor(allowedInputTokens * 2.8);
+    fittedMessages = compactMessagesForTokenCap(fittedMessages, maxUserChars);
+
+    const newInputTokens = estimateInputTokens(fittedMessages);
+    if (newInputTokens + boundedMaxTokens > SAFE_TOTAL_TPM) {
+      boundedMaxTokens = Math.max(1200, SAFE_TOTAL_TPM - newInputTokens);
+    }
+  }
+
+  return {
+    messages: fittedMessages,
+    maxTokens: typeof maxTokens === 'number' ? boundedMaxTokens : maxTokens,
+  };
 }
 
 function stitchContinuationText(prefix: string, suffix: string): string {
@@ -2528,6 +2573,19 @@ async function executeGroqAwareCompletion(
       activeKey,
       desiredBaseMaxTokens
     );
+
+    if (isGroqEndpoint) {
+      const fitted = fitMessagesToGroqTpmBudget(
+        effectiveMessages,
+        activeModel,
+        typeof currentBody['max_tokens'] === 'number' ? (currentBody['max_tokens'] as number) : undefined
+      );
+      currentBody = {
+        ...currentBody,
+        messages: fitted.messages,
+        ...(typeof fitted.maxTokens === 'number' ? { max_tokens: fitted.maxTokens } : {}),
+      };
+    }
 
     let response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
     lastErrorText = '';
@@ -2829,15 +2887,16 @@ export async function queryAICompletion(
 
   const isGroqEndpoint = cleanBase.includes('api.groq.com');
   const preferredRole: GroqKeyRole = options?.preferredRole || 'general';
+  const preferHighOutput = Boolean(options?.preferHighOutputModel);
 
   const configuredPrimaryModel = isGroqEndpoint
     ? GROQ_PRIMARY_MODEL
     : (settings.model || DEFAULT_AI_SETTINGS.model).trim() || GROQ_PRIMARY_MODEL;
   const fullCascadeRoutes = isGroqEndpoint
-    ? buildGroqCascadeRoutes(preferredRole, configuredPrimaryModel, settings.apiKey)
+    ? buildGroqCascadeRoutes(preferredRole, configuredPrimaryModel, settings.apiKey, preferHighOutput)
     : [];
   const groqSelection = isGroqEndpoint
-    ? pickActiveGroqRoute(preferredRole, configuredPrimaryModel, settings.apiKey)
+    ? pickActiveGroqRoute(preferredRole, configuredPrimaryModel, settings.apiKey, preferHighOutput)
     : null;
 
   const targetKey = (groqSelection?.route.apiKey || settings.apiKey || '').trim();
@@ -5094,9 +5153,71 @@ export function applySemanticAuditVerdicts(
 }
 
 /**
- * Auditoría semántica y lógica con IA para TODO el bloque generado (6 o 10 preguntas):
+ * Construye una referencia ultracompacta para la auditoría semántica (máx. 2,200 chars),
+ * tomando únicamente un extracto breve por fragmento asignado y evitando re-enviar el documento entero.
+ */
+export function buildCompactAuditReferenceText(
+  candidates: Question[],
+  chunks?: DocumentChunk[],
+  fallbackSourceText?: string,
+  maxTotalChars: number = 2200
+): string {
+  const safeLimit = Math.max(320, maxTotalChars);
+  const chunkMap = new Map<string, DocumentChunk>();
+  for (const c of chunks || []) {
+    if (c?.id) chunkMap.set(c.id, c);
+  }
+
+  const parts: string[] = [];
+  const seenKeys = new Set<string>();
+  let totalLen = 0;
+
+  for (const q of candidates || []) {
+    const chunkId = q?.sourceChunkId || '';
+    const assignedChunk = chunkId ? chunkMap.get(chunkId) : undefined;
+    const rawSnippet =
+      assignedChunk?.text ||
+      q?.sourceChunkText ||
+      q?.sourceExcerpt ||
+      '';
+    if (!rawSnippet) continue;
+
+    const dedupKey = chunkId || rawSnippet.slice(0, 80);
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+
+    const cleaned = stripNonAcademicSlideNoise(rawSnippet).replace(/\s+/g, ' ').trim();
+    const snippet = (cleaned || rawSnippet.replace(/\s+/g, ' ').trim()).slice(0, 320);
+    if (!snippet) continue;
+
+    const label = chunkId ? `[${chunkId}] ` : '';
+    const entry = `${label}${snippet}`;
+    const nextSep = parts.length > 0 ? 1 : 0;
+    if (totalLen + nextSep + entry.length > safeLimit) {
+      const remaining = safeLimit - totalLen - nextSep;
+      if (remaining >= 60) {
+        parts.push(entry.slice(0, remaining));
+      }
+      break;
+    }
+    parts.push(entry);
+    totalLen += nextSep + entry.length;
+  }
+
+  if (parts.length > 0) {
+    return parts.join('\n').slice(0, safeLimit);
+  }
+
+  return stripNonAcademicSlideNoise(fallbackSourceText || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, safeLimit);
+}
+
+/**
+ * Auditoría semántica y lógica con IA para TODO el bloque generado:
  * comprueba coherencia lógica, fidelidad estricta, polaridad (V/F y EXCEPTO) y distractores.
- * Los ítems `"ok"` se responden de forma ultraligera para mantener bajo consumo de tokens.
+ * Opera de forma ultracompacta y se enruta a Qwen (`max_tokens: 750`) para no consumir la cuota TPM de GPT-OSS 120B.
  */
 async function verifyAndRefineQuestionBatchWithAI(
   validQuestions: Question[],
@@ -5124,23 +5245,24 @@ async function verifyAndRefineQuestionBatchWithAI(
   const allowSA = Boolean(allowedTypes?.shortAnswer);
   const compactItems = candidates.map((entry, idx) => {
     const q = entry.question;
-    return {
+    const item: Record<string, unknown> = {
       indice: idx,
       tipo: q.type,
       dificultad: q.difficulty || difficulty,
       concepto: q.topic,
       pregunta: q.question,
-      opciones: q.options && q.options.length > 0 ? q.options : undefined,
-      respuesta_correcta_index: typeof q.correctIndex === 'number' ? q.correctIndex : undefined,
-      indices_correctos: q.correctIndices,
-      pares_emparejamiento: q.matchingPairs,
-      elementos_ordenados: q.orderingItems,
-      oracion_plantilla: q.templateSentence,
-      huecos_correctos: q.blanksCorrect,
-      respuesta_modelo: q.idealAnswer,
-      cita_fuente: q.sourceExcerpt,
-      alerta_previa: entry.preRejectReason,
     };
+    if (q.options && q.options.length > 0) item['opciones'] = q.options;
+    if (typeof q.correctIndex === 'number') item['respuesta_correcta_index'] = q.correctIndex;
+    if (Array.isArray(q.correctIndices) && q.correctIndices.length > 0) item['indices_correctos'] = q.correctIndices;
+    if (Array.isArray(q.matchingPairs) && q.matchingPairs.length > 0) item['pares_emparejamiento'] = q.matchingPairs;
+    if (Array.isArray(q.orderingItems) && q.orderingItems.length > 0) item['elementos_ordenados'] = q.orderingItems;
+    if (q.templateSentence) item['oracion_plantilla'] = q.templateSentence;
+    if (Array.isArray(q.blanksCorrect) && q.blanksCorrect.length > 0) item['huecos_correctos'] = q.blanksCorrect;
+    if (q.idealAnswer) item['respuesta_modelo'] = q.idealAnswer.slice(0, 200);
+    if (q.sourceExcerpt) item['cita_fuente'] = q.sourceExcerpt.slice(0, 180);
+    if (entry.preRejectReason) item['alerta_previa'] = entry.preRejectReason;
+    return item;
   });
 
   const activeTypeHint = allowSA
@@ -5148,14 +5270,14 @@ async function verifyAndRefineQuestionBatchWithAI(
     : 'multiple-choice | true-false | matching | ordering | multi-select | drag-drop';
 
   const systemPrompt = `Eres el Auditor Lógico y Académico estricto de ContraReloj Study.
-Revisa CADA pregunta del lote frente al MATERIAL DE REFERENCIA para impedir preguntas ilógicas, ambiguas, contradictorias o mal planteadas.
+Revisa CADA pregunta frente al MATERIAL DE REFERENCIA para impedir preguntas ilógicas, ambiguas, contradictorias o mal planteadas.
 
-CRITERIOS DE VEREDICTO POR PREGUNTA:
-1. Coherencia lógica y claridad: el enunciado debe ser autosuficiente, gramaticalmente completo, sin tautologías ni premisas absurdas.
-2. Fidelidad y polaridad estricta: la respuesta marcada debe coincidir 100% con el material (revisa con extremo cuidado Verdadero/Falso, preguntas con "NO"/"EXCEPTO"/"INCORRECTA", desigualdades y cifras).
-3. Opciones y distractores: en opción múltiple, una única respuesta correcta y 3 distractores plausibles y excluyentes.
-4. Si una pregunta tiene "alerta_previa", DEBES corregirla o descartarla (nunca la marques "ok").
-5. Si no es recuperable con los hechos del material, usa "estado": "descartar".
+CRITERIOS:
+1. Coherencia y autosuficiencia: sin tautologías ni premisas absurdas.
+2. Fidelidad y polaridad estricta: respuesta correcta 100% fiel (revisa Verdadero/Falso, "NO"/"EXCEPTO"/"INCORRECTA" y cifras).
+3. Distractores plausibles y excluyentes.
+4. Si tiene "alerta_previa", corrígela o descártala (nunca "ok").
+5. Si no es recuperable, usa "estado": "descartar".
 
 ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
 ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}
@@ -5165,15 +5287,22 @@ RESPONDE ÚNICAMENTE con JSON válido (para las correctas usa solo {"indice": i,
 {
   "evaluaciones": [
     { "indice": 0, "estado": "ok" },
-    { "indice": 1, "estado": "corregir", "motivo": "motivo breve", "correccion": { "tipo": "${activeTypeHint}", "concepto_evaluado": "...", "pregunta": "...", "opciones": ["A","B","C","D"], "respuesta_correcta": "A", "pares_emparejamiento": [], "elementos_ordenados": [], "indices_correctos": [], "oracion_plantilla": "", "huecos_correctos": [], "banco_palabras": [], "cita_textual_exacta": "...", "explicacion": "..." } },
+    { "indice": 1, "estado": "corregir", "motivo": "motivo breve", "correccion": { "tipo": "${activeTypeHint}", "concepto_evaluado": "...", "pregunta": "...", "opciones": ["A","B","C","D"], "respuesta_correcta": "A", "explicacion": "..." } },
     { "indice": 2, "estado": "descartar", "motivo": "motivo breve" }
   ]
 }`;
 
-  const userPrompt = `MATERIAL DE REFERENCIA:
-${(sourceText || '').slice(0, 8800)}
+  const compactReference = buildCompactAuditReferenceText(
+    candidates.map((c) => c.question),
+    chunks,
+    sourceText,
+    2200
+  );
 
-PREGUNTAS A AUDITAR (${compactItems.length}):
+  const userPrompt = `REFERENCIA:
+${compactReference}
+
+PREGUNTAS (${compactItems.length}):
 ${JSON.stringify(compactItems)}
 
 Devuelve exactamente ${compactItems.length} evaluaciones en JSON:`;
@@ -5188,9 +5317,10 @@ Devuelve exactamente ${compactItems.length} evaluaciones en JSON:`;
       undefined,
       {
         temperature: 0.15,
-        max_tokens: 2600,
-        maxRetryWaitMs: 12000,
+        max_tokens: 750,
+        maxRetryWaitMs: 6000,
         preferredRole: 'oral',
+        preferHighOutputModel: false,
       }
     );
     const parsedAudit = safeParseAIJSON<any>(rawAuditReply);
@@ -5480,12 +5610,12 @@ JSON ESTRICTO (sin texto fuera del JSON):
   if (hasSlotPlan) {
     sourceRepresentation = slotPlan!.compactSourceText;
   } else if (sectionMeta && cleanedRawText) {
-    // Usar el texto representativo estratificado de la sección acotado al presupuesto TPM (<= 9000 caracteres)
-    sourceRepresentation = cleanedRawText.slice(0, 9000);
+    // Usar el texto representativo estratificado de la sección acotado al presupuesto TPM (<= 6200 caracteres)
+    sourceRepresentation = cleanedRawText.slice(0, 6200);
   } else if (effectiveChunks && effectiveChunks.length > 0) {
-    sourceRepresentation = formatChunksWithinBudget(effectiveChunks, 11000);
+    sourceRepresentation = formatChunksWithinBudget(effectiveChunks, 6200);
   } else {
-    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 11000);
+    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 6200);
   }
 
   const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
@@ -5527,7 +5657,7 @@ PARÁMETROS:
 Genera el JSON estricto:`;
 
   try {
-    const targetMaxTokens = customOptions?.maxTokens ?? (effectiveCount >= 8 ? 4096 : 3200);
+    const targetMaxTokens = customOptions?.maxTokens ?? (effectiveCount >= 8 ? 2800 : effectiveCount >= 5 ? 2500 : 1800);
     const rawResponse = await queryAICompletion(
       [
         { role: 'system', content: systemPrompt },
@@ -5535,7 +5665,7 @@ Genera el JSON estricto:`;
       ],
       true,
       undefined,
-      { max_tokens: targetMaxTokens }
+      { max_tokens: targetMaxTokens, preferHighOutputModel: effectiveCount >= 4 }
     );
 
     const extractParsedQuestionsArray = (parsedObj: any): any[] | null => {
@@ -5562,7 +5692,7 @@ Genera el JSON estricto:`;
         ],
         true,
         undefined,
-        { preferredRole: 'oral' }
+        { preferredRole: 'oral', max_tokens: targetMaxTokens, preferHighOutputModel: effectiveCount >= 4 }
       ).catch(() => '');
       const recovered = recoveryRaw ? safeParseAIJSON<any>(recoveryRaw) : null;
       const recoveredQs = extractParsedQuestionsArray(recovered);
@@ -6248,13 +6378,13 @@ export async function generateInitialFastKitBatch(
 
   onProgress?.('Sintetizando y auditando primer bloque de preguntas de alta calidad...');
 
-  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
+  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard', 'easy', 'medium', 'hard'];
   const slotPlan = poolChunks.length > 0
-    ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 8600)
+    ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 5400)
     : undefined;
 
   const generated = await generateAIPedagogicalQuestions(
-    slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 9500),
+    slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 5400),
     slotPlan && slotPlan.slots.length > 0 ? slotPlan.slots.length : initialCount,
     'mixed',
     slotPlan && slotPlan.selectedChunks.length > 0 ? slotPlan.selectedChunks : chunks,
@@ -6263,7 +6393,7 @@ export async function generateInitialFastKitBatch(
     [],
     kitContext,
     slotPlan,
-    { allowedTypes, enableSemanticAudit: true, maxTokens: 3200 }
+    { allowedTypes, enableSemanticAudit: true, maxTokens: 2500 }
   );
 
   const filtered = filterQuestionsByTypeFilters(generated, allowedTypes);
@@ -6276,7 +6406,56 @@ export async function generateInitialFastKitBatch(
     }
   );
 
-  // Equilibrar niveles cuando el bloque tiene >= 6 preguntas (2 por nivel si hay exceso en uno solo)
+  // Garantía de mínimo saludable (top-up anti-1-pregunta cuando el 1.er lote queda truncado o filtrado)
+  const minHealthyInitial = Math.min(4, initialCount);
+  for (let topUpPass = 0; topUpPass < 2 && safeInitial.length < minHealthyInitial; topUpPass++) {
+    const missingCount = Math.min(4, initialCount - safeInitial.length);
+    const coveredNow = new Set<string>(
+      safeInitial.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
+    );
+    const existingTopics = safeInitial.map(q => q.topic).filter(Boolean);
+    const existingStems = safeInitial.map(q => q.question.slice(0, 90)).filter(Boolean);
+    const topUpPlan = poolChunks.length > 0
+      ? buildPerQuestionChunkPlan(poolChunks, missingCount, coveredNow, ['easy', 'medium', 'hard'], 4200)
+      : undefined;
+
+    onProgress?.(`Completando bloque inicial (${safeInitial.length}/${initialCount} preguntas válidas)...`);
+    try {
+      const topUpRaw = await generateAIPedagogicalQuestions(
+        topUpPlan && topUpPlan.compactSourceText ? topUpPlan.compactSourceText : sampleDocumentBalanced(rawText, 4200, (topUpPass + 1) * 0.25),
+        topUpPlan && topUpPlan.slots.length > 0 ? topUpPlan.slots.length : missingCount,
+        'mixed',
+        topUpPlan && topUpPlan.selectedChunks.length > 0 ? topUpPlan.selectedChunks : chunks,
+        undefined,
+        existingTopics,
+        existingStems,
+        kitContext,
+        topUpPlan,
+        {
+          allowedTypes,
+          enableSemanticAudit: true,
+          maxTokens: Math.min(2200, missingCount * 480 + 400),
+        }
+      );
+      const topUpFiltered = filterQuestionsByTypeFilters(topUpRaw, allowedTypes);
+      const freshTopUp = deduplicateAndDiversifyQuestions(
+        topUpFiltered.length > 0 ? topUpFiltered : topUpRaw,
+        safeInitial,
+        {
+          kitTitle: kitContext?.title,
+          maxPerChunk: poolChunks.length >= 12 ? 1 : 2,
+        }
+      );
+      if (freshTopUp.length > 0) {
+        safeInitial.push(...freshTopUp);
+      }
+    } catch (topUpErr) {
+      console.warn('[generateInitialFastKitBatch] Pasada de refuerzo omitida:', topUpErr);
+      break;
+    }
+  }
+
+  // Equilibrar niveles cuando el bloque tiene >= 4 preguntas (evita Nivel 1 con 1 sola pregunta)
   if (safeInitial.length >= 6) {
     const levels: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
     const counts = () => ({
@@ -6293,6 +6472,20 @@ export async function generateInitialFastKitBatch(
         const donorIdx = safeInitial.findIndex(q => (q.difficulty || 'easy') === donor);
         if (donorIdx === -1) break;
         safeInitial[donorIdx].difficulty = missingLevel;
+      }
+    }
+  } else if (safeInitial.length >= 4) {
+    const countDiff = (d: 'easy' | 'medium' | 'hard') =>
+      safeInitial.filter(q => (q.difficulty || 'easy') === d).length;
+    while (countDiff('easy') < 2) {
+      const donorIdx = safeInitial.findIndex(q => (q.difficulty || 'easy') === (countDiff('hard') >= countDiff('medium') ? 'hard' : 'medium'));
+      if (donorIdx === -1) break;
+      safeInitial[donorIdx].difficulty = 'easy';
+    }
+    if (countDiff('medium') < 1) {
+      const donorIdx = safeInitial.findIndex(q => (q.difficulty || 'easy') === 'hard');
+      if (donorIdx !== -1) {
+        safeInitial[donorIdx].difficulty = 'medium';
       }
     }
   }
@@ -8637,7 +8830,7 @@ export async function generateTargetedPedagogicalQuestions(
         targetTotal,
         coveredSet,
         Array<'easy' | 'medium' | 'hard'>(targetTotal).fill(difficulty),
-        targetTotal >= 8 ? 10500 : 8600
+        targetTotal >= 8 ? 6000 : 5200
       )
     : undefined;
   const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
@@ -8648,9 +8841,9 @@ export async function generateTargetedPedagogicalQuestions(
   if (hasSlotPlan) {
     sourceRepresentation = slotPlan!.compactSourceText;
   } else if (relevantChunks.length > 0) {
-    sourceRepresentation = formatChunksWithinBudget(relevantChunks, 9000);
+    sourceRepresentation = formatChunksWithinBudget(relevantChunks, 5600);
   } else {
-    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 8600);
+    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 5400);
   }
 
   const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
@@ -8852,22 +9045,10 @@ ${currentBatchTypes.map((t, idx) => `  * Pregunta ${idx + 1}: DEBE ser tipo '${t
     ? ' (Respuesta corta abierta que incluya "respuesta_modelo" de 1 a 3 frases y "puntos_clave" con 2 a 4 criterios esenciales)'
     : ' (Selección múltiple con "opciones_multiples" de 4 alternativas e "indices_correctos" con exactamente 2 respuestas correctas)'
 }`).join('\n')}${buildCustomDirectionsDirective(options?.customDirections, options?.revisitRound)}${accumulatedTopics.length > 0 ? `\n- CONCEPTOS YA EVALUADOS (PROHIBIDO REPETIR): ${accumulatedTopics.slice(-40).join(', ')}` : ''}${accumulatedStems.length > 0 ? `\n- ENUNCIADOS RECIENTES (PROHIBIDO REFORMULAR): ${accumulatedStems.slice(-24).map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, 85)}"`).join(' | ')}` : ''}
-- DISTRIBUCIÓN DE EXTENSIÓN (RELACIÓN 1:8 CORTAS vs DENSAS): La gran mayoría (~80%-85%) DEBEN ser enunciados CORTOS Y DIRECTOS (entre 8 y 22 palabras, 1 o 2 líneas sin preámbulos). Máximo 1 de cada 8 preguntas puede ser un caso clínico más extenso (35-50 palabras).
-- PROHIBICIÓN TOTAL DE PREÁMBULOS: CERO preámbulos como "Análisis Crítico:", "Evalúa la rigurosidad...", etc. El enunciado debe nombrar directamente la patología, fármaco o concepto central con su contexto fáctico.
-- CERO TÍTULOS SUELTOS: El enunciado de la pregunta DEBE ser una interrogación gramaticalmente completa con signos de interrogación ¿?, NUNCA un título copiado de diapositiva o frase nominal huérfana.
-- CERO PREFIJOS EN OPCIONES: Prohibido incluir 'A)', 'B)', 'Literal C)' dentro del texto de las opciones. Cada opción debe contener únicamente el texto sustantivo.
-- EMPAREJAMIENTO PRECISO: En 'pares_emparejamiento', 'termino' es el concepto o nombre breve (1 a 4 palabras) y 'definicion' es la explicación descriptiva (5 a 20 palabras).
-- CERO REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS): Queda PROHIBIDO usar "descritas en el material", "descritas en el texto", "citadas en el texto", "expuesto en el documento", "según el texto", "conforme al documento", "en la lectura" o similares. Pregunta directamente sobre la materia y conserva autoridades reales (ej. OMS) sin decir "citadas en el texto".
-- CERO COMILLAS «»: Prohibido usar « y ». Usar comillas simples o dobles normales.
-- OPCIONES EQUILIBRADAS Y COMPLETAS: Las 4 opciones deben ser frases completas, con extensión similar (±20%), misma categoría gramatical y alta plausibilidad. PROHIBIDO opciones como "las siguientes:", palabras sueltas o mezclar largos dispares.
-- VERDADERO/FALSO DECLARATIVO: Si tipo es 'true-false', el campo 'pregunta' DEBE ser una aseveración declarativa directa completa. NUNCA redactar como "¿Cuál de las siguientes...".
-- JUSTIFICACIÓN CIENTÍFICA ESTRICTA (ZERO PLACEHOLDERS): En 'tres_vinetas', queda TERMINANTEMENTE PROHIBIDO usar texto genérico como 'Principio fundamental verificado' o 'Mecanismo comprobado'. Cada viñeta DEBE nombrar los órganos, fármacos, valores o principios reales de la pregunta.
-- TRADUCCIÓN OBLIGATORIA: Si el texto está en inglés u otro idioma, genera las preguntas, opciones y explicaciones 100% en español académico.
-
 Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
 
     try {
-      const targetMaxTokens = effectiveCount >= 8 ? 4096 : 3400;
+      const targetMaxTokens = effectiveCount >= 8 ? 2800 : 2500;
       const rawResponse = await queryAICompletion(
         [
           { role: 'system', content: systemPrompt },
@@ -8875,7 +9056,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
         ],
         true,
         undefined,
-        { max_tokens: targetMaxTokens }
+        { max_tokens: targetMaxTokens, preferHighOutputModel: effectiveCount >= 4 }
       );
 
       const parsed = safeParseAIJSON<any>(rawResponse);
