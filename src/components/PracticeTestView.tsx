@@ -92,23 +92,35 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
       setTestState('taking');
     } catch (err) {
       console.warn('[PracticeTestView] Error al generar examen especializado:', err);
-      // Fallback con las preguntas existentes del kit que cumplan el estándar
-      const pool = filterCompliantQuestions(kit.questions);
+      // Fallback con las preguntas existentes del kit compatibles con opción múltiple o respuesta abierta
+      const pool = filterCompliantQuestions(kit.questions).filter(
+        q =>
+          (q.type === 'multiple-choice' && Array.isArray(q.options) && q.options.length >= 2) ||
+          (q.type === 'true-false' && Array.isArray(q.options) && q.options.length >= 2) ||
+          (q.type === 'short-answer' && Boolean(q.idealAnswer || q.explanation))
+      );
       const fallbackList: Question[] = [];
       if (pool.length > 0) {
         for (let i = 0; i < questionCount; i++) {
           const base = pool[i % pool.length];
-          const isShort = formatPreference === 'short-answer' || (formatPreference === 'all' && i % 2 === 1);
+          const canBeMc = Array.isArray(base.options) && base.options.length >= 2;
+          const isShort =
+            formatPreference === 'short-answer' ||
+            !canBeMc ||
+            (formatPreference === 'all' && i % 2 === 1);
+          const safeAnswerText = canBeMc
+            ? base.options![Math.min(Math.max(0, base.correctIndex ?? 0), base.options!.length - 1)]
+            : (base.idealAnswer || base.explanation || '');
           fallbackList.push({
             ...base,
             id: `test-q-${i + 1}`,
             type: isShort ? 'short-answer' : 'multiple-choice',
             question: i >= pool.length ? `[Variación ${i + 1}] ${base.question}` : base.question,
-            options: isShort ? undefined : base.options || [],
-            correctIndex: isShort ? undefined : base.correctIndex ?? 0,
-            idealAnswer: isShort ? (base.options ? base.options[base.correctIndex ?? 0] : base.explanation) : undefined,
+            options: isShort ? undefined : base.options,
+            correctIndex: isShort ? undefined : Math.min(Math.max(0, base.correctIndex ?? 0), (base.options?.length || 1) - 1),
+            idealAnswer: isShort ? safeAnswerText : undefined,
             rubric: isShort ? 'Evaluar precisión del concepto nuclear.' : undefined,
-            acceptableAnswers: isShort && base.options ? [base.options[base.correctIndex ?? 0]] : undefined,
+            acceptableAnswers: isShort && safeAnswerText ? [safeAnswerText] : undefined,
           });
         }
       }
@@ -130,22 +142,27 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
     const evals: Record<number, ShortAnswerEvaluation> = {};
 
     try {
-      const evaluationPromises = activeTestQuestions.map(async (q, idx) => {
-        if (q.type === 'short-answer') {
-          const studentAns = String(userAnswers[idx] || '');
-          const ideal = q.idealAnswer || q.explanation || '';
-          const ev = await evaluateShortAnswer(
-            studentAns,
-            ideal,
-            q.question,
-            q.rubric,
-            q.acceptableAnswers
-          );
-          evals[idx] = ev;
-        }
-      });
-
-      await Promise.all(evaluationPromises);
+      // Evaluar respuestas abiertas con concurrencia limitada (=2) para evitar errores HTTP 429 en Groq
+      const shortTasks = activeTestQuestions
+        .map((q, idx) => ({ q, idx }))
+        .filter(item => item.q.type === 'short-answer');
+      for (let i = 0; i < shortTasks.length; i += 2) {
+        const batch = shortTasks.slice(i, i + 2);
+        await Promise.all(
+          batch.map(async ({ q, idx }) => {
+            const studentAns = String(userAnswers[idx] || '');
+            const ideal = q.idealAnswer || q.explanation || '';
+            const ev = await evaluateShortAnswer(
+              studentAns,
+              ideal,
+              q.question,
+              q.rubric,
+              q.acceptableAnswers
+            );
+            evals[idx] = ev;
+          })
+        );
+      }
       setShortAnswerEvals(evals);
     } catch (err) {
       console.warn('[handleFinishTest] Error evaluando respuestas abiertas:', err);

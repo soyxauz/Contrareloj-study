@@ -1,4 +1,4 @@
-import type { StudyKit, Flashcard } from '../types';
+import type { StudyKit, Flashcard, Question } from '../types';
 import { DEFAULT_STUDY_KITS } from '../data/defaultKits';
 import { filterCompliantQuestions } from '../utils/questionValidator';
 import {
@@ -16,6 +16,46 @@ import {
 } from './storageService';
 
 export const inMemoryKitsCache = new Map<string, StudyKit[]>();
+const validatedQuestionListCache = new WeakMap<Question[], Question[]>();
+
+function filterCompliantQuestionsCached(questions: Question[]): Question[] {
+  const cached = validatedQuestionListCache.get(questions);
+  if (cached) return cached;
+  const cleaned = questions
+    .filter(q => q && q.type !== 'image-labeling')
+    .map(q => {
+      const isBadDiagram =
+        Boolean((q as any).imageHotspots) ||
+        Boolean((q as any).etiquetas_diagrama) ||
+        Boolean((q as any).diagramTitle) ||
+        /cuadro de texto del banco|punto correspondiente del esquema|ubica las etapas del algoritmo terap[eé]utico para la diabetes tipo 2|esquema de terapia escalonada dm2/i.test(q.question || '');
+      if (isBadDiagram) {
+        const { imageHotspots, diagramTitle, imageWordBank, sourceAsset, etiquetas_diagrama, ...restQ } = q as any;
+        const hotspots = imageHotspots || etiquetas_diagrama;
+        const cleanText = (restQ.question || '')
+          .replace(/Arrastra o selecciona un cuadro de texto del banco inferior y col[oó]calo en el punto correspondiente del esquema:?/gi, '')
+          .replace(/Ubica las etapas del algoritmo terap[eé]utico para la diabetes tipo 2 seg[uú]n la ADA\/EASD:?/gi, '¿Cuáles son las etapas escalonadas del algoritmo terapéutico para la diabetes tipo 2 según la ADA/EASD?')
+          .trim();
+        if (Array.isArray(hotspots) && hotspots.length >= 2) {
+          return {
+            ...restQ,
+            type: 'matching',
+            question: cleanText || (diagramTitle ? `Empareja las etapas o componentes del esquema (${diagramTitle}):` : 'Empareja los conceptos correspondientes:'),
+            matchingPairs: hotspots.map((h: any, i: number) => ({
+              term: h.label || h.termino || `Elemento ${i + 1}`,
+              definition: h.hint || h.pista || h.definicion || `Fase o etapa ${i + 1}`,
+            })),
+          } as Question;
+        }
+        return { ...restQ, question: cleanText || restQ.question } as Question;
+      }
+      return q;
+    });
+  const compliant = filterCompliantQuestions(cleaned);
+  validatedQuestionListCache.set(questions, compliant);
+  validatedQuestionListCache.set(compliant, compliant);
+  return compliant;
+}
 
 /**
  * Purga de forma inmediata e irreversible los kits de prueba retirados ('bio-respiration', 'cs-algorithms')
@@ -367,8 +407,10 @@ export const kitRepositoryService = {
   /**
    * Guarda los kits para el usuario actual o invitado de forma asincrona asegurando confirmacion en IndexedDB.
    */
-  async saveUserKitsAsync(userId: string | null, kits: StudyKit[]): Promise<void> {
-    this.saveUserKits(userId, kits);
+  async saveUserKitsAsync(userId: string | null, kits: StudyKit[], skipSyncLocal = false): Promise<void> {
+    if (!skipSyncLocal) {
+      this.saveUserKits(userId, kits);
+    }
     const key = userId ? `thea_user_kits_${userId}` : 'thea_guest_kits';
     await Promise.all([
       saveKitsToIndexedDB(key, kits),
@@ -398,53 +440,16 @@ export const kitRepositoryService = {
             ...k,
             updatedAt: k.updatedAt || Date.now(),
             questions: Array.isArray(k.questions)
-              ? filterCompliantQuestions(
-                  k.questions
-                    .filter(q => q && q.type !== 'image-labeling')
-                    .map(q => {
-                      const isBadDiagram =
-                        Boolean((q as any).imageHotspots) ||
-                        Boolean((q as any).etiquetas_diagrama) ||
-                        Boolean((q as any).diagramTitle) ||
-                        /cuadro de texto del banco|punto correspondiente del esquema|ubica las etapas del algoritmo terap[eé]utico para la diabetes tipo 2|esquema de terapia escalonada dm2/i.test(q.question || '');
-                      if (isBadDiagram) {
-                        const { imageHotspots, diagramTitle, imageWordBank, sourceAsset, etiquetas_diagrama, ...restQ } = q as any;
-                        const hotspots = imageHotspots || etiquetas_diagrama;
-                        let cleanText = (restQ.question || '')
-                          .replace(/Arrastra o selecciona un cuadro de texto del banco inferior y col[oó]calo en el punto correspondiente del esquema:?/gi, '')
-                          .replace(/Ubica las etapas del algoritmo terap[eé]utico para la diabetes tipo 2 seg[uú]n la ADA\/EASD:?/gi, '¿Cuáles son las etapas escalonadas del algoritmo terapéutico para la diabetes tipo 2 según la ADA/EASD?')
-                          .trim();
-                        if (Array.isArray(hotspots) && hotspots.length >= 2) {
-                          return {
-                            ...restQ,
-                            type: 'matching',
-                            question: cleanText || (diagramTitle ? `Empareja las etapas o componentes del esquema (${diagramTitle}):` : 'Empareja los conceptos correspondientes:'),
-                            matchingPairs: hotspots.map((h: any, i: number) => ({
-                              term: h.label || h.termino || `Elemento ${i + 1}`,
-                              definition: h.hint || h.pista || h.definicion || `Fase o etapa ${i + 1}`,
-                            })),
-                            sourceAsset: undefined,
-                          };
-                        }
-                        return {
-                          ...restQ,
-                          type: 'multiple-choice',
-                          question: cleanText || restQ.question || 'Selecciona la opción correcta:',
-                          options: Array.isArray(restQ.options) ? restQ.options : [],
-                          correctIndex: typeof restQ.correctIndex === 'number' ? restQ.correctIndex : 0,
-                          sourceAsset: undefined,
-                        };
-                      }
-                      if (q.sourceAsset) {
-                        const caption = (q.sourceAsset.caption || '').toLowerCase();
-                        const isBookScan = caption.includes('capítulo') || caption.includes('capitulo') || caption.includes('página') || caption.includes('pagina') || caption.includes('sección') || caption.includes('seccion') || (q.sourceAsset as any).type === 'page';
-                        if (isBookScan) {
-                          return { ...q, sourceAsset: undefined };
-                        }
-                      }
-                      return q;
-                    })
-                )
+              ? filterCompliantQuestionsCached(k.questions).map(q => {
+                  if (q.sourceAsset) {
+                    const caption = (q.sourceAsset.caption || '').toLowerCase();
+                    const isBookScan = caption.includes('capítulo') || caption.includes('capitulo') || caption.includes('página') || caption.includes('pagina') || caption.includes('sección') || caption.includes('seccion') || (q.sourceAsset as any).type === 'page';
+                    if (isBookScan) {
+                      return { ...q, sourceAsset: undefined };
+                    }
+                  }
+                  return q;
+                })
               : [],
           }))
       : [];

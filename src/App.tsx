@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback, startTransition } from 'react';
 import type { StudyKit, StudyMode, DeveloperSettings, User } from './types';
 import { BookOpen, AlertCircle, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { GoogleDriveAuthGate } from './components/GoogleDriveAuthGate';
@@ -569,15 +569,16 @@ export const App: React.FC = () => {
   }, [kits?.length]);
 
 
-  // Volcado de seguridad (Safety Flush) ante pagehide o cambio de pestaña
+  // Volcado de seguridad (Safety Flush) ante pagehide o cambio de pestaña (sin re-adjuntar listeners en cada cambio de kit)
   useEffect(() => {
     const handleSafetyFlush = () => {
       if (!isHydratedRef.current) return;
       try {
         const activeUser = authService.getCurrentUser();
         const userId = activeUser ? activeUser.id : null;
-        if (kits && kits.length > 0) {
-          authService.flushKitsSync(userId, kits);
+        const latestKits = kitsRef.current;
+        if (latestKits && latestKits.length > 0) {
+          authService.flushKitsSync(userId, latestKits);
           if (userId) {
             googleDriveService.flushAutoSync(userId);
           }
@@ -599,7 +600,7 @@ export const App: React.FC = () => {
       window.removeEventListener('pagehide', handleSafetyFlush);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [kits]);
+  }, []);
 
   const [currentMode, setCurrentMode] = useState<StudyMode>(() => {
     if (typeof window !== 'undefined') {
@@ -842,17 +843,32 @@ export const App: React.FC = () => {
     safeLocalStorageSetItem('thea_developersettings', JSON.stringify(permanentSettings));
   }, []);
 
-  // Sync Study Kits (protegido contra sobreescritura destructiva y bucles de guardado en arranque)
+  // Sync Study Kits con debounce ligero para evitar escrituras sincrónicas repetidas durante hidratación
+  const saveKitsDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (isLoggingOutRef.current) return;
     if (!isHydratedRef.current || isStartupHydrationRef.current) return;
-    try {
-      if (kits && kits.length > 0) {
-        authService.saveUserKits(currentUser ? currentUser.id : null, kits);
-      }
-    } catch (e) {
-      console.error('Error al guardar Study Kits:', e);
+    if (saveKitsDebounceRef.current) {
+      clearTimeout(saveKitsDebounceRef.current);
     }
+    const targetUserId = currentUser ? currentUser.id : null;
+    saveKitsDebounceRef.current = setTimeout(() => {
+      saveKitsDebounceRef.current = null;
+      try {
+        const latestKits = kitsRef.current;
+        if (latestKits && latestKits.length > 0) {
+          authService.saveUserKits(targetUserId, latestKits);
+        }
+      } catch (e) {
+        console.error('Error al guardar Study Kits:', e);
+      }
+    }, 450);
+    return () => {
+      if (saveKitsDebounceRef.current) {
+        clearTimeout(saveKitsDebounceRef.current);
+        saveKitsDebounceRef.current = null;
+      }
+    };
   }, [kits, currentUser]);
 
   const lastStartupSyncUserRef = useRef<string | null>(null);
@@ -996,14 +1012,14 @@ export const App: React.FC = () => {
     };
   }, [currentUser?.id]);
 
-  // Sync Current Kit ID to LocalStorage
+  // Sync Current Kit ID to LocalStorage (solo cuando cambia el ID activo, no en cada lote de hidratación)
   useEffect(() => {
     if (currentKit && !isCorruptedKit(currentKit)) {
       safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, currentKit.id);
     } else if (!currentKit) {
       localStorage.removeItem(STORAGE_CURRENT_KIT_KEY);
     }
-  }, [currentKit]);
+  }, [currentKit?.id]);
 
   // Safety check: ensure currentKit is never corrupted
   useEffect(() => {
@@ -1280,6 +1296,7 @@ export const App: React.FC = () => {
       const sourceChunks = kitWithTime.chunks || [];
       const sourceAssets = kitWithTime.assets || [];
 
+      let hydrationSaveTimer: ReturnType<typeof setTimeout> | null = null;
       void hydrateRemainingKitSections({
         rawText: rawSource,
         chunks: sourceChunks,
@@ -1289,18 +1306,24 @@ export const App: React.FC = () => {
         signal: controller.signal,
         onSectionBatch: (freshBatch) => {
           if (controller.signal.aborted || !freshBatch || freshBatch.length === 0) return;
-          for (const q of freshBatch) {
-            attachQuestionRagMetadata(q, sourceChunks, sourceAssets);
-          }
 
-          setKits(prevKits => {
+          // Ejecutar etiquetado RAG y commit en micro-paso no bloqueante para no congelar la UI durante "Completando..."
+          setTimeout(() => {
+            if (controller.signal.aborted) return;
+            for (const q of freshBatch) {
+              attachQuestionRagMetadata(q, sourceChunks, sourceAssets);
+            }
+
+            const prevKits = kitsRef.current;
             const target = prevKits.find(k => k.id === kitId);
-            if (!target) return prevKits;
+            if (!target) return;
+
             const freshUnique = deduplicateAndDiversifyQuestions(freshBatch, target.questions || [], {
               kitTitle: target.title,
               maxPerChunk: sourceChunks.length >= 12 ? 1 : 2,
             });
-            if (freshUnique.length === 0) return prevKits;
+            if (freshUnique.length === 0) return;
+
             addedQuestionsCount += freshUnique.length;
             const updatedTarget: StudyKit = {
               ...target,
@@ -1310,37 +1333,29 @@ export const App: React.FC = () => {
             const strippedTarget = stripAssetDataUrlsFromKit(updatedTarget, true);
             const nextList = prevKits.map(k => (k.id === kitId ? strippedTarget : k));
             kitsRef.current = nextList;
-            return nextList;
-          });
 
-          setCurrentKit(prevCurr => {
-            if (!prevCurr || prevCurr.id !== kitId) return prevCurr;
-            const freshUnique = deduplicateAndDiversifyQuestions(freshBatch, prevCurr.questions || [], {
-              kitTitle: prevCurr.title,
-              maxPerChunk: sourceChunks.length >= 12 ? 1 : 2,
+            startTransition(() => {
+              setKits(nextList);
+              setCurrentKit(prevCurr => (prevCurr && prevCurr.id === kitId ? strippedTarget : prevCurr));
             });
-            if (freshUnique.length === 0) return prevCurr;
-            return stripAssetDataUrlsFromKit(
-              {
-                ...prevCurr,
-                questions: [...(prevCurr.questions || []), ...freshUnique],
-                updatedAt: Date.now(),
-              },
-              true
-            );
-          });
 
-          setTimeout(() => {
-            if (controller.signal.aborted) return;
-            try {
-              authService.saveUserKits(userId, kitsRef.current);
-              authService.saveUserKitsAsync(userId, kitsRef.current).catch(() => {});
-            } catch {}
-          }, 60);
+            if (hydrationSaveTimer) clearTimeout(hydrationSaveTimer);
+            hydrationSaveTimer = setTimeout(() => {
+              hydrationSaveTimer = null;
+              if (controller.signal.aborted) return;
+              try {
+                authService.saveUserKitsAsync(userId, kitsRef.current, true).catch(() => {});
+              } catch {}
+            }, 900);
+          }, 0);
         },
       })
         .catch(() => {})
         .finally(() => {
+          if (hydrationSaveTimer) {
+            clearTimeout(hydrationSaveTimer);
+            hydrationSaveTimer = null;
+          }
           hydrationControllersRef.current.delete(kitId);
           setHydratingKitIds(prev => {
             if (!prev.has(kitId)) return prev;
@@ -1348,15 +1363,22 @@ export const App: React.FC = () => {
             next.delete(kitId);
             return next;
           });
-          if (userId && addedQuestionsCount > 0 && !controller.signal.aborted) {
-            googleDriveService.scheduleAutoSync(userId, kitsRef.current, 1200);
+          if (!controller.signal.aborted && addedQuestionsCount > 0) {
+            try {
+              authService.saveUserKits(userId, kitsRef.current);
+              authService.saveUserKitsAsync(userId, kitsRef.current, true).catch(() => {});
+            } catch {}
+            if (userId) {
+              googleDriveService.scheduleAutoSync(userId, kitsRef.current, 1500);
+            }
           }
         });
     }
   };
 
-  const handleUpdateKit = (updatedKit: StudyKit) => {
-    const previousKit = kits.find(k => k.id === updatedKit.id) || (currentKit?.id === updatedKit.id ? currentKit : null);
+  const handleUpdateKit = useCallback((updatedKit: StudyKit) => {
+    const prevList = kitsRef.current;
+    const previousKit = prevList.find(k => k.id === updatedKit.id) || null;
     const podcastChanged =
       (previousKit?.podcast?.id || '') !== (updatedKit.podcast?.id || '') ||
       (previousKit?.podcast?.updatedAt || 0) !== (updatedKit.podcast?.updatedAt || 0) ||
@@ -1367,25 +1389,25 @@ export const App: React.FC = () => {
       updatedAt: Date.now(),
     };
     const strippedKit = stripAssetDataUrlsFromKit(kitWithTime, true);
-    setCurrentKit(strippedKit);
+    setCurrentKit(prevCurr => (prevCurr && prevCurr.id === kitWithTime.id ? strippedKit : prevCurr));
     try {
       safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, kitWithTime.id);
     } catch {}
 
-    // Actualizar kit en la colección sin reordenar innecesariamente si ya es el kit activo
+    // Actualizar kit en la colección usando la referencia más reciente para evitar sobreescrituras por cierres obsoletos
     let updated: StudyKit[];
-    if (kits.length > 0 && kits[0].id === kitWithTime.id) {
-      updated = [strippedKit, ...kits.slice(1)];
+    if (prevList.length > 0 && prevList[0].id === kitWithTime.id) {
+      updated = [strippedKit, ...prevList.slice(1)];
     } else {
-      const rest = kits.filter(k => k.id !== kitWithTime.id);
+      const rest = prevList.filter(k => k.id !== kitWithTime.id);
       updated = [strippedKit, ...rest];
     }
+    kitsRef.current = updated;
     setKits(updated);
 
     const userId = currentUser ? currentUser.id : null;
     try {
-      authService.saveUserKits(userId, updated);
-      authService.saveUserKitsAsync(userId, updated).catch(() => {});
+      authService.saveUserKitsAsync(userId, updated, true).catch(() => {});
     } catch (e) {
       console.error('Error al persistir Study Kits tras actualizar:', e);
     }
@@ -1397,12 +1419,12 @@ export const App: React.FC = () => {
             console.warn('[App] Error sincronizando podcast con Drive:', err);
           });
         }
-        googleDriveService.scheduleAutoSync(userId, updated, 0);
+        googleDriveService.scheduleAutoSync(userId, updated, 1500);
       }
     } catch (e) {
       console.error('Error al programar sincronización de Study Kits tras actualizar:', e);
     }
-  };
+  }, [currentUser]);
 
   const handleDeleteKit = (kitId: string) => {
     hydrationControllersRef.current.get(kitId)?.abort();
@@ -1517,7 +1539,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className={`w-full max-w-full overflow-x-hidden min-w-0 min-h-screen min-h-[100dvh] bg-thea-bg flex flex-col selection:bg-violet-600 selection:text-white ${
+    <div className={`w-full max-w-full overflow-x-clip min-w-0 min-h-screen min-h-[100dvh] bg-thea-bg flex flex-col selection:bg-violet-600 selection:text-white ${
       theme === 'dark' ? 'text-slate-100' : 'text-zinc-950'
     } ${
       isScreenFittingMode ? 'md:h-screen md:max-h-screen md:overflow-hidden' : ''

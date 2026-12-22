@@ -32,7 +32,10 @@ import {
   buildPodcastActPrompts,
   buildDeficitContinuationPrompts,
   computeDialogueDurationSecs,
+  estimateTurnDurationSecs,
   countDialogueWords,
+  enforcePodcastUpperBound,
+  getNextPodcastSpeaker,
   type DialogueTurnDraft,
 } from '../utils/podcastPromptBuilder';
 
@@ -2642,9 +2645,9 @@ async function executeGroqAwareCompletion(
       }
       const json = await response.json();
       const choice = json.choices?.[0];
+      // No exponer chain-of-thought (`message.reasoning`) como contenido final al usuario ni al TTS
       const rawContent =
         choice?.message?.content ||
-        choice?.message?.reasoning ||
         choice?.text ||
         '';
       return {
@@ -3130,12 +3133,46 @@ export function safeParseAIJSON<T = any>(raw: string): T | null {
     }
   }
 
-  // 4. Sanitización sintáctica (comas sobrantes, escapes ilegales, caracteres de control)
+  // 4. Sanitización sintáctica segura (escapa saltos/tabs SOLO dentro de cadenas JSON entrecomilladas)
   const sanitize = (str: string): string => {
-    return str
-      .replace(/,\s*([}\]])/g, '$1')
-      .replace(/[\u0000-\u001F]+/g, (m) => (m === '\n' ? '\\n' : m === '\t' ? '\\t' : m === '\r' ? '\\r' : ''))
-      .replace(/\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})/g, '\\\\');
+    let out = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      const code = str.charCodeAt(i);
+      if (inString) {
+        if (escaped) {
+          out += ch;
+          escaped = false;
+        } else if (ch === '\\') {
+          const next = str[i + 1];
+          if (next !== undefined && /["\\/bfnrtu]/.test(next)) {
+            out += ch;
+            escaped = true;
+          } else {
+            out += '\\\\';
+          }
+        } else if (ch === '"') {
+          out += ch;
+          inString = false;
+        } else if (code < 0x20) {
+          out += ch === '\n' ? '\\n' : ch === '\r' ? '\\r' : ch === '\t' ? '\\t' : '';
+        } else {
+          out += ch;
+        }
+      } else {
+        if (ch === '"') {
+          inString = true;
+          out += ch;
+        } else if (code < 0x20 && ch !== '\n' && ch !== '\r' && ch !== '\t') {
+          // omitir caracteres de control fuera de strings
+        } else {
+          out += ch;
+        }
+      }
+    }
+    return out.replace(/,\s*([}\]])/g, '$1');
   };
 
   const cleaned = sanitize(snippet);
@@ -3195,14 +3232,17 @@ export function parseCorrectIndex(
       if (rawAnswer === 0 || rawAnswer === 1) return rawAnswer;
       return -1;
     }
+    const tfCleanUpper = upper.replace(/[.!?,;:()"'«»“”]+$/g, '').trim();
     if (
       upper === 'A' ||
       upper.startsWith('A)') ||
       upper.startsWith('A.') ||
       upper.startsWith('OPCIÓN A') ||
       upper.startsWith('OPCION A') ||
-      upper === 'VERDADERO' ||
-      upper === 'TRUE' ||
+      tfCleanUpper === 'VERDADERO' ||
+      tfCleanUpper.startsWith('VERDADERO') ||
+      tfCleanUpper === 'TRUE' ||
+      tfCleanUpper.startsWith('TRUE') ||
       upper === 'V' ||
       str === '0'
     ) {
@@ -3214,8 +3254,10 @@ export function parseCorrectIndex(
       upper.startsWith('B.') ||
       upper.startsWith('OPCIÓN B') ||
       upper.startsWith('OPCION B') ||
-      upper === 'FALSO' ||
-      upper === 'FALSE' ||
+      tfCleanUpper === 'FALSO' ||
+      tfCleanUpper.startsWith('FALSO') ||
+      tfCleanUpper === 'FALSE' ||
+      tfCleanUpper.startsWith('FALSE') ||
       upper === 'F' ||
       str === '1'
     ) {
@@ -3289,35 +3331,41 @@ export function parseCorrectIndex(
     return options.length === 0 || 3 < options.length ? 3 : -1;
   }
 
-  // Coincidencia exacta o parcial con el texto de las opciones
+  // Coincidencia exacta o parcial única con el texto de las opciones (solo para cadenas >= 4 chars)
   if (options && options.length > 0 && str.length > 0) {
     const exactIdx = options.findIndex(o => o.toLowerCase().trim() === str.toLowerCase());
     if (exactIdx !== -1) return exactIdx;
-    const partialIdx = options.findIndex(o => o.toLowerCase().includes(str.toLowerCase()) || str.toLowerCase().includes(o.toLowerCase()));
-    if (partialIdx !== -1) return partialIdx;
+    if (str.length >= 4) {
+      const partialMatches = options
+        .map((o, i) => ({ i, match: o.toLowerCase().includes(str.toLowerCase()) || str.toLowerCase().includes(o.toLowerCase()) }))
+        .filter(x => x.match);
+      if (partialMatches.length === 1) return partialMatches[0].i;
+    }
   }
 
   return -1;
 }
 
-/** Normalizador tolerante de índices correctos para preguntas de selección múltiple */
+/** Normalizador estricto de índices correctos para preguntas de selección múltiple (sin fabricar [0,1] ante entrada inválida) */
 export function parseCorrectIndices(
   rawIndices: unknown,
   options: string[] = []
 ): number[] {
   if (!Array.isArray(rawIndices) || rawIndices.length === 0) {
-    return [0, 1];
+    return [];
   }
   const result: number[] = [];
   for (const item of rawIndices) {
-    if (typeof item === 'number' && !isNaN(item) && item >= 0 && (options.length === 0 || item < options.length)) {
+    if (typeof item === 'number' && !isNaN(item) && Number.isInteger(item) && item >= 0 && (options.length === 0 || item < options.length)) {
       if (!result.includes(item)) result.push(item);
     } else {
       const idx = parseCorrectIndex(item, options, 'multi-select');
-      if (!result.includes(idx)) result.push(idx);
+      if (idx >= 0 && (options.length === 0 || idx < options.length) && !result.includes(idx)) {
+        result.push(idx);
+      }
     }
   }
-  return result.length > 0 ? result : [0];
+  return result;
 }
 
 /**
@@ -3535,11 +3583,40 @@ function sampleParagraphsWithinBudget(paragraphs: string[], maxChars: number = 9
     .slice(0, maxChars);
 }
 
+export const ANTI_METADATA_TRIVIA_DIRECTIVE =
+  'PROHIBICIÓN ABSOLUTA DE METADATOS ADMINISTRATIVOS: NUNCA generes preguntas, flashcards, secciones ni ejemplos sobre portadas, carátulas, docentes, profesores, autores, compiladores, tutores, número de créditos, códigos de asignatura, facultades, universidades, carreras, semestres, períodos académicos, ISBN/ISSN/DOI, editorial, año de publicación, tabla de contenido, índices, bibliografía, referencias, agradecimientos ("Gracias"), números de diapositiva/página ni gráficos/figuras no adjuntos. Si un fragmento solo contiene datos administrativos o de portada, OMÍTELO y enfócate exclusivamente en el contenido conceptual y disciplinar.';
+
 const BOILERPLATE_HEADING_REGEX =
-  /^(?:muchas\s+gracias|gracias(?:\s+por\s+su\s+atenci[oó]n)?|bibliograf[ií]a|referencias(?:\s+bibliogr[aá]ficas)?|fuentes(?:\s+consultadas)?|webgraf[ií]a|[ií]ndice(?:\s+general|\s+de\s+contenidos?)?|tabla\s+de\s+contenido|portada|car[aá]tula|preguntas\s*\??|dudas\s*(?:o|y)\s*preguntas\s*\??)$/i;
+  /^(?:muchas\s+gracias|gracias(?:\s+por\s+su\s+atenci[oó]n)?|bibliograf[ií]a|referencias(?:\s+bibliogr[aá]ficas)?|fuentes(?:\s+consultadas)?|webgraf[ií]a|[ií]ndice(?:\s+general|\s+de\s+contenidos?)?|tabla\s+de\s+contenido|portada|car[aá]tula|contraportada|informaci[oó]n\s+bibliogr[aá]fic[ao]|informaci[oó]n\s+del\s+curso|datos\s+(?:generales|informativos|del\s+curso|bibliogr[aá]ficos)|ficha\s+t[eé]cnica|s[ií]labo|syllabus|cr[eé]ditos|agradecimientos?|preguntas\s*\??|dudas\s*(?:o|y)\s*preguntas\s*\??)$/i;
 
 const BOILERPLATE_BODY_REGEX =
   /^(?:muchas\s+gracias|gracias(?:\s+por\s+su\s+atenci[oó]n)?|fin(?:\s+de\s+la\s+presentaci[oó]n)?|¿?\s*(?:dudas|preguntas|comentarios)\s*\??|bibliograf[ií]a|referencias\s+bibliogr[aá]ficas)[.!\s]*$/i;
+
+const ADMIN_SYLLABUS_MARKERS = [
+  /\buniversidad\b/i,
+  /\bfacultad\b/i,
+  /\bcarrera\b/i,
+  /\basignatura\b/i,
+  /\bdocente\b/i,
+  /\bprofesor(?:a)?\b/i,
+  /\bcatedratic[oa]\b/i,
+  /\btutor(?:a)?\b/i,
+  /\bcompilador(?:a)?\b/i,
+  /\bcreditos\b/i,
+  /\bsemestre\b/i,
+  /\bperiodo\s+academico\b/i,
+  /\bmodalidad\b/i,
+  /\bsilabo\b/i,
+  /\bsyllabus\b/i,
+  /\bcompendio\b/i,
+  /\bguia\s+didactica\b/i,
+  /\bcarga\s+horaria\b/i,
+  /\bisbn\b|\bissn\b|\bdoi\b/i,
+  /\beditorial\b/i,
+  /\bderechos\s+de\s+autor\b|\bcopyright\b/i,
+  /\btabla\s+de\s+contenido\b/i,
+  /\b(?:ab\.|abg\.|mg\.|mgs\.|msc\.|phd|ing\.|lic\.)\b/i,
+];
 
 /**
  * Elimina marcadores heredados de diapositivas visuales sin OCR y bloques de relleno
@@ -3582,11 +3659,26 @@ function isNonAcademicBoilerplateChunk(chunk: DocumentChunk): boolean {
   const alphaLen = strippedNormBody.replace(/[^a-z0-9]/g, '').length;
 
   if (alphaLen < 45) return true;
-  if (normHeading && BOILERPLATE_HEADING_REGEX.test(normHeading) && alphaLen < 350) return true;
+  if (normHeading && BOILERPLATE_HEADING_REGEX.test(normHeading)) return true;
   if (BOILERPLATE_BODY_REGEX.test(strippedNormBody)) return true;
-  if (/^(?:bibliografia|referencias(?:\s+bibliograficas)?|webgrafia)\b/i.test(strippedNormBody) && alphaLen < 700) {
+  if (/^(?:bibliografia|referencias(?:\s+bibliograficas)?|webgrafia|tabla\s+de\s+contenido|indice(?:\s+general)?)\b/i.test(strippedNormBody)) {
     return true;
   }
+
+  // Densidad de metadatos de portada / sílabo / ficha administrativa de curso
+  let adminMarkerHits = 0;
+  for (const rx of ADMIN_SYLLABUS_MARKERS) {
+    if (rx.test(strippedNormBody)) adminMarkerHits++;
+  }
+  const isEarlyOrLate = typeof chunk.chunkIndex === 'number' && chunk.chunkIndex <= 2;
+  if (adminMarkerHits >= 4) return true;
+  if (isEarlyOrLate && adminMarkerHits >= 3) return true;
+
+  // Bloque tipo bibliografía APA (múltiples años entre paréntesis + URLs/DOI)
+  const yearCitationCount = (rawBody.match(/\(\s*(?:19|20)\d{2}\s*\)/g) || []).length;
+  const urlCount = (rawBody.match(/https?:\/\/|doi\.org|www\./gi) || []).length;
+  if (yearCitationCount >= 4 && urlCount >= 1) return true;
+
   return false;
 }
 
@@ -4819,7 +4911,6 @@ export function isQuestionGroundedInSourceText(q: Question, sourceText: string):
     ...(Array.isArray(q.matchingPairs) ? q.matchingPairs.flatMap(p => [p.term, p.definition]) : []),
     ...(Array.isArray(q.orderingItems) ? q.orderingItems : []),
     q.templateSentence || '',
-    q.sourceExcerpt || '',
   ];
   const qTokens = extractGroundingTokens(qParts.join(' '));
   if (qTokens.size === 0) return true;
@@ -4924,7 +5015,7 @@ export async function generateAIPedagogicalQuestions(
 ${translationDirective}
 
 REGLAS NUCLEARES:
-1. Fidelidad e integridad: ignora portadas, índices, bibliografía, agradecimientos ("Gracias"), números de diapositiva o gráficos/figuras no descritos en texto. Todo caso clínico o práctico debe ser autosuficiente (edad, síntomas, datos) ANTES del signo "¿?".
+1. Fidelidad e integridad: ${ANTI_METADATA_TRIVIA_DIRECTIVE} Todo caso clínico o práctico debe ser autosuficiente (edad, síntomas, datos) ANTES del signo "¿?".
 2. Dificultad: ${difficultyDirectives[difficulty]}
 3. Formatos activos permitidos (PROHIBIDO usar otros formatos):
 ${formatSpecs.join('\n')}
@@ -5317,7 +5408,7 @@ Genera el JSON estricto:`;
           }
         });
 
-        const distractorsPool = ['primario', 'secundario', 'crónico', 'agudo', 'sistémico', 'local', 'benigno', 'patológico'];
+        const distractorsPool = ['ninguno de los anteriores', 'caso especial', 'excepción teórica', 'condición previa'];
         for (const dist of distractorsPool) {
           if (finalWordBank.length >= ((blanksCorrect?.length || 2) + 2)) break;
           if (!finalWordBank.some(w => w.toLowerCase() === dist.toLowerCase())) {
@@ -5428,7 +5519,7 @@ Genera el JSON estricto:`;
       }
       return ok;
     });
-    const compliantQuestions = filterCompliantQuestions(groundedQuestions);
+    const compliantQuestions = groundedQuestions;
     const typeFiltered = customOptions?.allowedTypes
       ? filterQuestionsByTypeFilters(compliantQuestions, customOptions.allowedTypes)
       : compliantQuestions;
@@ -5937,6 +6028,8 @@ export async function generateAIFlashcards(
 A partir del texto del estudiante, extrae conceptos clave esenciales y genera exactamente entre 8 y 12 flashcards rigurosas en español.
 
 ${translationDirective}
+
+${ANTI_METADATA_TRIVIA_DIRECTIVE}
 
 COBERTURA EQUILIBRADA DE TODO EL DOCUMENTO:
 - OBLIGATORIO: Extrae términos y conceptos de TODAS las partes proporcionadas (inicio, intermedias y final), no te limites a la primera parte. Asegúrate de incluir conceptos avanzados o finales.
@@ -6622,8 +6715,8 @@ export function normalizeStudyGuideBullets(text: string): string {
       continue;
     }
 
-    // 1. Detectar categorías que actúan como encabezado de sección terminando en ':' sin contenido posterior
-    const emptyColonCategory = trimmed.match(/^(?:[-*+•]\s+)?\*{0,2}([A-Za-z0-9ÁÉÍÓÚáéíóúñÑ][A-Za-z0-9ÁÉÍÓÚáéíóúñÑ\s/()-]{2,45}?)\*{0,2}:\s*$/);
+    // 1. Detectar categorías que actúan como encabezado de sección terminando en ':' sin contenido posterior (solo si ya es viñeta o encabezado en negrita)
+    const emptyColonCategory = trimmed.match(/^(?:[-*+•]\s+\*{0,2}|\*{2})([A-Za-z0-9ÁÉÍÓÚáéíóúñÑ][A-Za-z0-9ÁÉÍÓÚáéíóúñÑ\s/()-]{2,45}?)\*{0,2}:\s*$/);
     if (emptyColonCategory) {
       const catName = emptyColonCategory[1].replace(/[:*]/g, '').trim();
       if (!ATTRIBUTE_KEYS.test(catName) || CATEGORY_NAMES.test(catName)) {
@@ -6634,22 +6727,28 @@ export function normalizeStudyGuideBullets(text: string): string {
       }
     }
 
-    // 2. Detectar viñeta o propiedad en negrita con ':' y explicación
-    const bulletWithDesc = trimmed.match(/^(?:[-*+•]\s+)?\*{0,2}([A-Za-z0-9ÁÉÍÓÚáéíóúñÑ][A-Za-z0-9ÁÉÍÓÚáéíóúñÑ\s/()-]{2,45}?)\*{0,2}(?::\*\*|\*\*:\s*|\*\*\s*:|:\s*|\s*:)\s*(.+)$/);
+    // 2. Detectar SOLO viñetas reales o etiquetas explícitamente en negrita con ':' (NUNCA convertir prosa normal con ':' en viñeta)
+    const bulletWithDesc = trimmed.match(/^(?:[-*+•]\s+\*{0,2}|^\*{2})([A-Za-z0-9ÁÉÍÓÚáéíóúñÑ][A-Za-z0-9ÁÉÍÓÚáéíóúñÑ\s/()-]{2,45}?)(?::\*\*|\*\*\s*:|\s*:)\s*(.+)$/);
     if (bulletWithDesc && !line.startsWith('>') && !line.startsWith('#') && !line.startsWith('|')) {
-      const title = bulletWithDesc[1].replace(/[:*]/g, '').trim();
-      const desc = bulletWithDesc[2].trim();
+      const startsWithBullet = /^[-*+•]\s+/.test(trimmed);
+      const startsWithBoldLabel = /^\*\*[^*]{2,45}\*\*\s*:/.test(trimmed) || /^\*\*[^*]{2,45}:\*\*/.test(trimmed);
+      if (startsWithBullet || startsWithBoldLabel) {
+        const title = bulletWithDesc[1].replace(/[:*]/g, '').trim();
+        const desc = bulletWithDesc[2].trim();
 
-      if (CATEGORY_NAMES.test(title)) {
-        result.push('');
-        result.push(`#### ${title}`);
-        if (desc) result.push(desc);
-        result.push('');
-        continue;
+        if (CATEGORY_NAMES.test(title)) {
+          result.push('');
+          result.push(`#### ${title}`);
+          if (desc) result.push(desc);
+          result.push('');
+          continue;
+        }
+
+        if (startsWithBullet) {
+          result.push(`* **${title}:** ${desc}`);
+          continue;
+        }
       }
-
-      result.push(`* **${title}:** ${desc}`);
-      continue;
     }
 
     // 3. Aplanar cualquier otra sub-viñeta anidada a viñeta limpia de primer nivel
@@ -6729,23 +6828,23 @@ export function stripExecutiveSummaryPreamble(markdownText: string): string {
   return cleaned.replace(/\n{3,}/g, '\n\n').trim();
 }
 
-const STUDY_GUIDE_RICH_FORMAT_RULES = `FORMATO DIDÁCTICO RICO, JERÁRQUICO Y EQUILIBRADO (Markdown + KaTeX):
-- PROHIBIDO CONVERTIR TODO EN VIÑETAS: NUNCA generes listas continuas de más de 4 viñetas seguidas. Estructura siempre el contenido con jerarquía visual:
-  * Encabezados de sección ('### [Tema General]') y subtemas ('#### [Categoría/Aspecto]').
-  * Categorías como 'Mecanismo de Acción', 'Farmacocinética', 'Efectos Adversos', 'Contraindicaciones', 'Criterios Diagnósticos' e 'Indicaciones Clínicas' DEBEN SER SIEMPRE SUBTÍTULOS ('#### Mecanismo de Acción', '#### Farmacocinética'), NUNCA viñetas ('* Mecanismo de Acción:').
-  * Breve contextualización en prosa fluida (1-2 oraciones) bajo cada subtítulo.
-  * Máximo 3 a 4 viñetas puntuales ('* **Aspecto:** Detalle') por cada subtítulo para desglosar propiedades específicas.
-- TABLAS COMPARATIVAS MARKDOWN OBLIGATORIAS: Cuando clasifiques o compares tipos de fármacos (ej. insulinas ultrarrápidas vs rápidas vs intermedias vs lentas), familias farmacológicas, estadios clínicos o entidades con parámetros repetitivos (ej. inicio de acción, pico, duración, uso clínico, dosis, vía), QUEDA PROHIBIDO redactarlo como viñetas repetitivas. DEBES UTILIZAR SIEMPRE UNA TABLA COMPARATIVA MARKDOWN:
-  | Tipo / Fármaco | Descripción / Análogos | Inicio de acción | Pico de acción | Duración | Uso Clínico Principal |
-  | :--- | :--- | :--- | :--- | :--- | :--- |
-  | Dato A | Dato B | Dato C | Dato D | Dato E | Dato F |
+const STUDY_GUIDE_RICH_FORMAT_RULES = `FORMATO EDITORIAL ACADÉMICO EQUILIBRADO (PROSA PRIMERO + VIÑETAS SELECTIVAS):
+- ${ANTI_METADATA_TRIVIA_DIRECTIVE}
+- PROSA FLUIDA DE EXTENSIÓN VARIABLE COMO VOZ PRINCIPAL (70-80% del contenido):
+  * Encabezados de sección ('### [Tema General]') y subtemas ('#### [Aspecto o Subtema]').
+  * Redacta principalmente mediante párrafos explicativos cohesivos que alternen ritmo de forma natural: combina párrafos breves de síntesis (2-3 oraciones) con párrafos analíticos más desarrollados (4-6 oraciones) cuando expliques causas, mecanismos, debates o implicaciones.
+  * MODERACIÓN ESTRICTA CON VIÑETAS (NO las elimines todas, pero úsalas con moderación — aprox. 20-25% del texto): reserva las listas con viñetas ('* **Término:** detalle') EXCLUSIVAMENTE para enumeraciones reales, taxonomías cortas, requisitos, criterios o pasos discretos (máximo 3-4 ítems por lista, nunca en todos los subtítulos seguidos).
+- TABLAS COMPARATIVAS MARKDOWN: Cuando compares 2 o más entidades, teorías, normas, fármacos o estadios con atributos paralelos, utiliza SIEMPRE una tabla Markdown limpia:
+  | Entidad / Categoría | Características Clave | Aplicación / Efecto |
+  | :--- | :--- | :--- |
+  | Dato A | Dato B | Dato C |
   Sin líneas en blanco entre filas y SIN encerrar tablas en bloques \`\`\`.
-- INCLUYE bloques de nota/alerta usando citas: \`> **Nota:** ...\` o \`> **Error Frecuente:** ...\`.
-- USA KaTeX en fórmulas, parámetros numéricos o flechas causales (ej. \`$$\\text{Estímulo} \\xrightarrow{\\text{Mecanismo}} \\text{Efecto}$$\`).
-- REGLAS ESTRICTAS DE FORMATO Y SINTAXIS KATEX:
-  * PROHIBIDO USAR LA PALABRA 'DIAPOSITIVA' O 'DIAPOSITIVAS': En títulos, subtítulos, párrafos, tablas o viñetas de la guía de estudio, NUNCA utilices las palabras 'diapositiva', 'diapositivas' ni 'slide'. Utiliza en su lugar 'Sección', 'Tema', 'Apartado' o titula directamente con el nombre del concepto académico.
-  * SINTAXIS KATEX VÁLIDA Y EQUILIBRADA: Toda expresión matemática o secuencia debe tener sintaxis LaTeX balanceada. NUNCA anides delimitadores $$ o $ dentro de una fórmula o dentro de un comando \\text{}. Cierra siempre cada comando antes de continuar (ej. \`$$\\text{Tejidos Periféricos} \\xrightarrow{\\text{Esterificación}} \\text{Colesterol Esterificado}$$\`).
-- PROHIBIDO usar emojis, pictogramas ni íconos Unicode (ej. 🟢, 📘, 🔴, 🟡, 💡, 📌, ⚠️, ✅, ❌, 🎯, 🚀) en títulos, listas, tablas o párrafos; utiliza únicamente texto académico formal en español.`;
+- INCLUYE ocasionalmente bloques de nota/alerta usando citas: \`> **Nota:** ...\` o \`> **Error Frecuente:** ...\`.
+- FÓRMULAS Y CADENAS CONCEPTUALES KATEX: Usa KaTeX para fórmulas matemáticas/químicas reales o secuencias simbólicas BREVES (máximo 2-3 nodos cortos, ej. \`$$\\text{Estímulo} \\xrightarrow{\\text{Mecanismo}} \\text{Efecto}$$\`). Evita oraciones largas dentro de \`\\text{}\` en una sola línea.
+- REGLAS ESTRICTAS:
+  * PROHIBIDO USAR LA PALABRA 'DIAPOSITIVA', 'DIAPOSITIVAS' O 'SLIDE': usa 'Sección', 'Tema' o el nombre conceptual directo.
+  * SINTAXIS KATEX BALANCEADA: NUNCA anides $$ o $ dentro de otra fórmula ni dentro de \\text{}.
+  * PROHIBIDO usar emojis, pictogramas ni íconos Unicode (ej. 🟢, 📘, 🔴, 🟡, 💡, 📌, ⚠️, ✅, ❌, 🎯, 🚀).`;
 
 function buildBalancedStudyExcerpt(text: string, maxChars: number): string {
   if (!text || text.length <= maxChars) return text;
@@ -6913,7 +7012,7 @@ ESTRUCTURA DE LA FASE 1:
 (Principios basales, taxonomía, definiciones formales, fórmulas/cadenas causales y cuadro resumen inicial en Markdown)
 
 ## 2. Desarrollo Sistemático Exhaustivo (Sección por Sección)
-(Desarrollo minucioso de cada tema, subtema y elemento del material original estructurado mediante subtítulos '### [Nombre del Tema]', una breve contextualización en prosa y viñetas didácticas limpias de primer nivel '* **Propiedad/Mecanismo:** Detalle' para que el texto sea ágil de leer sin ser un bloque denso ni una cascada de listas anidadas, además de tablas comparativas y bloques \`> **Nota:**\`)`;
+(Desarrollo riguroso de cada tema y subtema del material original con subtítulos '### [Nombre del Tema]'. Predomina la prosa académica en párrafos de extensión variable (alternando párrafos concisos de 2-3 oraciones con párrafos analíticos de 4-6 oraciones), reservando viñetas solo de forma moderada para enumeraciones o criterios puntuales, junto con tablas comparativas y bloques \`> **Nota:**\`)`;
 
     const phase1User = `DOCUMENTO ORIGINAL ("${title}" - ${category}):
 ${effectiveStudyInput}
@@ -7013,11 +7112,7 @@ ${STUDY_GUIDE_RICH_FORMAT_RULES}
 
 ESTRUCTURA DEL MÓDULO 2:
 ## 3. Desarrollo Sistemático Minucioso (Sección por Sección)
-(Desarrolla cada sección o subtema con subtítulo '### [Nombre del Tema]', combinando párrafos breves de contextualización, viñetas didácticas limpias de primer nivel '* **Aspecto Clave:** explicación' para propiedades/mecanismos/efectos/criterios, tablas comparativas y fórmulas KaTeX. Evita bloques densos de puro texto y evita listas anidadas con sangrías profundas:
-- Explica el mecanismo detallado, fisiología o derivación con viñetas claras o tablas.
-- Desarrolla implicaciones prácticas y clínicas con rigor explicativo y lectura ágil.
-- Emplea tablas Markdown para contrastar fármacos, entidades o clasificaciones.
-- Utiliza viñetas directas de primer nivel con prefijo en negrita para desglosar características y criterios).`;
+(Desarrolla cada sección o subtema con subtítulo '### [Nombre del Tema]' usando principalmente prosa académica fluida en párrafos de extensión variable (alternando síntesis de 2-3 oraciones con explicaciones completas de 4-6 oraciones). Emplea viñetas con moderación únicamente para enumeraciones, taxonomías o criterios discretos (nunca en todos los apartados ni anidadas), y usa tablas comparativas Markdown para contrastar entidades, teorías o clasificaciones).`;
 
   const p2User = `DOCUMENTO COMPLETO ("${title}" - ${category}):
 ${effectiveStudyInput}
@@ -7087,8 +7182,8 @@ export async function generateAIPodcast(
   const customOrientation = options.orientation?.trim() || '';
   const onProgress = options.onProgress;
 
-  // Escanear material de estudio completo hasta 70.000 caracteres
-  const fullMaterial = (rawText || '').slice(0, 70000);
+  // Escanear material de estudio completo hasta 70.000 caracteres filtrando ruido de diapositivas
+  const fullMaterial = stripNonAcademicSlideNoise(rawText || '').slice(0, 70000);
 
   const settings = getAISettings();
   if (!settings.enabled) {
@@ -7142,7 +7237,7 @@ export async function generateAIPodcast(
       if (!cleanedText) continue;
       const speaker = typeof item?.speaker === 'string' && item.speaker.trim()
         ? item.speaker.trim()
-        : (i % 2 === 0 ? 'Sofia' : 'Alex');
+        : (i % 2 === 0 ? 'Sofía' : 'Mateo');
       turns.push({ speaker, text: cleanedText });
     }
 
@@ -7184,13 +7279,34 @@ export async function generateAIPodcast(
     let episodeTitle = `Repaso: ${title}`;
     const accumulatedTurns: DialogueTurnDraft[] = [];
 
+    const maxAllowedSecs = Math.round(plan.maxMinutes * 60);
     for (let actIdx = 0; actIdx < plan.actsCount; actIdx++) {
+      const currentWordsNow = countDialogueWords(accumulatedTurns);
+      const currentSecsNow = computeDialogueDurationSecs(accumulatedTurns);
+      // Si ya estamos cerca del tope superior, saltar actos intermedios para no sobrepasar el intervalo pedido
+      if (actIdx > 0 && currentSecsNow >= maxAllowedSecs * 0.90) {
+        const closingSpeaker = getNextPodcastSpeaker(accumulatedTurns[accumulatedTurns.length - 1]?.speaker);
+        accumulatedTurns.push({
+          speaker: closingSpeaker,
+          text: `Con estos principios clave cerramos nuestro repaso sobre ${title}. ¡Éxito en tu estudio!`,
+        });
+        break;
+      }
+
       const stageLabel = plan.actsCount > 1
         ? `Redactando parte ${actIdx + 1} de ${plan.actsCount} (${plan.targetMinutes} min aprox.)`
         : 'Redactando guion de podcast con IA';
       onProgress?.(`${stageLabel}...`);
 
-      const { systemPrompt, userPrompt } = buildPodcastActPrompts(promptCtx, actIdx, accumulatedTurns);
+      const { systemPrompt, userPrompt } = buildPodcastActPrompts(
+        promptCtx,
+        actIdx,
+        accumulatedTurns,
+        {
+          remainingWords: Math.max(120, plan.targetWords - currentWordsNow),
+          remainingActs: Math.max(1, plan.actsCount - actIdx),
+        }
+      );
       try {
         const res = await runBoundedCompletion(
           [
@@ -7217,8 +7333,7 @@ export async function generateAIPodcast(
           throw actErr;
         }
         console.warn(`[Podcast AI] Acto ${actIdx + 1} finalizado anticipadamente tras límite transitorio:`, actErr);
-        const lastSpeaker = accumulatedTurns[accumulatedTurns.length - 1]?.speaker || 'Alex';
-        const closingSpeaker = lastSpeaker === 'Sofia' ? 'Alex' : 'Sofia';
+        const closingSpeaker = getNextPodcastSpeaker(accumulatedTurns[accumulatedTurns.length - 1]?.speaker);
         accumulatedTurns.push({
           speaker: closingSpeaker,
           text: `Y con estos núcleos conceptuales esenciales cerramos nuestra sesión de repaso sobre ${title}. ¡Mucho éxito en tu estudio y a seguir afianzando el conocimiento!`,
@@ -7227,12 +7342,9 @@ export async function generateAIPodcast(
       }
     }
 
-    // Refuerzo automático si el modelo generó menos palabras/duración de la extensión mínima pedida
-    const maxContinuations = plan.durationMode === 'long' ? 2 : plan.durationMode === 'normal' ? 1 : 0;
-    const minSecsFloor =
-      plan.durationMode === 'long'
-        ? Math.max(580, Math.round(plan.minMinutes * 60 * 0.9))
-        : Math.round(plan.minMinutes * 60 * 0.85);
+    // Refuerzo automático si el modelo generó menos duración del mínimo estricto (incluye modo corto)
+    const maxContinuations = plan.durationMode === 'long' ? 3 : 1;
+    const minSecsFloor = Math.round(plan.minMinutes * 60);
 
     for (let cont = 0; cont < maxContinuations; cont++) {
       const currentWords = countDialogueWords(accumulatedTurns);
@@ -7240,14 +7352,26 @@ export async function generateAIPodcast(
       if (currentWords >= plan.minWords && currentSecs >= minSecsFloor) {
         break;
       }
+      if (currentSecs >= maxAllowedSecs * 0.92) {
+        break;
+      }
 
-      const contLabel = `Ampliando desarrollo (${Math.floor(currentSecs / 60)} min -> mínimo ${Math.round(minSecsFloor / 60)} min)`;
+      // Quitar despedida prematura antes de continuar para evitar dobles cierres
+      const lastText = accumulatedTurns[accumulatedTurns.length - 1]?.text || '';
+      if (
+        accumulatedTurns.length > 3 &&
+        /\b(cerramos|hasta la pr[oó]xima|nos vemos|nos escuchamos|mucho [eé]xito|eso es todo por hoy|gracias por escuchar)\b/i.test(lastText)
+      ) {
+        accumulatedTurns.pop();
+      }
+
+      const contLabel = `Ajustando extensión (${Math.floor(currentSecs / 60)}:${String(currentSecs % 60).padStart(2, '0')} -> ${plan.minMinutes}–${plan.maxMinutes} min)`;
       onProgress?.(`${contLabel}...`);
       const { systemPrompt, userPrompt } = buildDeficitContinuationPrompts(
         promptCtx,
         accumulatedTurns,
-        currentWords,
-        currentSecs,
+        countDialogueWords(accumulatedTurns),
+        computeDialogueDurationSecs(accumulatedTurns),
         cont
       );
 
@@ -7271,18 +7395,19 @@ export async function generateAIPodcast(
       }
     }
 
-    if (accumulatedTurns.length > 0) {
-      // Normalización continua de marcas de tiempo basada en conteo de palabras
+    // Garantía dura de tope superior: nunca exceder maxMinutes del intervalo seleccionado
+    const boundedTurns = enforcePodcastUpperBound(accumulatedTurns, plan);
+
+    if (boundedTurns.length > 0) {
+      // Normalización continua de marcas de tiempo usando el estimador calibrado único
       let accumulatedSecs = 0;
-      const normalizedDialogue = accumulatedTurns.map((item) => {
+      const normalizedDialogue = boundedTurns.map((item) => {
         const currentSecs = accumulatedSecs;
         const mins = Math.floor(currentSecs / 60);
         const secs = Math.floor(currentSecs % 60);
         const timeFormatted = `${mins}:${secs < 10 ? '0' : ''}${secs}`;
 
-        const wordCount = item.text.split(/\s+/).filter(Boolean).length;
-        const turnDuration = Math.max(4, Math.round(wordCount * 0.43 + 1.2));
-        accumulatedSecs += turnDuration;
+        accumulatedSecs += estimateTurnDurationSecs(item.text);
 
         return {
           speaker: item.speaker,
@@ -7302,8 +7427,8 @@ export async function generateAIPodcast(
         title: episodeTitle || `Repaso: ${title}`,
         duration: finalDuration,
         hosts: [
-          { name: 'Sofia', role: 'Host', avatar: 'S' },
-          { name: 'Alex', role: 'Tutor IA', avatar: 'A' },
+          { name: 'Sofía', role: 'Host Principal', avatar: 'S' },
+          { name: 'Mateo', role: 'Co-Host Analítico', avatar: 'M' },
         ],
         dialogue: normalizedDialogue,
         format: selectedFormat,
@@ -7339,6 +7464,7 @@ export interface AskTheaOptions {
   sessionPreferences?: string[];
   allowExtendedExplanation?: boolean;
   historyWindow?: number;
+  oralSystemDirective?: string;
 }
 
 export function buildContextualDocumentBrief(
@@ -7377,11 +7503,11 @@ export function buildContextualDocumentBrief(
     );
   }
 
-  // 3. Fragmentos externos relevantes al turno del estudiante (deduplicados respecto a activeSection)
+  // 3. Fragmentos externos relevantes al turno del estudiante (filtrando portada/sílabo y deduplicados respecto a activeSection)
   if (kit.chunks && kit.chunks.length > 0) {
     const queryTokens = extractCleanTokens(userQuery);
     const rankedChunks = kit.chunks
-      .filter(c => !activeChunkIds.has(c.id))
+      .filter(c => !activeChunkIds.has(c.id) && !isNonAcademicBoilerplateChunk(c))
       .map(c => {
         const hayTokens = extractCleanTokens(`${c.heading || ''} ${c.text.slice(0, 1000)}`);
         let hits = 0;
@@ -7460,9 +7586,12 @@ export async function askTheaAI(
 
         systemContent = `Eres la Tutora Oral Inteligente de ContraReloj Study para "${kit.title}" (${kit.category}). Tu respuesta se leerá en voz alta de inmediato mediante síntesis de voz natural.
 
+${ANTI_METADATA_TRIVIA_DIRECTIVE}
+
 ${documentBrief}
 
 ${getSpanishTranslationDirective(kit.sourceLanguage)}
+${options?.oralSystemDirective ? `\nDIRECTIVA DEL MODO ORAL:\n${options.oralSystemDirective}\n` : ''}
 ${activePrefsBlock}
 ${coverageBlock}
 
@@ -7483,6 +7612,8 @@ REGLAS PEDAGÓGICAS Y DE CLARIDAD ORAL:
 5. CERO PREÁMBULOS ROBÓTICOS: Prohibido decir "¡Excelente pregunta!" o "¡Qué gran duda!". Ve directo al contenido humano y cercano.`;
       } else {
         systemContent = `Eres la Tutora Académica Inteligente de ContraReloj Study para el tema: "${kit.title}" (${kit.category}).
+
+${ANTI_METADATA_TRIVIA_DIRECTIVE}
 
 ${documentBrief}
 
@@ -7571,7 +7702,70 @@ DIRECTIVA FUNDAMENTAL DE PROPORCIONALIDAD Y CONCISIÓN (REGLA DE ORO):
     return `**${matchingCard.term}**: ${matchingCard.definition}`;
   }
 
-  return `En el tema **${kit.title}**, las cargas y conceptos se articulan en torno a ${kit.questions[0]?.topic || 'los principios fundamentales del documento'}.\n\n¿Quieres que profundicemos en algún aspecto específico?`;
+  return `En el tema **${kit.title}**, los principios fundamentales se articulan en torno a ${kit.questions[0]?.topic || 'los conceptos nucleares del documento'}.\n\n¿Quieres que profundicemos en algún aspecto específico?`;
+}
+
+/**
+ * Aplica una edición inteligente real mediante IA a la Guía de Estudio actual (preservando prosa variada y fidelidad al documento).
+ */
+export async function editAIStudyGuideWithSmartEdit(
+  currentMarkdown: string,
+  instruction: string,
+  kit: Pick<StudyKit, 'title' | 'category' | 'sourceText' | 'sourceLanguage'>
+): Promise<string> {
+  const settings = getAISettings();
+  if (!settings.enabled) {
+    throw new Error('La integración de IA está desactivada en la configuración.');
+  }
+
+  const translationDirective = getSpanishTranslationDirective(kit.sourceLanguage);
+  const sourceExcerpt = buildBalancedStudyExcerpt(stripNonAcademicSlideNoise(kit.sourceText || ''), 6500);
+  const currentExcerpt = (currentMarkdown || '').slice(0, 16000);
+
+  const systemPrompt = `Eres un editor académico senior de ContraReloj Study.
+Tu tarea es modificar la Guía de Estudio existente siguiendo EXACTAMENTE la instrucción del estudiante, manteniendo el rigor disciplinar real del tema "${kit.title}" (${kit.category}).
+
+${translationDirective}
+
+${STUDY_GUIDE_RICH_FORMAT_RULES}
+
+REGLAS DE EDICIÓN:
+- Respeta y conserva el contenido valioso de la guía actual salvo lo que la instrucción pida transformar o ampliar.
+- Usa prosa fluida de longitud variable (párrafos de 2-3 y 4-6 oraciones) y viñetas moderadas solo donde aporten claridad.
+- PROHIBIDO inventar temas ajenos a la materia o agregar datos administrativos/portadas/créditos.
+- Devuelve ÚNICAMENTE el Markdown actualizado (sin comentarios previos ni bloques \`\`\`markdown).`;
+
+  const userPrompt = `INSTRUCCIÓN DEL ESTUDIANTE:
+${instruction}
+
+MATERIAL FUENTE DE REFERENCIA:
+${sourceExcerpt || '(Usar la guía actual como base)'}
+
+GUÍA DE ESTUDIO ACTUAL:
+${currentExcerpt}
+
+Devuelve la Guía de Estudio actualizada en Markdown:`;
+
+  const updated = await queryAICompletion(
+    [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    false,
+    undefined,
+    { max_tokens: 6000, temperature: 0.35 }
+  );
+
+  const cleaned = updated
+    .replace(/^```(?:markdown|md)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+
+  if (!cleaned || cleaned.length < 80) {
+    throw new Error('La IA no devolvió una guía actualizada válida.');
+  }
+
+  return stripExecutiveSummaryPreamble(cleaned);
 }
 
 export interface TopicResearchResult {
@@ -8335,8 +8529,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
               .replace(/^Evalúa la veracidad de la siguiente afirmación:\s*/i, '')
           );
 
-          if (qType === 'true-false' || (qType !== 'short-answer' && qType !== 'ordering' && (detectedType.includes('true-false') || detectedType.includes('verdadero')))) {
-            qType = 'true-false';
+          if (qType === 'true-false') {
             const match = rawPregunta.match(/¿Cuál de las siguientes opciones describe con mayor precisión a\s*["“](.+?)["”]\??/i);
             if (match && match[1]) {
               rawPregunta = `"${match[1].trim()}"`;
@@ -9563,7 +9756,9 @@ export async function generateSpecializedExamQuestions(
   let relevantChunks: DocumentChunk[] = [];
 
   if (chunks && chunks.length > 0) {
-    relevantChunks = chunks.slice(0, Math.min(chunks.length, 12));
+    const academicChunks = chunks.filter(c => !isNonAcademicBoilerplateChunk(c));
+    const pool = academicChunks.length > 0 ? academicChunks : chunks;
+    relevantChunks = pool.slice(0, Math.min(pool.length, 12));
   }
 
   const cleanedRawText = stripNonAcademicSlideNoise(rawText);
@@ -9590,6 +9785,7 @@ export async function generateSpecializedExamQuestions(
 Tu objetivo es elaborar un examen formal, de alto rigor analítico y adaptado con absoluta fidelidad a la disciplina académica: "${effectiveDiscipline}".
 
 DIRECTRICES DE EXCELENCIA ACADÉMICA:
+0. ${ANTI_METADATA_TRIVIA_DIRECTIVE}
 1. DISCIPLINA "${effectiveDiscipline.toUpperCase()}":
    - Las preguntas deben reflejar el estilo de exámenes de grado, certificaciones profesionales o tribunales académicos de esta rama.
    - Prohibido hacer preguntas triviales, de simple memorización de fechas secundarias o de descarte obvio.

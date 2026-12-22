@@ -150,7 +150,7 @@ export const PodcastReplacingCard: React.FC<PodcastReplacingCardProps> = ({
                 theme === 'dark' ? 'text-zinc-400' : 'text-slate-600'
               }`}
             >
-              {generationStatus || 'Sofía y Alex están redactando un guion completamente nuevo. Aparecerá aquí en cuanto esté listo.'}
+              {generationStatus || 'Sofía y Mateo están redactando un guion completamente nuevo. Aparecerá aquí en cuanto esté listo.'}
             </p>
 
             <div

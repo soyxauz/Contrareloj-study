@@ -100,31 +100,62 @@ for (const [k, v] of Object.entries(CURATED_DEFINITIONS)) {
   NORMALIZED_CURATED.set(normalizeConceptKey(k), v);
 }
 
-/**
- * Lee la caché persistente de definiciones de LocalStorage.
- */
-function getMemoryCache(): Record<string, string> {
-  if (typeof localStorage === 'undefined') return {};
+let memoryCacheMap: Map<string, string> | null = null;
+
+function ensureMemoryCacheLoaded(): Map<string, string> {
+  if (memoryCacheMap) return memoryCacheMap;
+  memoryCacheMap = new Map<string, string>();
+  if (typeof localStorage === 'undefined') return memoryCacheMap;
   try {
     const raw = localStorage.getItem(STORAGE_CACHE_KEY);
-    return raw ? JSON.parse(raw) : {};
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, string>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && v.trim()) {
+            memoryCacheMap.set(k, v);
+          }
+        }
+      }
+    }
   } catch {
-    return {};
+    // ignore corrupt cache
+  }
+  return memoryCacheMap;
+}
+
+/**
+ * Lee la caché persistente de definiciones (hidratada una sola vez en memoria para evitar JSON.parse repetidos).
+ */
+function getMemoryCache(): Record<string, string> {
+  return Object.fromEntries(ensureMemoryCacheLoaded().entries());
+}
+
+/**
+ * Guarda una definición certera en memoria y en la caché de LocalStorage.
+ */
+function saveMemoryCache(term: string, definition: string): void {
+  const map = ensureMemoryCacheLoaded();
+  map.set(normalizeConceptKey(term), definition);
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(STORAGE_CACHE_KEY, JSON.stringify(Object.fromEntries(map.entries())));
+  } catch {
+    // Silently ignore storage quota
   }
 }
 
 /**
- * Guarda una definición certera en la caché de LocalStorage.
+ * Devuelve EXCLUSIVAMENTE una definición verificada en diccionario curado o caché persistente.
+ * Retorna `null` si aún no existe (para mostrar shimmer en lugar de texto literal residual del documento).
  */
-function saveMemoryCache(term: string, definition: string): void {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    const cache = getMemoryCache();
-    cache[normalizeConceptKey(term)] = definition;
-    localStorage.setItem(STORAGE_CACHE_KEY, JSON.stringify(cache));
-  } catch {
-    // Silently ignore storage quota
+export function getCachedAccurateDefinitionSync(term: string): string | null {
+  const norm = normalizeConceptKey(term);
+  if (NORMALIZED_CURATED.has(norm)) {
+    return NORMALIZED_CURATED.get(norm)!;
   }
+  const map = ensureMemoryCacheLoaded();
+  return map.get(norm) ?? null;
 }
 
 /**
@@ -132,18 +163,8 @@ function saveMemoryCache(term: string, definition: string): void {
  * Si existe en el diccionario curado o en caché, la devuelve de inmediato de forma síncrona.
  */
 export function getAccurateDefinitionSync(term: string, fallbackDefinition?: string): string {
-  const norm = normalizeConceptKey(term);
-
-  // 1. Diccionario Curado de Alta Fidelidad
-  if (NORMALIZED_CURATED.has(norm)) {
-    return NORMALIZED_CURATED.get(norm)!;
-  }
-
-  // 2. Caché Persistente en LocalStorage
-  const cache = getMemoryCache();
-  if (cache[norm]) {
-    return cache[norm];
-  }
+  const verified = getCachedAccurateDefinitionSync(term);
+  if (verified) return verified;
 
   // 3. Si la definición que venía en la guía ya es una definición formal (sin mnemotecnia informal)
   if (fallbackDefinition && fallbackDefinition.length >= 25) {

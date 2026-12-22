@@ -1,0 +1,299 @@
+import assert from 'node:assert/strict';
+
+import { isProtectedStorageKey } from '../src/utils/storageKeys';
+import {
+  isQuestionCompliantWithStandard,
+  filterCompliantQuestions,
+  repairQuestionStructure,
+} from '../src/utils/questionValidator';
+import { sanitizeExtractedText } from '../src/engine/contentProcessor';
+import { isNoisyOrGenericSectionTitle } from '../src/engine/smartStudyPlanner';
+import {
+  safeParseAIJSON,
+  parseCorrectIndex,
+  parseCorrectIndices,
+  isQuestionGroundedInSourceText,
+  normalizeStudyGuideBullets,
+} from '../src/services/aiService';
+import { cleanConceptTerm } from '../src/components/flashcards/flashcardSanitizer';
+import { extractGlossaryConcepts } from '../src/utils/glossaryExtractor';
+import { getCachedAccurateDefinitionSync } from '../src/services/conceptDefinitionService';
+import {
+  estimateTurnDurationSecs,
+  computeDialogueDurationSecs,
+  parseRequestedMinutesFromOrientation,
+  computePodcastLengthPlan,
+  enforcePodcastUpperBound,
+  getNextPodcastSpeaker,
+} from '../src/utils/podcastPromptBuilder';
+import { sanitizePodcastText } from '../src/utils/podcastTextSanitizer';
+import type { Question, StudyKit } from '../src/types';
+
+function run(name: string, fn: () => void) {
+  try {
+    fn();
+    console.log(`PASS: ${name}`);
+  } catch (err) {
+    console.error(`FAIL: ${name}`);
+    console.error(err);
+    process.exitCode = 1;
+  }
+}
+
+// 1. Theme persistence protection
+run('storageKeys protects thea_theme_mode and thea_theme_mode_updated_at', () => {
+  assert.equal(isProtectedStorageKey('thea_theme_mode'), true);
+  assert.equal(isProtectedStorageKey('thea_theme_mode_updated_at'), true);
+  assert.equal(isProtectedStorageKey('thea_theme'), true);
+});
+
+// 2. Reject exact leaked administrative/syllabus trivia question
+run('questionValidator rejects exact leaked docente/creditos/compendio question', () => {
+  const leaked: Question = {
+    id: 'leaked-1',
+    type: 'multiple-choice',
+    question:
+      '¿Quién es el docente responsable de la asignatura de Ciencia Penal con 3 créditos descrita en el compendio?',
+    options: [
+      'Ab. Daniel Castañeda, Mg.',
+      'Ab. Carlos Aguirre, Mg.',
+      'Ab. Enrique García Arteaga, Mg.',
+      'Ab. Roberto Ávila, Mg.',
+    ],
+    correctIndex: 2,
+    explanation: 'Según la portada del compendio.',
+    topic: 'Información bibliográfica y de curso',
+    difficulty: 'easy',
+  };
+  assert.equal(isQuestionCompliantWithStandard(leaked), false);
+  assert.equal(filterCompliantQuestions([leaked]).length, 0);
+});
+
+run('questionValidator rejects true-false with invalid correctIndex', () => {
+  const badTf: Question = {
+    id: 'tf-bad',
+    type: 'true-false',
+    question: 'El principio de legalidad exige que el delito y la pena estén definidos en ley previa.',
+    options: ['Verdadero', 'Falso'],
+    correctIndex: 2,
+    explanation: 'Principio constitucional penal.',
+    topic: 'Principio de Legalidad',
+    difficulty: 'easy',
+  };
+  assert.equal(isQuestionCompliantWithStandard(badTf), false);
+});
+
+run('repairQuestionStructure preserves -1 when correctIndex is missing/invalid', () => {
+  const missingIdx = {
+    id: 'mc-missing-idx',
+    type: 'multiple-choice' as const,
+    question: '¿Cuál es el efecto principal de la supremacía constitucional sobre las leyes ordinarias?',
+    options: [
+      'Prevalece sobre toda norma inferior y exige interpretación conforme.',
+      'Permite derogar tratados internacionales de derechos humanos.',
+      'Convierte al poder ejecutivo en legislador supremo.',
+      'Elimina el control judicial de constitucionalidad.',
+    ],
+    correctIndex: -1,
+    explanation: 'La Constitución es la norma suprema.',
+    topic: 'Supremacía Constitucional',
+    difficulty: 'medium' as const,
+  };
+  const repaired = repairQuestionStructure(missingIdx);
+  assert.equal(repaired.correctIndex, -1);
+});
+
+run('smartStudyPlanner rejects noisy administrative/syllabus section titles', () => {
+  assert.equal(isNoisyOrGenericSectionTitle('Información bibliográfica y de curso'), true);
+  assert.equal(isNoisyOrGenericSectionTitle('Datos del curso'), true);
+  assert.equal(isNoisyOrGenericSectionTitle('Sílabo'), true);
+  assert.equal(isNoisyOrGenericSectionTitle('Ficha técnica'), true);
+  assert.equal(isNoisyOrGenericSectionTitle('Principio de Legalidad Estricta'), false);
+});
+
+// 3. contentProcessor preservation of clinical/legal strings
+run('sanitizeExtractedText preserves FEV1/FVC, mg/L, RESPONSABILIDAD and legal faculty phrase', () => {
+  const sample = [
+    'En espirometría la relación FEV1/FVC menor a 0.70 define obstrucción y la dosis es 5 mg/L.',
+    'La RESPONSABILIDAD penal exige tipicidad, antijuridicidad y culpabilidad.',
+    'El Estado ejerce la facultad de sancionar dentro de los límites constitucionales.',
+  ].join('\n');
+  const cleaned = sanitizeExtractedText(sample);
+  assert.match(cleaned, /FEV1\/FVC/);
+  assert.match(cleaned, /mg\/L/);
+  assert.match(cleaned, /RESPONSABILIDAD/);
+  assert.match(cleaned, /la facultad de sancionar/i);
+});
+
+// 4. AI parsing & grounding
+run('safeParseAIJSON handles multi-line JSON, <think> blocks, and unescaped newlines inside strings', () => {
+  const raw = `<think>reasoning here\nmore thinking</think>
+{
+  "question": "¿Qué establece
+el principio de legalidad?",
+  "options": ["Ley previa", "Costumbre", "Analogía", "Decreto"],
+  "correctIndex": 0
+}`;
+  const parsed = safeParseAIJSON<{ question: string; correctIndex: number }>(raw);
+  assert.ok(parsed);
+  assert.equal(parsed.correctIndex, 0);
+  assert.match(parsed.question, /principio de legalidad/);
+});
+
+run('parseCorrectIndex handles Falso./Verdadero prefixes and rejects bad matches', () => {
+  const tfOpts = ['Verdadero', 'Falso'];
+  assert.equal(parseCorrectIndex('Falso.', tfOpts), 1);
+  assert.equal(parseCorrectIndex('VERDADERO', tfOpts), 0);
+  assert.equal(parseCorrectIndex('Verdadero, es correcto', tfOpts), 0);
+});
+
+run('parseCorrectIndices returns [] on invalid or empty input', () => {
+  const opts = ['Opción 1', 'Opción 2', 'Opción 3', 'Opción 4'];
+  assert.deepEqual(parseCorrectIndices([], opts), []);
+  assert.deepEqual(parseCorrectIndices('', opts), []);
+  assert.deepEqual(parseCorrectIndices('respuesta inexistente xyz', opts), []);
+});
+
+run('isQuestionGroundedInSourceText does NOT bypass via self-matching sourceExcerpt', () => {
+  const sourceText =
+    'El neoconstitucionalismo sitúa la Constitución como norma jurídica suprema vinculante y protege los derechos fundamentales frente al poder estatal.';
+  const hallucinated: Question = {
+    id: 'hall-1',
+    type: 'multiple-choice',
+    question: '¿Cuál es el mecanismo cuántico de la fotosíntesis mitocondrial en plantas carnívoras árticas?',
+    options: [
+      'Acoplamiento fotónico de neutrinos verdes',
+      'Fisión enzimática de cloroplastos criogénicos',
+      'Oxidación inversa del xenón atmosférico',
+      'Resonancia magnética de ribosomas solares',
+    ],
+    correctIndex: 0,
+    explanation: 'Inventado.',
+    sourceExcerpt:
+      'El mecanismo cuántico de la fotosíntesis mitocondrial en plantas carnívoras árticas utiliza acoplamiento fotónico de neutrinos verdes.',
+    topic: 'Alucinación',
+    difficulty: 'hard',
+  };
+  assert.equal(isQuestionGroundedInSourceText(hallucinated, sourceText), false);
+});
+
+// 5. Flashcards sanitizer
+run('cleanConceptTerm preserves ¿...? for question flashcards only', () => {
+  assert.equal(cleanConceptTerm('¿Qué es la tipicidad?', true), '¿Qué es la tipicidad?');
+  assert.equal(cleanConceptTerm('¿Qué es la tipicidad?', false), 'Qué es la tipicidad');
+});
+
+// 6. Study Guide prose/bullets & glossary extractor & popover cache
+run('normalizeStudyGuideBullets does NOT convert normal prose containing ":" into bullets', () => {
+  const prose =
+    'El neoconstitucionalismo transforma el derecho penal de forma estructural: subordina todas las leyes ordinarias a los principios constitucionales.';
+  const out = normalizeStudyGuideBullets(prose);
+  assert.equal(out.trim().startsWith('*'), false);
+  assert.equal(out.trim().startsWith('-'), false);
+});
+
+run('extractGlossaryConcepts rejects "necesidad", "importancia", and "* **Necesidad** de..."', () => {
+  const fakeKit: StudyKit = {
+    id: 'kit-test',
+    title: 'Neoconstitucionalismo',
+    category: 'Derecho',
+    description: '',
+    icon: 'scale',
+    color: '#7c3aed',
+    questions: [],
+    flashcards: [
+      {
+        id: 'fc-1',
+        term: 'Necesidad',
+        definition: 'Palabra genérica cotidiana que no debe subrayarse.',
+        type: 'concept',
+        mastery: 0,
+      },
+      {
+        id: 'fc-2',
+        term: 'Control de constitucionalidad',
+        definition: 'Mecanismo jurídico que verifica la conformidad de las leyes con la Constitución.',
+        type: 'concept',
+        mastery: 0,
+      },
+    ],
+    studyGuideMarkdown: [
+      '* **Necesidad** de aplicar los derechos fundamentales en todo el ordenamiento.',
+      '* **Importancia:** Este término genérico no debe entrar al glosario.',
+      '* **Bloque de constitucionalidad:** Conjunto de normas y tratados internacionales de derechos humanos con jerarquía constitucional.',
+    ].join('\n'),
+    podcast: null,
+  };
+  const concepts = extractGlossaryConcepts(fakeKit);
+  const terms = concepts.map((c) => c.term.toLowerCase());
+  assert.equal(terms.includes('necesidad'), false);
+  assert.equal(terms.includes('importancia'), false);
+  assert.equal(terms.includes('control de constitucionalidad'), true);
+  assert.equal(terms.includes('bloque de constitucionalidad'), true);
+});
+
+run('getCachedAccurateDefinitionSync returns null on cache miss', () => {
+  assert.equal(
+    getCachedAccurateDefinitionSync('término_completamente_inexistente_xyz_998877'),
+    null
+  );
+});
+
+// 7. Podcast duration accuracy, upper bound & TTS sanitizer
+run('podcastPromptBuilder duration parser handles decimals, ranges, and seconds', () => {
+  const dec = parseRequestedMinutesFromOrientation('hazlo de 2.5 min con ejemplos');
+  assert.ok(dec);
+  assert.equal(dec.targetMinutes, 2.5);
+
+  const range = parseRequestedMinutesFromOrientation('duración 10–15 min');
+  assert.ok(range);
+  assert.equal(range.minMinutes, 10);
+  assert.equal(range.maxMinutes, 15);
+
+  const secs = parseRequestedMinutesFromOrientation('repaso rápido de 90 segundos');
+  assert.ok(secs);
+  assert.equal(secs.targetMinutes, 1.5);
+});
+
+run('computePodcastLengthPlan respects short/normal/long bounds', () => {
+  const shortPlan = computePodcastLengthPlan('short', '', 12000, 'brief');
+  assert.ok(shortPlan.minMinutes >= 0.9 && shortPlan.maxMinutes <= 2.0);
+
+  const normalPlan = computePodcastLengthPlan('normal', '', 12000, 'detailed');
+  assert.ok(normalPlan.minMinutes >= 4.0 && normalPlan.maxMinutes <= 6.0);
+
+  const longPlan = computePodcastLengthPlan('long', '', 30000, 'detailed');
+  assert.ok(longPlan.minMinutes >= 10.0 && longPlan.maxMinutes <= 30.0);
+});
+
+run('enforcePodcastUpperBound trims turns to <= maxMinutes * 60', () => {
+  const shortPlan = computePodcastLengthPlan('short', '', 5000, 'brief');
+  const bloatedTurns = Array.from({ length: 20 }, (_, i) => ({
+    speaker: i % 2 === 0 ? 'Sofía' : 'Mateo',
+    text: 'Esta es una explicación académica bastante extensa sobre el principio de proporcionalidad y la ponderación de derechos fundamentales dentro del Estado constitucional moderno con varios matices importantes.',
+  }));
+  const trimmed = enforcePodcastUpperBound(bloatedTurns, shortPlan);
+  const secs = computeDialogueDurationSecs(trimmed);
+  assert.ok(
+    secs <= Math.round(shortPlan.maxMinutes * 60) + 5,
+    `Expected <= ${Math.round(shortPlan.maxMinutes * 60) + 5}s, got ${secs}s`
+  );
+  assert.ok(estimateTurnDurationSecs(trimmed[0].text) > 0);
+  assert.equal(getNextPodcastSpeaker('Sofía'), 'Mateo');
+  assert.equal(getNextPodcastSpeaker('Sofia'), 'Mateo');
+  assert.equal(getNextPodcastSpeaker('Mateo'), 'Sofía');
+});
+
+run('sanitizePodcastText verbalizes LaTeX fractions, CO2, degrees, and pipes', () => {
+  const raw = 'Fórmula: \\frac{P}{r} | Temp: 37°C | Gas: CO₂.';
+  const cleaned = sanitizePodcastText(raw);
+  assert.equal(cleaned.includes('\\frac'), false);
+  assert.equal(cleaned.includes('|'), false);
+  assert.match(cleaned, /sobre/i);
+  assert.match(cleaned, /grados Celsius/i);
+  assert.match(cleaned, /ce o dos/i);
+});
+
+if (!process.exitCode) {
+  console.log('\nALL FULL AUDIT REGRESSION TESTS PASSED');
+}

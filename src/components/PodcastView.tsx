@@ -18,6 +18,10 @@ import {
 import { generateAIPodcast } from '../services/aiService';
 import { safeLocalStorageSetItem } from '../services/storageService';
 import { sanitizePodcastText } from '../utils/podcastTextSanitizer';
+import {
+  estimateTurnDurationSecs,
+  parseRequestedMinutesFromOrientation,
+} from '../utils/podcastPromptBuilder';
 
 function parseTimeToSeconds(timeStr: string): number {
   if (!timeStr) return 0;
@@ -41,13 +45,26 @@ function formatSeconds(totalSecs: number): string {
 
 const cleanPodcastDialogueText = sanitizePodcastText;
 
-function estimateSegmentDurationSecs(text: string): number {
-  const clean = cleanPodcastDialogueText(text);
-  if (!clean) return 1.5;
-  const words = clean.split(/\s+/).filter(Boolean);
-  const pauseCount = (clean.match(/[.!?\u2026,;:](\s|$)/g) || []).length;
-  // Ritmo realista de voces neuronales en español (~145 palabras/min) + pausas de puntuación
-  return Math.max(2.5, words.length * 0.415 + pauseCount * 0.22 + 0.35);
+function normalizeSpeakerKey(name?: string): string {
+  return (name || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+function stripExplicitDurationFromOrientation(orientation: string): string {
+  if (!orientation) return '';
+  return orientation
+    .replace(/\b(?:hazlo\s+(?:de|en)\s+|de\s+|en\s+|duraci[oó]n\s*(?:de\s*)?)?\d{1,2}(?:[.,]\d)?\s*(?:a|[-–—]|y|hasta)\s*\d{1,2}(?:[.,]\d)?\s*min(?:uto)?s?\b/gi, '')
+    .replace(/\b(?:hazlo\s+(?:de|en)\s+|de\s+|en\s+|duraci[oó]n\s*(?:de\s*)?)?\d{2,4}\s*seg(?:undo)?s?\b/gi, '')
+    .replace(/\b(?:hazlo\s+(?:de|en)\s+|de\s+|en\s+|duraci[oó]n\s*(?:de\s*)?)?\d{1,2}(?:[.,]\d)?\s*min(?:uto)?s?\b/gi, '')
+    .replace(/\b(?:media\s+hora|cuarto\s+de\s+hora|una?\s+hora)\b/gi, '')
+    .replace(/\b(?:hazlo\s+(?:de|en)\s+|de\s+|en\s+)?(?:un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|doce|quince|veinte|veinticinco|treinta|cuarenta)\s+minutos?\b/gi, '')
+    .replace(/\s*[,;.]\s*[,;.]+\s*/g, ', ')
+    .replace(/^\s*[,;.\-–—]+\s*|\s*[,;.\-–—]+\s*$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 function formatPodcastGenerationError(err: unknown): string {
@@ -74,7 +91,6 @@ import {
   preloadEntireAzurePodcast,
   clearAzureAudioCache,
   getCachedAudioDuration,
-  measureAzureSpeechDuration,
 } from '../services/azureEdgeTtsService';
 import { googleDriveService } from '../services/googleDriveService';
 import {
@@ -154,6 +170,8 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   const isManualInterruptionRef = useRef(false);
   const isMountedRef = useRef(true);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const mutedAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPersistRef = useRef<{ ts: number; segIdx: number }>({ ts: 0, segIdx: -1 });
   const synthesisRetryCountRef = useRef(0);
 
   useEffect(() => {
@@ -207,7 +225,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       const realDur = realSegmentDurations[idx];
       const durationSecs = (typeof realDur === 'number' && Number.isFinite(realDur) && realDur > 0)
         ? realDur
-        : estimateSegmentDurationSecs(item.text);
+        : estimateTurnDurationSecs(cleanPodcastDialogueText(item.text));
       accSecs += durationSecs;
       return {
         startSecs,
@@ -263,7 +281,14 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   const preloadedNextAudioRef = useRef<{ index: number; audio: HTMLAudioElement } | null>(null);
 
   // Helper síncrono para mantener estado y referencias siempre alineados en el mismo tick
-  const setWordPosition = useCallback((globalIdx: number, segIdx: number, wordInSegIdx: number, secs?: number) => {
+  // Persiste en localStorage solo al cambiar de segmento, cada >= 4s o cuando forcePersist=true
+  const setWordPosition = useCallback((
+    globalIdx: number,
+    segIdx: number,
+    wordInSegIdx: number,
+    secs?: number,
+    forcePersist: boolean = false
+  ) => {
     currentGlobalWordIndexRef.current = globalIdx;
     currentWordIndexRef.current = wordInSegIdx;
     currentLineIndexRef.current = segIdx;
@@ -271,6 +296,15 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     setCurrentGlobalWordIndex(globalIdx);
     setCurrentWordIndexInSegment(wordInSegIdx);
     setCurrentLineIndex(segIdx);
+
+    const now = Date.now();
+    const shouldPersist =
+      forcePersist ||
+      segIdx !== lastPersistRef.current.segIdx ||
+      now - lastPersistRef.current.ts >= 4000;
+
+    if (!shouldPersist) return;
+    lastPersistRef.current = { ts: now, segIdx };
 
     const safeSecs = secs !== undefined ? secs : currentPlaybackSecsRef.current;
 
@@ -280,7 +314,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         wordIndexInSegment: wordInSegIdx,
         globalIndex: globalIdx,
         playbackSecs: safeSecs,
-        updatedAt: Date.now(),
+        updatedAt: now,
       }));
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new Event('contrareloj_podcast_pos_changed'));
@@ -345,6 +379,10 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
   // Detener de forma limpia y unificada la reproducción de audio HTML5 (Azure Neural)
   const stopCurrentAudio = useCallback((dismantle: boolean = false) => {
+    if (mutedAdvanceTimerRef.current) {
+      clearTimeout(mutedAdvanceTimerRef.current);
+      mutedAdvanceTimerRef.current = null;
+    }
     if (audioPlayerRef.current) {
       const audio = audioPlayerRef.current;
       audio.ontimeupdate = null;
@@ -438,42 +476,12 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         firstAudio.load();
         preloadedNextAudioRef.current = { index: 0, audio: firstAudio };
 
-        // Pre-cargar los siguientes turnos para reproducción sin pausas
+        // Pre-cargar los siguientes turnos para reproducción sin pausas (las duraciones reales se registran bajo demanda al cargar metadata)
         preloadEntireAzurePodcast(podcast.dialogue, edgeSofiaVoice, edgeMateoVoice, 1, 3);
       })
       .catch((err) => {
         console.warn('[PodcastView] Error en precarga inicial Azure Neural Turno 0:', err);
       });
-
-    // Medición gradual en lotes de 2 para conocer la duración real total desde el primer momento
-    const measureAllDurations = async () => {
-      const indicesToMeasure: number[] = [];
-      for (let i = 0; i < podcast.dialogue.length; i++) {
-        if (!initialMap[i]) indicesToMeasure.push(i);
-      }
-
-      const BATCH = 2;
-      for (let i = 0; i < indicesToMeasure.length; i += BATCH) {
-        if (cancelled || !isMountedRef.current) break;
-        const chunk = indicesToMeasure.slice(i, i + BATCH);
-        await Promise.all(
-          chunk.map(async (segIdx) => {
-            if (cancelled || !isMountedRef.current) return;
-            const item = podcast.dialogue[segIdx];
-            if (!item?.text) return;
-            const voice = getAzureVoiceForSpeaker(item.speaker, edgeSofiaVoice, edgeMateoVoice);
-            try {
-              const dur = await measureAzureSpeechDuration(item.text, voice);
-              if (!cancelled && isMountedRef.current && dur > 0) {
-                recordRealSegmentDuration(segIdx, dur);
-              }
-            } catch {}
-          })
-        );
-      }
-    };
-
-    measureAllDurations();
 
     return () => {
       cancelled = true;
@@ -638,7 +646,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       const nextStartSecs = segmentTimelinesRef.current[nextSeg]?.startSecs || 0;
       currentPlaybackSecsRef.current = nextStartSecs;
       setCurrentPlaybackSecs(nextStartSecs);
-      setWordPosition(nextGlobal, nextSeg, 0, nextStartSecs);
+      setWordPosition(nextGlobal, nextSeg, 0, nextStartSecs, true);
 
       // Deslizar ventana de precarga para los próximos turnos de diálogo con Azure Neural
       preloadEntireAzurePodcast(podcast.dialogue, edgeSofiaVoice, edgeMateoVoice, nextSeg);
@@ -650,7 +658,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       setIsAudioActive(false);
       currentPlaybackSecsRef.current = 0;
       setCurrentPlaybackSecs(0);
-      setWordPosition(0, 0, 0, 0);
+      setWordPosition(0, 0, 0, 0, true);
     }
   }, [podcast?.dialogue, segmentStartGlobalIndices, setWordPosition, edgeSofiaVoice, edgeMateoVoice]);
 
@@ -669,6 +677,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       audioPlayerRef.current.ontimeupdate = null;
       audioPlayerRef.current.onended = null;
       audioPlayerRef.current.onerror = null;
+      audioPlayerRef.current.pause();
     }
 
     const item = podcast.dialogue[index];
@@ -690,16 +699,24 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     setWordPosition(baseGlobal + safeWordIdx, index, safeWordIdx, exactInitSecs);
 
     if (isMutedRef.current) {
+      if (mutedAdvanceTimerRef.current) {
+        clearTimeout(mutedAdvanceTimerRef.current);
+        mutedAdvanceTimerRef.current = null;
+      }
       const remainingWords = rawWords.slice(safeWordIdx);
-      const durationMs = Math.max(1500, Math.min(8000, (remainingWords.length * 400) / playbackSpeedRef.current));
+      const durationMs = Math.max(
+        1500,
+        Math.round((estimateTurnDurationSecs(remainingWords.join(' ')) * 1000) / playbackSpeedRef.current)
+      );
       setIsAudioActive(true);
-      const timer = setTimeout(() => {
+      mutedAdvanceTimerRef.current = setTimeout(() => {
+        mutedAdvanceTimerRef.current = null;
         setIsAudioActive(false);
         if (isMountedRef.current && isPlayingRef.current && !isManualInterruptionRef.current) {
           advanceToNextLine(index);
         }
       }, durationMs);
-      return () => clearTimeout(timer);
+      return;
     }
 
     // Motor exclusivo: Microsoft Azure Neural (Edge Neural TTS)
@@ -808,6 +825,9 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
               preloadedNextAudioRef.current &&
               preloadedNextAudioRef.current.index === index + 1
             ) {
+              audio.ontimeupdate = null;
+              audio.onended = null;
+              audio.pause();
               triggerAdvance();
             }
           }
@@ -982,8 +1002,8 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     currentPlaybackSecsRef.current = exactTargetSecs;
     setCurrentPlaybackSecs(exactTargetSecs);
 
-    // Actualizar estado y refs de inmediato de forma síncrona
-    setWordPosition(safeGlobal, target.segmentIndex, target.wordIndexInSegment, exactTargetSecs);
+    // Actualizar estado y refs de inmediato de forma síncrona (forzar guardado por seek explícito)
+    setWordPosition(safeGlobal, target.segmentIndex, target.wordIndexInSegment, exactTargetSecs, true);
 
     const willPlay = forcePlay !== undefined ? forcePlay : isPlayingRef.current;
     const isSameLoadedSegment = loadedAudioSegmentRef.current === target.segmentIndex;
@@ -1080,7 +1100,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     const approxWordIdx = segWords.length > 0 ? Math.min(segWords.length - 1, Math.floor(wordRatio * segWords.length)) : 0;
 
     const baseGlobal = segmentStartGlobalIndices[targetSegIdx] || 0;
-    setWordPosition(baseGlobal + approxWordIdx, targetSegIdx, approxWordIdx, safeSecs);
+    setWordPosition(baseGlobal + approxWordIdx, targetSegIdx, approxWordIdx, safeSecs, true);
 
     const willPlay = forcePlay !== undefined ? forcePlay : isPlayingRef.current;
     const audio = audioPlayerRef.current;
@@ -1216,11 +1236,11 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
 
   // Adelantar o atrasar a un segmento completo
-  const handleSeek = useCallback((targetIndex: number) => {
+  const handleSeek = useCallback((targetIndex: number, forcePlay?: boolean) => {
     if (!podcast?.dialogue) return;
     const safeIdx = Math.max(0, Math.min(podcast.dialogue.length - 1, targetIndex));
     const targetGlobal = segmentStartGlobalIndices[safeIdx] || 0;
-    seekToGlobalWord(targetGlobal);
+    seekToGlobalWord(targetGlobal, forcePlay);
   }, [podcast?.dialogue, segmentStartGlobalIndices, seekToGlobalWord]);
 
   const handleSkipBackward = () => {
@@ -1244,6 +1264,13 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       isPlayingRef.current = false;
       isManualInterruptionRef.current = true;
       stopCurrentAudio();
+      setWordPosition(
+        currentGlobalWordIndexRef.current,
+        currentLineIndexRef.current,
+        currentWordIndexRef.current,
+        currentPlaybackSecsRef.current,
+        true
+      );
       setTimeout(() => {
         isManualInterruptionRef.current = false;
       }, 50);
@@ -1314,7 +1341,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     }
     currentPlaybackSecsRef.current = 0;
     setCurrentPlaybackSecs(0);
-    setWordPosition(0, 0, 0, 0);
+    setWordPosition(0, 0, 0, 0, true);
 
     setTimeout(() => {
       isManualInterruptionRef.current = false;
@@ -1388,15 +1415,23 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     }
 
     try {
-      const fullSourceText = [
+      const seenMaterialKeys = new Set<string>();
+      const dedupedChunks: string[] = [];
+      const rawCandidates = [
         kit.sourceText,
         kit.studyGuideMarkdown,
         ...(kit.sourceMaterials?.map((m) => m.rawText) || []),
         kit.description,
-      ]
-        .filter(Boolean)
-        .join('\n\n---\n\n')
-        .slice(0, 70000);
+      ];
+      for (const candidate of rawCandidates) {
+        const trimmed = (candidate || '').trim();
+        if (!trimmed) continue;
+        const normalizedKey = trimmed.replace(/\s+/g, ' ').slice(0, 600).toLowerCase();
+        if (seenMaterialKeys.has(normalizedKey)) continue;
+        seenMaterialKeys.add(normalizedKey);
+        dedupedChunks.push(trimmed);
+      }
+      const fullSourceText = dedupedChunks.join('\n\n---\n\n').slice(0, 70000);
 
       const generated = await generateAIPodcast(
         fullSourceText,
@@ -1472,6 +1507,15 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     />
   );
 
+  const handleSelectDuration = useCallback((nextDuration: PodcastDuration) => {
+    setSelectedDuration(nextDuration);
+    if (parseRequestedMinutesFromOrientation(orientationInput)) {
+      const cleaned = stripExplicitDurationFromOrientation(orientationInput);
+      setOrientationInput(cleaned);
+      savePodcastSettings({ orientation: cleaned });
+    }
+  }, [orientationInput]);
+
   const renderVoiceModal = () => (
     <PodcastVoiceModal
       show={showVoiceModal}
@@ -1488,7 +1532,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       selectedFormat={selectedFormat}
       onSelectFormat={setSelectedFormat}
       selectedDuration={selectedDuration}
-      onSelectDuration={setSelectedDuration}
+      onSelectDuration={handleSelectDuration}
       orientationInput={orientationInput}
       onOrientationChange={setOrientationInput}
       onRequestConfirmReplace={() => setShowConfirmReplaceModal(true)}
@@ -1533,7 +1577,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         selectedFormat={selectedFormat}
         onSelectFormat={setSelectedFormat}
         selectedDuration={selectedDuration}
-        onSelectDuration={setSelectedDuration}
+        onSelectDuration={handleSelectDuration}
         orientationInput={orientationInput}
         onOrientationChange={setOrientationInput}
         edgeSofiaVoice={edgeSofiaVoice}
@@ -1573,7 +1617,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
             onClick={() => setActiveTab('player')}
             className={`px-3 py-1.5 rounded-lg font-semibold transition-[transform,background-color,color,box-shadow] duration-150 cursor-pointer text-xs ${
               activeTab === 'player'
-                ? (theme === 'light' ? 'bg-white/90 text-zinc-950 shadow-xs border border-white/80' : theme === 'kitty' ? 'bg-white/90 text-pink-700 shadow-xs border border-pink-200/90' : 'bg-white/10 text-white shadow-sm border border-white/10')
+                ? (theme === 'light' ? 'bg-white/90 text-zinc-950 shadow-sm border border-white/80' : theme === 'kitty' ? 'bg-white/90 text-pink-700 shadow-sm border border-pink-200/90' : 'bg-white/10 text-white shadow-sm border border-white/10')
                 : (theme === 'light' ? 'text-slate-600 hover:text-zinc-950' : theme === 'kitty' ? 'text-pink-700/80 hover:text-pink-950' : 'text-zinc-400 hover:text-white')
             }`}
           >
@@ -1584,7 +1628,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
             onClick={() => setActiveTab('transcript')}
             className={`px-3 py-1.5 rounded-lg font-semibold transition-[transform,background-color,color,box-shadow] duration-150 cursor-pointer text-xs ${
               activeTab === 'transcript'
-                ? (theme === 'light' ? 'bg-white/90 text-zinc-950 shadow-xs border border-white/80' : theme === 'kitty' ? 'bg-white/90 text-pink-700 shadow-xs border border-pink-200/90' : 'bg-white/10 text-white shadow-sm border border-white/10')
+                ? (theme === 'light' ? 'bg-white/90 text-zinc-950 shadow-sm border border-white/80' : theme === 'kitty' ? 'bg-white/90 text-pink-700 shadow-sm border border-pink-200/90' : 'bg-white/10 text-white shadow-sm border border-white/10')
                 : (theme === 'light' ? 'text-slate-600 hover:text-zinc-950' : theme === 'kitty' ? 'text-pink-700/80 hover:text-pink-950' : 'text-zinc-400 hover:text-white')
             }`}
           >
@@ -1652,21 +1696,28 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
                         : 'Debate'}
                     </span>
                   )}
-                  {podcast.durationMode && (
-                    <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${
-                      theme === 'dark'
-                        ? 'bg-white/[0.05] text-zinc-300 border-white/[0.08]'
-                        : theme === 'kitty'
-                        ? 'bg-pink-100 text-pink-700 border-pink-200 font-bold'
-                        : 'bg-slate-100 text-slate-700 border-slate-200 font-bold'
-                    }`}>
-                      {podcast.durationMode === 'short'
+                  {podcast.durationMode && (() => {
+                    const explicitReq = podcast.orientation
+                      ? parseRequestedMinutesFromOrientation(podcast.orientation)
+                      : null;
+                    const baseLabel =
+                      podcast.durationMode === 'short'
                         ? 'Corto (-2 min)'
                         : podcast.durationMode === 'normal'
                         ? 'Normal (4-6 min)'
-                        : 'Largo (10-30 min)'}
-                    </span>
-                  )}
+                        : 'Largo (10-30 min)';
+                    return (
+                      <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border tabular-nums ${
+                        theme === 'dark'
+                          ? 'bg-white/[0.05] text-zinc-300 border-white/[0.08]'
+                          : theme === 'kitty'
+                          ? 'bg-pink-100 text-pink-700 border-pink-200 font-bold'
+                          : 'bg-slate-100 text-slate-700 border-slate-200 font-bold'
+                      }`}>
+                        {explicitReq ? `${baseLabel.split(' (')[0]} (${explicitReq.label})` : baseLabel}
+                      </span>
+                    );
+                  })()}
                 </div>
                 <h2 className={`text-base sm:text-lg md:text-xl font-black leading-snug tracking-tight truncate ${
                   theme === 'dark' ? 'text-white' : 'text-zinc-950'
@@ -1717,15 +1768,15 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
                 <div className="flex items-center justify-between gap-4 shrink-0">
                   <div className="flex items-center gap-4">
                     {(podcast.hosts || []).map((host, idx) => {
-                      const hostFirst = (host?.name || 'H').split(' ')[0].toLowerCase();
+                      const hostFirst = normalizeSpeakerKey((host?.name || 'H').split(' ')[0]);
                       const isCurrentHostSpeaking =
                         isPlaying &&
                         isAudioActive &&
-                        currentItem.speaker.toLowerCase().includes(hostFirst);
+                        normalizeSpeakerKey(currentItem.speaker).includes(hostFirst);
 
                       return (
                         <div key={idx} className="flex items-center gap-2.5">
-                          <div className={`w-10 h-10 sm:w-11 sm:h-11 rounded-2xl border flex items-center justify-center font-bold text-sm sm:text-base shadow-sm transition-all duration-300 relative ${
+                          <div className={`w-10 h-10 sm:w-11 sm:h-11 rounded-2xl border flex items-center justify-center font-bold text-sm sm:text-base shadow-sm transition-[transform,background-color,border-color,box-shadow,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] relative ${
                             isCurrentHostSpeaking
                               ? theme === 'dark'
                                 ? 'border-white/40 ring-4 ring-white/10 scale-105 shadow-white/5 bg-white/10 text-white'
@@ -1754,14 +1805,15 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
                   {/* Equalizer Waveform */}
                   {isPlaying && isAudioActive && (
-                    <div className="flex items-center gap-1.5 h-6 shrink-0 animate-fadeIn">
-                      {[15, 40, 70, 95, 50, 80, 100, 60, 35, 75, 90, 45, 25].map((height, i) => (
-                        <div
+                    <div className="flex items-center gap-1 h-6 shrink-0 animate-fadeIn" aria-hidden="true">
+                      {[45, 70, 95, 60, 85, 100, 65, 50, 80, 90, 55, 70, 40].map((heightPct, i) => (
+                        <span
                           key={i}
                           style={{
-                            height: `${Math.max(20, Math.min(100, height * (Math.sin(i * 0.8 + currentLineIndex * 2) + 1.2) * 0.6))}%`,
+                            height: `${heightPct}%`,
+                            animationDelay: `${(i % 5) * 110}ms`,
                           }}
-                          className={`w-1 rounded-full transition-all duration-300 ${
+                          className={`w-1 rounded-full animate-podcast-wave-bar origin-bottom ${
                             theme === 'kitty' ? 'bg-gradient-to-t from-pink-500 to-rose-400' : 'bg-gradient-to-t from-violet-500 to-zinc-100'
                           }`}
                         />
@@ -1804,7 +1856,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
                       <span className={`text-xs font-mono tabular-nums ${
                         theme === 'dark' ? 'text-zinc-400' : 'text-slate-500'
                       }`}>
-                        {currentItem.time}
+                        {segmentTimelines[currentLineIndex]?.timeLabel || currentItem.time}
                       </span>
                     </div>
                   </div>
@@ -1819,15 +1871,17 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
                             const baseGlobal = segmentStartGlobalIndices[currentLineIndex] || 0;
                             seekToGlobalWord(baseGlobal + wIdx);
                           }}
-                          className={`cursor-pointer transition-colors duration-150 ${
+                          className={`cursor-pointer font-medium transition-colors duration-150 ${
                             theme === 'dark'
                               ? isCurrent
-                                ? 'text-white font-bold underline decoration-violet-400 decoration-2'
+                                ? 'text-white underline decoration-violet-400 decoration-2 underline-offset-4'
                                 : isPast
                                 ? 'text-zinc-400 hover:text-white'
                                 : 'text-zinc-500 hover:text-white'
                               : isCurrent
-                              ? 'text-zinc-950 font-black bg-pink-100/90 px-1 rounded ring-1 ring-pink-300'
+                              ? theme === 'kitty'
+                                ? 'text-pink-700 underline decoration-pink-500 decoration-2 underline-offset-4 bg-pink-100/80 rounded shadow-[0_0_0_2px_rgba(244,114,182,0.22)]'
+                                : 'text-zinc-950 underline decoration-rose-500 decoration-2 underline-offset-4 bg-rose-50/90 rounded shadow-[0_0_0_2px_rgba(244,63,94,0.18)]'
                               : isPast
                               ? 'text-zinc-600 hover:text-zinc-950'
                               : 'text-zinc-400 hover:text-zinc-950'
@@ -1859,7 +1913,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
                   </div>
 
                   <div className="relative flex items-center group py-2">
-                    <div className={`w-full h-2 group-hover:h-2.5 rounded-full overflow-hidden transition-all duration-150 relative ${
+                    <div className={`w-full h-2 group-hover:h-2.5 rounded-full overflow-hidden transition-[height,background-color] duration-150 relative ${
                       theme === 'dark' ? 'bg-white/10' : 'bg-slate-200'
                     }`}>
                       <div
@@ -1928,7 +1982,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
                     type="button"
                     onClick={() => handleSkipSeconds(-10)}
                     disabled={currentPlaybackSecs <= 0}
-                    className={`px-3 py-1.5 rounded-2xl border transition-all cursor-pointer flex items-center gap-0.5 font-bold text-xs sm:text-sm font-mono tabular-nums active:scale-95 disabled:opacity-30 ${
+                    className={`px-3 py-1.5 rounded-2xl border transition-[transform,background-color,border-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer flex items-center gap-0.5 font-bold text-xs sm:text-sm font-mono tabular-nums active:scale-95 disabled:opacity-30 ${
                       theme === 'dark'
                         ? 'bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300 hover:text-white'
                         : theme === 'kitty'
@@ -1945,7 +1999,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
                   <button
                     type="button"
                     onClick={handleTogglePlay}
-                    className={`w-13 h-13 sm:w-16 sm:h-16 rounded-2xl sm:rounded-3xl active:scale-95 transition-transform duration-150 shadow-xl sm:shadow-2xl flex items-center justify-center font-bold cursor-pointer shrink-0 ${
+                    className={`w-14 h-14 sm:w-16 sm:h-16 rounded-2xl sm:rounded-3xl active:scale-95 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] shadow-xl sm:shadow-2xl flex items-center justify-center font-bold cursor-pointer shrink-0 ${
                       theme === 'kitty'
                         ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-pink-500/25'
                         : theme === 'light'
@@ -1965,7 +2019,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
                     type="button"
                     onClick={() => handleSkipSeconds(10)}
                     disabled={currentPlaybackSecs >= totalDurationSecs}
-                    className={`px-3 py-1.5 rounded-2xl border transition-all cursor-pointer flex items-center gap-0.5 font-bold text-xs sm:text-sm font-mono tabular-nums active:scale-95 disabled:opacity-30 ${
+                    className={`px-3 py-1.5 rounded-2xl border transition-[transform,background-color,border-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer flex items-center gap-0.5 font-bold text-xs sm:text-sm font-mono tabular-nums active:scale-95 disabled:opacity-30 ${
                       theme === 'dark'
                         ? 'bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300 hover:text-white'
                         : theme === 'kitty'
@@ -2027,13 +2081,13 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
                         key={s}
                         type="button"
                         onClick={() => handleSpeedChange(s)}
-                        className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer text-xs tabular-nums ${
+                        className={`px-2.5 py-1 rounded-lg font-bold transition-[transform,background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer text-xs tabular-nums ${
                           playbackSpeed === s
                             ? theme === 'kitty'
-                              ? 'bg-pink-500 text-white shadow-xs font-black'
+                              ? 'bg-pink-500 text-white shadow-sm font-black'
                               : theme === 'light'
-                              ? 'bg-slate-900 text-white shadow-xs font-black'
-                              : 'bg-white text-zinc-950 shadow-xs font-black'
+                              ? 'bg-slate-900 text-white shadow-sm font-black'
+                              : 'bg-white text-zinc-950 shadow-sm font-black'
                             : theme === 'dark'
                             ? 'text-zinc-400 hover:text-white'
                             : 'text-slate-600 hover:text-zinc-950'
@@ -2055,8 +2109,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
             currentLineIndex={currentLineIndex}
             segmentTimes={segmentTimelines.map(t => t.timeLabel)}
             onSelectLine={(idx) => {
-              handleSeek(idx);
-              setIsPlaying(true);
+              handleSeek(idx, true);
               setActiveTab('player');
             }}
           />

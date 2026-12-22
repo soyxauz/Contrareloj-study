@@ -786,7 +786,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
       .map(s => `Parte ${s.index}: ${s.title}`);
 
     const activeDirective = modeRef.current === 'exam' ? ORAL_EXAM_DIRECTIVE : CONVERSATION_DIRECTIVE;
-    const queryForAI = promptText ?? (activeDirective + displayText);
+    const queryForAI = promptText ?? displayText;
 
     let replyText: string;
     try {
@@ -796,6 +796,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
         coveredSections,
         uncoveredSections,
         sessionPreferences: updatedPreferences,
+        oralSystemDirective: activeDirective,
         allowExtendedExplanation:
           modeRef.current === 'conversation' ||
           updatedPreferences.some(p => p.includes('amplias') || p.includes('ejemplos')),

@@ -59,6 +59,8 @@ export function isProtectedStorageKey(k: string): boolean {
     k === 'thea_gdrive_auth_type' ||
     k === 'thea_gdrive_last_sync' ||
     k === 'thea_theme' ||
+    k === 'thea_theme_mode' ||
+    k === 'thea_theme_mode_updated_at' ||
     k === 'thea_current_kit_id' ||
     k === 'thea_currentkit_id' ||
     k === 'thea_deleted_kit_ids' ||

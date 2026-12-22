@@ -5,7 +5,7 @@ import { useTheme } from '../services/themeService';
 import type { GlossaryConcept } from '../utils/glossaryExtractor';
 import { FormattedText } from './FormattedText';
 import {
-  getAccurateDefinitionSync,
+  getCachedAccurateDefinitionSync,
   fetchGoogleAccurateDefinition,
 } from '../services/conceptDefinitionService';
 
@@ -29,25 +29,59 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
     placement: 'top' | 'bottom';
   } | null>(null);
 
-  const [definitionText, setDefinitionText] = useState(() => {
+  const [definitionText, setDefinitionText] = useState<string>(() => {
     if (!concept) return '';
-    return getAccurateDefinitionSync(concept.term, concept.definition);
+    const cached = getCachedAccurateDefinitionSync(concept.term);
+    if (cached) return cached;
+    if (concept.source === 'flashcard' && concept.definition) return concept.definition;
+    return '';
+  });
+  const [isLoadingDef, setIsLoadingDef] = useState<boolean>(() => {
+    if (!concept) return false;
+    if (getCachedAccurateDefinitionSync(concept.term)) return false;
+    if (concept.source === 'flashcard' && concept.definition) return false;
+    return true;
   });
 
   useEffect(() => {
     if (!concept) {
       setDefinitionText('');
+      setIsLoadingDef(false);
       return;
     }
-    const syncDef = getAccurateDefinitionSync(concept.term, concept.definition);
-    setDefinitionText(syncDef);
+    const cached = getCachedAccurateDefinitionSync(concept.term);
+    if (cached) {
+      setDefinitionText(cached);
+      setIsLoadingDef(false);
+      return;
+    }
+    if (concept.source === 'flashcard' && concept.definition) {
+      setDefinitionText(concept.definition);
+      setIsLoadingDef(false);
+      return;
+    }
 
-    // Obtener definición certera estilo Google / Enciclopedia si no estaba en caché
-    fetchGoogleAccurateDefinition(concept.term, concept.definition).then((resolved) => {
-      if (resolved && resolved !== syncDef) {
-        setDefinitionText(resolved);
-      }
-    });
+    // No mostrar nunca el texto literal posterior al término; mostrar shimmer limpio mientras llega la definición real
+    let cancelled = false;
+    setDefinitionText('');
+    setIsLoadingDef(true);
+
+    fetchGoogleAccurateDefinition(concept.term, concept.definition)
+      .then((resolved) => {
+        if (cancelled) return;
+        const clean = resolved && resolved.trim().length >= 8 ? resolved.trim() : '';
+        setDefinitionText(clean || `Concepto clave relacionado con **${concept.term}**.`);
+        setIsLoadingDef(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setDefinitionText(`No se pudo obtener la definición de **${concept.term}** en este momento.`);
+        setIsLoadingDef(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [concept]);
 
   // Calcular posición exacta con ajuste dinámico y clamping estricto al viewport
@@ -101,7 +135,7 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
       arrowLeft,
       placement,
     });
-  }, [targetRect, concept]);
+  }, [targetRect, concept, definitionText, isLoadingDef]);
 
   // Cerrar al hacer clic fuera o con tecla Escape
   useEffect(() => {
@@ -142,14 +176,14 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={`Definición de ${concept.term}`}
-      className={`absolute z-[99999] w-[320px] sm:w-[380px] max-h-[85vh] overflow-y-auto rounded-2xl p-4 sm:p-5 backdrop-blur-xl animate-fadeIn select-text ${
+      className={`absolute z-[99999] w-[320px] sm:w-[380px] max-h-[85vh] overflow-y-auto rounded-2xl p-4 sm:p-5 animate-fadeIn select-text ${
         coords ? 'opacity-100' : 'opacity-0 pointer-events-none'
       } ${
         theme === 'light'
-          ? 'bg-white/95 border border-slate-200/90 text-slate-900'
+          ? 'bg-white/[0.98] border border-slate-200/90 text-slate-900'
           : theme === 'kitty'
-          ? 'bg-pink-50/95 border border-pink-200/90 text-pink-950'
-          : 'bg-[#16102b]/95 border border-white/[0.12] text-white'
+          ? 'bg-pink-50/[0.98] border border-pink-200/90 text-pink-950'
+          : 'bg-[#16102b]/[0.98] border border-white/[0.12] text-white'
       }`}
       style={{
         top: coords ? `${coords.top}px` : '-9999px',
@@ -227,7 +261,15 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
             : 'text-slate-200'
         }`}
       >
-        <FormattedText text={definitionText || concept.definition} inlineOnly={false} />
+        {isLoadingDef ? (
+          <div className="space-y-2 py-1" aria-busy="true" aria-label="Consultando definición académica">
+            <div className={`h-3 rounded-full w-11/12 animate-pulse ${theme === 'light' ? 'bg-slate-200' : theme === 'kitty' ? 'bg-pink-200/70' : 'bg-white/10'}`} />
+            <div className={`h-3 rounded-full w-4/5 animate-pulse ${theme === 'light' ? 'bg-slate-200' : theme === 'kitty' ? 'bg-pink-200/70' : 'bg-white/10'}`} />
+            <div className={`h-3 rounded-full w-2/3 animate-pulse ${theme === 'light' ? 'bg-slate-200' : theme === 'kitty' ? 'bg-pink-200/70' : 'bg-white/10'}`} />
+          </div>
+        ) : (
+          <FormattedText text={definitionText} inlineOnly={false} />
+        )}
       </div>
     </div>
   );

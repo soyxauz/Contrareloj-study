@@ -239,7 +239,7 @@ export const PodcastVoiceModal: React.FC<PodcastVoiceModalProps> = ({
                               <span className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${
                                 theme === 'dark'
                                   ? 'bg-thea-bg border-thea-border text-amber-300'
-                                  : 'bg-white border-slate-200 text-amber-700 shadow-xs'
+                                  : 'bg-white border-slate-200 text-amber-700 shadow-sm'
                               }`}>
                                 {v.country}
                               </span>
@@ -263,7 +263,7 @@ export const PodcastVoiceModal: React.FC<PodcastVoiceModalProps> = ({
                             className={`px-2.5 py-1 rounded-lg border text-[10px] flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 ${
                               theme === 'dark'
                                 ? 'bg-thea-surface hover:bg-thea-surfaceLight border-thea-border text-amber-300 hover:text-white'
-                                : 'bg-white hover:bg-slate-100 border-slate-200 text-amber-800 hover:text-amber-950 shadow-xs'
+                                : 'bg-white hover:bg-slate-100 border-slate-200 text-amber-800 hover:text-amber-950 shadow-sm'
                             }`}
                             title={`Escuchar muestra de ${v.name}`}
                           >
@@ -330,7 +330,7 @@ export const PodcastVoiceModal: React.FC<PodcastVoiceModalProps> = ({
                               <span className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${
                                 theme === 'dark'
                                   ? 'bg-thea-bg border-thea-border text-violet-300'
-                                  : 'bg-white border-slate-200 text-violet-700 shadow-xs'
+                                  : 'bg-white border-slate-200 text-violet-700 shadow-sm'
                               }`}>
                                 {v.country}
                               </span>
@@ -354,7 +354,7 @@ export const PodcastVoiceModal: React.FC<PodcastVoiceModalProps> = ({
                             className={`px-2.5 py-1 rounded-lg border text-[10px] flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 ${
                               theme === 'dark'
                                 ? 'bg-thea-surface hover:bg-thea-surfaceLight border-thea-border text-violet-300 hover:text-white'
-                                : 'bg-white hover:bg-slate-100 border-slate-200 text-violet-800 hover:text-violet-950 shadow-xs'
+                                : 'bg-white hover:bg-slate-100 border-slate-200 text-violet-800 hover:text-violet-950 shadow-sm'
                             }`}
                             title={`Escuchar muestra de ${v.name}`}
                           >
@@ -476,7 +476,7 @@ export const PodcastVoiceModal: React.FC<PodcastVoiceModalProps> = ({
                           <span className={`font-bold text-xs ${
                             theme === 'dark' ? 'text-white' : 'text-zinc-950'
                           }`}>{d.title}</span>
-                          <span className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded-full ${
+                          <span className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded-full tabular-nums ${
                             isSelected
                               ? (theme === 'kitty' ? 'bg-pink-100 text-pink-700' : 'bg-violet-500/30 text-violet-200')
                               : (theme === 'dark' ? 'bg-thea-bg text-slate-400' : 'bg-slate-200 text-slate-700')
@@ -605,8 +605,8 @@ export const PodcastVoiceModal: React.FC<PodcastVoiceModalProps> = ({
                     theme === 'dark'
                       ? 'bg-thea-surfaceLight border-thea-border hover:border-amber-400 text-slate-300 hover:text-white'
                       : theme === 'kitty'
-                      ? 'bg-white border-pink-200 hover:border-pink-400 text-pink-900 shadow-xs'
-                      : 'bg-white border-slate-200 hover:border-slate-400 text-slate-800 shadow-xs'
+                      ? 'bg-white border-pink-200 hover:border-pink-400 text-pink-900 shadow-sm'
+                      : 'bg-white border-slate-200 hover:border-slate-400 text-slate-800 shadow-sm'
                   }`}
                 >
                   {isTestingVoice ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Volume2 className="w-3.5 h-3.5 text-amber-500" />}
@@ -621,8 +621,8 @@ export const PodcastVoiceModal: React.FC<PodcastVoiceModalProps> = ({
                     theme === 'dark'
                       ? 'bg-thea-surfaceLight border-thea-border hover:border-violet-400 text-slate-300 hover:text-white'
                       : theme === 'kitty'
-                      ? 'bg-white border-pink-200 hover:border-pink-400 text-pink-900 shadow-xs'
-                      : 'bg-white border-slate-200 hover:border-slate-400 text-slate-800 shadow-xs'
+                      ? 'bg-white border-pink-200 hover:border-pink-400 text-pink-900 shadow-sm'
+                      : 'bg-white border-slate-200 hover:border-slate-400 text-slate-800 shadow-sm'
                   }`}
                 >
                   {isTestingVoice ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Volume2 className="w-3.5 h-3.5 text-violet-500" />}

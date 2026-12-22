@@ -8,12 +8,14 @@ export interface PodcastLengthPlan {
   maxMinutes: number;
   minWords: number;
   targetWords: number;
+  maxWords: number;
   actsCount: number;
   turnsPerActRange: [number, number];
   wordsPerTurnRange: [number, number];
   maxTokensPerAct: number;
   defaultDurationLabel: string;
   explicitMinutesRequested: number | null;
+  explicitRangeLabel: string | null;
 }
 
 export interface PodcastPromptBuildContext {
@@ -33,19 +35,46 @@ export interface DialogueTurnDraft {
   text: string;
 }
 
+export interface ParsedDurationRequest {
+  minMinutes: number;
+  targetMinutes: number;
+  maxMinutes: number;
+  label: string;
+}
+
+/** Tasa efectiva calibrada para voces Azure Neural en español a 1.0x (~155–160 palabras/min con pausas naturales). */
+export const EFFECTIVE_SPANISH_TTS_WPM = 155;
+
+const normalizeSpeakerKey = (name?: string): string =>
+  (name || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+
+export function getNextPodcastSpeaker(lastSpeaker?: string): 'Sofía' | 'Mateo' {
+  return normalizeSpeakerKey(lastSpeaker).startsWith('sof') ? 'Mateo' : 'Sofía';
+}
+
 /**
- * Estima la duración real hablada en segundos usando exactamente la misma tasa
- * del reproductor y cálculo de línea de tiempo (~140 palabras/min + pausa).
+ * Fórmula ÚNICA y calibrada de duración real hablada para voces Azure Edge Neural en español.
+ * Usada de forma idéntica en el planificador, el generador IA y el reproductor PodcastView.
  */
+export function estimateTurnDurationSecs(text: string): number {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return 0;
+  const words = trimmed.split(/\s+/).filter(Boolean).length;
+  if (words === 0) return 0;
+  const pauseCount = (trimmed.match(/[,.;:!?—–]/g) || []).length;
+  return Math.max(1.8, Number((words * 0.375 + pauseCount * 0.18 + 0.18).toFixed(2)));
+}
+
 export function computeDialogueDurationSecs(dialogue: Array<{ text: string }>): number {
   let total = 0;
   for (const item of dialogue) {
-    const words = (item.text || '').trim().split(/\s+/).filter(Boolean).length;
-    if (words > 0) {
-      total += Math.max(4, Math.round(words * 0.43 + 1.2));
-    }
+    total += estimateTurnDurationSecs(item.text || '');
   }
-  return total;
+  return Math.round(total);
 }
 
 export function countDialogueWords(dialogue: Array<{ text: string }>): number {
@@ -56,48 +85,95 @@ export function countDialogueWords(dialogue: Array<{ text: string }>): number {
   return words;
 }
 
+const SPANISH_WORD_MINUTES: Record<string, number> = {
+  un: 1,
+  uno: 1,
+  una: 1,
+  dos: 2,
+  tres: 3,
+  cuatro: 4,
+  cinco: 5,
+  seis: 6,
+  siete: 7,
+  ocho: 8,
+  nueve: 9,
+  diez: 10,
+  doce: 12,
+  quince: 15,
+  veinte: 20,
+  veinticinco: 25,
+  treinta: 30,
+  cuarenta: 40,
+};
+
 /**
- * Extrae una duración explícita (en minutos) si el usuario la escribió en el cuadro de texto
- * (por ejemplo: "20 minutos", "15-25 min", "media hora", "cuarto de hora", "2 mins").
+ * Extrae una duración o rango explícito (en minutos) si el usuario lo escribió en el cuadro de orientación.
+ * Soporta decimales ("2.5 min", "1,5 minutos"), guiones largos ("10–15 min"), segundos ("90 segundos")
+ * y números escritos en español ("ocho minutos", "media hora").
  */
-export function parseRequestedMinutesFromOrientation(orientation: string): number | null {
+export function parseRequestedMinutesFromOrientation(orientation: string): ParsedDurationRequest | null {
   const clean = (orientation || '').trim();
   if (!clean) return null;
 
-  // Rango explícito: "15 a 25 minutos", "20-30 min"
-  const rangeMatch = clean.match(/\b(\d{1,2})\s*(?:a|-|y|hasta)\s*(\d{1,2})\s*(?:min(?:uto)?s?)\b/i);
+  // Rango explícito: "10–15 min", "4 a 6 minutos", "1.5-2.5 min"
+  const rangeMatch = clean.match(
+    /\b(\d{1,2}(?:[.,]\d)?)\s*(?:a|[-–—]|y|hasta)\s*(\d{1,2}(?:[.,]\d)?)\s*(?:min(?:uto)?s?)\b/i
+  );
   if (rangeMatch) {
-    const a = Number(rangeMatch[1]);
-    const b = Number(rangeMatch[2]);
-    if (Number.isFinite(a) && Number.isFinite(b) && b >= a && a >= 1 && b <= 60) {
-      return Math.min(43, Math.round((a + b) / 2));
+    const a = Number(rangeMatch[1].replace(',', '.'));
+    const b = Number(rangeMatch[2].replace(',', '.'));
+    if (Number.isFinite(a) && Number.isFinite(b) && b >= a && a >= 0.5 && b <= 60) {
+      const minM = Math.max(0.5, Math.min(40, a));
+      const maxM = Math.max(minM, Math.min(43, b));
+      const targetM = Number(((minM + maxM) / 2).toFixed(2));
+      return { minMinutes: minM, targetMinutes: targetM, maxMinutes: maxM, label: `${minM}-${maxM} min` };
     }
   }
 
-  // Número explícito en minutos: "20 minutos", "15 min", "3 mins"
-  const singleMatch = clean.match(/\b(\d{1,2})\s*(?:min(?:uto)?s?)\b/i);
+  // Segundos explícitos: "90 segundos", "60 seg"
+  const secondsMatch = clean.match(/\b(\d{2,4})\s*(?:seg(?:undo)?s?)\b/i);
+  if (secondsMatch) {
+    const secs = Number(secondsMatch[1]);
+    if (Number.isFinite(secs) && secs >= 30 && secs <= 3600) {
+      const mins = Number((secs / 60).toFixed(2));
+      const minM = Math.max(0.5, Number((mins * 0.82).toFixed(2)));
+      const maxM = Number((mins * 1.12).toFixed(2));
+      return { minMinutes: minM, targetMinutes: mins, maxMinutes: maxM, label: `${secs} s` };
+    }
+  }
+
+  // Minutos explícitos (incluye decimales): "2.5 min", "1,5 minutos", "8 min"
+  const singleMatch = clean.match(/\b(\d{1,2}(?:[.,]\d)?)\s*(?:min(?:uto)?s?)\b/i);
   if (singleMatch) {
-    const mins = Number(singleMatch[1]);
-    if (Number.isFinite(mins) && mins >= 1 && mins <= 60) {
-      return Math.min(43, mins);
+    const mins = Number(singleMatch[1].replace(',', '.'));
+    if (Number.isFinite(mins) && mins >= 0.5 && mins <= 60) {
+      const clamped = Math.min(43, mins);
+      const minM = Math.max(0.5, Number((clamped * 0.84).toFixed(2)));
+      const maxM = Math.min(45, Number((clamped * 1.12).toFixed(2)));
+      return { minMinutes: minM, targetMinutes: clamped, maxMinutes: maxM, label: `${clamped} min` };
     }
   }
 
-  if (/\bmedia\s+hora\b/i.test(clean)) return 30;
-  if (/\bcuarto\s+de\s+hora\b/i.test(clean)) return 15;
-  if (/\buna?\s+hora\b/i.test(clean)) return 43;
-  if (/\b(?:cuarenta)\s+minutos?\b/i.test(clean)) return 40;
-  if (/\b(?:treinta)\s+minutos?\b/i.test(clean)) return 30;
-  if (/\b(?:veinte)\s+minutos?\b/i.test(clean)) return 20;
-  if (/\b(?:quince)\s+minutos?\b/i.test(clean)) return 15;
-  if (/\b(?:diez)\s+minutos?\b/i.test(clean)) return 10;
+  if (/\bmedia\s+hora\b/i.test(clean)) return { minMinutes: 27, targetMinutes: 30, maxMinutes: 32, label: '30 min' };
+  if (/\bcuarto\s+de\s+hora\b/i.test(clean)) return { minMinutes: 13.5, targetMinutes: 15, maxMinutes: 16.5, label: '15 min' };
+  if (/\buna?\s+hora\b/i.test(clean)) return { minMinutes: 38, targetMinutes: 42, maxMinutes: 45, label: '42 min' };
+
+  const wordMatch = clean.match(/\b(un|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|doce|quince|veinte|veinticinco|treinta|cuarenta)\s+minutos?\b/i);
+  if (wordMatch) {
+    const mins = SPANISH_WORD_MINUTES[wordMatch[1].toLowerCase()];
+    if (mins) {
+      const minM = Math.max(0.75, Number((mins * 0.84).toFixed(2)));
+      const maxM = Math.min(45, Number((mins * 1.12).toFixed(2)));
+      return { minMinutes: minM, targetMinutes: mins, maxMinutes: maxM, label: `${mins} min` };
+    }
+  }
 
   return null;
 }
 
 /**
- * Construye el plan matemático y estructural de extensión acorde al selector
- * de duración, el volumen del material y las peticiones en el cuadro de texto.
+ * Construye un plan de extensión matemáticamente consistente con `[minMinutes, maxMinutes]`
+ * usando la tasa real calibrada (`EFFECTIVE_SPANISH_TTS_WPM = 155`).
  */
 export function computePodcastLengthPlan(
   selectedDuration: PodcastDuration,
@@ -106,7 +182,7 @@ export function computePodcastLengthPlan(
   selectedFormat: PodcastFormat
 ): PodcastLengthPlan {
   const cleanOrientation = (customOrientation || '').trim();
-  const explicitMinutes = parseRequestedMinutesFromOrientation(cleanOrientation);
+  const explicitReq = parseRequestedMinutesFromOrientation(cleanOrientation);
   const asksExhaustive =
     selectedFormat === 'detailed' ||
     /(todo|literalmente|detallado|exhaustivo|a fondo|completo|profundo|minucioso|cada punto|sin resumir|extenso|largo|amplio)/i.test(
@@ -117,190 +193,181 @@ export function computePodcastLengthPlan(
       cleanOrientation
     );
 
-  // Si el usuario escribió un tiempo exacto en el cuadro de texto, este manda
-  if (explicitMinutes !== null) {
-    if (explicitMinutes <= 3) {
-      const targetWords = Math.max(180, Math.round(explicitMinutes * 145));
-      return {
-        durationMode: 'short',
-        minMinutes: Math.max(1, explicitMinutes - 0.5),
-        targetMinutes: explicitMinutes,
-        maxMinutes: explicitMinutes + 0.5,
-        minWords: Math.round(targetWords * 0.8),
-        targetWords,
-        actsCount: 1,
-        turnsPerActRange: [6, 9],
-        wordsPerTurnRange: [28, 45],
-        maxTokensPerAct: 2200,
-        defaultDurationLabel: `${explicitMinutes}:00 min`,
-        explicitMinutesRequested: explicitMinutes,
-      };
-    }
+  const buildDynamicPlanFromRange = (
+    mode: PodcastDuration,
+    minMinutes: number,
+    targetMinutes: number,
+    maxMinutes: number,
+    explicitMinutesRequested: number | null,
+    explicitRangeLabel: string | null
+  ): PodcastLengthPlan => {
+    const minWords = Math.max(90, Math.round(minMinutes * EFFECTIVE_SPANISH_TTS_WPM));
+    const targetWords = Math.max(minWords + 20, Math.round(targetMinutes * EFFECTIVE_SPANISH_TTS_WPM));
+    const maxWords = Math.max(targetWords + 20, Math.round(maxMinutes * EFFECTIVE_SPANISH_TTS_WPM));
+    const actsCount = targetWords <= 1150 ? 1 : Math.min(5, Math.max(2, Math.ceil(targetWords / 850)));
+    const wordsPerAct = Math.round(targetWords / actsCount);
 
-    if (explicitMinutes <= 7) {
-      const targetWords = Math.round(explicitMinutes * 145);
-      return {
-        durationMode: 'normal',
-        minMinutes: Math.max(3.5, explicitMinutes - 1),
-        targetMinutes: explicitMinutes,
-        maxMinutes: explicitMinutes + 1.5,
-        minWords: Math.round(targetWords * 0.82),
-        targetWords,
-        actsCount: 1,
-        turnsPerActRange: [14, 18],
-        wordsPerTurnRange: [45, 65],
-        maxTokensPerAct: 5000,
-        defaultDurationLabel: `${explicitMinutes}:00 min`,
-        explicitMinutesRequested: explicitMinutes,
-      };
-    }
+    const avgWordsPerTurn = mode === 'short' ? 32 : mode === 'normal' ? 48 : 68;
+    const midTurns = Math.max(5, Math.min(18, Math.round(wordsPerAct / avgWordsPerTurn)));
+    const turnsPerActRange: [number, number] = [Math.max(4, midTurns - 2), Math.min(20, midTurns + 2)];
+    const minTurnW = Math.max(18, Math.round((minWords / actsCount) / turnsPerActRange[1]));
+    const maxTurnW = Math.min(105, Math.max(minTurnW + 14, Math.round((maxWords / actsCount) / turnsPerActRange[0])));
+    const maxTokensPerAct = Math.min(4000, Math.max(900, Math.round(wordsPerAct * 2.35 + 260)));
 
-    const minMins = Math.max(8, explicitMinutes - 2);
-    const maxMins = Math.min(43, explicitMinutes + 3);
-    const targetWords = Math.round(explicitMinutes * 142);
-    const minWords = Math.round(minMins * 135);
-    const actsCount = Math.max(2, Math.min(4, Math.ceil(targetWords / 900)));
-    return {
-      durationMode: 'long',
-      minMinutes: minMins,
-      targetMinutes: explicitMinutes,
-      maxMinutes: maxMins,
-      minWords,
-      targetWords,
-      actsCount,
-      turnsPerActRange: [10, 14],
-      wordsPerTurnRange: [65, 100],
-      maxTokensPerAct: 3800,
-      defaultDurationLabel: `${explicitMinutes}:00 min`,
-      explicitMinutesRequested: explicitMinutes,
-    };
-  }
-
-  if (asksShort && selectedDuration !== 'long') {
-    return {
-      durationMode: 'short',
-      minMinutes: 1.3,
-      targetMinutes: 2,
-      maxMinutes: 2.5,
-      minWords: 185,
-      targetWords: 270,
-      actsCount: 1,
-      turnsPerActRange: [6, 8],
-      wordsPerTurnRange: [30, 45],
-      maxTokensPerAct: 2200,
-      defaultDurationLabel: '2:00 min',
-      explicitMinutesRequested: null,
-    };
-  }
-
-  if (selectedDuration === 'short') {
-    return {
-      durationMode: 'short',
-      minMinutes: 1.3,
-      targetMinutes: 2,
-      maxMinutes: 2.5,
-      minWords: 185,
-      targetWords: 270,
-      actsCount: 1,
-      turnsPerActRange: [6, 8],
-      wordsPerTurnRange: [30, 45],
-      maxTokensPerAct: 2200,
-      defaultDurationLabel: '2:00 min',
-      explicitMinutesRequested: null,
-    };
-  }
-
-  if (selectedDuration === 'long') {
-    let minMinutes = 11;
-    let targetMinutes = 16;
-    let maxMinutes = 24;
-    let actsCount = 3;
-
-    if (materialLength > 36000) {
-      minMinutes = 16;
-      targetMinutes = 22;
-      maxMinutes = 30;
-      actsCount = 3;
-    } else if (materialLength > 18000 || asksExhaustive) {
-      minMinutes = 13;
-      targetMinutes = 18;
-      maxMinutes = 25;
-      actsCount = 3;
-    }
-
-    const minWords = Math.round(minMinutes * 135);
-    const targetWords = Math.round(targetMinutes * 142);
+    const wholeMins = Math.floor(targetMinutes);
+    const remSecs = Math.round((targetMinutes - wholeMins) * 60);
+    const defaultDurationLabel = `${wholeMins}:${remSecs < 10 ? '0' : ''}${remSecs} min`;
 
     return {
-      durationMode: 'long',
+      durationMode: mode,
       minMinutes,
       targetMinutes,
       maxMinutes,
       minWords,
       targetWords,
+      maxWords,
       actsCount,
-      turnsPerActRange: [11, 15],
-      wordsPerTurnRange: [65, 100],
-      maxTokensPerAct: 3800,
-      defaultDurationLabel: `${targetMinutes}:00 min`,
-      explicitMinutesRequested: null,
+      turnsPerActRange,
+      wordsPerTurnRange: [minTurnW, maxTurnW],
+      maxTokensPerAct,
+      defaultDurationLabel,
+      explicitMinutesRequested,
+      explicitRangeLabel,
     };
+  };
+
+  if (explicitReq !== null) {
+    const mode: PodcastDuration =
+      explicitReq.targetMinutes <= 3 ? 'short' : explicitReq.targetMinutes <= 7.5 ? 'normal' : 'long';
+    return buildDynamicPlanFromRange(
+      mode,
+      explicitReq.minMinutes,
+      explicitReq.targetMinutes,
+      explicitReq.maxMinutes,
+      explicitReq.targetMinutes,
+      explicitReq.label
+    );
   }
 
-  // Normal (4–6 min)
-  return {
-    durationMode: 'normal',
-    minMinutes: 4,
-    targetMinutes: 5,
-    maxMinutes: 6.5,
-    minWords: 540,
-    targetWords: 750,
-    actsCount: 1,
-    turnsPerActRange: [14, 18],
-    wordsPerTurnRange: [45, 65],
-    maxTokensPerAct: 5000,
-    defaultDurationLabel: '5:00 min',
-    explicitMinutesRequested: null,
-  };
+  if (selectedDuration === 'short' || (asksShort && selectedDuration !== 'long')) {
+    return buildDynamicPlanFromRange('short', 1.0, 1.55, 1.95, null, null);
+  }
+
+  if (selectedDuration === 'long') {
+    let minMinutes = 10.5;
+    let targetMinutes = 14;
+    let maxMinutes = 22;
+
+    if (materialLength > 36000) {
+      minMinutes = 16;
+      targetMinutes = 22;
+      maxMinutes = 29.5;
+    } else if (materialLength > 18000 || asksExhaustive) {
+      minMinutes = 12;
+      targetMinutes = 17;
+      maxMinutes = 26;
+    }
+
+    return buildDynamicPlanFromRange('long', minMinutes, targetMinutes, maxMinutes, null, null);
+  }
+
+  // Normal (4–6 min estricto)
+  return buildDynamicPlanFromRange('normal', 4.1, 5.0, 5.85, null, null);
 }
 
 /**
- * Recorta el fragmento relevante del material de estudio para el acto indicado,
- * asegurando cobertura progresiva de todo el temario cuando el texto es extenso.
+ * Recorta determinísticamente cualquier exceso de turnos si el guion supera `plan.maxMinutes * 60`,
+ * conservando una despedida breve coherente para respetar estrictamente el intervalo seleccionado.
+ */
+export function enforcePodcastUpperBound(
+  turns: DialogueTurnDraft[],
+  plan: PodcastLengthPlan
+): DialogueTurnDraft[] {
+  if (!Array.isArray(turns) || turns.length <= 2) return turns || [];
+  const maxSecs = Math.max(45, Math.round(plan.maxMinutes * 60));
+  const currentSecs = computeDialogueDurationSecs(turns);
+  if (currentSecs <= maxSecs) return turns;
+
+  const closingTurn = turns[turns.length - 1];
+  const closingSecs = estimateTurnDurationSecs(closingTurn.text);
+  const budgetWithoutClosing = Math.max(30, maxSecs - Math.min(closingSecs, 18));
+
+  const kept: DialogueTurnDraft[] = [];
+  let acc = 0;
+  for (let i = 0; i < turns.length - 1; i++) {
+    const dur = estimateTurnDurationSecs(turns[i].text);
+    if (acc + dur <= budgetWithoutClosing || kept.length < 2) {
+      kept.push(turns[i]);
+      acc += dur;
+    } else {
+      break;
+    }
+  }
+
+  // Si el último turno original es demasiado largo, recortarlo suavemente a una oración de cierre
+  if (acc + closingSecs <= maxSecs) {
+    kept.push(closingTurn);
+  } else {
+    const closingSentences = closingTurn.text.match(/[^.!?]+[.!?]+/g);
+    const shortClosing = closingSentences?.[closingSentences.length - 1]?.trim() ||
+      'Con esto cerramos este repaso esencial.';
+    kept.push({ speaker: getNextPodcastSpeaker(kept[kept.length - 1]?.speaker), text: shortClosing });
+  }
+  return kept;
+}
+
+/**
+ * Recorta el material del acto asegurando cobertura estratificada (inicio, centro y final)
+ * en episodios de un solo acto y cobertura continua sin huecos en episodios multi-acto.
  */
 export function sliceMaterialForAct(fullMaterial: string, actIndex: number, actsCount: number): string {
   const clean = (fullMaterial || '').trim();
   if (!clean) return '';
-  const maxSliceChars = actsCount >= 4 ? 5200 : actsCount >= 2 ? 6800 : 12000;
-  if (actsCount <= 1 || clean.length <= maxSliceChars) {
-    return clean.slice(0, maxSliceChars);
+  const maxSliceChars = actsCount >= 4 ? 5600 : actsCount >= 2 ? 7500 : 12000;
+  if (clean.length <= maxSliceChars) return clean;
+
+  if (actsCount <= 1) {
+    const head = Math.floor(maxSliceChars * 0.4);
+    const mid = Math.floor(maxSliceChars * 0.3);
+    const tail = maxSliceChars - head - mid;
+    const midStart = Math.max(head, Math.floor((clean.length - mid) / 2));
+    return [
+      clean.slice(0, head).trim(),
+      clean.slice(midStart, midStart + mid).trim(),
+      clean.slice(clean.length - tail).trim(),
+    ].join('\n\n[...]\n\n');
   }
 
   const chunkSpan = Math.ceil(clean.length / actsCount);
-  const overlap = Math.min(700, Math.round(chunkSpan * 0.15));
+  const overlap = Math.min(500, Math.round(chunkSpan * 0.12));
   const rawStart = Math.max(0, actIndex * chunkSpan - (actIndex > 0 ? overlap : 0));
   const rawEnd = Math.min(clean.length, (actIndex + 1) * chunkSpan + (actIndex < actsCount - 1 ? overlap : 0));
-  return clean.slice(rawStart, Math.min(rawStart + maxSliceChars, rawEnd));
+  const section = clean.slice(rawStart, rawEnd);
+  if (section.length <= maxSliceChars) return section;
+
+  const partA = Math.floor(maxSliceChars * 0.52);
+  const partB = maxSliceChars - partA;
+  return `${section.slice(0, partA).trim()}\n\n[...]\n\n${section.slice(section.length - partB).trim()}`;
 }
 
 function buildFormatDirective(selectedFormat: PodcastFormat, durationMode: PodcastDuration): string {
   const depthHint =
     durationMode === 'long'
-      ? 'Desarrollo profundo multi-acto con ejemplos reales, analogías, mecanismos paso a paso y conexión exhaustiva de subtemas.'
+      ? 'Desarrollo profundo multi-acto con ejemplos aplicados, analogías claras, mecanismos paso a paso y conexión de subtemas.'
       : durationMode === 'short'
-      ? 'Síntesis condensada, directa y sin rodeos.'
+      ? 'Síntesis condensada, ágil y directa al núcleo.'
       : 'Conversación pedagógica equilibrada con ejemplos concretos.';
 
   switch (selectedFormat) {
     case 'brief':
       return `FORMATO: BREVE (SÍNTESIS DIRECTA) — ${depthHint}
-- Foco: Definiciones fundamentales, ideas nucleares y conclusiones prácticas sin paja.`;
+- Foco: Definiciones fundamentales, ideas nucleares y conclusiones prácticas sin relleno.`;
     case 'critique':
       return `FORMATO: CRÍTICA Y EVALUACIÓN EXPERTA — ${depthHint}
 - Foco: Puntos fuertes del material, trampas conceptuales habituales en exámenes, sesgos y dominio práctico.`;
     case 'debate':
       return `FORMATO: DEBATE REFLEXIVO — ${depthHint}
-- Foco: Sofia y Alex contrastan enfoques (teoría vs práctica, ventajas vs limitaciones), se cuestionan cordialmente y sintetizan conclusiones.`;
+- Foco: Sofía y Mateo contrastan enfoques (teoría vs práctica, ventajas vs limitaciones), se cuestionan con rigor cordial y sintetizan conclusiones.`;
     case 'detailed':
     default:
       return `FORMATO: INFORMACIÓN DETALLADA — ${depthHint}
@@ -310,45 +377,50 @@ function buildFormatDirective(selectedFormat: PodcastFormat, durationMode: Podca
 
 function buildOrientationBlock(customOrientation: string): string {
   if (!customOrientation) return '';
-  return `MANDATO PRIORITARIO DEL USUARIO (OBLIGATORIO — MANDA SOBRE TODO EL GUION):
-El estudiante escribió explícitamente estas instrucciones en el cuadro de texto:
+  return `MANDATO PRIORITARIO DEL USUARIO (OBLIGATORIO):
 """
 ${customOrientation}
 """
-REGLA DE OBEDIENCIA ESTRICTA:
-1. Cada decisión de tono, enfoque temático, ejemplos, énfasis o exclusiones debe obedecer literalmente esta petición.
-2. Si el usuario pidió enfocarse en ciertos subtemas, casos prácticos, preguntas de examen o estilo narrativo, dedícales el protagonismo principal del diálogo.
-3. Si el usuario especificó extensión o duración en su texto, respeta esa extensión al pie de la letra.`;
+Obedece literalmente el tono, enfoque temático, ejemplos o exclusiones solicitadas.`;
 }
 
 function buildPreviousEpisodeDirective(previousPodcast?: PodcastEpisode): string {
   if (!previousPodcast) return '';
   const prevTitle = previousPodcast.title || '';
-  const prevFirstSpeaker = previousPodcast.dialogue?.[0]?.speaker || 'Sofia';
+  const prevFirstSpeaker = previousPodcast.dialogue?.[0]?.speaker || 'Sofía';
+  const nextOpener = getNextPodcastSpeaker(prevFirstSpeaker);
   const prevFirstLine = previousPodcast.dialogue?.[0]?.text || '';
-  const prevSample = previousPodcast.dialogue?.slice(0, 3).map((d) => `${d.speaker}: "${d.text}"`).join(' | ') || '';
 
-  return `REGLA DE NO REPETICIÓN RESPECTO AL EPISODIO PREVIO ("${prevTitle}"):
-- Antes comenzó ${prevFirstSpeaker} diciendo: "${prevFirstLine}". Muestra previa: ${prevSample}
-- PROHIBIDO repetir la misma apertura, ejemplos, analogías o secuencia. Empieza con ${prevFirstSpeaker === 'Sofia' ? 'Alex' : 'Sofia'} o entra 'in medias res' con un caso o pregunta nueva.`;
+  return `NO REPETICIÓN RESPECTO AL EPISODIO PREVIO ("${prevTitle}"):
+- Antes comenzó ${prevFirstSpeaker} diciendo: "${prevFirstLine.slice(0, 140)}".
+- Empieza ahora con ${nextOpener} usando una apertura, ejemplo y secuencia diferentes.`;
 }
 
 export function buildPodcastActPrompts(
   ctx: PodcastPromptBuildContext,
   actIndex: number,
-  priorTurns: DialogueTurnDraft[]
+  priorTurns: DialogueTurnDraft[],
+  budgetOverride?: { remainingWords?: number; remainingActs?: number }
 ): { systemPrompt: string; userPrompt: string } {
   const { title, category, fullMaterial, selectedFormat, plan, customOrientation, translationDirective, previousPodcast, openingStyle } = ctx;
   const actsCount = plan.actsCount;
   const isFirstAct = actIndex === 0;
   const isFinalAct = actIndex === actsCount - 1;
+  const remainingActs = budgetOverride?.remainingActs ?? Math.max(1, actsCount - actIndex);
+  const defaultActWords = Math.round(plan.targetWords / actsCount);
+  const targetActWords = budgetOverride?.remainingWords
+    ? Math.max(120, Math.round(budgetOverride.remainingWords / remainingActs))
+    : defaultActWords;
+
   const [minTurns, maxTurns] = plan.turnsPerActRange;
   const [minTurnWords, maxTurnWords] = plan.wordsPerTurnRange;
-  const targetActWords = Math.round(plan.targetWords / actsCount);
-  const actMaterial = sliceMaterialForAct(fullMaterial, actIndex, actsCount);
 
   const lastTurn = priorTurns[priorTurns.length - 1];
-  const nextSpeaker = lastTurn?.speaker === 'Sofia' ? 'Alex' : 'Sofia';
+  const prevFirst = previousPodcast?.dialogue?.[0]?.speaker;
+  const firstSpeaker: 'Sofía' | 'Mateo' = isFirstAct
+    ? (prevFirst ? getNextPodcastSpeaker(prevFirst) : 'Sofía')
+    : getNextPodcastSpeaker(lastTurn?.speaker);
+
   const recentTranscript = priorTurns
     .slice(-4)
     .map((t) => `${t.speaker}: "${t.text}"`)
@@ -361,31 +433,36 @@ export function buildPodcastActPrompts(
   const actMission =
     actsCount === 1
       ? `MISIÓN DEL EPISODIO COMPLETO (${plan.durationMode === 'short' ? 'CORTO' : 'NORMAL'}):
-- Objetivo de duración real: ${plan.minMinutes} a ${plan.maxMinutes} minutos (~${plan.targetWords} palabras reales, mínimo ${plan.minWords} palabras).
-- Genera entre ${minTurns} y ${maxTurns} intervenciones en total.
-- Extensión de CADA intervención: entre ${minTurnWords} y ${maxTurnWords} palabras (${plan.durationMode === 'short' ? 'frases concisas y directas al núcleo' : 'desarrollo conversacional claro con ejemplos'}).
+- Duración real ESTRICTA: entre ${plan.minMinutes} y ${plan.maxMinutes} minutos (mínimo ${plan.minWords} palabras, objetivo ${plan.targetWords} palabras, MÁXIMO ${plan.maxWords} palabras).
+- Genera entre ${minTurns} y ${maxTurns} turnos de conversación alternando intervenciones naturales (algunas breves reactivas y otras explicativas, entre ${minTurnWords} y ${maxTurnWords} palabras en promedio).
 - Apertura sugerida: ${openingStyle}
-- Cierra el episodio con una síntesis memorables al final.`
+- Cierra con una síntesis breve y memorable.`
       : isFirstAct
-      ? `MISIÓN DEL ACTO 1 DE ${actsCount} (APERTURA E INMERSIÓN PROFUNDA — EPISODIO LARGO DE ${plan.targetMinutes} MIN):
-- Este es SOLO el Acto 1 de un episodio largo dividido en ${actsCount} actos.
-- Extensión OBLIGATORIA de este Acto 1: genera entre ${minTurns} y ${maxTurns} intervenciones largas (~${targetActWords} palabras solo en este acto).
-- CADA intervención DEBE tener entre ${minTurnWords} y ${maxTurnWords} palabras: prohíbe turnos cortos de 1–2 líneas. Expliquen mecanismos paso a paso, ejemplos y analogías detalladas.
+      ? `MISIÓN DEL ACTO 1 DE ${actsCount} (APERTURA — OBJETIVO TOTAL ${plan.targetMinutes} MIN):
+- Genera entre ${minTurns} y ${maxTurns} intervenciones naturales (~${targetActWords} palabras en este acto, promedio ${minTurnWords}–${maxTurnWords} palabras).
 - Apertura sugerida: ${openingStyle}
-- PROHIBIDO DESPEDIRSE O CONCLUIR EL EPISODIO EN ESTE ACTO: termina este bloque dejando un puente natural abierto hacia la siguiente parte del tema.`
+- PROHIBIDO despedirse en este acto: termina abriendo un puente natural hacia el siguiente tema.`
       : isFinalAct
-      ? `MISIÓN DEL ACTO ${actIndex + 1} DE ${actsCount} (SÍNTESIS AVANZADA, MATICES Y CIERRE — EPISODIO LARGO DE ${plan.targetMinutes} MIN):
-- CONTINÚA exactamente donde terminó el acto previo (empieza hablando ${nextSpeaker}). NO vuelvas a saludar ni repetir la introducción ni reexplicar lo ya dicho.
-- Extensión OBLIGATORIA de este Acto final: genera entre ${minTurns} y ${maxTurns} intervenciones extensas (~${targetActWords} palabras).
-- CADA intervención DEBE tener entre ${minTurnWords} y ${maxTurnWords} palabras: profundiza los temas finales del bloque, aborda errores frecuentes o preguntas trampa y realiza un cierre sólido del episodio.`
-      : `MISIÓN DEL ACTO ${actIndex + 1} DE ${actsCount} (DESARROLLO PROFUNDO Y CASOS PRÁCTICOS — EPISODIO LARGO DE ${plan.targetMinutes} MIN):
-- CONTINÚA exactamente la conversación previa (empieza hablando ${nextSpeaker}). PROHIBIDO volver a saludar, repetir introducciones o resumir el principio.
-- Extensión OBLIGATORIA de este Acto intermedio: genera entre ${minTurns} y ${maxTurns} intervenciones extensas (~${targetActWords} palabras).
-- CADA intervención DEBE tener entre ${minTurnWords} y ${maxTurnWords} palabras: desglosa a fondo los conceptos asignados a esta sección con ejemplos aplicados, contrastes y preguntas mutuas.
-- PROHIBIDO DESPEDIRSE O CERRAR EL EPISODIO AQUÍ: deja el hilo listo para continuar en el Acto ${actIndex + 2}.`;
+      ? `MISIÓN DEL ACTO ${actIndex + 1} DE ${actsCount} (CIERRE — OBJETIVO RESTANTE ~${targetActWords} PALABRAS):
+- Continúa directamente hablando ${firstSpeaker}, SIN volver a saludar ni repetir lo ya explicado.
+- Genera ~${targetActWords} palabras (${minTurns}–${maxTurns} intervenciones) cubriendo los últimos conceptos, errores frecuentes y una despedida breve y natural.`
+      : `MISIÓN DEL ACTO ${actIndex + 1} DE ${actsCount} (DESARROLLO — OBJETIVO ~${targetActWords} PALABRAS):
+- Continúa directamente hablando ${firstSpeaker}, SIN saludar ni resumir el inicio.
+- Genera entre ${minTurns} y ${maxTurns} intervenciones (~${targetActWords} palabras) profundizando los conceptos de esta sección.
+- PROHIBIDO despedirse aquí: deja el hilo abierto al Acto ${actIndex + 2}.`;
 
-  const systemPrompt = `Eres el guionista principal del podcast educativo Contrareloj Review (locutores: Sofia y Alex).
-Genera un guion conversacional 100% en español hablado natural, riguroso y pedagógico.
+  const actMaterial = sliceMaterialForAct(fullMaterial, actIndex, actsCount);
+
+  const systemPrompt = `Eres el guionista principal del podcast educativo ContraReloj Review.
+Locutores con roles complementarios:
+- Sofía: conduce el ritmo, hace preguntas inteligentes y traduce ideas complejas en ejemplos claros.
+- Mateo: aporta rigor técnico, precisa mecanismos, cifras y contrasta matices o trampas de examen.
+
+FIDELIDAD Y NATURALIDAD:
+- Basa todos los hechos, cifras, definiciones y mecanismos ESTRICTAMENTE en el material proporcionado; no inventes datos ajenos.
+- PROHIBIDO incluir metadatos administrativos (portadas, docentes, créditos, códigos de asignatura, bibliografía, números de diapositiva/página).
+- PROHIBIDO usar muletillas artificiales ("¡Qué excelente pregunta!", "¡Totalmente de acuerdo!", "¡Exacto, Sofía!", "Es fascinante...").
+- Mantén un ritmo conversacional humano: combina réplicas breves con explicaciones profundas.
 
 ${orientationBlock ? orientationBlock + '\n\n' : ''}${actMission}
 
@@ -395,30 +472,26 @@ ${prevDirective ? prevDirective + '\n\n' : ''}${translationDirective}
 
 ${PODCAST_SPOKEN_SCRIPT_RULES}
 
-RESPONDE ÚNICAMENTE con JSON válido con esta estructura exacta:
+RESPONDE ÚNICAMENTE con JSON válido:
 {
   "podcast": {
     "title": "Repaso: ${title}",
     "duration": "${plan.defaultDurationLabel}",
     "dialogue": [
-      { "speaker": "${isFirstAct ? 'Sofia' : nextSpeaker}", "text": "..." }
+      { "speaker": "${firstSpeaker}", "text": "..." }
     ]
   }
 }`;
 
   const continuationContext = !isFirstAct && recentTranscript
-    ? `\nÚLTIMAS INTERVENCIONES DEL ACTO ANTERIOR (continúa de inmediato desde aquí con ${nextSpeaker}):\n${recentTranscript}\n`
+    ? `\nÚLTIMAS INTERVENCIONES (continúa desde aquí con ${firstSpeaker}):\n${recentTranscript}\n`
     : '';
 
-  const orientationReminder = customOrientation
-    ? `\nINSTRUCCIÓN OBLIGATORIA DEL USUARIO A CUMPLIR SIN EXCEPCIÓN:\n"${customOrientation}"\n`
-    : '';
-
-  const userPrompt = `Tema del kit: "${title}" (${category}) | Modo de duración: "${plan.durationMode}" (objetivo total episodio: ~${plan.targetMinutes} min, ~${plan.targetWords} palabras) | Formato: "${selectedFormat}" | Parte ${actIndex + 1}/${actsCount}.${orientationReminder}${continuationContext}
-MATERIAL DE ESTUDIO ASIGNADO PARA ESTA PARTE (${actMaterial.length} caracteres):
+  const userPrompt = `Tema: "${title}" (${category}) | Rango estricto: ${plan.minMinutes}–${plan.maxMinutes} min (${plan.minWords}–${plan.maxWords} palabras totales) | Parte ${actIndex + 1}/${actsCount}.${continuationContext}
+MATERIAL DE ESTUDIO (${actMaterial.length} caracteres):
 ${actMaterial}
-${orientationReminder}
-Redacta ahora la parte ${actIndex + 1}/${actsCount} en JSON con ${minTurns}–${maxTurns} turnos de ${minTurnWords}–${maxTurnWords} palabras cada uno (~${targetActWords} palabras en total en esta respuesta):`;
+
+Redacta la parte ${actIndex + 1}/${actsCount} en JSON apuntando a ~${targetActWords} palabras:`;
 
   return { systemPrompt, userPrompt };
 }
@@ -431,16 +504,21 @@ export function buildDeficitContinuationPrompts(
   continuationIndex: number
 ): { systemPrompt: string; userPrompt: string } {
   const { title, category, fullMaterial, selectedFormat, plan, customOrientation, translationDirective } = ctx;
-  const remainingWords = Math.max(320, Math.min(900, plan.minWords - currentWords + 180));
-  const targetTurns = Math.max(6, Math.min(12, Math.round(remainingWords / 75)));
+  const maxAddableWords = Math.max(60, plan.maxWords - currentWords);
+  const desiredDeficit = Math.max(60, plan.targetWords - currentWords);
+  const remainingWords = Math.min(maxAddableWords, Math.min(850, desiredDeficit));
+  const avgTurnWords = plan.durationMode === 'short' ? 30 : plan.durationMode === 'normal' ? 48 : 65;
+  const targetTurns = Math.max(3, Math.min(12, Math.round(remainingWords / avgTurnWords)));
+  const minTurnW = Math.max(18, Math.round((remainingWords / (targetTurns + 1)) * 0.78));
+  const maxTurnW = Math.min(95, Math.max(minTurnW + 12, Math.round((remainingWords / targetTurns) * 1.18)));
+
   const lastTurn = currentDialogue[currentDialogue.length - 1];
-  const nextSpeaker = lastTurn?.speaker === 'Sofia' ? 'Alex' : 'Sofia';
+  const nextSpeaker = getNextPodcastSpeaker(lastTurn?.speaker);
   const recentTranscript = currentDialogue
     .slice(-4)
     .map((t) => `${t.speaker}: "${t.text}"`)
     .join('\n');
 
-  // Elegir una ventana distinta del material para no repetir conceptos previos
   const sliceOffset = Math.min(
     Math.max(0, fullMaterial.length - 6200),
     Math.round((fullMaterial.length * ((continuationIndex % 3) + 1)) / 4)
@@ -448,14 +526,14 @@ export function buildDeficitContinuationPrompts(
   const focusSlice = fullMaterial.slice(sliceOffset, sliceOffset + 6200);
   const orientationBlock = buildOrientationBlock(customOrientation);
 
-  const systemPrompt = `Eres el guionista principal del podcast Contrareloj Review (Sofia y Alex).
-El borrador actual solo alcanza ${Math.round(currentSecs / 60)} min (${currentWords} palabras), muy por debajo del mínimo pedido de ${plan.minMinutes} min (${plan.minWords} palabras).
-Tu tarea es redactar una CONTINUACIÓN INMEDIATA que amplíe la profundidad del episodio SIN repetir lo ya conversado y cumpliendo todas las instrucciones del usuario.
+  const systemPrompt = `Eres el guionista principal del podcast ContraReloj Review (locutores: Sofía y Mateo).
+El borrador actual suma ${Math.round(currentSecs)} s (${currentWords} palabras), por debajo del mínimo pedido de ${plan.minMinutes} min (${plan.minWords} palabras).
+Redacta una CONTINUACIÓN INMEDIATA SIN pasarte del máximo de ${plan.maxMinutes} min (${plan.maxWords} palabras totales).
 
 ${orientationBlock ? orientationBlock + '\n\n' : ''}REGLAS DE CONTINUACIÓN:
 - Empieza hablando ${nextSpeaker}, retomando el hilo sin saludos ni re-presentaciones.
-- Genera entre ${targetTurns} y ${targetTurns + 3} intervenciones sustanciales (75 a 120 palabras cada una, aportando ~${remainingWords} palabras nuevas).
-- Profundiza detalles técnicos pendientes del material, compara conceptos clave, plantea ejemplos o preguntas tipo examen y cierra con fluidez.
+- Genera exactamente entre ${targetTurns} y ${targetTurns + 1} intervenciones (${minTurnW} a ${maxTurnW} palabras cada una, aportando ~${remainingWords} palabras nuevas).
+- NO repitas lo ya explicado ni uses muletillas robóticas. Cierra con una despedida breve y natural al final.
 - Formato activo: ${selectedFormat}.
 
 ${translationDirective}
@@ -473,14 +551,13 @@ Responde ÚNICAMENTE con JSON válido:
 }`;
 
   const userPrompt = `Tema: "${title}" (${category}).
-${customOrientation ? `INSTRUCCIÓN OBLIGATORIA DEL USUARIO:\n"${customOrientation}"\n` : ''}
 ÚLTIMAS LÍNEAS YA GRABADAS (continúa justo después sin repetir nada):
 ${recentTranscript}
 
-MATERIAL PARA SEGUIR PROFUNDIZANDO:
+MATERIAL PENDIENTE:
 ${focusSlice}
 
-Genera las ${targetTurns}–${targetTurns + 3} nuevas intervenciones extensas (~${remainingWords} palabras nuevas) en JSON:`;
+Genera ${targetTurns}–${targetTurns + 1} nuevas intervenciones (~${remainingWords} palabras nuevas) en JSON:`;
 
   return { systemPrompt, userPrompt };
 }

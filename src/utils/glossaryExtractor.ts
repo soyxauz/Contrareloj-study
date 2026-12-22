@@ -52,24 +52,55 @@ const EXCLUDED_TERMS = new Set([
   'estudio', 'estudios', 'metodo', 'método', 'tecnica', 'técnica',
   'objetivo', 'objetivos', 'aspectos clave', 'puntos clave',
   'pregunta', 'preguntas', 'respuesta', 'respuestas',
+  // Sustantivos abstractos y palabras genéricas cotidianas del español (NUNCA conceptos clave)
+  'necesidad', 'necesidades', 'importancia', 'relevancia', 'caracteristica', 'caracteristicas',
+  'diferencia', 'diferencias', 'similitud', 'similitudes', 'funcion', 'funciones',
+  'elemento', 'elementos', 'factor', 'factores', 'criterio', 'criterios',
+  'condicion', 'condiciones', 'requisito', 'requisitos', 'alcance', 'finalidad', 'proposito',
+  'ventaja', 'ventajas', 'desventaja', 'desventajas', 'beneficio', 'beneficios',
+  'causa', 'causas', 'consecuencia', 'consecuencias', 'origen', 'contexto',
+  'proceso', 'procesos', 'etapa', 'etapas', 'fase', 'fases', 'motivo', 'motivos',
+  'razon', 'razones', 'problema', 'problemas', 'solucion', 'soluciones',
+  'limite', 'limites', 'base', 'bases', 'papel', 'rol', 'uso', 'usos',
+  'valor', 'valores', 'cambio', 'cambios', 'riesgo', 'riesgos', 'impacto',
+  'aplicacion', 'aplicaciones', 'desarrollo', 'naturaleza', 'caracter', 'sentido',
+  'marco', 'relacion', 'relaciones', 'estructura', 'estructuras', 'sistema', 'sistemas',
+  'principio', 'principios', 'concepto', 'conceptos', 'aspecto', 'aspectos',
+  'detalle', 'detalles', 'efecto', 'efectos', 'forma', 'formas', 'manera', 'modo',
+  'nivel', 'niveles', 'grado', 'tipo', 'tipos', 'clase', 'grupo', 'parte', 'partes',
+  'punto', 'puntos', 'area', 'campo', 'ambito', 'medio', 'fin', 'fines', 'meta', 'metas',
+  'regla', 'reglas', 'hecho', 'hechos', 'dato', 'datos', 'cifra', 'cifras',
+  'tiempo', 'espacio', 'lugar', 'persona', 'personas', 'sujeto', 'objeto',
+  'condiciones generales', 'informacion general', 'aspecto clave', 'punto clave',
   'caso', 'casos', 'caso clinico', 'caso clínico', 'casos clinicos', 'casos clínicos',
 ]);
 
+function normalizeTermKey(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const NORMALIZED_EXCLUDED_TERMS = new Set(Array.from(EXCLUDED_TERMS, t => normalizeTermKey(t)));
+
 /**
- * Valida si un término califica como concepto real para resaltar en Thea.
+ * Valida si un término califica como concepto académico real (descarta palabras cotidianas como "necesidad").
  */
-function isValidConceptTerm(term: string): boolean {
+function isValidConceptTerm(term: string, source: 'flashcard' | 'guide' = 'guide'): boolean {
   const clean = term.trim().replace(/^[:\s\-\–—*•#]+|[:\s\-\–—*•#]+$/g, '');
-  const lower = clean.toLowerCase();
+  const norm = normalizeTermKey(clean);
 
   if (clean.length < 3 || clean.length > 50) return false;
-  if (EXCLUDED_TERMS.has(lower)) return false;
+  if (NORMALIZED_EXCLUDED_TERMS.has(norm)) return false;
 
   // No debe terminar en conectores colgantes ni dos puntos
   if (/(?:\s+(?:de|del|en|y|o|con|sin|por|para|a)|[:;.,-])$/i.test(clean)) return false;
 
   // No debe ser una etiqueta de paso o numeración
-  if (/^(?:paso|punto|seccion|sección|capitulo|capítulo|figura|imagen)\s+/i.test(clean)) return false;
+  if (/^(?:paso|punto|seccion|capitulo|figura|imagen|diapositiva|pagina)\s+/i.test(norm)) return false;
 
   // Si es una sola palabra:
   const words = clean.split(/\s+/);
@@ -78,8 +109,12 @@ function isValidConceptTerm(term: string): boolean {
     if (clean.length < 4 && !/^[A-Z0-9-]{2,5}$/.test(clean)) {
       return false;
     }
-    // Palabras genéricas en español de una sola palabra que no constituyen concepto
-    if (/^(?:caso|dosis|forma|medio|mayor|menor|total|parte|nivel|grado|grupo|clase|efecto|tiempo|salud|enfermedad|vida|fuerza|resistencia|carga|flato|ruido|ruidos)$/i.test(clean)) {
+    // Palabras genéricas en español de una sola palabra que no constituyen concepto disciplinar
+    if (/^(?:caso|dosis|forma|medio|mayor|menor|total|parte|nivel|grado|grupo|clase|efecto|tiempo|salud|enfermedad|vida|fuerza|resistencia|carga|flato|ruido|ruidos|necesidad|importancia|funcion|objetivo|motivo|razon|factor|criterio|elemento|proceso|cambio|riesgo|impacto|origen|alcance|limite|valor|uso|rol|papel|fin|meta|modo|dato|hecho)$/i.test(norm)) {
+      return false;
+    }
+    // Para términos extraídos heurísticamente de la guía, exigir especificidad mínima (evitar palabras sueltas triviales)
+    if (source === 'guide' && clean.length < 7 && !/^[A-Z0-9-]{2,6}$/.test(clean)) {
       return false;
     }
   }
@@ -156,10 +191,10 @@ export function extractGlossaryConcepts(kit: StudyKit, markdownText?: string): G
       if (card.type === 'question' || /^\s*[¿?]/.test(rawTerm) || /\?\s*$/.test(rawTerm)) continue;
 
       const cleanTerm = rawTerm.replace(/^[#*_\s]+|[#*_\s:]+$/g, '').trim();
-      if (!isValidConceptTerm(cleanTerm)) continue;
+      if (!isValidConceptTerm(cleanTerm, 'flashcard')) continue;
       if (rawDef.length < 10) continue;
 
-      const lower = cleanTerm.toLowerCase();
+      const lower = normalizeTermKey(cleanTerm);
       if (!map.has(lower)) {
         const accurateDef = getAccurateDefinitionSync(cleanTerm, cleanDefinitionSentence(rawDef));
         map.set(lower, {
@@ -174,19 +209,15 @@ export function extractGlossaryConcepts(kit: StudyKit, markdownText?: string): G
   // 2. Extraer de la Guía de Estudio en Markdown
   const text = markdownText || kit.studyGuideMarkdown || '';
   if (text) {
-    // Patrón A: Viñetas o citas con negrita (dos puntos adentro o afuera de los asteriscos)
-    // Ejemplos Thea:
-    // "* **Zona de Fuerza:** 1 a 5 repeticiones..."
-    // "- **Tensión Mecánica**: Predomina con cargas altas..."
-    // "> **Principio de Henneman:** Las unidades motoras..."
-    const bulletOrQuoteRegex = /(?:^|\n)\s*[-*•>]+\s+\*\*([A-Za-z0-9ÁÉÍÓÚáéíóúñÑüÜ\s/(),.-]{3,45}?)(?::\*\*|\*\*[:\s—–-])\s*([^\n]+)/g;
+    // Patrón A: Viñetas o citas con negrita y delimitador definicional EXPLÍCITO (SIN espacio suelto, evita "* **Necesidad** de...")
+    const bulletOrQuoteRegex = /(?:^|\n)\s*[-*•>]+\s+\*\*([A-Za-z0-9ÁÉÍÓÚáéíóúñÑüÜ\s/(),.-]{3,45}?)(?::\*\*|\*\*\s*:|\*\*\s+[—–-]\s+)\s*([^\n]+)/g;
     let match: RegExpExecArray | null;
     while ((match = bulletOrQuoteRegex.exec(text)) !== null) {
       const cleanTerm = match[1].trim().replace(/^[:\s\-]+|[:\s\-]+$/g, '');
       const rawDef = match[2].trim();
 
-      if (isValidConceptTerm(cleanTerm) && rawDef.length >= 15) {
-        const lower = cleanTerm.toLowerCase();
+      if (isValidConceptTerm(cleanTerm, 'guide') && rawDef.length >= 15) {
+        const lower = normalizeTermKey(cleanTerm);
         if (!map.has(lower)) {
           const accurateDef = getAccurateDefinitionSync(cleanTerm, cleanDefinitionSentence(rawDef));
           map.set(lower, {
@@ -204,8 +235,8 @@ export function extractGlossaryConcepts(kit: StudyKit, markdownText?: string): G
       const cleanTerm = match[1].trim().replace(/^[:\s\-]+|[:\s\-]+$/g, '');
       const rawDef = match[2].trim();
 
-      if (isValidConceptTerm(cleanTerm) && rawDef.length >= 15) {
-        const lower = cleanTerm.toLowerCase();
+      if (isValidConceptTerm(cleanTerm, 'guide') && rawDef.length >= 15) {
+        const lower = normalizeTermKey(cleanTerm);
         if (!map.has(lower)) {
           const accurateDef = getAccurateDefinitionSync(cleanTerm, cleanDefinitionSentence(rawDef));
           map.set(lower, {
@@ -218,8 +249,17 @@ export function extractGlossaryConcepts(kit: StudyKit, markdownText?: string): G
     }
   }
 
-  // Ordenar por longitud de término descendente para que "Continuo de Repeticiones" se evalúe antes que "Repeticiones"
-  return Array.from(map.values()).sort((a, b) => b.term.length - a.term.length);
+  // Priorizar flashcards > términos compuestos de la guía y limitar a 24 conceptos más valiosos
+  return Array.from(map.values())
+    .sort((a, b) => {
+      if (a.source !== b.source) return a.source === 'flashcard' ? -1 : 1;
+      const aWords = a.term.split(/\s+/).length;
+      const bWords = b.term.split(/\s+/).length;
+      if (aWords !== bWords) return bWords - aWords;
+      return b.term.length - a.term.length;
+    })
+    .slice(0, 24)
+    .sort((a, b) => b.term.length - a.term.length);
 }
 
 /**

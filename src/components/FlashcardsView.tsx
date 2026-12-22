@@ -18,6 +18,7 @@ import { TermBuilderGame } from './flashcards/games/TermBuilderGame';
 import { GuessTheTermGame } from './flashcards/games/GuessTheTermGame';
 import { gameAudio } from './flashcards/games/gameAudio';
 import { cleanConceptDefinition, cleanConceptTerm } from './flashcards/flashcardSanitizer';
+import { filterCompliantQuestions } from '../utils/questionValidator';
 
 interface FlashcardsViewProps {
   kit: StudyKit;
@@ -27,7 +28,8 @@ interface FlashcardsViewProps {
 
 type MainTab = 'lista' | 'mazo' | 'juegos';
 
-const getCardTerm = (c: Flashcard): string => cleanConceptTerm(c.term || (c as any).frontText || '');
+const getCardTerm = (c: Flashcard): string =>
+  cleanConceptTerm(c.term || (c as any).frontText || '', c.type === 'question');
 const getCardDef = (c: Flashcard): string => cleanConceptDefinition(c.definition || (c as any).backText || '');
 
 export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
@@ -63,7 +65,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
       const extracted: Flashcard[] = [];
       const seen = new Set<string>();
 
-      kit.questions.forEach(q => {
+      filterCompliantQuestions(kit.questions).forEach(q => {
         if (q.matchingPairs && Array.isArray(q.matchingPairs)) {
           q.matchingPairs.forEach(p => {
             const t = cleanConceptTerm(p.term || '');
@@ -104,7 +106,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     const map = savedProgress?.masteryMap;
     return rawCards.map(c => ({
       ...c,
-      term: cleanConceptTerm(getCardTerm(c)),
+      term: getCardTerm(c),
       definition: cleanConceptDefinition(getCardDef(c)),
       mastery: getCardMastery(c, map),
     }));

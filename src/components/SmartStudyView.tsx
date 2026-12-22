@@ -1435,14 +1435,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     [rawDocumentSections, kit.sectionTitles]
   );
 
-  const lastSectionTitleAttemptRef = useRef<Map<string, number>>(new Map());
+  const sectionTitleAttemptsRef = useRef<Map<string, { lastAt: number; count: number }>>(new Map());
   useEffect(() => {
     if (!kit?.id || !onUpdateKit || rawDocumentSections.length <= 1) return;
     if (!hasDuplicateOrGenericSectionTitles(rawDocumentSections, kit.sectionTitles)) return;
     const now = Date.now();
-    const lastAttempt = lastSectionTitleAttemptRef.current.get(kit.id) || 0;
-    if (now - lastAttempt < 25000) return;
-    lastSectionTitleAttemptRef.current.set(kit.id, now);
+    const record = sectionTitleAttemptsRef.current.get(kit.id) || { lastAt: 0, count: 0 };
+    if (record.count >= 2 || now - record.lastAt < 25000) return;
+    sectionTitleAttemptsRef.current.set(kit.id, { lastAt: now, count: record.count + 1 });
     let cancelled = false;
     void generateSectionTitlesWithAI(rawDocumentSections, kit.title)
       .then(titles => {
@@ -1459,7 +1459,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     return () => {
       cancelled = true;
     };
-  }, [kit?.id, kit?.title, kit?.sectionTitles, rawDocumentSections, showConfigDrawer, onUpdateKit]);
+  }, [kit?.id, kit?.title, kit?.sectionTitles, rawDocumentSections, onUpdateKit]);
 
   const getQuestionSectionIndex = useCallback((q: Question): number => {
     for (const s of documentSections) {
@@ -1478,14 +1478,21 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     return /\b(falsa|falso|falsas|incorrecta|incorrecto|incorrectas|equivocado|equivocada|equivocados|excepto|no corresponde|no pertenecen|no pertenece)\b/i.test(q.question);
   }, []);
 
+  // Memoizar la lista conforme una sola vez por referencia de kit.questions para evitar revalidaciones redundantes
+  const compliantKitQuestions = useMemo(
+    () => filterCompliantQuestions(kit.questions || []),
+    [kit.questions]
+  );
+
   const checkAndPrefetchQuestions = useCallback(async (
     activeLevel: 1 | 2 | 3,
     activeIndex: number,
     forceLookahead: boolean = false
   ) => {
-    if (isAutoGeneratingRef.current) return;
+    // No competir con la hidratación inicial en segundo plano ("Completando...") ni pisar sus lotes
+    if (isAutoGeneratingRef.current || isHydratingQuestions) return;
 
-    const compliantQuestions = filterCompliantQuestions(kit.questions);
+    const compliantQuestions = compliantKitQuestions;
     const adaptiveDiff = difficultyMode === 'auto'
       ? resolveAdaptiveDifficultyForMode('auto', Math.max(level, activeLevel), socraticProfile.activeComplexityLevel)
       : difficultyMode;
@@ -1609,7 +1616,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         isAutoGeneratingRef.current = false;
       }
     }
-  }, [kit, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, typeFilters, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+  }, [kit, compliantKitQuestions, isHydratingQuestions, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, typeFilters, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Disparar verificación y generación continua al cambiar de nivel o avanzar índice
   useEffect(() => {
@@ -2222,11 +2229,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   });
 
   const purgedKitReplenishRef = useRef<string>('');
+  const purgedKitCheckedRef = useRef<string>('');
 
-  // Purgar del kit en memoria/IndexedDB cualquier pregunta heredada no conforme y reabastecer si quedan pocas válidas
+  // Purgar del kit en memoria/IndexedDB cualquier pregunta heredada no conforme (una sola vez por kit, sin disparar en cada lote)
   useEffect(() => {
-    if (!kit.questions || kit.questions.length === 0) return;
-    const compliant = filterCompliantQuestions(kit.questions);
+    if (isHydratingQuestions || !kit.questions || kit.questions.length === 0) return;
+    if (purgedKitCheckedRef.current === kit.id) return;
+    purgedKitCheckedRef.current = kit.id;
+    const compliant = compliantKitQuestions;
     if (compliant.length < kit.questions.length && onUpdateKit) {
       onUpdateKit({
         ...kit,
@@ -2237,14 +2247,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       purgedKitReplenishRef.current = kit.id;
       void checkAndPrefetchQuestions(activePracticeLevel, 0, true);
     }
-  }, [kit, onUpdateKit, activePracticeLevel, checkAndPrefetchQuestions]);
+  }, [kit.id, isHydratingQuestions, compliantKitQuestions, onUpdateKit, activePracticeLevel, checkAndPrefetchQuestions]);
 
   // Auto-reemplazar cualquier pregunta activa inválida heredada de caché antigua
   useEffect(() => {
     if (!currentQuestion || currentQuestion.id === 'thea-placeholder-loading') return;
     if (explainStrictGeneratedQuestionLogicalDefect(currentQuestion) === null) return;
 
-    const compliantCount = filterCompliantQuestions(kit.questions).length;
+    const compliantCount = compliantKitQuestions.length;
     if (compliantCount > 0) {
       const replacement = resolveNextQuestion(activePracticeLevel, currentIndex, false, [], currentQuestion.id);
       if (replacement && replacement.id !== currentQuestion.id) {
@@ -2352,12 +2362,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   const currentQ: Question = useMemo(() => {
     return sanitizeQuestionStructure(currentQuestion, kit.questions);
-  }, [currentQuestion, kit.questions]);
+  }, [currentQuestion]);
 
   // Si el usuario desactiva el modo de la pregunta actual en el Drawer, reemplazarla de inmediato y generar del formato activo
   useEffect(() => {
     if (!currentQ) return;
-    const compliantAllowed = filterQuestionsByTypeFilters(filterCompliantQuestions(kit.questions), typeFilters);
+    const compliantAllowed = filterQuestionsByTypeFilters(compliantKitQuestions, typeFilters);
 
     if (currentQ.id === 'thea-placeholder-loading') {
       if (compliantAllowed.length > 0) {
@@ -4876,7 +4886,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             type="button"
             onClick={handleManualGenerate}
             disabled={isAutoGeneratingQuestions}
-            className={`w-full sm:w-auto px-6 py-3 rounded-xl font-bold text-sm shadow-md transition-all cursor-pointer flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50 ${
+            className={`w-full sm:w-auto px-6 py-3 rounded-xl font-bold text-sm shadow-md transition-[transform,background-color,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer flex items-center justify-center gap-2 active:scale-[0.97] disabled:opacity-50 ${
               theme === 'kitty'
                 ? 'bg-pink-600 hover:bg-pink-700 text-white shadow-pink-900/20'
                 : theme === 'light'
@@ -4890,7 +4900,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           <button
             type="button"
             onClick={() => onNavigate && onNavigate('home')}
-            className={`w-full sm:w-auto px-5 py-3 rounded-xl text-sm font-semibold transition-all cursor-pointer border active:scale-95 ${
+            className={`w-full sm:w-auto px-5 py-3 rounded-xl text-sm font-semibold transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border active:scale-[0.97] ${
               theme === 'kitty'
                 ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700'
                 : theme === 'light'
@@ -5033,7 +5043,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               </p>
               <button
                 onClick={() => setActiveTab('practice')}
-                className="px-6 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-sm inline-flex items-center gap-2 transition-all shadow-md"
+                className="px-6 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-sm inline-flex items-center gap-2 transition-[transform,background-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] shadow-md"
               >
                 <Target className="w-4 h-4" />
                 <span>Volver al Modo Práctica</span>
@@ -5044,7 +5054,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               {filteredHistory.map((item, idx) => (
                 <div
                   key={item.id}
-                  className={`p-6 rounded-3xl border transition-all ${
+                  className={`p-6 rounded-3xl border transition-[border-color,background-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
                     item.actionType === 'skip'
                       ? 'bg-thea-surface border-slate-600/35 hover:border-slate-500/50'
                       : item.isCorrect

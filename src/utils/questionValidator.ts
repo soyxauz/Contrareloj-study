@@ -91,12 +91,18 @@ const NUMBERED_DOC_SECTION_REF_REGEX =
 const BLIND_VISUAL_REF_REGEX =
   /\b(?:(?:esquemas?\s+y\s+)?grafic[oa]s?\s+visual(?:es)?|(?:los|las|el|la)\s+grafic[oa]s?\s+de\s+la\s+(?:seccion|diapositiva|pagina|lamina)|(?:segun|como\s+(?:se\s+)?(?:muestra|indica|ilustra|representa|observa|ve)|en)\s+(?:el|la|los|las)\s+(?:grafic[oa]s?|imagen(?:es)?\b(?!\s+(?:corporal|clinica|publica|de\s+marca))|figuras?|tablas?(?!\s+periodica)|diagramas?|esquemas?|ilustracion(?:es)?)|(?:un|una|el|la|los|las|este|esta)\s+(?:grafic[oa]s?|diagrama|esquema|figura|tablas?(?!\s+periodica)|ilustracion(?:es)?)(?:\s+(?:clinico|visual(?:es)?|explicativo|comparativo|temporal|de\s+evolucion|adjunto|mostrado|anterior))?\s+(?:de\s+la\s+(?:seccion|diapositiva|pagina|lamina)|muestra[n]?|indica[n]?|representa[n]?|ilustra[n]?|describe[n]?|presenta[n]?)|(?:figura|tabla(?!\s+periodica)|grafic[oa]s?|esquemas?|diagramas?|imagen(?:es)?|ilustracion(?:es)?)\s+(?:visual(?:es)?\s+)?(?:numero\s+|n[°º.]?\s*)?\d+|en\s+el\s+eje\s+[xy]|trayectoria\s+grafica|interpretacion\s+de\s+graficos?)\b/i;
 
+const META_TRIVIA_ADMIN_SYLLABUS_REGEX =
+  /(?:\b(?:informacion\s+bibliografic[ao]|datos\s+(?:bibliograficos|del\s+curso|generales|informativos)|ficha\s+tecnica|silabo|syllabus|malla\s+curricular|plan\s+de\s+estudios|programa\s+analitico|guia\s+didactica|carga\s+horaria|periodo\s+academico|ano\s+lectivo|codigo\s+de\s+(?:la\s+)?asignatura|isbn|issn|doi|derechos\s+de\s+autor|copyright|portada|caratula|contraportada|tabla\s+de\s+contenido|quien\s+(?:es|fue)\s+(?:el|la)\s+(?:docente|profesor(?:a)?|catedratic[oa]|tutor(?:a)?|instructor(?:a)?|autor(?:a)?|compilador(?:a)?|coordinador(?:a)?|responsable)|(?:docente|profesor(?:a)?|catedratic[oa]|tutor(?:a)?|compilador(?:a)?)\s+(?:responsable|a\s+cargo|encargad[oa]|titular|del\s+(?:curso|compendio|modulo|silabo|material|documento|guia|asignatura|materia))|(?:cuantos|numero\s+de|cantidad\s+de|con\s+\d+)\s+creditos|(?:asignatura|materia|curso|modulo)\s+de\s+[^?]{2,60}\s+con\s+\d+\s+creditos|(?:a\s+que|cual\s+es\s+la)\s+(?:facultad|universidad|carrera|escuela|semestre|ciclo|modalidad|sede|campus)|en\s+que\s+(?:ano|fecha|edicion|editorial)\s+se\s+(?:publico|edito|elaboro)\s+(?:el|la|este|esta)\s+(?:compendio|documento|manual|guia|silabo|presentacion)|bibliografi[ao])\b)/i;
+
+const ACADEMIC_TITLE_OPTION_REGEX =
+  /(?:^(?:ab\.?|abg\.?|dr\.?|dra\.?|ing\.?|lic\.?|mg\.?|mgs\.?|msc\.?|ph\.?d\.?|prof\.?)\s+|,\s*(?:mg\.?|mgs\.?|msc\.?|ph\.?d\.?|espe?c\.?)\.?$)/i;
+
 const DANGLING_STEM_END_REGEX =
   /\b(?:titulad[oa]s?|llamad[oa]s?|denominad[oa]s?|conocid[oa]s?\s+como|definid[oa]s?\s+como|se\s+refiere\s+a|consiste\s+en|debido\s+a\s+que|porque|puesto\s+que|dado\s+que|es\s+decir|de|del|al|en|con|por|para|sobre|entre|hacia|desde|segun|que|el|la|los|las|un|una|unos|unas|y|e|o|u)\s*[:?,.]*$/i;
 
 /**
  * Detecta preguntas o subtemas triviales sobre estructura formal de diapositivas,
- * secciones numeradas, gráficos visuales no adjuntos, portadas, índices o bibliografía.
+ * secciones numeradas, gráficos visuales no adjuntos, metadatos administrativos/sílabo, portadas, índices o bibliografía.
  */
 export function isNonAcademicMetaTrivia(
   questionText?: string | null,
@@ -106,8 +112,8 @@ export function isNonAcademicMetaTrivia(
   const normQ = normalizeValidatorText(questionText);
   const normTopic = normalizeValidatorText(topic);
   if (
-    (normQ.length > 0 && (META_TRIVIA_SLIDE_REGEX.test(normQ) || NUMBERED_DOC_SECTION_REF_REGEX.test(normQ))) ||
-    (normTopic.length > 0 && (META_TRIVIA_SLIDE_REGEX.test(normTopic) || NUMBERED_DOC_SECTION_REF_REGEX.test(normTopic)))
+    (normQ.length > 0 && (META_TRIVIA_SLIDE_REGEX.test(normQ) || NUMBERED_DOC_SECTION_REF_REGEX.test(normQ) || META_TRIVIA_ADMIN_SYLLABUS_REGEX.test(normQ))) ||
+    (normTopic.length > 0 && (META_TRIVIA_SLIDE_REGEX.test(normTopic) || NUMBERED_DOC_SECTION_REF_REGEX.test(normTopic) || META_TRIVIA_ADMIN_SYLLABUS_REGEX.test(normTopic)))
   ) {
     return true;
   }
@@ -188,6 +194,18 @@ export function explainQuestionNonCompliance(q: any): string | null {
     q.options.some((opt: unknown) => typeof opt === 'string' && isNonAcademicMetaTrivia(opt, null, hasAttachedVisual))
   ) {
     return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';
+  }
+  if (Array.isArray(q.options) && q.options.length >= 3) {
+    const titleOptCount = q.options.filter(
+      (opt: unknown) => typeof opt === 'string' && ACADEMIC_TITLE_OPTION_REGEX.test(opt.trim())
+    ).length;
+    const normStemAdmin = normalizeValidatorText(q.question);
+    if (
+      titleOptCount >= 3 &&
+      /\b(?:quien|docente|profesor|catedratico|autor|compilador|tutor|responsable|asignatura|curso|compendio|creditos|silabo|materia)\b/i.test(normStemAdmin)
+    ) {
+      return 'Pregunta administrativa sobre docentes, autores o metadatos de curso';
+    }
   }
   const tpl = q.templateSentence || q.oracion_plantilla;
   if (typeof tpl === 'string' && isNonAcademicMetaTrivia(tpl, null, hasAttachedVisual)) {
@@ -282,6 +300,9 @@ export function explainQuestionNonCompliance(q: any): string | null {
     }
     if (/^(?:¿cu[aá]l|selecciona|qu[eé] opci[oó]n|indica la opci[oó]n)\b/i.test(unquoted)) {
       return 'Pregunta marcada como Verdadero/Falso pero redactada como selección múltiple';
+    }
+    if (q.correctIndex !== 0 && q.correctIndex !== 1) {
+      return `Pregunta Verdadero/Falso con índice correcto inválido (${String(q.correctIndex)})`;
     }
     return null;
   }
@@ -431,6 +452,12 @@ export function stripMetaDocumentReferences(text: string): string {
   const META_DOC_STRICT =
     `(?:texto(?:\\s+(?:base|fuente|adjunto|proporcionado|analizado|de\\s+estudio|anterior|revisado|original))?` +
     `|documento(?:\\s+(?:base|fuente|adjunto|proporcionado|analizado|de\\s+estudio|anterior|revisado))?` +
+    `|compendio(?:\\s+(?:base|fuente|acad[eé]mico|de\\s+estudio|del\\s+curso))?` +
+    `|s[ií]labo(?:\\s+(?:del\\s+curso|de\\s+la\\s+asignatura))?` +
+    `|gu[ií]a\\s+did[aá]ctica` +
+    `|m[oó]dulo(?:\\s+(?:de\\s+estudio|del\\s+curso))?` +
+    `|manual(?:\\s+(?:del\\s+curso|de\\s+estudio|adjunto))?` +
+    `|folleto(?:\\s+(?:del\\s+curso|adjunto))?` +
     `|material(?:\\s+(?:de\\s+(?:estudio|apoyo|referencia|lectura)|didáctico|docente|adjunto|proporcionado|analizado|teórico|base|bibliográfico))?${NON_CLINICAL_MATERIAL_GUARD}` +
     `|apuntes?(?:\\s+(?:de\\s+clase|adjuntos|del\\s+curso))?` +
     `|diapositivas?(?:\\s+(?:de\\s+clase|adjuntas|del\\s+tema))?` +
@@ -629,8 +656,10 @@ export function repairQuestionStructure(q: Question): Question {
     finalAssertion = finalAssertion.replace(/^["'“«]+|["'”»]+$/g, '').trim();
     const formattedAssertion = `"${finalAssertion}"`;
 
-    let cIndex = typeof q.correctIndex === 'number' ? q.correctIndex : 0;
-    if (cIndex !== 0 && cIndex !== 1) cIndex = 0;
+    // Preservar -1 cuando el índice falta o es inválido para que el validador descarte la pregunta en lugar de voltearla a Verdadero (0)
+    const cIndex = typeof q.correctIndex === 'number' && (q.correctIndex === 0 || q.correctIndex === 1)
+      ? q.correctIndex
+      : -1;
 
     return {
       ...q,
@@ -684,7 +713,7 @@ export function repairQuestionStructure(q: Question): Question {
 
     let cIndex: number;
     if (typeof q.correctIndex !== 'number') {
-      cIndex = 0;
+      cIndex = -1;
     } else if (optionIndexMap.has(q.correctIndex)) {
       cIndex = optionIndexMap.get(q.correctIndex)!;
     } else {

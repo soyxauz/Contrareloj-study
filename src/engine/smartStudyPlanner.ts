@@ -81,6 +81,14 @@ export function isNoisyOrGenericSectionTitle(title?: string): boolean {
   if (/^\[?\s*(?:secci[oó]n|bloque|parte|tema)\s*\d+\s*\]?$/i.test(cleaned)) {
     return true;
   }
+  const normCleaned = normalizeTopicKey(cleaned);
+  if (
+    /\b(?:informacion\s+bibliografica|datos\s+(?:del\s+curso|generales|bibliograficos|informativos)|ficha\s+tecnica|portada|caratula|bibliografia|referencias|indice|tabla\s+de\s+contenido|silabo|agradecimientos|muchas\s+gracias|contenido|creditos)\b/i.test(
+      normCleaned
+    )
+  ) {
+    return true;
+  }
   return false;
 }
 

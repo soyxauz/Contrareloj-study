@@ -26,11 +26,35 @@ export function sanitizePodcastText(rawText: string): string {
     .replace(/https?:\/\/\S+/g, '')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, ' y ')
-    // Desenvolver helpers LaTeX comunes sin perder su contenido
+    // Desenvolver fracciones y helpers LaTeX comunes antes de eliminar delimitadores
+    .replace(/\\d?frac\{([^}]*)\}\{([^}]*)\}/g, '$1 sobre $2')
+    .replace(/\\sqrt\{([^}]*)\}/g, 'raíz de $1')
     .replace(/\\(?:text|textbf|textit|mathrm|mathbf)\{([^}]*)\}/g, '$1')
-    // Eliminar delimitadores LaTeX y formato Markdown
+    // Eliminar delimitadores LaTeX y formato Markdown (incluyendo pipes de tablas)
     .replace(/\\(?:\(|\)|\[|\])/g, '')
+    .replace(/\|+/g, ', ')
     .replace(/[*_#`~[\]$]/g, '')
+    // Verbalizar letras griegas, subíndices/superíndices y unidades frecuentes para Azure TTS en español
+    .replace(/α/g, ' alfa ')
+    .replace(/β/g, ' beta ')
+    .replace(/γ/g, ' gamma ')
+    .replace(/Δ|δ/g, ' delta ')
+    .replace(/μ/g, ' micro ')
+    .replace(/°C\b/g, ' grados Celsius ')
+    .replace(/°F\b/g, ' grados Fahrenheit ')
+    .replace(/CO₂|CO2/g, 'ce o dos')
+    .replace(/H₂O|H2O/g, 'hache dos o')
+    .replace(/O₂/g, 'oxígeno molecular')
+    .replace(/Ca²⁺/g, 'calcio iónico')
+    .replace(/×/g, ' por ')
+    .replace(/÷/g, ' dividido entre ')
+    .replace(/\b(\w+)\^2\b/g, '$1 al cuadrado')
+    .replace(/\b(\w+)\^3\b/g, '$1 al cubo')
+    .replace(/\bp\.?\s*ej\.?/gi, 'por ejemplo')
+    .replace(/\bej\./gi, 'ejemplo')
+    .replace(/\bvs\./gi, 'frente a')
+    .replace(/\bmg\/dL\b/gi, 'miligramos por decilitro')
+    .replace(/\bmmHg\b/g, 'milímetros de mercurio')
     // Viñetas, checkmarks y emojis decorativos
     .replace(/[•●◦▪▫▸▹►❖✓✔✕✗✖★☆◆◇■□🔹🔸📌💡✅❌⚠️🎯📖🎧🔊]/g, ' ');
 

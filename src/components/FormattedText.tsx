@@ -127,10 +127,17 @@ const repairMathString = (raw: string): string => {
  * CERO errores rojos en pantalla: ante cualquier fallo de sintaxis, se repara automáticamente
  * o se degrada a un flujo visual con tipografía impecable y flechas limpias.
  */
+const katexRenderCache = new Map<string, string>();
+const MAX_KATEX_CACHE = 500;
+
 const renderKatexSafe = (math: string, displayMode: boolean = false): string => {
+  const cacheKey = `${displayMode ? 'D' : 'I'}:${math}`;
+  const cached = katexRenderCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   const repaired = repairMathString(math);
+  let out: string;
   try {
-    return katex.renderToString(repaired, {
+    out = katex.renderToString(repaired, {
       displayMode,
       throwOnError: true, // Impedir que KaTeX inserte código crudo rojo con clase 'katex-error'
       output: 'htmlAndMathml',
@@ -139,8 +146,52 @@ const renderKatexSafe = (math: string, displayMode: boolean = false): string => 
   } catch (err) {
     console.warn('[KaTeX Render Recovered with Visual Flow]', err);
     const flow = escapeHtml(latexToCleanVisualFlow(math));
-    return `<span class="katex-visual-flow inline-flex flex-wrap items-center gap-1.5 px-3 py-1 my-1 rounded-xl bg-white/[0.04] border border-white/[0.08] text-xs font-semibold text-zinc-200 tracking-wide">${flow}</span>`;
+    out = `<span class="katex-visual-flow inline-flex flex-wrap items-center gap-1.5 px-3 py-1 my-1 rounded-xl bg-white/[0.04] border border-white/[0.08] text-xs font-semibold text-zinc-200 tracking-wide">${flow}</span>`;
   }
+  if (katexRenderCache.size >= MAX_KATEX_CACHE) {
+    const firstKey = katexRenderCache.keys().next().value;
+    if (firstKey !== undefined) katexRenderCache.delete(firstKey);
+  }
+  katexRenderCache.set(cacheKey, out);
+  return out;
+};
+
+interface ConceptualFlowStep {
+  node: string;
+  label?: string;
+}
+
+const parseConceptualArrowFlow = (rawMath: string): ConceptualFlowStep[] | null => {
+  const s = (rawMath || '').trim();
+  if (!/\\text\s*\{/.test(s)) return null;
+  if (!/\\(?:xrightarrow|rightarrow|longrightarrow|to|implies|Rightarrow)/.test(s)) return null;
+  if (/\\(?:frac|dfrac|tfrac|sum|prod|int|sqrt|lim|begin|end|matrix|aligned|cases)\b/.test(s)) return null;
+
+  const arrowRegex = /\\(?:xrightarrow|longrightarrow|rightarrow|Rightarrow|implies|to)(?:\s*\[[^\]]*\])?(?:\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\})?/g;
+  const cleanNode = (val: string) =>
+    val
+      .replace(/\\text\s*\{([^{}]*)\}/g, '$1')
+      .replace(/\\(?:mathbf|textbf|textit|mathrm|emph)\s*\{([^{}]*)\}/g, '$1')
+      .replace(/[{}]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const parts: ConceptualFlowStep[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = arrowRegex.exec(s)) !== null) {
+    const nodeText = cleanNode(s.slice(lastIndex, match.index));
+    const rawLabel = match[1] ? cleanNode(match[1]) : undefined;
+    if (nodeText) {
+      parts.push({ node: nodeText, label: rawLabel || undefined });
+    }
+    lastIndex = match.index + match[0].length;
+  }
+  const tailText = cleanNode(s.slice(lastIndex));
+  if (tailText) {
+    parts.push({ node: tailText });
+  }
+  return parts.length >= 2 ? parts : null;
 };
 
 /**
@@ -207,7 +258,7 @@ function balanceMultilineEmphasis(str: string): string {
  * Parsea y renderiza texto con formato enriquecido eliminando la sintaxis cruda de Markdown (** y #)
  * y renderizando expresiones LaTeX/KaTeX completas (fórmulas, flujos lógicos con flechas y definiciones).
  */
-export const FormattedText: React.FC<FormattedTextProps> = ({
+export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
   text,
   className = '',
   inlineOnly = false,
@@ -379,7 +430,7 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
         parts.push(
           <span
             key={`katex-block-${match.index}`}
-            className="katex-display-inline my-1 mx-1.5 inline-block text-amber-200"
+            className="katex-display-inline my-1 mx-1.5 inline-block max-w-full overflow-x-auto align-middle text-amber-200"
             dangerouslySetInnerHTML={{ __html: html }}
           />
         );
@@ -389,7 +440,7 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
         parts.push(
           <span
             key={`katex-block-${match.index}`}
-            className="katex-display-inline my-1 mx-1.5 inline-block text-amber-200"
+            className="katex-display-inline my-1 mx-1.5 inline-block max-w-full overflow-x-auto align-middle text-amber-200"
             dangerouslySetInnerHTML={{ __html: html }}
           />
         );
@@ -415,20 +466,22 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
         );
       } else if (token.startsWith('**') && token.endsWith('**')) {
         const content = token.slice(2, -2);
+        const isBoldDefinitionLabel = content.trim().endsWith(':');
         parts.push(
           <strong key={`b-${match.index}`} className={`font-bold tracking-normal ${
             theme === 'kitty' ? 'text-[#be185d]' : theme === 'dark' ? 'text-white' : 'text-zinc-950 font-black'
           }`}>
-            {renderInline(content, `b-${match.index}`, allowGlossary)}
+            {renderInline(content, `b-${match.index}`, allowGlossary && !isBoldDefinitionLabel)}
           </strong>
         );
       } else if (token.startsWith('__') && token.endsWith('__')) {
         const content = token.slice(2, -2);
+        const isBoldDefinitionLabel = content.trim().endsWith(':');
         parts.push(
           <strong key={`b-${match.index}`} className={`font-bold tracking-normal ${
             theme === 'kitty' ? 'text-[#be185d]' : theme === 'dark' ? 'text-white' : 'text-zinc-950 font-black'
           }`}>
-            {renderInline(content, `b-${match.index}`, allowGlossary)}
+            {renderInline(content, `b-${match.index}`, allowGlossary && !isBoldDefinitionLabel)}
           </strong>
         );
       } else if (token.startsWith('`') && token.endsWith('`')) {
@@ -554,7 +607,7 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
               <span className={`w-1.5 h-1.5 rounded-full mt-2 shrink-0 shadow-xs ${
                 theme === 'light' ? 'bg-indigo-600' : theme === 'kitty' ? 'bg-pink-500' : 'bg-violet-400'
               }`} />
-              <span className="flex-1">{renderInline(item)}</span>
+              <span className="flex-1 min-w-0">{renderInline(item)}</span>
             </li>
           ))}
         </ul>
@@ -569,7 +622,7 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
               <span className={`text-xs font-bold font-mono mt-0.5 shrink-0 ${
                 theme === 'light' ? 'text-indigo-600' : theme === 'kitty' ? 'text-pink-600' : 'text-amber-400'
               }`}>{idx + 1}.</span>
-              <span className="flex-1">{renderInline(item)}</span>
+              <span className="flex-1 min-w-0">{renderInline(item)}</span>
             </li>
           ))}
         </ol>
@@ -836,11 +889,75 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
         ? trimmed.slice(2, -2)
         : trimmed.slice(1, -1);
 
+      const flowSteps = parseConceptualArrowFlow(mathContent);
+      if (flowSteps) {
+        blocks.push(
+          <div
+            key={`flow-block-${i}`}
+            className={`my-3.5 p-3.5 sm:p-4 rounded-2xl border transition-colors ${
+              theme === 'light'
+                ? 'bg-slate-50 border-slate-200/90 text-zinc-900'
+                : theme === 'kitty'
+                ? 'bg-pink-50/70 border-pink-200/90 text-pink-950'
+                : 'bg-white/[0.025] border-white/[0.08] text-slate-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-2.5">
+              {flowSteps.map((step, sIdx) => (
+                <React.Fragment key={sIdx}>
+                  <span
+                    className={`px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-semibold leading-snug text-center border max-w-full ${
+                      theme === 'light'
+                        ? 'bg-white border-slate-200 text-slate-900 shadow-sm'
+                        : theme === 'kitty'
+                        ? 'bg-white/90 border-pink-200 text-pink-950 shadow-sm'
+                        : 'bg-violet-500/10 border-violet-400/25 text-slate-100'
+                    }`}
+                  >
+                    {step.node}
+                  </span>
+                  {sIdx < flowSteps.length - 1 && (
+                    <span className="inline-flex flex-col items-center justify-center px-0.5 shrink-0">
+                      {step.label && (
+                        <span
+                          className={`text-[10px] font-medium leading-none mb-0.5 text-center max-w-[140px] ${
+                            theme === 'light'
+                              ? 'text-indigo-600'
+                              : theme === 'kitty'
+                              ? 'text-pink-600'
+                              : 'text-violet-300/90'
+                          }`}
+                        >
+                          {step.label}
+                        </span>
+                      )}
+                      <span
+                        aria-hidden="true"
+                        className={`text-sm font-bold leading-none ${
+                          theme === 'light'
+                            ? 'text-slate-400'
+                            : theme === 'kitty'
+                            ? 'text-pink-400'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        →
+                      </span>
+                    </span>
+                  )}
+                </React.Fragment>
+              ))}
+            </div>
+          </div>
+        );
+        continue;
+      }
+
       const html = renderKatexSafe(mathContent, true);
       blocks.push(
         <div
           key={`math-block-${i}`}
-          className={`my-3 p-3.5 sm:p-4 rounded-2xl border overflow-x-auto text-center shadow-xs transition-colors ${
+          className={`my-3 p-3.5 sm:p-4 rounded-2xl border overflow-x-auto text-center shadow-sm transition-colors ${
             theme === 'light'
               ? 'bg-slate-50 border-slate-200 text-zinc-900'
               : theme === 'kitty'
@@ -1001,4 +1118,4 @@ export const FormattedText: React.FC<FormattedTextProps> = ({
   }
 
   return <div className={`formatted-content ${className}`}>{blocks}</div>;
-};
+});

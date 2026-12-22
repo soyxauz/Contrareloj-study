@@ -79,15 +79,17 @@ export const Navbar: React.FC<NavbarProps> = ({
     };
   }, []);
 
+  const kitIdsKey = useMemo(() => kits.map(k => k.id).join(','), [kits]);
   const realStreak = useMemo(() => {
-    const sessions = kits.map(k => authService.getSmartStudySession(currentUser?.id || null, k.id));
+    const ids = kitIdsKey ? kitIdsKey.split(',') : [];
+    const sessions = ids.map(id => authService.getSmartStudySession(currentUser?.id || null, id));
     const streak = calculateRealStreak(sessions);
-    if (streak === 0 && kits.length === 0) {
+    if (streak === 0 && ids.length === 0) {
       const snap = getGlobalStatsSnapshot(currentUser?.id || null);
       if (snap && snap.realStreakDays > 0) return snap.realStreakDays;
     }
     return streak;
-  }, [kits, currentUser, navStatsVersion]);
+  }, [kitIdsKey, currentUser, navStatsVersion]);
   const modes: { id: StudyMode; label: string; icon: React.ReactNode }[] = [
     { id: 'smart-study', label: 'Smart Study', icon: <Brain className="w-4 h-4" /> },
     { id: 'study-guide', label: 'Guía de Estudio', icon: <BookOpen className="w-4 h-4" /> },

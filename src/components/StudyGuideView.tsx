@@ -75,7 +75,7 @@ export const DEPTH_OPTIONS: Array<{
     icon: BookOpen,
   },
 ];
-import { generateAIStudyGuide, stripExecutiveSummaryPreamble } from '../services/aiService';
+import { generateAIStudyGuide, editAIStudyGuideWithSmartEdit, stripExecutiveSummaryPreamble } from '../services/aiService';
 import { FormattedText } from './FormattedText';
 import { synthesizeAzureEdgeSpeech, prefetchAzureEdgeSpeech } from '../services/azureEdgeTtsService';
 import { getAssetById } from '../services/storageService';
@@ -116,10 +116,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     percent: 0,
   });
 
+  const cleanedMarkdown = useMemo(() => stripExecutiveSummaryPreamble(markdown), [markdown]);
+
   // Conceptos glosario interactivo para subrayado punteado y popover de definición
   const glossaryConcepts = useMemo(() => {
-    return extractGlossaryConcepts(currentKitState, markdown);
-  }, [currentKitState, markdown]);
+    return extractGlossaryConcepts(currentKitState, cleanedMarkdown);
+  }, [currentKitState.flashcards, cleanedMarkdown]);
 
   // Sincronizar URL jerárquica con el navegador (/study/:kitId)
   useEffect(() => {
@@ -268,54 +270,58 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     }
   };
 
+  const runSmartEditInstruction = async (instruction: string) => {
+    const cleanInstruction = instruction.trim();
+    if (!cleanInstruction || isApplying) return;
+    setIsApplying(true);
+    try {
+      const updatedMd = await editAIStudyGuideWithSmartEdit(markdown, cleanInstruction, currentKitState);
+      setMarkdown(updatedMd);
+      const updatedKit: StudyKit = { ...currentKitState, studyGuideMarkdown: updatedMd, updatedAt: Date.now() };
+      setCurrentKitState(updatedKit);
+      if (onUpdateKit) onUpdateKit(updatedKit);
+      setCustomPrompt('');
+      setShowSmartEditModal(false);
+    } catch (err: any) {
+      setGuideError(err?.message || 'No se pudo aplicar Smart Edit en este momento.');
+      setShowSmartEditModal(false);
+    } finally {
+      setIsApplying(false);
+    }
+  };
+
   const smartEditPresets = [
     {
       title: 'Simplificar lenguaje',
-      desc: 'Reescribe conceptos densos en términos claros y directos.',
+      desc: 'Reescribe conceptos densos en prosa clara y directa usando ejemplos reales del tema.',
       action: () => {
-        setIsApplying(true);
-        setTimeout(() => {
-          setMarkdown(prev => `# [Versión Simplificada con Smart Edit]\n\n${prev}\n\n### Explicación Sencilla (Analogía):\nImagina la mitocondria como una central hidroeléctrica: los electrones son el agua fluyendo por las turbinas (cadena de electrones) y el ATP es la electricidad generada para encender la ciudad (célula).`);
-          setIsApplying(false);
-          setShowSmartEditModal(false);
-        }, 800);
+        void runSmartEditInstruction(
+          'Reescribe los párrafos más densos en un lenguaje claro, didáctico y accesible, conservando el rigor académico y añadiendo una analogía fiel al tema real del documento.'
+        );
       }
     },
     {
-      title: 'Generar Cheat-Sheet de Fórmulas',
-      desc: 'Agrega un cuadro resumen rápido al inicio de la guía para repasar antes del test.',
+      title: 'Agregar Cuadro Resumen Clave',
+      desc: 'Añade un cuadro comparativo de síntesis rápida al inicio para repasar antes del examen.',
       action: () => {
-        setIsApplying(true);
-        setTimeout(() => {
-          setMarkdown(prev => `> **CHEATSHEET RÁPIDO (PRE-EXAMEN)**\n> * Glucólisis = Citosol | 2 ATP netos + 2 NADH\n> * Krebs = Matriz | 2 ATP + 6 NADH + 2 FADH2 + 4 CO2\n> * Aceptor final = O2 (Forma H2O)\n> * Rendimiento = 30-32 ATP\n\n---\n\n${prev}`);
-          setIsApplying(false);
-          setShowSmartEditModal(false);
-        }, 800);
+        void runSmartEditInstruction(
+          'Agrega al inicio de la guía una tabla comparativa Markdown concisa de repaso rápido que resuma los conceptos, principios, fórmulas o distinciones esenciales del tema actual, manteniendo intacto el resto de la guía.'
+        );
       }
     },
     {
       title: 'Profundizar con Casos Prácticos',
-      desc: 'Agrega preguntas de aplicación clínica o casos de examen avanzado.',
+      desc: 'Agrega ejemplos de aplicación y preguntas de examen analítico fieles al documento.',
       action: () => {
-        setIsApplying(true);
-        setTimeout(() => {
-          setMarkdown(prev => `${prev}\n\n## 3. Casos Clínicos y Farmacológicos (Nivel Avanzado)\n* **Intoxicación por Cianuro:** Bloquea el citocromo c oxidasa (Complejo IV), impidiendo la transferencia de electrones al oxígeno y deteniendo súbitamente la producción aeróbica de ATP.\n* **Desacopladores (2,4-Dinitrofenol):** Disipan el gradiente de protones generando calor en lugar de ATP.`);
-          setIsApplying(false);
-          setShowSmartEditModal(false);
-        }, 800);
+        void runSmartEditInstruction(
+          'Añade al final una sección de casos prácticos o ejemplos aplicados y errores frecuentes basados estrictamente en el tema y material fuente de esta guía, manteniendo el formato de prosa variada.'
+        );
       }
     }
   ];
 
   const handleApplyCustomPrompt = () => {
-    if (!customPrompt.trim()) return;
-    setIsApplying(true);
-    setTimeout(() => {
-      setMarkdown(prev => `${prev}\n\n> **Modificación con Smart Edit:** "${customPrompt}"\n\nSe ha actualizado el documento incorporando las especificaciones indicadas con éxito.`);
-      setCustomPrompt('');
-      setIsApplying(false);
-      setShowSmartEditModal(false);
-    }, 900);
+    void runSmartEditInstruction(customPrompt);
   };
 
   const handleCopy = () => {
@@ -452,9 +458,9 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
   };
 
   return (
-    <div className="w-full max-w-4xl mx-auto px-2.5 sm:px-6 py-4 sm:py-8 min-w-0 overflow-x-hidden">
+    <div className="w-full max-w-5xl xl:max-w-6xl mx-auto px-4 sm:px-6 lg:px-10 py-4 sm:py-8 min-w-0 overflow-x-clip">
       {/* Header & Tools */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5 sm:mb-6 pb-5 sm:pb-6 border-b border-thea-border w-full max-w-full min-w-0">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 sm:gap-4 mb-5 sm:mb-6 pb-5 border-b border-thea-border w-full max-w-full min-w-0">
         <div className="min-w-0">
           <div className="flex items-center gap-2 mb-1 flex-wrap">
             {currentKitState.studyGuideDepth === 'ultra' ? (
@@ -494,7 +500,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
         </div>
 
         {/* Buttons */}
-        <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto pb-1 max-w-full min-w-0 scrollbar-none touch-pan-x">
+        <div className="flex flex-wrap items-center gap-2 max-w-full min-w-0">
           {activeTab === 'guide' && (
             <>
               {/* Botón Compartir Kit */}
@@ -502,12 +508,11 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                 <button
                   type="button"
                   onClick={() => onShareKit(currentKitState)}
-                  className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs font-semibold text-sky-400 hover:text-sky-300 transition-all cursor-pointer shadow-xs active:scale-[0.985]"
+                  className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-xs font-semibold text-sky-400 hover:text-sky-300 transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer shadow-sm active:scale-[0.97]"
                   title="Compartir contenido base de este kit con enlace público de Google Drive"
                 >
                   <Share2 className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Compartir Kit</span>
-                  <span className="sm:hidden">Compartir</span>
+                  <span>Compartir Kit</span>
                 </button>
               )}
 
@@ -518,20 +523,26 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                   setShowDepthModal(true);
                 }}
                 disabled={isGenerating}
-                className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-zinc-300 hover:text-white text-xs font-semibold transition-all cursor-pointer shadow-xs active:scale-[0.985]"
+                className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-zinc-300 hover:text-white text-xs font-semibold transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer shadow-sm active:scale-[0.97] disabled:opacity-50"
                 title="Rehacer la guía de estudio con diferente nivel de extensión (1x, 2x o 3x)"
               >
                 <RotateCcw className="w-3.5 h-3.5 text-zinc-400" />
-                <span className="hidden sm:inline">Rehacer con diferente extensión</span>
+                <span className="hidden sm:inline">Rehacer extensión</span>
                 <span className="sm:hidden">Extensión</span>
               </button>
 
               {/* Smart Edit */}
               <button
                 onClick={() => setShowSmartEditModal(true)}
-                className="flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-white hover:bg-zinc-200 text-zinc-950 font-bold text-xs shadow-md transition-all cursor-pointer active:scale-[0.985]"
+                className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3.5 py-2 rounded-xl font-semibold text-xs border transition-[transform,background-color,border-color,color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] ${
+                  theme === 'light'
+                    ? 'bg-violet-600 hover:bg-violet-700 border-violet-600 text-white shadow-sm'
+                    : theme === 'kitty'
+                    ? 'bg-pink-500 hover:bg-pink-600 border-pink-500 text-white shadow-sm'
+                    : 'bg-violet-500/20 hover:bg-violet-500/30 border-violet-400/35 text-violet-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_4px_14px_-2px_rgba(139,92,246,0.28)]'
+                }`}
               >
-                <Wand2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                <Wand2 className="w-3.5 h-3.5" />
                 <span>Smart Edit</span>
               </button>
 
@@ -539,10 +550,10 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               <button
                 onClick={handleReadAloud}
                 disabled={isAudioLoading}
-                className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl text-xs font-semibold border transition-[background-color,border-color,color,transform] duration-160 ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] ${
+                className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] disabled:opacity-50 ${
                   isSpeaking
-                    ? 'bg-sky-500/20 text-sky-200 border-sky-400/40 shadow-xs'
-                    : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300 hover:text-white shadow-xs'
+                    ? 'bg-sky-500/20 text-sky-200 border-sky-400/40 shadow-sm'
+                    : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.1] text-zinc-300 hover:text-white shadow-sm'
                 }`}
                 title={isSpeaking ? 'Detener lectura en voz alta' : 'Leer guía en voz alta'}
               >
@@ -559,9 +570,9 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
 
               <button
                 onClick={handleCopy}
-                className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.08] text-xs font-medium text-zinc-300 hover:text-white transition-[background-color,border-color,color,transform] duration-150 cursor-pointer active:scale-[0.97]"
+                className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.1] text-xs font-medium text-zinc-300 hover:text-white transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97]"
               >
-                {isCopied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                 <span>{isCopied ? 'Copiado' : 'Copiar'}</span>
               </button>
             </>
@@ -675,7 +686,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       {activeTab === 'guide' && (
         <>
           {!isGenerating && guideError && (
-            <div className={`mb-4 max-w-4xl mx-auto p-4 rounded-2xl border text-xs sm:text-sm leading-relaxed ${
+            <div className={`mb-4 max-w-5xl xl:max-w-6xl mx-auto p-4 rounded-2xl border text-xs sm:text-sm leading-relaxed ${
               theme === 'dark'
                 ? 'bg-red-950/35 border-red-500/40 text-red-200'
                 : theme === 'kitty'
@@ -694,7 +705,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               sampleText={kit.sourceText || kit.description || ''}
             />
           ) : !markdown || markdown.trim().length === 0 ? (
-            <div className={`py-10 px-6 sm:px-10 rounded-3xl max-w-4xl mx-auto border animate-fadeIn space-y-8 ${
+            <div className={`py-10 px-6 sm:px-10 rounded-3xl max-w-5xl xl:max-w-6xl mx-auto border animate-fadeIn space-y-8 ${
               theme === 'dark'
                 ? 'bg-[#0e0b16]/95 border-white/[0.08] shadow-[0_12px_40px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.08)]'
                 : 'thea-glass-card text-zinc-950'
@@ -806,12 +817,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               <div className="flex justify-center pt-2">
                 <button
                   onClick={() => handleGenerateStudyGuide(selectedDepth)}
-                  className={`w-full sm:w-auto inline-flex items-center justify-center gap-2.5 px-8 py-3.5 rounded-2xl font-extrabold text-sm shadow-xl transition-all active:scale-[0.985] cursor-pointer ${
+                  className={`w-full sm:w-auto inline-flex items-center justify-center gap-2.5 px-8 py-3.5 rounded-2xl font-bold text-sm border transition-[transform,background-color,border-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
                     theme === 'dark'
-                      ? 'bg-white hover:bg-zinc-200 text-zinc-950'
+                      ? 'bg-violet-500/25 hover:bg-violet-500/35 border-violet-400/40 text-violet-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_8px_24px_-4px_rgba(139,92,246,0.35)]'
                       : theme === 'kitty'
-                      ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-pink-500/25'
-                      : 'bg-zinc-900 hover:bg-zinc-800 text-white shadow-sm'
+                      ? 'bg-pink-500 hover:bg-pink-600 border-pink-500 text-white shadow-sm'
+                      : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-900 text-white shadow-sm'
                   }`}
                 >
                   <BookOpen className="w-5 h-5" />
@@ -829,7 +840,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                   : 'thea-glass-card text-zinc-950'
               }`}>
                 <FormattedText
-                  text={stripExecutiveSummaryPreamble(markdown)}
+                  text={cleanedMarkdown}
                   glossary={glossaryConcepts}
                   onConceptClick={handleConceptClick}
                 />
@@ -1166,7 +1177,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               <button
                 disabled={isApplying || !customPrompt.trim()}
                 onClick={handleApplyCustomPrompt}
-                className="px-5 py-2.5 rounded-xl bg-white hover:bg-zinc-200 text-zinc-950 font-bold text-xs flex items-center gap-2 shadow-lg disabled:opacity-40 cursor-pointer active:scale-95 transition-all"
+                className="px-5 py-2.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/35 text-violet-100 font-bold text-xs flex items-center gap-2 shadow-lg disabled:opacity-40 cursor-pointer active:scale-95 transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]"
               >
                 {isApplying ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
                 <span>{isApplying ? 'Aplicando cambios...' : 'Aplicar Instrucción'}</span>
@@ -1241,9 +1252,9 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               <button
                 disabled={isGenerating}
                 onClick={() => handleGenerateStudyGuide(modalDepthChoice)}
-                className="px-5 py-2.5 rounded-2xl bg-white hover:bg-zinc-200 text-zinc-950 font-bold text-xs flex items-center gap-2 shadow-lg cursor-pointer active:scale-95 transition-all"
+                className="px-5 py-2.5 rounded-2xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/35 text-violet-100 font-bold text-xs flex items-center gap-2 shadow-lg cursor-pointer active:scale-95 transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]"
               >
-                <RotateCcw className="w-4 h-4 text-zinc-950" />
+                <RotateCcw className="w-4 h-4 text-violet-200" />
                 <span>Rehacer Guía ({DEPTH_OPTIONS.find(o => o.id === modalDepthChoice)?.name})</span>
               </button>
             </div>

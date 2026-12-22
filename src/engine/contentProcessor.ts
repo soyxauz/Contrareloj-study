@@ -85,12 +85,14 @@ export function sanitizeExtractedText(raw: string): string {
     .replace(/\b\d+\s+\d+\s+obj\b[\s\S]*?\bendobj\b/gi, '')
     .replace(/\b(endstream|endobj|xref|trailer|startxref|stream)\b/gi, '')
     .replace(/%%EOF/g, '')
-    .replace(/\/([A-Z][a-zA-Z0-9_]*)/g, '') // PDF dict keys like /FlateDecode, /Length
+    // Eliminar únicamente claves/operadores internos de PDF (preserva razones clínicas/científicas como FEV1/FVC, PaO2/FiO2, mg/L, ADN/ARN)
+    .replace(/(?:^|\s)\/(?:FlateDecode|ASCIIHexDecode|ASCII85Decode|LZWDecode|DCTDecode|JPXDecode|Length|Filter|Type|Subtype|Font|BaseFont|Encoding|Resources|ProcSet|MediaBox|CropBox|Contents|Parent|Kids|Count|Catalog|Pages|Page|XObject|ExtGState|ColorSpace|BitsPerComponent|Width|Height)\b/g, ' ')
     // Remove font tables and character sequences like :CDEFGHIJSTUVWXYZ...
     .replace(/:[A-Za-z0-9]{15,}/g, '')
-    .replace(/[A-Z]{15,}/g, '')
-    // Remove typical administrative course headers, university titles, and teacher titles (preserve page, unit and topic markers)
-    .replace(/\b(derecho civil\s+[ivx\d]+|facultad de [^\n]+|universidad [^\n]+|profesor:?[^\n]+|docente:?[^\n]+|abg\.?[^\n]+)\b/gi, ' ')
+    // Solo eliminar cadenas largas sin vocales tipo ruido binario/hex (preserva títulos en MAYÚSCULAS como RESPONSABILIDAD, FARMACOCINETICA)
+    .replace(/\b(?=[A-Z0-9]{24,})[BCDFGHJKLMNPQRSTVWXYZ0-9]{14,}\b/g, ' ')
+    // Remove line-anchored administrative course/syllabus headers only (preserva prosa jurídica como "la facultad de sancionar")
+    .replace(/^\s*(?:universidad|facultad|carrera|asignatura|docente|profesor(?:a)?|catedr[aá]tic[oa]|tutor(?:a)?|compilador(?:a)?|cr[eé]ditos|per[ií]odo\s+acad[eé]mico|semestre|m[oó]dulo|c[oó]digo\s+de\s+asignatura)\s*[:\-]\s*[^\n]*$/gim, ' ')
     // Remove non-printable / control characters (keep common accents & punctuation)
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, ' ')
     // Normalize spaces and line breaks
@@ -941,8 +943,8 @@ export function generatePodcast(text: string, title: string): PodcastEpisode {
   const terms = extractKeyTerms(text);
   const sents = sentences(text);
 
-  const host = { name: 'Sofia (Host)', role: 'Presentadora', avatar: 'S' };
-  const expert = { name: 'Dr. Alex (Tutor IA)', role: 'Especialista Académico', avatar: 'A' };
+  const host = { name: 'Sofía', role: 'Host Principal', avatar: 'S' };
+  const expert = { name: 'Mateo', role: 'Co-Host Analítico', avatar: 'M' };
 
   const dialogue: { speaker: string; text: string; time: string }[] = [];
   let timeMinutes = 0;
@@ -957,7 +959,7 @@ export function generatePodcast(text: string, title: string): PodcastEpisode {
   for (let i = 0; i < Math.min(topics.length, 4); i++) {
     dialogue.push({
       speaker: host.name,
-      text: `Entremos de lleno en el punto: ${topics[i]}. Dr. Alex, ¿qué debemos tener presente para el examen?`,
+      text: `Entremos de lleno en el punto: ${topics[i]}. Mateo, ¿qué debemos tener presente para el examen?`,
       time: `${timeMinutes}:${(i * 15).toString().padStart(2, '0')}`,
     });
 

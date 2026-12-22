@@ -35,7 +35,7 @@ import {
   mergeDeletedCustomMaterias,
   type CustomMateria
 } from './materiaService';
-import { getStoredTheme, setStoredTheme } from './themeService';
+import { getStoredTheme, getStoredThemeUpdatedAt, setStoredTheme } from './themeService';
 import { compressAssetsForSharing } from '../utils/imageCompressor';
 import { sanitizeImportedKit } from '../utils/urlSafety';
 
@@ -833,8 +833,13 @@ function applyRemoteProgressPayloads(userId: string, progressList: any[]): boole
       }
     }
     if (prog.theme && (prog.theme === 'dark' || prog.theme === 'light' || prog.theme === 'kitty')) {
-      if (getStoredTheme() !== prog.theme) {
-        setStoredTheme(prog.theme, false);
+      const remoteThemeTs = typeof prog.themeUpdatedAt === 'number' && Number.isFinite(prog.themeUpdatedAt)
+        ? prog.themeUpdatedAt
+        : 0;
+      const localThemeTs = getStoredThemeUpdatedAt();
+      // LWW estricto: nunca dejar que un archivo remoto sin marca o más antiguo revierta la elección local de tema
+      if (remoteThemeTs > localThemeTs && getStoredTheme() !== prog.theme) {
+        setStoredTheme(prog.theme, false, remoteThemeTs);
         anyIntegrated = true;
       }
     }
@@ -2563,6 +2568,7 @@ export const googleDriveService = {
               userId,
               ...unifiedProgress,
               theme: getStoredTheme(),
+              themeUpdatedAt: getStoredThemeUpdatedAt(),
             };
             this.uploadOrUpdateJson(token!, rootFolderId, `thea_progress_${userId}.json`, cleanPayload).catch(() => {});
           }
@@ -2957,6 +2963,7 @@ export const googleDriveService = {
           revealedQuestions: userRevealed,
           flashcards: userFlashcards,
           theme: getStoredTheme(),
+          themeUpdatedAt: getStoredThemeUpdatedAt(),
         };
         uploadPromises.push(this.uploadOrUpdateJson(token, rootFolderId, userProgressFileName, userProgressPayload));
       }
@@ -3163,6 +3170,7 @@ export const googleDriveService = {
           revealedQuestions: userRevealed,
           flashcards: userFlashcards,
           theme: getStoredTheme(),
+          themeUpdatedAt: getStoredThemeUpdatedAt(),
         };
         jsonUploadPromises.push(
           this.uploadOrUpdateJson(token, rootFolderId, `thea_progress_${userId}.json`, userProgressPayload)
@@ -3375,7 +3383,9 @@ export const googleDriveService = {
       flashcards: initialFlashcards,
     } = initialUnified;
 
+    const hasThemeChange = getStoredThemeUpdatedAt() > 0;
     if (
+      !hasThemeChange &&
       Object.keys(initialSessions).length === 0 &&
       Object.keys(initialFlashcards).length === 0 &&
       Object.keys(initialRevealed).length === 0
@@ -3433,6 +3443,7 @@ export const googleDriveService = {
       }
 
       if (
+        !hasThemeChange &&
         Object.keys(userSessions).length === 0 &&
         Object.keys(userFlashcards).length === 0 &&
         Object.keys(userRevealed).length === 0
@@ -3458,6 +3469,7 @@ export const googleDriveService = {
         revealedQuestions: userRevealed,
         flashcards: userFlashcards,
         theme: finalTheme,
+        themeUpdatedAt: getStoredThemeUpdatedAt(),
       };
       const userProgressFileName = `thea_progress_${userId}.json`;
       await this.uploadOrUpdateJson(token, rootFolderId, userProgressFileName, userProgressPayload);

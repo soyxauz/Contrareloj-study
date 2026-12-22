@@ -64,7 +64,7 @@ export const ConfirmReplacePodcastModal: React.FC<ConfirmReplacePodcastModalProp
           <button
             type="button"
             onClick={onConfirm}
-            className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition-all shadow-lg active:scale-95 cursor-pointer flex items-center justify-center gap-1.5"
+            className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition-[transform,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] shadow-lg active:scale-95 cursor-pointer flex items-center justify-center gap-1.5"
           >
             <Trash2 className="w-3.5 h-3.5" />
             <span>Sí, reemplazar</span>

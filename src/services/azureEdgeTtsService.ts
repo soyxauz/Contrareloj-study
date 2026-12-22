@@ -110,7 +110,7 @@ const DB_NAME = 'ContrarelojAudioDB';
 const DB_VERSION = 3;
 const STORE_NAME = 'azure_edge_audio_cache';
 
-const MAX_ACTIVE_AUDIO_URLS = 4;
+const MAX_ACTIVE_AUDIO_URLS = 10;
 const memoryAudioUrlCache = new Map<string, string>();
 const audioDurationCache = new Map<string, number>();
 const ongoingRequests = new Map<string, Promise<string>>();

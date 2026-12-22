@@ -641,8 +641,8 @@ export const authService = {
   },
 
   /** Guarda los kits para el usuario actual o invitado de forma asincrona asegurando confirmacion en IndexedDB. */
-  async saveUserKitsAsync(userId: string | null, kits: StudyKit[]): Promise<void> {
-    return kitRepositoryService.saveUserKitsAsync(userId, kits);
+  async saveUserKitsAsync(userId: string | null, kits: StudyKit[], skipSyncLocal = false): Promise<void> {
+    return kitRepositoryService.saveUserKitsAsync(userId, kits, skipSyncLocal);
   },
 
   /** Restablece los kits de estudio iniciales de fabrica para el usuario actual o invitado. */

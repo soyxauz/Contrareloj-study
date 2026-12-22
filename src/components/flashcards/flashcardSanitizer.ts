@@ -84,7 +84,7 @@ export function cleanLatexSymbols(str: string): string {
   return res.trim();
 }
 
-export function cleanConceptTerm(raw: string): string {
+export function cleanConceptTerm(raw: string, preserveQuestionMarks: boolean = false): string {
   if (!raw) return '';
   let clean = raw.trim();
   clean = cleanLatexSymbols(clean);
@@ -92,8 +92,10 @@ export function cleanConceptTerm(raw: string): string {
   clean = clean.replace(/^[•●▪▫◦\s*-]+/, '').trim();
   // Quitar dos puntos o puntos finales
   clean = clean.replace(/[:.]+$/, '').trim();
-  // Quitar signos de pregunta o exclamación si quedaron de enunciados
-  clean = clean.replace(/^[¿¡]/, '').replace(/[?!]$/, '').trim();
+  // Solo quitar signos de pregunta si NO es una flashcard de tipo pregunta
+  if (!preserveQuestionMarks) {
+    clean = clean.replace(/^[¿¡]/, '').replace(/[?!]$/, '').trim();
+  }
   return clean;
 }
 

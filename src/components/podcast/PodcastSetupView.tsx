@@ -80,8 +80,8 @@ export const PodcastSetupView: React.FC<PodcastSetupViewProps> = ({
       ? isDark
         ? 'border-white/40 bg-white/[0.07] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]'
         : isKitty
-        ? 'border-pink-500 bg-pink-50/90 text-pink-950 shadow-xs ring-1 ring-pink-500'
-        : 'border-zinc-900 bg-white/95 text-zinc-950 shadow-xs ring-1 ring-zinc-900'
+        ? 'border-pink-500 bg-pink-50/90 text-pink-950 shadow-sm ring-1 ring-pink-500'
+        : 'border-zinc-900 bg-white/95 text-zinc-950 shadow-sm ring-1 ring-zinc-900'
       : isDark
       ? 'border-white/[0.08] bg-white/[0.02] hover:bg-white/[0.05] hover:border-white/20 text-zinc-300'
       : isKitty
@@ -125,7 +125,7 @@ export const PodcastSetupView: React.FC<PodcastSetupViewProps> = ({
                         type="button"
                         aria-pressed={isSelected}
                         onClick={() => onSelectFormat(f.id)}
-                        className={`p-3.5 rounded-2xl border text-left cursor-pointer flex flex-col justify-between transition-[transform,background-color,border-color] duration-160 ease-out active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 ${
+                        className={`p-3.5 rounded-2xl border text-left cursor-pointer flex flex-col justify-between transition-[transform,background-color,border-color] duration-[160ms] ease-out active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 ${
                           isKitty ? 'focus-visible:ring-pink-500' : isDark ? 'focus-visible:ring-white/60' : 'focus-visible:ring-zinc-900'
                         } ${cardClasses(isSelected)}`}
                       >
@@ -160,7 +160,7 @@ export const PodcastSetupView: React.FC<PodcastSetupViewProps> = ({
 
                           <span
                             aria-hidden="true"
-                            className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 mt-0.5 transition-colors duration-160 ${
+                            className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 mt-0.5 transition-colors duration-[160ms] ${
                               isSelected
                                 ? isKitty
                                   ? 'border-pink-500 bg-pink-500 text-white'
@@ -201,7 +201,7 @@ export const PodcastSetupView: React.FC<PodcastSetupViewProps> = ({
                         type="button"
                         aria-pressed={isSelected}
                         onClick={() => onSelectDuration(d.id)}
-                        className={`p-3 rounded-2xl border text-left cursor-pointer transition-[transform,background-color,border-color] duration-160 ease-out active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 ${
+                        className={`p-3 rounded-2xl border text-left cursor-pointer transition-[transform,background-color,border-color] duration-[160ms] ease-out active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 ${
                           isKitty ? 'focus-visible:ring-pink-500' : isDark ? 'focus-visible:ring-white/60' : 'focus-visible:ring-zinc-900'
                         } ${cardClasses(isSelected)}`}
                       >
@@ -254,7 +254,7 @@ export const PodcastSetupView: React.FC<PodcastSetupViewProps> = ({
                         type="button"
                         aria-pressed={isPresetActive}
                         onClick={() => onOrientationChange(preset.prompt)}
-                        className={`px-2.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer transition-[transform,background-color,border-color] duration-160 ease-out active:scale-[0.97] ${
+                        className={`px-2.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer transition-[transform,background-color,border-color] duration-[160ms] ease-out active:scale-[0.97] ${
                           isPresetActive
                             ? isKitty
                               ? 'bg-pink-500 border-pink-500 text-white'
@@ -280,7 +280,7 @@ export const PodcastSetupView: React.FC<PodcastSetupViewProps> = ({
                   value={orientationInput}
                   onChange={(e) => onOrientationChange(e.target.value)}
                   placeholder="Ej.: hazlo de 20 min, prioriza mecanismos clave, contrasta ventajas/desventajas o enfócate en preguntas de examen..."
-                  className={`w-full flex-1 min-h-[88px] lg:min-h-[140px] rounded-2xl border p-3 text-base sm:text-xs leading-relaxed resize-none focus:outline-none transition-colors duration-160 ${
+                  className={`w-full flex-1 min-h-[88px] lg:min-h-[140px] rounded-2xl border p-3 text-base sm:text-xs leading-relaxed resize-none focus:outline-none transition-colors duration-[160ms] ${
                     isDark
                       ? 'bg-[#090314]/90 border-white/[0.09] text-white placeholder-zinc-500 focus:border-white/35'
                       : isKitty
@@ -326,7 +326,7 @@ export const PodcastSetupView: React.FC<PodcastSetupViewProps> = ({
                   <button
                     type="button"
                     onClick={onOpenVoiceModal}
-                    className={`w-full sm:w-auto justify-center px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer transition-[transform,background-color,border-color] duration-160 ease-out active:scale-[0.97] ${
+                    className={`w-full sm:w-auto justify-center px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer transition-[transform,background-color,border-color] duration-[160ms] ease-out active:scale-[0.97] ${
                       isDark
                         ? 'bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.1] text-zinc-200'
                         : isKitty
@@ -356,7 +356,7 @@ export const PodcastSetupView: React.FC<PodcastSetupViewProps> = ({
                   type="button"
                   onClick={onGeneratePodcast}
                   disabled={isGenerating}
-                  className={`w-full py-3.5 px-5 rounded-2xl font-extrabold text-sm shadow-lg flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 transition-[transform,background-color,box-shadow] duration-160 ease-out active:scale-[0.985] ${
+                  className={`w-full py-3.5 px-5 rounded-2xl font-extrabold text-sm shadow-lg flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 transition-[transform,background-color,box-shadow] duration-[160ms] ease-out active:scale-[0.985] ${
                     isKitty
                       ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-pink-500/20'
                       : isDark
