@@ -4853,7 +4853,7 @@ export function selectDiverseChunksForProgressiveBlock(
   const difficultySchedule: Array<'easy' | 'medium' | 'hard'> = [];
   if (difficultyMode === 'auto' && safeTarget >= 5) {
     const others = (['easy', 'medium', 'hard'] as const).filter((d) => d !== activeDifficulty);
-    const otherCountEach = Math.max(1, Math.round(safeTarget * 0.2));
+    const otherCountEach = Math.max(1, Math.floor(safeTarget * 0.2));
     const activeCount = Math.max(1, safeTarget - otherCountEach * 2);
     const pool: Array<'easy' | 'medium' | 'hard'> = [];
     for (let i = 0; i < activeCount; i++) pool.push(activeDifficulty);
@@ -6879,7 +6879,7 @@ PARÁMETROS:
 Genera el JSON estricto:`;
 
   try {
-    const targetMaxTokens = customOptions?.maxTokens ?? (effectiveCount >= 8 ? 2800 : effectiveCount >= 5 ? 2500 : 1800);
+    const targetMaxTokens = customOptions?.maxTokens ?? (effectiveCount >= 8 ? 3200 : effectiveCount >= 5 ? 2600 : 1800);
     const rawResponse = await queryAICompletion(
       [
         { role: 'system', content: systemPrompt },
@@ -7267,7 +7267,7 @@ export async function generateCompleteAIPedagogicalBatch(
 
 /**
  * Bloque inicial de alta calidad: genera en UNA pasada principal + auditoría lógica con IA
- * un primer bloque compacto y equilibrado (6 preguntas de distintas secciones del documento)
+ * un primer bloque compacto y equilibrado (8 preguntas de distintas secciones del documento)
  * con contexto amplio por fragmento para priorizar sentido lógico antes que prisa.
  */
 export async function generateInitialFastKitBatch(
@@ -7294,12 +7294,12 @@ export async function generateInitialFastKitBatch(
   const poolChunks = academicChunks.length > 0 ? academicChunks : (chunks || []);
 
   const initialCount = poolChunks.length > 0
-    ? Math.min(6, Math.max(4, poolChunks.length))
-    : 6;
+    ? Math.min(8, Math.max(6, poolChunks.length))
+    : 8;
 
   onProgress?.('Sintetizando y auditando primer bloque de preguntas de alta calidad...');
 
-  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'easy', 'easy', 'medium', 'medium', 'hard'];
+  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'easy', 'easy', 'easy', 'easy', 'medium', 'medium', 'hard'];
   const slotPlan = poolChunks.length > 0
     ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 5400)
     : undefined;
@@ -7309,7 +7309,7 @@ export async function generateInitialFastKitBatch(
     category: kitContext?.category,
     sampleText: (slotPlan?.compactSourceText || rawText).slice(0, 4500),
   });
-  const initialMaxTokens = initialMathProfile.isMathSuggested ? 3000 : 2600;
+  const initialMaxTokens = initialMathProfile.isMathSuggested ? 3400 : 3000;
 
   const generated = await generateAIPedagogicalQuestions(
     slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 5400),
@@ -7334,7 +7334,7 @@ export async function generateInitialFastKitBatch(
       maxPerChunk: computeMaxPerChunkForBatch(poolChunks.length, initialCount),
     }
   );
-  if (safeInitial.length < Math.min(4, initialPool.length)) {
+  if (safeInitial.length < Math.min(6, initialPool.length)) {
     const semanticInitial = deduplicateAndDiversifyQuestions(initialPool, [], {
       kitTitle: kitContext?.title,
     });
@@ -7343,13 +7343,13 @@ export async function generateInitialFastKitBatch(
     }
   }
 
-  // Garantía de mínimo saludable: máximo 1 pasada de refuerzo cuando quedan < 4 preguntas y hay ruta Groq sana
-  for (let topUpPass = 0; topUpPass < 1 && safeInitial.length < 4 && !getGroqQuotaGateStatus(true).allInCooldown; topUpPass++) {
+  // Garantía de mínimo saludable: máximo 1 pasada de refuerzo cuando quedan < 6 preguntas y hay ruta Groq sana
+  for (let topUpPass = 0; topUpPass < 1 && safeInitial.length < 6 && !getGroqQuotaGateStatus(true).allInCooldown; topUpPass++) {
     const missingCount = Math.min(4, Math.max(1, initialCount - safeInitial.length));
     const countDiffNow = (d: 'easy' | 'medium' | 'hard') =>
       safeInitial.filter(q => (q.difficulty || 'easy') === d).length;
     const topUpSchedule: Array<'easy' | 'medium' | 'hard'> = [];
-    for (let k = countDiffNow('easy'); k < 3 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('easy');
+    for (let k = countDiffNow('easy'); k < 5 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('easy');
     for (let k = countDiffNow('medium'); k < 2 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('medium');
     for (let k = countDiffNow('hard'); k < 1 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('hard');
     while (topUpSchedule.length < missingCount) topUpSchedule.push('easy');
@@ -7378,7 +7378,7 @@ export async function generateInitialFastKitBatch(
         {
           allowedTypes,
           enableSemanticAudit: true,
-          maxTokens: Math.min(initialMathProfile.isMathSuggested ? 3000 : 2400, missingCount * 620 + 500),
+          maxTokens: Math.min(initialMathProfile.isMathSuggested ? 3400 : 2800, missingCount * 620 + 500),
         }
       );
       const topUpFiltered = filterQuestionsByTypeFilters(topUpRaw, allowedTypes);
@@ -7405,7 +7405,7 @@ export async function generateInitialFastKitBatch(
     }
   }
 
-  // Rebalanceo final sin duplicar: >=3 easy / >=2 medium / >=1 hard (>=6 preguntas) o >=3 easy / >=1 medium (4-5 preguntas)
+  // Rebalanceo final sin duplicar: >=5 easy / >=2 medium / >=1 hard (>=8 preguntas), >=4/1/1 (6-7) o >=3/1/0 (4-5)
   const rebalanceInitialDifficulties = (
     items: Question[],
     targetMin: Record<'easy' | 'medium' | 'hard', number>
@@ -7437,8 +7437,10 @@ export async function generateInitialFastKitBatch(
   };
 
   const balancedInitial =
-    safeInitial.length >= 6
-      ? rebalanceInitialDifficulties(safeInitial, { easy: 3, medium: 2, hard: 1 })
+    safeInitial.length >= 8
+      ? rebalanceInitialDifficulties(safeInitial, { easy: 5, medium: 2, hard: 1 })
+      : safeInitial.length >= 6
+      ? rebalanceInitialDifficulties(safeInitial, { easy: 4, medium: 1, hard: 1 })
       : safeInitial.length >= 4
       ? rebalanceInitialDifficulties(safeInitial, { easy: 3, medium: 1, hard: 0 })
       : safeInitial.length === 3

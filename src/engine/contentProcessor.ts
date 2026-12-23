@@ -1162,7 +1162,7 @@ export async function processContentAsync(
   const finalCategory = aiClassification.materia || 'General';
   const finalDescription = description || aiClassification.descripcion || `Study Kit de ${finalCategory} sobre "${finalTitle}".`;
 
-  // 2) Generar el 1.er bloque compacto (6 preguntas equilibradas) con contexto amplio + auditoría lógica con IA
+  // 2) Generar el 1.er bloque compacto (8 preguntas equilibradas) con contexto amplio + auditoría lógica con IA
   const fastBatchResult = await generateInitialFastKitBatch(
     cleanText,
     chunks,

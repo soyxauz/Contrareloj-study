@@ -87,6 +87,15 @@ export function repairJsonMangledLatex(input: string): string {
   // También capturar casos sueltos como "x \neq 0" donde \n partió la línea justo antes de "eq " entre símbolos matemáticos
   out = out.replace(/([0-9a-zA-Z)\]}]\s*)\n(?=(?:eq(?![a-zA-Z])|abla\b)\s*[0-9a-zA-Z(\\[{+-])/g, '$1\\n');
 
+  // Restaurar `\partial` cuando la IA omitió la barra invertida dentro de delimitadores matemáticos
+  // (p. ej. "$\frac{partial f}{partial x}$" -> "$\frac{\partial f}{\partial x}$"), sin afectar prosa.
+  if (out.includes('partial')) {
+    out = out.replace(
+      /(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\\)\$(?!\$)[^$\n]+?(?<!\\)\$)/g,
+      match => match.replace(/(?<!\\)\bpartial(?=\s*[a-zA-Z0-9^_({\\])/g, '\\partial')
+    );
+  }
+
   return out;
 }
 

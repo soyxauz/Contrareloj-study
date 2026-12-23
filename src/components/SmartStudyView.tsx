@@ -1798,7 +1798,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         : documentSections;
     const activeSections = eligibleSections.length > 0 ? eligibleSections : documentSections;
     const eligibleChunkIds = activeSections.flatMap(s => s.chunks.map(c => c.id)).filter(Boolean);
-    const blockSize = 6;
+    const blockSize = 8;
     const dynamicCap = computeDynamicChunkCap(
       compliantQuestions,
       eligibleChunkIds.length > 0 ? eligibleChunkIds : (kit.chunks?.map(c => c.id) || []),
@@ -1943,7 +1943,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             revisitRound: dynamicCap,
             allowedTypes: typeFilters,
             enableSemanticAudit: true,
-            maxTokens: kitMathProfile.isMathSuggested ? 2600 : 2200,
+            maxTokens: kitMathProfile.isMathSuggested ? 3200 : 2700,
           }
         );
 
@@ -2056,7 +2056,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   checkAndPrefetchQuestionsRef.current = checkAndPrefetchQuestions;
 
   // Disparar verificación y generación continua solo cuando cambia el kit, nivel o índice
-  // (sin depender de la identidad de la función; al abrir en currentIndex === 0 solo omite prefetch si ya hay >= 3 preguntas en el nivel activo)
+  // (sin depender de la identidad de la función; al abrir en currentIndex === 0 solo omite prefetch si ya hay >= 6 preguntas en el nivel activo)
   useEffect(() => {
     if (currentIndex === 0) {
       const activeDiff =
@@ -2064,7 +2064,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       const activeLevelCount = compliantKitQuestionsRef.current.filter(
         q => (q.difficulty || 'easy') === activeDiff && isQuestionAllowedByFilters(q, typeFiltersRef.current)
       ).length;
-      if (activeLevelCount >= 3) return;
+      if (activeLevelCount >= 6) return;
     }
     void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
       isManualAction: false,
@@ -2075,7 +2075,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   useEffect(() => {
     if (activePracticeLevel !== level || level >= 3) return;
     const hitsRemaining = levelTarget - currentLevelCorrect;
-    if (hitsRemaining > 2 || hitsRemaining < 0) return;
+    if (hitsRemaining > 3 || hitsRemaining < 0) return;
 
     const quotaStatus = getGroqQuotaGateStatus(false);
     if (quotaStatus.allInCooldown) return;
@@ -2084,7 +2084,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       lastPrefetchAttemptAtRef.current > 0
         ? Date.now() - lastPrefetchAttemptAtRef.current
         : Infinity;
-    if (msSinceLast < 25000) return;
+    if (msSinceLast < 12000) return;
 
     const nextLevel = (level + 1) as 1 | 2 | 3;
     const nextDiff = nextLevel === 2 ? 'medium' : 'hard';
@@ -2092,7 +2092,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       q => (q.difficulty || 'easy') === nextDiff
     ).length;
 
-    if (nextLevelCount < 2 && !isAutoGeneratingRef.current && !inFlightPrefetchPromiseRef.current) {
+    if (nextLevelCount < 3 && !isAutoGeneratingRef.current && !inFlightPrefetchPromiseRef.current) {
       void checkAndPrefetchQuestionsRef.current(nextLevel, 0, { isManualAction: false });
     }
   }, [level, activePracticeLevel, currentLevelCorrect, levelTarget]);
@@ -2683,7 +2683,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     // Caso 1: La pregunta NO estaba respondida previamente.
     // Preservar exactamente la misma pregunta válida para que el usuario pueda continuar justo donde se quedó.
-    if (!wasAnswered && prevQId && prevQId !== 'thea-placeholder-loading') {
+    if (
+      !wasAnswered &&
+      prevQId &&
+      prevQId !== 'thea-placeholder-loading' &&
+      !isQuestionAnswered(prevQId) &&
+      !isQuestionCorrectlyAnswered(prevQId) &&
+      !skippedQuestionIdsRef.current.has(prevQId)
+    ) {
       if (savedSession?.currentQuestion && savedSession.currentQuestion.id) {
         const currQ = savedSession.currentQuestion;
         const rawId = normalizeQId(currQ.id);
@@ -2848,13 +2855,27 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         const wasAnswered = Boolean(savedSession?.isAnswered);
         const prevQId = savedSession?.currentQuestion?.id || savedSession?.currentQuestionId;
 
-        if (!wasAnswered && prevQId && prevQId !== 'thea-placeholder-loading') {
+        if (
+          !hasUserInteractedRef.current &&
+          !wasAnswered &&
+          prevQId &&
+          prevQId !== 'thea-placeholder-loading' &&
+          !isQuestionAnswered(prevQId) &&
+          !isQuestionCorrectlyAnswered(prevQId) &&
+          !skippedQuestionIdsRef.current.has(prevQId)
+        ) {
           if (savedSession?.currentQuestion && savedSession.currentQuestion.id) {
             const currQ = savedSession.currentQuestion;
             const rawId = normalizeQId(currQ.id);
             const matched = kit.questions.find(q => q.id === currQ.id) || kit.questions.find(q => q.id === rawId) || currQ;
             const sanitizedMatched = sanitizeQuestionStructure(matched, kit.questions);
-            if (isQuestionCompliantWithStandard(sanitizedMatched) && isQuestionAllowedByFilters(sanitizedMatched, typeFilters)) {
+            if (
+              !isQuestionAnswered(sanitizedMatched.id) &&
+              !isQuestionCorrectlyAnswered(sanitizedMatched.id) &&
+              !skippedQuestionIdsRef.current.has(sanitizedMatched.id) &&
+              isQuestionCompliantWithStandard(sanitizedMatched) &&
+              isQuestionAllowedByFilters(sanitizedMatched, typeFilters)
+            ) {
               skipNextQuestionResetRef.current = true;
               setCurrentQuestion(sanitizedMatched);
               return;
@@ -2865,7 +2886,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             const found = kit.questions.find(q => q.id === savedSession.currentQuestionId) || kit.questions.find(q => q.id === rawId);
             if (found) {
               const sanitizedFound = sanitizeQuestionStructure(found, kit.questions);
-              if (isQuestionCompliantWithStandard(sanitizedFound) && isQuestionAllowedByFilters(sanitizedFound, typeFilters)) {
+              if (
+                !isQuestionAnswered(sanitizedFound.id) &&
+                !isQuestionCorrectlyAnswered(sanitizedFound.id) &&
+                !skippedQuestionIdsRef.current.has(sanitizedFound.id) &&
+                isQuestionCompliantWithStandard(sanitizedFound) &&
+                isQuestionAllowedByFilters(sanitizedFound, typeFilters)
+              ) {
                 skipNextQuestionResetRef.current = true;
                 setCurrentQuestion(sanitizedFound);
                 return;

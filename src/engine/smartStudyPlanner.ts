@@ -511,7 +511,7 @@ export interface PrefetchDecisionInput {
   isManualAction: boolean;
   autoBlocksGeneratedThisSession: number;
   maxAutoBlocksPerSession?: number; // default 12
-  minBackgroundSpacingMs?: number;  // default 25000
+  minBackgroundSpacingMs?: number;  // default 12000
   exhaustedRetryFloorMs?: number;   // default 8000
   isAlreadyInFlight?: boolean;
   lastAttemptFailedWith429?: boolean;
@@ -528,11 +528,11 @@ export function shouldTriggerSmartStudyPrefetch(input: PrefetchDecisionInput): b
   if (input.isManualAction) return true;
 
   const maxAutoBlocks = input.maxAutoBlocksPerSession ?? 12;
-  const minBackgroundSpacingMs = input.minBackgroundSpacingMs ?? 25000;
+  const minBackgroundSpacingMs = input.minBackgroundSpacingMs ?? 12000;
   const exhaustedRetryFloorMs = input.exhaustedRetryFloorMs ?? 8000;
 
   if (input.autoBlocksGeneratedThisSession >= maxAutoBlocks) return false;
-  if (!input.isPoolCompletelyExhausted && input.unseenInPoolCount > 2) return false;
+  if (!input.isPoolCompletelyExhausted && input.unseenInPoolCount > 4) return false;
 
   if (input.isPoolCompletelyExhausted) {
     if (input.lastAttemptFailedWith429) {
