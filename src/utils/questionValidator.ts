@@ -218,6 +218,9 @@ export function isNonAcademicMetaTrivia(
 ): boolean {
   const normQ = normalizeValidatorText(questionText);
   const normTopic = normalizeValidatorText(topic);
+  const hasExplicitMathExpr = /(?:\$|\\\(|\\\[|\\(?:frac|dfrac|tfrac|sqrt|int|sum|lim)|[=^√∫∑])/.test(
+    String(questionText || '')
+  );
   const matchesMeta = (txt: string): boolean =>
     META_TRIVIA_SLIDE_REGEX.test(txt) ||
     NUMBERED_DOC_SECTION_REF_REGEX.test(txt) ||
@@ -231,8 +234,16 @@ export function isNonAcademicMetaTrivia(
     return true;
   }
   if (!hasAttachedVisual) {
+    const blindRefMatches = (txt: string): boolean => {
+      if (!BLIND_VISUAL_REF_REGEX.test(txt)) return false;
+      if (hasExplicitMathExpr) {
+        const withoutAxis = txt.replace(/\ben\s+el\s+eje\s+[xy]\b/gi, '');
+        return BLIND_VISUAL_REF_REGEX.test(withoutAxis);
+      }
+      return true;
+    };
     if (
-      (normQ.length > 0 && BLIND_VISUAL_REF_REGEX.test(normQ)) ||
+      (normQ.length > 0 && blindRefMatches(normQ)) ||
       (normTopic.length > 0 && BLIND_VISUAL_REF_REGEX.test(normTopic))
     ) {
       return true;
@@ -256,8 +267,8 @@ export function isValidQuestionStem(
     unquoted
   );
   const isMathExerciseStem =
-    hasMathSyntax &&
-    /\b(?:calcula|resuelve|deriva|integra|halla|determina|simplifica|eval[uú]a|factoriza|encuentra|demuestra|convierte|balancea|cu[aá]l|qu[eé])\b/i.test(
+    (hasMathSyntax || /\b(?:valor\s+de\s+[xyztkn]|despeja\s+[xyztkn]|inc[oó]gnita\s+[xyztkn])\b/i.test(unquoted)) &&
+    /\b(?:calcula|resuelve|deriva|integra|halla|determina|simplifica|eval[uú]a|factoriza|encuentra|demuestra|convierte|balancea|despeja|cu[aá]l|qu[eé])\b/i.test(
       unquoted
     );
   const words = unquoted.split(/\s+/).filter(Boolean);
@@ -288,7 +299,12 @@ export function isValidQuestionStem(
 
   // Verificación de enunciado amputado o truncado al final
   if (/[(\[{/]\s*$/.test(unquoted)) return false;
-  if (DANGLING_STEM_END_REGEX.test(normalizeValidatorText(unquoted))) return false;
+  const endsWithMathVariable =
+    isMathExerciseStem &&
+    /(?:(?:valor\s+de|despeja|para|inc[oó]gnita|=)\s+[xyztkneo]|[xyztkneo]\$|\$[a-z0-9\\{}^_+\-*/\s]+\$)\s*[:?,.]*$/i.test(
+      unquoted
+    );
+  if (!endsWithMathVariable && DANGLING_STEM_END_REGEX.test(normalizeValidatorText(unquoted))) return false;
 
   // Si hace alusión a "este paciente" o "el caso clínico", debe contener un escenario mínimo de al menos 45 caracteres
   if (

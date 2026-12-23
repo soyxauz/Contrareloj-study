@@ -1,5 +1,6 @@
 import type { Question } from '../types';
 import { normalizeTopicKey } from './socraticEngine';
+import { splitTextAndMathSegments, repairJsonMangledLatex } from '../utils/mathDomainDetector';
 
 // Conjunto exhaustivo de palabras vacías (stopwords) en español y términos genéricos de preguntas
 const SPANISH_STOPWORDS = new Set([
@@ -358,6 +359,78 @@ function extractCoreAndAnswerTokens(q: Question, kitTitle?: string): Set<string>
   return extractCleanTokens(parts.join(' '), kitStopwords);
 }
 
+function normalizeMathExprForComparison(raw: string): string {
+  return repairJsonMangledLatex(raw)
+    .replace(/\$\$|\$|\\\(|\\\)|\\\[|\\\]/g, '')
+    .replace(/\\(?:left|right|displaystyle|textstyle|quad|qquad|,|;|:|!)\b/g, '')
+    .replace(/\\cdot\b/g, '*')
+    .replace(/\\times\b/g, '*')
+    .replace(/\s+/g, '')
+    .replace(/\{([^{}]+)\}/g, '$1')
+    .toLowerCase();
+}
+
+function getCorrectAnswerTextForMathSig(q: Question): string {
+  if (q.type === 'multiple-choice' && Array.isArray(q.options) && typeof q.correctIndex === 'number') {
+    return q.options[q.correctIndex] || '';
+  }
+  if (q.type === 'multi-select' && Array.isArray(q.options) && Array.isArray(q.correctIndices)) {
+    return q.correctIndices.map(idx => q.options?.[idx] || '').filter(Boolean).join(' ');
+  }
+  if (q.type === 'short-answer') {
+    return q.idealAnswer || '';
+  }
+  if (q.type === 'drag-drop' && Array.isArray(q.blanksCorrect)) {
+    return q.blanksCorrect.join(' ');
+  }
+  return '';
+}
+
+function extractNormalizedMathExpressions(q: Question): string[] {
+  const combined = `${getEffectiveQuestionTextForDedup(q)} ${getCorrectAnswerTextForMathSig(q)}`;
+  const segs = splitTextAndMathSegments(repairJsonMangledLatex(combined));
+  const out: string[] = [];
+  for (const seg of segs) {
+    if (seg.type === 'math') {
+      const norm = normalizeMathExprForComparison(seg.value);
+      if (norm.length >= 1) out.push(norm);
+    }
+  }
+  return out;
+}
+
+function extractQuantitativeSignatureTokens(q: Question): Set<string> {
+  const tokens = new Set<string>();
+  const combined = repairJsonMangledLatex(
+    `${getEffectiveQuestionTextForDedup(q)} ${getCorrectAnswerTextForMathSig(q)}`
+  );
+
+  for (const expr of extractNormalizedMathExpressions(q)) {
+    tokens.add(`expr:${expr}`);
+    const nums = expr.match(/\d+(?:[.,/]\d+)?/g);
+    if (nums) nums.forEach(n => tokens.add(`n:${n}`));
+    const alg = expr.match(/[a-z]\^\{?-?\d+\}?|[a-z]\([a-z]\)|[+-]?\d+[a-z]/gi);
+    if (alg) alg.forEach(a => tokens.add(`a:${a.toLowerCase()}`));
+  }
+
+  const rawNums = combined.match(/\d+(?:[.,/]\d+)?/g);
+  if (rawNums) rawNums.forEach(n => tokens.add(`n:${n}`));
+  const rawAlg = combined.match(/[a-z]\s*\^\s*\{?-?\d+\}?|[a-z]\([a-z]\)|[+-]?\d+[a-z]/gi);
+  if (rawAlg) rawAlg.forEach(a => tokens.add(`a:${a.replace(/\s+/g, '').toLowerCase()}`));
+
+  return tokens;
+}
+
+function isConcreteMathExerciseQuestion(q: Question): boolean {
+  const raw = repairJsonMangledLatex(
+    `${getEffectiveQuestionTextForDedup(q)} ${getCorrectAnswerTextForMathSig(q)}`
+  );
+  const segs = splitTextAndMathSegments(raw);
+  if (segs.some(s => s.type === 'math')) return true;
+  const hasMathOp = /(?:\\(?:frac|dfrac|tfrac|sqrt|int|sum|lim|cdot|times)|[=^√∫∑])/.test(raw);
+  return hasMathOp && /(?:\d|[a-z]\([a-z]\))/i.test(raw);
+}
+
 /**
  * Detecta si dos preguntas evalúan esencialmente el mismo concepto o hecho,
  * incluso cuando cambian de formato (p. ej. opción múltiple vs verdadero/falso vs completar huecos).
@@ -377,6 +450,34 @@ export function areQuestionsSemanticallyDuplicate(
     const maxLen = Math.max(normStemA.length, normStemB.length);
     if (minLen / maxLen >= 0.78 && (normStemA.includes(normStemB) || normStemB.includes(normStemA))) {
       return true;
+    }
+  }
+
+  // En ejercicios matemáticos concretos, comparar fórmulas y literales numéricos
+  // antes de los tokens verbales para no descartar ejercicios distintos del mismo tema.
+  if (isConcreteMathExerciseQuestion(a) && isConcreteMathExerciseQuestion(b)) {
+    const exprsA = extractNormalizedMathExpressions(a);
+    const exprsB = extractNormalizedMathExpressions(b);
+    const quantA = extractQuantitativeSignatureTokens(a);
+    const quantB = extractQuantitativeSignatureTokens(b);
+    const quantSim = computeSemanticSimilarity(quantA, quantB);
+
+    const ansA = normalizeMathExprForComparison(getCorrectAnswerTextForMathSig(a));
+    const ansB = normalizeMathExprForComparison(getCorrectAnswerTextForMathSig(b));
+    const sameAnswer = ansA.length >= 1 && ansA === ansB;
+
+    const mainExprA = exprsA.find(e => e.length >= 3);
+    const exprSetB = new Set(exprsB);
+    const sharesMainFormula = Boolean(
+      (mainExprA && exprSetB.has(mainExprA)) ||
+      exprsA.some(e => e.length >= 5 && exprSetB.has(e))
+    );
+
+    if (sharesMainFormula && (sameAnswer || quantSim >= 0.72)) {
+      return true;
+    }
+    if (quantA.size > 0 && quantB.size > 0 && quantSim < 0.50) {
+      return false;
     }
   }
 

@@ -34,6 +34,7 @@ import {
   repairJsonMangledLatex,
   evaluateMathEquivalence,
   hasBlankPlaceholderOutsideMath,
+  splitTemplateByBlanksOutsideMath,
 } from '../utils/mathDomainDetector';
 import {
   computePodcastLengthPlan,
@@ -6507,16 +6508,17 @@ export function normalizeRawAIQuestionItem(
 
   // Normalización específica exclusivamente para drag-drop
   if (qType === 'drag-drop') {
-    if (!templateSentence && /\{\d+\}/.test(fullQuestion)) {
+    if (!templateSentence && hasBlankPlaceholderOutsideMath(fullQuestion)) {
       templateSentence = fullQuestion;
     }
-    if (!fullQuestion || /\{\d+\}/.test(fullQuestion)) {
+    if (!fullQuestion || hasBlankPlaceholderOutsideMath(fullQuestion)) {
       const topicLabel = p.concepto_evaluado ? ` sobre **${String(p.concepto_evaluado).trim()}**` : '';
       fullQuestion = `Completa los espacios en blanco${topicLabel} del siguiente enunciado:`;
     }
     if (templateSentence) {
-      const slotMatches = templateSentence.match(/\{\d+\}/g);
-      const numSlots = slotMatches ? slotMatches.length : 0;
+      const numSlots = splitTemplateByBlanksOutsideMath(templateSentence).filter(
+        seg => seg.type === 'blank'
+      ).length;
       if (numSlots > 0) {
         if (!blanksCorrect || blanksCorrect.length === 0) {
           if (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= numSlots) {
@@ -7284,6 +7286,13 @@ export async function generateInitialFastKitBatch(
     ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 5400)
     : undefined;
 
+  const initialMathProfile = detectMathDomain({
+    title: kitContext?.title,
+    category: kitContext?.category,
+    sampleText: (slotPlan?.compactSourceText || rawText).slice(0, 4500),
+  });
+  const initialMaxTokens = initialMathProfile.isMathSuggested ? 3600 : 2800;
+
   const generated = await generateAIPedagogicalQuestions(
     slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 5400),
     slotPlan && slotPlan.slots.length > 0 ? slotPlan.slots.length : initialCount,
@@ -7294,7 +7303,7 @@ export async function generateInitialFastKitBatch(
     [],
     kitContext,
     slotPlan,
-    { allowedTypes, enableSemanticAudit: true, maxTokens: 2500 }
+    { allowedTypes, enableSemanticAudit: true, maxTokens: initialMaxTokens }
   );
 
   const filtered = filterQuestionsByTypeFilters(generated, allowedTypes);
@@ -7307,8 +7316,8 @@ export async function generateInitialFastKitBatch(
     }
   );
 
-  // Garantía de mínimo saludable: máximo 1 pasada de refuerzo y SOLO si quedan < 3 preguntas y hay ruta Groq sana
-  for (let topUpPass = 0; topUpPass < 1 && safeInitial.length < 3 && !getGroqQuotaGateStatus(true).allInCooldown; topUpPass++) {
+  // Garantía de mínimo saludable: máximo 1 pasada de refuerzo cuando quedan < 4 preguntas y hay ruta Groq sana
+  for (let topUpPass = 0; topUpPass < 1 && safeInitial.length < 4 && !getGroqQuotaGateStatus(true).allInCooldown; topUpPass++) {
     const missingCount = Math.min(4, Math.max(1, initialCount - safeInitial.length));
     const countDiffNow = (d: 'easy' | 'medium' | 'hard') =>
       safeInitial.filter(q => (q.difficulty || 'easy') === d).length;
@@ -7342,7 +7351,7 @@ export async function generateInitialFastKitBatch(
         {
           allowedTypes,
           enableSemanticAudit: true,
-          maxTokens: Math.min(2200, missingCount * 480 + 400),
+          maxTokens: Math.min(initialMathProfile.isMathSuggested ? 3000 : 2400, missingCount * 620 + 500),
         }
       );
       const topUpFiltered = filterQuestionsByTypeFilters(topUpRaw, allowedTypes);
@@ -7399,6 +7408,10 @@ export async function generateInitialFastKitBatch(
       ? rebalanceInitialDifficulties(safeInitial, { easy: 3, medium: 2, hard: 1 })
       : safeInitial.length >= 4
       ? rebalanceInitialDifficulties(safeInitial, { easy: 3, medium: 1, hard: 0 })
+      : safeInitial.length === 3
+      ? rebalanceInitialDifficulties(safeInitial, { easy: 2, medium: 1, hard: 0 })
+      : safeInitial.length === 2
+      ? rebalanceInitialDifficulties(safeInitial, { easy: 2, medium: 0, hard: 0 })
       : safeInitial;
 
   const coveredChunkIds = balancedInitial

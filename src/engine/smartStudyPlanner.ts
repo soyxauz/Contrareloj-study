@@ -452,18 +452,33 @@ export function pickLeastRecentlySeenQuestion<T extends { id: string }>(
   return best;
 }
 
+function hasNormalizedQuestionId(idSet: Set<string> | undefined, id: string): boolean {
+  if (!idSet || idSet.size === 0 || !id) return false;
+  if (idSet.has(id)) return true;
+  const normalized = id.replace(/^(?:tf-|sa-|mc-|dd-|drag-drop-)/, '');
+  return normalized !== id && idSet.has(normalized);
+}
+
 /**
  * Determina si Smart Study debe esperar a que la IA genere un nuevo lote en lugar de
- * repetir en bucle la única pregunta disponible (o una pregunta ya respondida).
+ * repetir en bucle preguntas ya respondidas o saltadas del pool disponible.
  */
 export function shouldDeferToPrefetchInsteadOfRepeating<T extends { id: string }>(
   fallbackPool: T[],
   excludeQuestionId?: string,
-  answeredIds?: Set<string>
+  answeredIds?: Set<string>,
+  skippedIds?: Set<string>
 ): boolean {
   if (!fallbackPool || fallbackPool.length === 0) return true;
   if (excludeQuestionId && fallbackPool.every(q => q.id === excludeQuestionId)) return true;
-  if (fallbackPool.length === 1 && answeredIds?.has(fallbackPool[0].id)) return true;
+  const hasAnswered = Boolean(answeredIds && answeredIds.size > 0);
+  const hasSkipped = Boolean(skippedIds && skippedIds.size > 0);
+  if (hasAnswered || hasSkipped) {
+    const allConsumed = fallbackPool.every(
+      q => hasNormalizedQuestionId(answeredIds, q.id) || hasNormalizedQuestionId(skippedIds, q.id)
+    );
+    if (allConsumed) return true;
+  }
   return false;
 }
 
