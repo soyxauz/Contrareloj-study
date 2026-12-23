@@ -185,10 +185,10 @@ export const QuestionPrompt: React.FC<QuestionPromptProps> = ({
 
   const contextTextColor =
     theme === 'kitty'
-      ? 'text-pink-800/80'
+      ? 'text-pink-900/90'
       : theme === 'light'
-      ? 'text-[#64595e]'
-      : 'text-[#a89ca4]';
+      ? 'text-[#4a3f45]'
+      : 'text-[#cfc5cb]';
 
   if (splitPrompt) {
     return (
@@ -196,7 +196,7 @@ export const QuestionPrompt: React.FC<QuestionPromptProps> = ({
         data-question-prompt
         className={`question-prompt select-text break-words max-w-full overflow-hidden tracking-[-0.015em] ${baseTextColor} ${className}`}
       >
-        <span className={`block text-[13px] sm:text-[14px] font-normal leading-relaxed mb-1.5 ${contextTextColor}`}>
+        <span className={`block text-[15px] sm:text-[16px] font-medium leading-[1.45] mb-2 ${contextTextColor}`}>
           <FormattedText text={splitPrompt.context} inlineOnly={true} />
         </span>
         <span className={`block text-[17px] sm:text-[19px] font-semibold leading-[1.35] tracking-[-0.02em] ${baseTextColor}`}>
