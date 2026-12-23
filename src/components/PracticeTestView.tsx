@@ -43,6 +43,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
 
   // Estados de generación y evaluación especializada
   const [isGeneratingTest, setIsGeneratingTest] = useState(false);
+  const [testError, setTestError] = useState<string | null>(null);
   const [isEvaluatingAnswers, setIsEvaluatingAnswers] = useState(false);
   const [shortAnswerEvals, setShortAnswerEvals] = useState<Record<number, ShortAnswerEvaluation>>({});
   const [manualOverrides, setManualOverrides] = useState<Record<number, boolean>>({});
@@ -72,6 +73,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
 
     const handleStartTest = async () => {
     setIsGeneratingTest(true);
+    setTestError(null);
     try {
       const generated = await generateSpecializedExamQuestions(
         kit.sourceText || kit.description,
@@ -82,6 +84,10 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
         kit.chunks
       );
 
+      if (!Array.isArray(generated) || generated.length === 0) {
+        throw new Error('La IA no devolvió preguntas válidas para este examen.');
+      }
+
       setActiveTestQuestions(generated);
       setUserAnswers({});
       setFlagged({});
@@ -90,39 +96,45 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
       setCurrentIdx(0);
       setSecondsRemaining(timeLimitMinutes * 60);
       setTestState('taking');
-    } catch (err) {
+    } catch (err: any) {
       console.warn('[PracticeTestView] Error al generar examen especializado:', err);
-      // Fallback con las preguntas existentes del kit compatibles con opción múltiple o respuesta abierta
+      // Fallback limpio: reutilizar exclusivamente preguntas de IA ya validadas del kit (sin inventar duplicados ni plantillas)
       const pool = filterCompliantQuestions(kit.questions).filter(
         q =>
           (q.type === 'multiple-choice' && Array.isArray(q.options) && q.options.length >= 2) ||
           (q.type === 'true-false' && Array.isArray(q.options) && q.options.length >= 2) ||
           (q.type === 'short-answer' && Boolean(q.idealAnswer || q.explanation))
       );
+      if (pool.length === 0) {
+        setTestError(
+          err?.message ||
+          'No hay preguntas válidas generadas con IA disponibles para iniciar el examen en este momento. Reintenta en unos segundos.'
+        );
+        return;
+      }
+      const usableCount = Math.min(questionCount, pool.length);
       const fallbackList: Question[] = [];
-      if (pool.length > 0) {
-        for (let i = 0; i < questionCount; i++) {
-          const base = pool[i % pool.length];
-          const canBeMc = Array.isArray(base.options) && base.options.length >= 2;
-          const isShort =
-            formatPreference === 'short-answer' ||
-            !canBeMc ||
-            (formatPreference === 'all' && i % 2 === 1);
-          const safeAnswerText = canBeMc
-            ? base.options![Math.min(Math.max(0, base.correctIndex ?? 0), base.options!.length - 1)]
-            : (base.idealAnswer || base.explanation || '');
-          fallbackList.push({
-            ...base,
-            id: `test-q-${i + 1}`,
-            type: isShort ? 'short-answer' : 'multiple-choice',
-            question: i >= pool.length ? `[Variación ${i + 1}] ${base.question}` : base.question,
-            options: isShort ? undefined : base.options,
-            correctIndex: isShort ? undefined : Math.min(Math.max(0, base.correctIndex ?? 0), (base.options?.length || 1) - 1),
-            idealAnswer: isShort ? safeAnswerText : undefined,
-            rubric: isShort ? 'Evaluar precisión del concepto nuclear.' : undefined,
-            acceptableAnswers: isShort && safeAnswerText ? [safeAnswerText] : undefined,
-          });
-        }
+      for (let i = 0; i < usableCount; i++) {
+        const base = pool[i];
+        const canBeMc = Array.isArray(base.options) && base.options.length >= 2;
+        const isShort =
+          formatPreference === 'short-answer' ||
+          !canBeMc ||
+          (formatPreference === 'all' && i % 2 === 1);
+        const safeAnswerText = canBeMc
+          ? base.options![Math.min(Math.max(0, base.correctIndex ?? 0), base.options!.length - 1)]
+          : (base.idealAnswer || base.explanation || '');
+        fallbackList.push({
+          ...base,
+          id: `test-q-${i + 1}`,
+          type: isShort ? 'short-answer' : (base.type === 'true-false' ? 'true-false' : 'multiple-choice'),
+          question: base.question,
+          options: isShort ? undefined : base.options,
+          correctIndex: isShort ? undefined : Math.min(Math.max(0, base.correctIndex ?? 0), (base.options?.length || 1) - 1),
+          idealAnswer: isShort ? safeAnswerText : undefined,
+          rubric: isShort ? 'Evaluar precisión del concepto nuclear.' : undefined,
+          acceptableAnswers: isShort && safeAnswerText ? [safeAnswerText] : undefined,
+        });
       }
       setActiveTestQuestions(fallbackList);
       setUserAnswers({});
@@ -335,6 +347,13 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
               ))}
             </div>
           </div>
+
+          {testError && (
+            <div className="p-3.5 rounded-2xl bg-rose-950/40 border border-rose-500/35 text-rose-200 text-xs leading-relaxed flex items-start gap-2.5">
+              <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" strokeWidth={1.5} />
+              <span>{testError}</span>
+            </div>
+          )}
 
           {/* Botón de Inicio */}
           <div className="pt-4">

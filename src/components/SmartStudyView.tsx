@@ -50,7 +50,7 @@ import {
 } from 'lucide-react';
 import { resolveRealPageNumber, resolveQuestionRagEvidences } from '../engine/ragExcerptExtractor';
 import { chunkDocument } from '../engine/chunker';
-import { attachQuestionRagMetadata, generateKitQuestions } from '../engine/contentProcessor';
+import { attachQuestionRagMetadata } from '../engine/contentProcessor';
 import { ImageZoomModal } from './ImageZoomModal';
 import { TheaExplanationView } from './TheaExplanationView';
 import { triggerThemeAwareConfetti as confetti } from '../utils/kittyConfetti';
@@ -504,41 +504,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }
   }, [kit?.id]);
-
-  const [isAutoGeneratingQuestions, setIsAutoGeneratingQuestions] = useState(false);
-
-  // Auto-recuperación y generación instantánea si el kit carece de preguntas interactivas (evita pantalla infinita de carga)
-  useEffect(() => {
-    const hasQuestions = Array.isArray(kit?.questions) && kit.questions.length > 0;
-    if (hasQuestions || isAutoGeneratingQuestions) return;
-
-    const hasBaseContent = Boolean(
-      (kit?.sourceText && kit.sourceText.trim().length > 30) ||
-      (kit?.chunks && kit.chunks.length > 0) ||
-      (kit?.flashcards && kit.flashcards.length > 0) ||
-      (kit?.sourceMaterials && kit.sourceMaterials.length > 0)
-    );
-
-    if (hasBaseContent) {
-      setIsAutoGeneratingQuestions(true);
-      try {
-        const fresh = generateKitQuestions(kit);
-        if (fresh && fresh.length > 0) {
-          if (onUpdateKit) {
-            onUpdateKit({
-              ...kit,
-              questions: fresh,
-            });
-          }
-          setCurrentQuestion(fresh[0]);
-        }
-      } catch (err) {
-        console.warn('[SmartStudyView] Error auto-generando preguntas de kit:', err);
-      } finally {
-        setIsAutoGeneratingQuestions(false);
-      }
-    }
-  }, [kit?.id, kit?.questions?.length]);
 
   // ── Session Restoration (Memoria Total en Tiempo Real) ────────────────────
   const savedSession = useMemo(() => {
@@ -2722,23 +2687,39 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const purgedKitReplenishRef = useRef<string>('');
   const purgedKitCheckedRef = useRef<string>('');
 
-  // Purgar del kit en memoria/IndexedDB cualquier pregunta heredada no conforme (una sola vez por kit, sin disparar en cada lote)
+  // Purgar del kit cualquier pregunta heredada no conforme o sintética (una sola vez por kit)
+  // y si el kit queda sin preguntas válidas, disparar generación exclusivamente con IA real (nunca plantillas mecánicas).
   useEffect(() => {
-    if (isHydratingQuestions || !kit.questions || kit.questions.length === 0) return;
-    if (purgedKitCheckedRef.current === kit.id) return;
-    purgedKitCheckedRef.current = kit.id;
-    const compliant = compliantKitQuestions;
-    if (compliant.length < kit.questions.length && onUpdateKit) {
-      onUpdateKit({
-        ...kit,
-        questions: compliant,
-      });
+    if (isHydratingQuestions) return;
+    const rawQuestions = Array.isArray(kit.questions) ? kit.questions : [];
+    const hasBaseContent = Boolean(
+      (kit?.sourceText && kit.sourceText.trim().length > 30) ||
+      (kit?.chunks && kit.chunks.length > 0) ||
+      (kit?.sourceMaterials && kit.sourceMaterials.length > 0)
+    );
+
+    if (rawQuestions.length > 0) {
+      if (purgedKitCheckedRef.current === kit.id) return;
+      purgedKitCheckedRef.current = kit.id;
+      const compliant = compliantKitQuestions;
+      if (compliant.length < rawQuestions.length && onUpdateKit) {
+        onUpdateKit({
+          ...kit,
+          questions: compliant,
+        });
+      }
+      if (compliant.length === 0 && hasBaseContent && purgedKitReplenishRef.current !== kit.id && !getGroqQuotaGateStatus(false).allInCooldown) {
+        purgedKitReplenishRef.current = kit.id;
+        void checkAndPrefetchQuestions(activePracticeLevel, 0, { isManualAction: false });
+      }
+      return;
     }
-    if (compliant.length === 0 && purgedKitReplenishRef.current !== kit.id) {
+
+    if (hasBaseContent && purgedKitReplenishRef.current !== kit.id && !getGroqQuotaGateStatus(false).allInCooldown) {
       purgedKitReplenishRef.current = kit.id;
       void checkAndPrefetchQuestions(activePracticeLevel, 0, { isManualAction: false });
     }
-  }, [kit.id, isHydratingQuestions, compliantKitQuestions, onUpdateKit, activePracticeLevel, checkAndPrefetchQuestions]);
+  }, [kit.id, isHydratingQuestions, kit.questions, kit.sourceText, kit.chunks, kit.sourceMaterials, compliantKitQuestions, onUpdateKit, activePracticeLevel, checkAndPrefetchQuestions]);
 
   // Auto-reemplazar cualquier pregunta activa inválida heredada de caché antigua
   useEffect(() => {
@@ -5544,6 +5525,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       void checkAndPrefetchQuestions(activePracticeLevel, 0, { isManualAction: true });
     };
 
+    const isActivelyGenerating = isPrefetching || isGeneratingTargeted;
     return (
       <div className="max-w-md mx-auto px-6 py-24 text-center animate-fadeIn select-none">
         <div className={`w-16 h-16 mx-auto mb-4 rounded-2xl flex items-center justify-center ${
@@ -5553,7 +5535,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             ? 'bg-sky-100 text-sky-700 border border-sky-300'
             : 'bg-violet-600/20 text-violet-400 border border-violet-500/30'
         }`}>
-          {isAutoGeneratingQuestions ? (
+          {isActivelyGenerating ? (
             <RefreshCw className="w-8 h-8 animate-spin" />
           ) : (
             <BookOpen className="w-8 h-8" />
@@ -5562,20 +5544,20 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         <h3 className={`text-xl font-extrabold mb-2 tracking-tight ${
           theme === 'kitty' ? 'text-pink-900' : theme === 'light' ? 'text-zinc-900' : 'text-white'
         }`}>
-          {isAutoGeneratingQuestions ? 'Generando preguntas interactivas...' : 'Preparando preguntas de estudio'}
+          {isActivelyGenerating ? 'Generando preguntas con IA...' : 'Preparando preguntas de estudio'}
         </h3>
         <p className={`text-sm mb-6 max-w-sm mx-auto leading-relaxed ${
           theme === 'kitty' ? 'text-pink-700/80 font-medium' : theme === 'light' ? 'text-zinc-600 font-medium' : 'text-slate-400'
         }`}>
-          {isAutoGeneratingQuestions
-            ? 'Analizando el material base del kit para crear preguntas con progreso limpio a 0%...'
-            : 'Este kit no tiene preguntas activas aún. Puedes generarlas de inmediato a partir del contenido base.'}
+          {isActivelyGenerating
+            ? 'Analizando el material base del kit con IA para crear preguntas verificadas a 0%...'
+            : 'Este kit no tiene preguntas válidas generadas con IA aún. Puedes iniciarlas a partir de tu documento base.'}
         </p>
         <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
           <button
             type="button"
             onClick={handleManualGenerate}
-            disabled={isAutoGeneratingQuestions}
+            disabled={isActivelyGenerating}
             className={`w-full sm:w-auto px-6 py-3 rounded-xl font-bold text-sm shadow-md transition-[transform,background-color,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer flex items-center justify-center gap-2 active:scale-[0.97] disabled:opacity-50 ${
               theme === 'kitty'
                 ? 'bg-pink-600 hover:bg-pink-700 text-white shadow-pink-900/20'
@@ -5584,8 +5566,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 : 'bg-violet-600 hover:bg-violet-500 text-white shadow-violet-900/30'
             }`}
           >
-            <RefreshCw className={`w-4 h-4 ${isAutoGeneratingQuestions ? 'animate-spin' : ''}`} />
-            <span>{isAutoGeneratingQuestions ? 'Generando...' : 'Iniciar Preguntas de Estudio'}</span>
+            <RefreshCw className={`w-4 h-4 ${isActivelyGenerating ? 'animate-spin' : ''}`} />
+            <span>{isActivelyGenerating ? 'Generando...' : 'Iniciar Preguntas de Estudio'}</span>
           </button>
           <button
             type="button"

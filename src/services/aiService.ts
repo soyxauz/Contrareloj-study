@@ -11108,50 +11108,10 @@ Redacta las ${count} preguntas en formato JSON estricto:`;
     console.warn('[generateSpecializedExamQuestions] Fallback a preguntas adaptadas:', err);
   }
 
-  // Fallback disciplinar inteligente si falla el endpoint de IA
-  const fallbackList: Question[] = [];
-  const sampleSentences = rawText
-    .split(/\.\s+/)
-    .map(s => s.trim())
-    .filter(s => s.length > 40 && s.length < 220);
-
-  for (let i = 0; i < count; i++) {
-    const isShort = formatPreference === 'short-answer' || (formatPreference === 'all' && i % 2 === 1);
-    const sentence = sampleSentences[i % Math.max(1, sampleSentences.length)] || `Principio fundamental de ${effectiveDiscipline}`;
-
-    if (isShort) {
-      fallbackList.push(sanitizeGeneratedQuestionDirectness({
-        id: `spec-exam-fallback-${i + 1}`,
-        type: 'short-answer',
-        question: `Explica y fundamenta el siguiente postulado de ${effectiveDiscipline}: "${sentence.slice(0, 100)}..."`,
-        difficulty: 'hard',
-        topic: effectiveDiscipline,
-        explanation: `La resolución académica se basa en el principio: "${sentence}".`,
-        idealAnswer: sentence,
-        keyPoints: sentence.split(' ').filter(w => w.length > 5).slice(0, 3),
-        rubric: 'El estudiante debe resumir el núcleo del concepto y su aplicación analítica.',
-        acceptableAnswers: [sentence.toLowerCase()],
-      }));
-    } else {
-      fallbackList.push(sanitizeGeneratedQuestionDirectness({
-        id: `spec-exam-fallback-${i + 1}`,
-        type: 'multiple-choice',
-        question: `Respecto a ${effectiveDiscipline}, ¿cuál de los siguientes enunciados es conceptualmente correcto?`,
-        difficulty: 'hard',
-        topic: effectiveDiscipline,
-        explanation: `Principio verificado: "${sentence}".`,
-        options: [
-          sentence,
-          `Inversión conceptual contradictoria sobre ${effectiveDiscipline}.`,
-          `Interpretación tangencial sin respaldo científico o doctrinal.`,
-          `Afirmación genérica que altera el orden de causalidad.`
-        ],
-        correctIndex: 0,
-      }));
-    }
-  }
-
-  return auditAndFilterGeneratedQuestions(fallbackList).valid;
+  // Nunca inventar preguntas mecánicas de respaldo ("Inversión conceptual contradictoria...", etc.)
+  throw new Error(
+    `No se pudieron generar preguntas de examen válidas con IA para "${effectiveDiscipline}" en este momento. Reintenta en unos segundos o verifica tu cuota de IA.`
+  );
 }
 
 

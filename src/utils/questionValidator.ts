@@ -108,6 +108,72 @@ const DOCUMENT_AUTHOR_META_REGEX =
 const DANGLING_STEM_END_REGEX =
   /\b(?:titulad[oa]s?|llamad[oa]s?|denominad[oa]s?|conocid[oa]s?\s+como|definid[oa]s?\s+como|se\s+refiere\s+a|consiste\s+en|debido\s+a\s+que|porque|puesto\s+que|dado\s+que|es\s+decir|de|del|al|en|con|por|para|sobre|entre|hacia|desde|segun|que|el|la|los|las|un|una|unos|unas|y|e|o|u)\s*[:?,.]*$/i;
 
+const SYNTHETIC_FALLBACK_ID_REGEX =
+  /^(?:q-(?:e|m|h)-(?:def|term|match|tf|tf-t|tf-f|cyc|drag|ms|caus)-|q-fc-(?:term|def|tf|match)-|spec-exam-fallback-)/i;
+
+const SYNTHETIC_OPTION_PHRASE_REGEX =
+  /(?:^inversion conceptual contradictoria sobre\b|^interpretacion tangencial sin respaldo cientifico o doctrinal\b|^afirmacion generica que altera el orden de causalidad\b|^propiedad secundaria o principio complementario en\b|^este principio carece de relevancia biologica o conceptual en el funcionamiento de\b|^actua exclusivamente inhibiendo o destruyendo todos los procesos del sistema\b|^ambos fenomenos ocurren sin consumir ni transferir energia en el sistema\b|^opera exactamente de manera inversa cancelando a\b)/i;
+
+const GENERIC_DOMAIN_PLACEHOLDER_SET = new Set([
+  'analisis cuantitativo',
+  'hipotesis de trabajo',
+  'estructura sistematica',
+  'evaluacion critica',
+  'marco conceptual',
+  'parametro de referencia',
+]);
+
+/**
+ * Detecta preguntas mecánicas o sintéticas heredadas (generadas sin IA por plantillas
+ * de respaldo o con distractores genéricos como "parámetro de referencia", "marco conceptual",
+ * "principio fundamental de estudio en..." o "Repaso de Fundamentos").
+ */
+export function isSyntheticMechanicalQuestion(q: any): boolean {
+  if (!q || typeof q !== 'object') return false;
+  if (typeof q.id === 'string' && SYNTHETIC_FALLBACK_ID_REGEX.test(q.id.trim())) {
+    return true;
+  }
+
+  const normQ = normalizeValidatorText(q.question);
+  if (
+    /principio fundamental de estudio en\b/i.test(normQ) ||
+    /repaso de fundamentos:\s*¿?\s*a que elemento hace referencia/i.test(normQ) ||
+    /^explica y fundamenta el siguiente postulado de\s+/i.test(normQ)
+  ) {
+    return true;
+  }
+
+  if (typeof q.templateSentence === 'string' && /principio fundamental de estudio en\b/i.test(normalizeValidatorText(q.templateSentence))) {
+    return true;
+  }
+
+  if (Array.isArray(q.matchingPairs)) {
+    for (const pair of q.matchingPairs) {
+      const normDef = normalizeValidatorText(pair?.definition || pair?.definicion);
+      if (/principio fundamental de estudio en\b/i.test(normDef)) return true;
+    }
+  }
+
+  if (Array.isArray(q.options)) {
+    let genericPlaceholderCount = 0;
+    for (const rawOpt of q.options) {
+      if (typeof rawOpt !== 'string') continue;
+      const normOpt = normalizeValidatorText(rawOpt);
+      if (SYNTHETIC_OPTION_PHRASE_REGEX.test(normOpt) || /principio fundamental de estudio en\b/i.test(normOpt)) {
+        return true;
+      }
+      if (GENERIC_DOMAIN_PLACEHOLDER_SET.has(normOpt)) {
+        genericPlaceholderCount++;
+      }
+    }
+    if (genericPlaceholderCount >= 2) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Detecta preguntas o subtemas triviales sobre estructura formal de diapositivas,
  * secciones numeradas, gráficos visuales no adjuntos, metadatos administrativos/sílabo, portadas, índices o bibliografía.
@@ -199,6 +265,9 @@ export function isValidQuestionStem(
 export function explainQuestionNonCompliance(q: any): string | null {
   if (!q || typeof q !== 'object') return 'Objeto de pregunta nulo o inválido';
   if (!q.id) return 'La pregunta carece de identificador (id)';
+  if (isSyntheticMechanicalQuestion(q)) {
+    return 'Pregunta sintética o mecánica de respaldo sin fundamento real de IA';
+  }
   const hasAttachedVisual = Boolean(q.imageUrl || q.imageAssetId || q.diagramImageUrl);
   if (isNonAcademicMetaTrivia(q.question, q.topic, hasAttachedVisual)) {
     return 'Pregunta trivial o dependiente de secciones numeradas, gráficos visuales no adjuntos o estructura formal del documento';

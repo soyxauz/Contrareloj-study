@@ -237,19 +237,7 @@ function extractTopics(text: string): string[] {
   return ['Conceptos Fundamentales', 'Aspectos Clave', 'Aplicación y Análisis', 'Conclusiones'];
 }
 
-// ── Domain-Specific Plausible Distractors ─────────────────────────────────
-
-const DOMAIN_DISTRACTORS: Record<string, string[]> = {
-  'Biología / Medicina': ['membrana plasmática', 'síntesis de proteínas', 'replicación celular', 'enzima catalizadora', 'ácido desoxirribonucleico', 'metabolismo anaeróbico', 'transcripción genética'],
-  'Química': ['enlace covalente', 'reacción exotérmica', 'equilibrio químico', 'solución acuosa', 'oxidación y reducción', 'presión osmótica', 'constante de disociación'],
-  'Física': ['conservación del momento', 'energía cinética', 'campo magnético', 'segunda ley de la termodinámica', 'velocidad angular', 'fuerza electromotriz', 'interferencia de ondas'],
-  'Matemáticas': ['teorema fundamental', 'función cuadrática', 'derivada parcial', 'matriz inversa', 'convergencia asintótica', 'distribución normal', 'integración por partes'],
-  'Historia': ['revolución industrial', 'tratado internacional', 'monarquía parlamentaria', 'periodo colonial', 'movimiento social', 'crisis económica', 'soberanía popular'],
-  'Computer Science': ['complejidad algorítmica', 'árbol binario balanceado', 'programación concurrente', 'tabla de dispersión hash', 'memoria dinámica heap', 'patrón de diseño Singleton', 'protocolo TCP/IP'],
-  'Psicología': ['condicionamiento operante', 'sesgo cognitivo', 'memoria episódica', 'desarrollo psicosocial', 'neurotransmisor dopaminérgico', 'percepción sensorial'],
-  'Derecho': ['principio de legalidad', 'jurisdicción constitucional', 'acto administrativo', 'responsabilidad civil', 'debido proceso legal', 'sujeto de derecho'],
-  'General': ['análisis cuantitativo', 'hipótesis de trabajo', 'estructura sistemática', 'evaluación crítica', 'marco conceptual', 'parámetro de referencia']
-};
+// (Distractores sintéticos genéricos eliminados: las evaluaciones se generan exclusivamente con IA auditada.)
 
 interface SemanticFact {
   subject: string;
@@ -348,7 +336,6 @@ function buildQuestionGoogleOverview(
 }
 
 function generateQuestions(text: string, _count: number, category: string): Question[] {
-  const domainFallbacks = DOMAIN_DISTRACTORS[category] || DOMAIN_DISTRACTORS['General'];
   let facts = extractSemanticFacts(text);
 
   // Si hay pocos hechos extraídos, enriquecer ÚNICAMENTE a partir de oraciones con verbos conectores y núcleos sustantivos reales
@@ -397,14 +384,9 @@ function generateQuestions(text: string, _count: number, category: string): Ques
     }
   }
 
-  // Si aún así no hay suficientes (texto ultra breve), usar términos de dominio
-  if (facts.length === 0) {
-    facts = domainFallbacks.slice(0, 8).map(d => ({
-      subject: d,
-      relationType: 'general',
-      predicate: `principio fundamental de estudio en ${category}`,
-      fullSentence: `El concepto de ${d} constituye un principio fundamental de estudio en ${category}.`
-    }));
+  // NUNCA inventar hechos sintéticos ni usar distractores genéricos ("marco conceptual", "parámetro de referencia", etc.)
+  if (facts.length < 4) {
+    return [];
   }
 
   const allPreds = facts.map(f => f.predicate);
@@ -419,9 +401,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
   for (let i = 0; i < facts.length; i++) {
     const f = facts[i];
     const distPreds = allPreds.filter((_, idx) => idx !== i).sort(() => Math.random() - 0.5).slice(0, 3);
-    while (distPreds.length < 3) {
-      distPreds.push(domainFallbacks[distPreds.length % domainFallbacks.length]);
-    }
+    if (distPreds.length < 3) continue;
     const options = [f.predicate, ...distPreds].sort(() => Math.random() - 0.5);
     const bullets = [
       `Afirmación demostrada: "${f.subject}" se caracteriza por: ${f.predicate}.`,
@@ -446,9 +426,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
   for (let i = 0; i < facts.length; i++) {
     const f = facts[i];
     const distSubs = allSubs.filter((_, idx) => idx !== i).sort(() => Math.random() - 0.5).slice(0, 3);
-    while (distSubs.length < 3) {
-      distSubs.push(domainFallbacks[distSubs.length % domainFallbacks.length]);
-    }
+    if (distSubs.length < 3) continue;
     const options = [f.subject, ...distSubs].sort(() => Math.random() - 0.5);
     const bullets = [
       `Identificación unívoca: La descripción "${f.predicate}" corresponde exactamente al concepto de "${f.subject}".`,
@@ -513,32 +491,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
     });
   }
 
-  // Rellenar Easy hasta alcanzar al menos 25 preguntas
-  let eIdx = 0;
-  while (easyQuestions.length < 25 && facts.length > 0) {
-    const f = facts[eIdx % facts.length];
-    const distSubs = allSubs.filter((_, idx) => idx !== (eIdx % facts.length)).sort(() => Math.random() - 0.5).slice(0, 3);
-    while (distSubs.length < 3) distSubs.push(domainFallbacks[distSubs.length % domainFallbacks.length]);
-    const options = [f.subject, ...distSubs].sort(() => Math.random() - 0.5);
-    const bullets = [
-      `Repaso verificado: "${f.subject}" es el elemento específico que presenta la propiedad: ${f.predicate}.`,
-      `Mecanismo y rol: Constituye un pilar clave en la comprensión de ${category || 'la temática'}.`,
-      `Diferenciación conceptual: Se descartan las alternativas por corresponder a entidades secundarias o no aplicables.`
-    ];
-
-    easyQuestions.push({
-      id: `q-e-cyc-${uid()}`,
-      type: 'multiple-choice',
-      difficulty: 'easy',
-      question: `Repaso de Fundamentos: ¿A qué elemento hace referencia la siguiente propiedad?\n\n"${f.predicate}"`,
-      options,
-      correctIndex: Math.max(0, options.indexOf(f.subject)),
-      topic: f.subject,
-      explanation: bullets.join('\n\n'),
-      googleOverview: buildQuestionGoogleOverview(f.subject, bullets, f.subject)
-    });
-    eIdx++;
-  }
+  // Sin relleno mecánico ("Repaso de Fundamentos")
 
   // ── 2. NIVEL 2 (INTERMEDIO): Relaciones, Causalidad, Drag & Drop y Selección Múltiple ──
   // A. Drag & Drop contextual
@@ -566,8 +519,10 @@ function generateQuestions(text: string, _count: number, category: string): Ques
 
           let templ = f.fullSentence.replace(regex1, '{0}').replace(regex2, '{1}');
           if (templ.includes('{0}') && templ.includes('{1}')) {
-            const dist1 = allSubs.find(s => s.toLowerCase() !== cleanSub.toLowerCase()) || domainFallbacks[0];
-            const dist2 = domainFallbacks[1] || 'proceso alternativo';
+            const extraSubs = allSubs.filter(s => s.toLowerCase() !== cleanSub.toLowerCase() && s.toLowerCase() !== cleanPredWord.toLowerCase());
+            if (extraSubs.length < 2) continue;
+            const dist1 = extraSubs[0];
+            const dist2 = extraSubs[1];
             const bullets = [
               `Completitud contextual: La formulación correcta del principio es: "${f.fullSentence}".`,
               `Mecanismo y relación: "${cleanSub}" opera directamente como el sujeto rector y "${cleanPredWord}" define su acción o propiedad determinante.`,
@@ -657,7 +612,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
   for (let i = 0; i < facts.length; i++) {
     const f = facts[i];
     const distPreds = allPreds.filter((_, idx) => idx !== i).sort(() => Math.random() - 0.5).slice(0, 3);
-    while (distPreds.length < 3) distPreds.push(domainFallbacks[distPreds.length % domainFallbacks.length]);
+    if (distPreds.length < 3) continue;
     const options = [f.predicate, ...distPreds].sort(() => Math.random() - 0.5);
     const bullets = [
       `Función clave demostrada: "${f.subject}" desempeña activamente el rol de: ${f.predicate}.`,
@@ -678,32 +633,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
     });
   }
 
-  // Rellenar Medium hasta alcanzar al menos 25 preguntas
-  let mIdx = 0;
-  while (mediumQuestions.length < 25 && facts.length > 0) {
-    const f = facts[mIdx % facts.length];
-    const distPreds = allPreds.filter((_, idx) => idx !== (mIdx % facts.length)).sort(() => Math.random() - 0.5).slice(0, 3);
-    while (distPreds.length < 3) distPreds.push(domainFallbacks[distPreds.length % domainFallbacks.length]);
-    const options = [f.predicate, ...distPreds].sort(() => Math.random() - 0.5);
-    const bullets = [
-      `Implicación directa: Para "${f.subject}", la consecuencia o propiedad documentada es: ${f.predicate}.`,
-      `Sustento analítico: Esta relación obedece a los postulados nucleares de ${category || 'el tema'}.`,
-      `Diferenciación conceptual: Las otras alternativas representan distorsiones o deducciones no fundamentadas.`
-    ];
-
-    mediumQuestions.push({
-      id: `q-m-cyc-${uid()}`,
-      type: 'multiple-choice',
-      difficulty: 'medium',
-      question: `¿Cuál es la implicación directa de ${f.subject}?`,
-      options,
-      correctIndex: Math.max(0, options.indexOf(f.predicate)),
-      topic: f.subject,
-      explanation: bullets.join('\n\n'),
-      googleOverview: buildQuestionGoogleOverview(f.subject, bullets, f.subject)
-    });
-    mIdx++;
-  }
+  // Sin relleno mecánico en nivel medio
 
   // ── 3. NIVEL 3 (DIFÍCIL / EXPERTO): Análisis Crítico, Inversión Conceptual y Escenarios ──
   // A. True/False con inversión conceptual sutil (trampas conceptuales bien explicadas)
@@ -808,32 +738,7 @@ function generateQuestions(text: string, _count: number, category: string): Ques
     });
   }
 
-  // Rellenar Hard hasta alcanzar al menos 25 preguntas
-  let hIdx = 0;
-  while (hardQuestions.length < 25 && facts.length > 0) {
-    const f = facts[hIdx % facts.length];
-    const distPreds = allPreds.filter((_, idx) => idx !== (hIdx % facts.length)).sort(() => Math.random() - 0.5).slice(0, 3);
-    while (distPreds.length < 3) distPreds.push(domainFallbacks[distPreds.length % domainFallbacks.length]);
-    const options = [f.predicate, ...distPreds].sort(() => Math.random() - 0.5);
-    const bullets = [
-      `Evaluación de dominio: El principio técnico que distingue la acción de "${f.subject}" es: ${f.predicate}.`,
-      `Profundidad analítica: Esta propiedad específica previene confusiones con estructuras o fenómenos análogos.`,
-      `Diferenciación conceptual: Las opciones rivales no corresponden al nivel de especificidad requerido para ${f.subject}.`
-    ];
-
-    hardQuestions.push({
-      id: `q-h-cyc-${uid()}`,
-      type: 'multiple-choice',
-      difficulty: 'hard',
-      question: `¿Qué principio técnico distingue la acción de ${f.subject}?`,
-      options,
-      correctIndex: Math.max(0, options.indexOf(f.predicate)),
-      topic: f.subject,
-      explanation: bullets.join('\n\n'),
-      googleOverview: buildQuestionGoogleOverview(f.subject, bullets, f.subject)
-    });
-    hIdx++;
-  }
+  // Sin relleno mecánico en nivel difícil
 
   // Barajar y limitar a lote inicial ágil de 20 preguntas en total (7 Fácil, 7 Intermedio, 6 Difícil)
   const shuffledEasy = [...easyQuestions].sort(() => Math.random() - 0.5).slice(0, 7);
@@ -3604,192 +3509,12 @@ export async function extractFromFile(
 }
 
 /**
- * Genera preguntas interactivas automáticas para un kit a partir de su contenido base
- * (fragmentos, texto fuente, materiales o flashcards), permitiendo iniciar Smart Study
- * de forma inmediata con progreso limpio al 0% y evitando pantallas de carga infinitas.
+ * Deshabilitado intencionalmente: ContraReloj Study genera evaluaciones exclusivamente
+ * mediante IA auditada y nunca inyecta preguntas mecánicas ni distractores sintéticos.
+ * Se conserva la firma solo por compatibilidad de importación.
  */
-export function generateKitQuestions(kit: StudyKit, count: number = 20): Question[] {
-  if (!kit) return [];
-
-  // 1. Extraer todo el texto disponible del kit
-  let combinedText = '';
-  if (kit.sourceText && kit.sourceText.trim().length > 30) {
-    combinedText += kit.sourceText.trim() + '\n\n';
-  }
-  if (kit.studyGuideMarkdown && kit.studyGuideMarkdown.trim().length > 30) {
-    const cleanGuide = kit.studyGuideMarkdown
-      .replace(/#{1,6}\s*/g, '')
-      .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .trim();
-    combinedText += cleanGuide + '\n\n';
-  }
-  if (kit.sourceMaterials && Array.isArray(kit.sourceMaterials)) {
-    for (const mat of kit.sourceMaterials) {
-      const text = mat.rawText || (mat as any).content;
-      if (text && text.trim()) {
-        combinedText += text.trim() + '\n\n';
-      }
-    }
-  }
-  if (kit.chunks && Array.isArray(kit.chunks)) {
-    for (const ch of kit.chunks) {
-      if (ch.text && ch.text.trim()) {
-        combinedText += ch.text.trim() + '\n\n';
-      }
-    }
-  }
-
-  const cleanText = sanitizeExtractedText(combinedText);
-  let questions: Question[] = [];
-
-  // Si hay texto suficiente, utilizar el motor semántico de preguntas
-  if (cleanText.length >= 60) {
-    try {
-      const raw = generateQuestions(cleanText, count, kit.category || 'General');
-      if (raw && raw.length > 0) {
-        questions.push(...raw);
-      }
-    } catch (err) {
-      console.warn('[contentProcessor] Aviso generando preguntas desde texto:', err);
-    }
-  }
-
-  // 2. Si hay flashcards, generar preguntas derivadas de alta precisión pedagógica
-  if (kit.flashcards && Array.isArray(kit.flashcards) && kit.flashcards.length > 0) {
-    const validCards = kit.flashcards.filter(c => c && c.term && c.definition && c.term.trim().length > 1);
-    const domainFallbacks = DOMAIN_DISTRACTORS[kit.category] || DOMAIN_DISTRACTORS['General'];
-
-    for (let i = 0; i < validCards.length; i++) {
-      const card = validCards[i];
-      const otherTerms = validCards.filter((_, idx) => idx !== i).map(c => c.term);
-      const otherDefs = validCards.filter((_, idx) => idx !== i).map(c => c.definition);
-
-      // Pregunta A: Identificación de Concepto
-      const distTerms = otherTerms.sort(() => Math.random() - 0.5).slice(0, 3);
-      while (distTerms.length < 3) {
-        distTerms.push(domainFallbacks[distTerms.length % domainFallbacks.length]);
-      }
-      const optsA = [card.term, ...distTerms].sort(() => Math.random() - 0.5);
-      const bulletsA = [
-        `Identificación unívoca: "${card.term}" se define con exactitud como ${card.definition.charAt(0).toLowerCase() + card.definition.slice(1)}.`,
-        `Fundamento conceptual: En ${kit.title || kit.category || 'esta área'}, este concepto desempeña una función central de diferenciación temática.`,
-        `Diferenciación conceptual: Se distingue netamente de los demás distractores por su función y propiedades específicas.`
-      ];
-      questions.push({
-        id: `q-fc-term-${card.id || uid()}-${i}`,
-        type: 'multiple-choice',
-        difficulty: 'easy',
-        question: `¿Qué concepto clave corresponde exactamente a la siguiente definición o rol?\n\n"${card.definition}"`,
-        options: optsA,
-        correctIndex: Math.max(0, optsA.indexOf(card.term)),
-        topic: card.term,
-        explanation: bulletsA.join('\n\n'),
-        googleOverview: {
-          query: card.term,
-          bullets: bulletsA,
-          imageSearchTerm: card.term,
-          searchUrl: `https://www.google.com/search?q=${encodeURIComponent(card.term)}`,
-          wikipediaUrl: `https://es.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(card.term)}`
-        }
-      });
-
-      // Pregunta B: Definición Directa
-      const distDefs = otherDefs.sort(() => Math.random() - 0.5).slice(0, 3);
-      while (distDefs.length < 3) {
-        distDefs.push(`Propiedad secundaria o principio complementario en ${kit.category || 'el tema'}`);
-      }
-      const optsB = [card.definition, ...distDefs].sort(() => Math.random() - 0.5);
-      const bulletsB = [
-        `Definición verificada: "${card.term}" corresponde exactamente a: ${card.definition}.`,
-        `Fundamento analítico: Esta caracterización describe de manera rigurosa la naturaleza y alcance de ${card.term}.`,
-        `Diferenciación conceptual: Las opciones alternativas representan atribuciones divergentes o propiedades no aplicables a esta entidad.`
-      ];
-      questions.push({
-        id: `q-fc-def-${card.id || uid()}-${i}`,
-        type: 'multiple-choice',
-        difficulty: 'medium',
-        question: `¿Cuál de las siguientes afirmaciones corresponde a ${card.term}?`,
-        options: optsB,
-        correctIndex: Math.max(0, optsB.indexOf(card.definition)),
-        topic: card.term,
-        explanation: bulletsB.join('\n\n'),
-        googleOverview: {
-          query: card.term,
-          bullets: bulletsB,
-          imageSearchTerm: card.term,
-          searchUrl: `https://www.google.com/search?q=${encodeURIComponent(card.term)}`,
-          wikipediaUrl: `https://es.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(card.term)}`
-        }
-      });
-
-      // Pregunta C: Verdadero / Falso
-      if (i < 8) {
-        const bulletsC = [
-          `Aseveración verídica: Es correcto que ${card.term} se corresponde con: ${card.definition}.`,
-          `Fundamento conceptual: Esta premisa está respaldada como definición nuclear en ${kit.title || kit.category || 'el tema'}.`,
-          `Diferenciación analítica: Cualquier alteración en la relación entre el término y su predicado invalidaría la proposición evaluada.`
-        ];
-        questions.push({
-          id: `q-fc-tf-${card.id || uid()}-${i}`,
-          type: 'true-false',
-          difficulty: 'easy',
-          question: `"${card.term}: ${card.definition}"`,
-          options: ['Verdadero', 'Falso'],
-          correctIndex: 0,
-          topic: card.term,
-          explanation: bulletsC.join('\n\n'),
-          googleOverview: {
-            query: card.term,
-            bullets: bulletsC,
-            imageSearchTerm: card.term,
-            searchUrl: `https://www.google.com/search?q=${encodeURIComponent(card.term)}`,
-            wikipediaUrl: `https://es.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(card.term)}`
-          }
-        });
-      }
-    }
-
-    // Matching si hay al menos 4 flashcards
-    if (validCards.length >= 4) {
-      const slice = validCards.slice(0, 4);
-      questions.push({
-        id: `q-fc-match-${uid()}`,
-        type: 'matching',
-        difficulty: 'medium',
-        question: `Empareja cada concepto con su definición correspondiente:`,
-        matchingPairs: slice.map(c => ({
-          term: c.term,
-          definition: c.definition.length > 85 ? c.definition.slice(0, 80) + '…' : c.definition,
-        })),
-        topic: 'Emparejamiento de Flashcards',
-        explanation: 'Correspondencias correctas:\n' + slice.map(c => `${c.term}: ${c.definition}`).join('\n')
-      });
-    }
-  }
-
-  // Eliminar duplicados por enunciado y mezclar
-  const seen = new Set<string>();
-  const uniqueQuestions: Question[] = [];
-  for (const q of questions) {
-    const key = (q.question || '').trim().toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      uniqueQuestions.push(q);
-    }
-  }
-
-  const compliant = auditAndFilterGeneratedQuestions(uniqueQuestions)
-    .valid
-    .sort(() => Math.random() - 0.5);
-  const kitChunks = kit.chunks && kit.chunks.length > 0
-    ? kit.chunks
-    : (cleanText.length >= 60 ? chunkDocument(cleanText, kit.assets || []) : []);
-  if (kitChunks.length > 0) {
-    for (const q of compliant) {
-      attachQuestionRagMetadata(q, kitChunks, kit.assets || []);
-    }
-  }
-  return compliant;
+export function generateKitQuestions(_kit: StudyKit, _count: number = 20): Question[] {
+  return [];
 }
 
 

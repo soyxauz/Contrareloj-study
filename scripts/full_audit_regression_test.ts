@@ -6,8 +6,9 @@ import {
   explainQuestionNonCompliance,
   filterCompliantQuestions,
   repairQuestionStructure,
+  isSyntheticMechanicalQuestion,
 } from '../src/utils/questionValidator';
-import { sanitizeExtractedText } from '../src/engine/contentProcessor';
+import { sanitizeExtractedText, generateKitQuestions } from '../src/engine/contentProcessor';
 import {
   isNoisyOrGenericSectionTitle,
   pickLeastRecentlySeenQuestion,
@@ -1114,6 +1115,87 @@ run('markdownHeadingSanitizer strips nested/malformed hashes like 2.### while pr
     true,
     `Unexpected preamble output: ${throughPreamble}`
   );
+});
+
+run('questionValidator rejects exact screenshot synthetic question & exam fallbacks, and generateKitQuestions returns []', () => {
+  const screenshotBad = {
+    id: 'q-renamed-legacy-1',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Análisis cuantitativo',
+    question: 'Repaso de Fundamentos: ¿A qué elemento hace referencia la siguiente propiedad?\n\n"principio fundamental de estudio en Dermatología"',
+    options: [
+      'parámetro de referencia',
+      'estructura sistemática',
+      'análisis cuantitativo',
+      'marco conceptual',
+    ],
+    correctIndex: 2,
+    explanation: 'Repaso verificado.',
+  };
+  assert.equal(isSyntheticMechanicalQuestion(screenshotBad), true);
+  assert.notEqual(explainQuestionNonCompliance(screenshotBad), null);
+  assert.equal(filterCompliantQuestions([screenshotBad]).length, 0);
+
+  const badByIdOnly = {
+    id: 'q-e-cyc-abc123',
+    type: 'multiple-choice',
+    difficulty: 'easy',
+    topic: 'Acné',
+    question: '¿Qué estructura participa en la formación del comedón cerrado en el acné vulgar?',
+    options: ['Folículo pilosebáceo', 'Médula ósea', 'Glomérulo renal', 'Alvéolo pulmonar'],
+    correctIndex: 0,
+    explanation: 'El comedón se origina en la unidad pilosebácea.',
+  };
+  assert.equal(isSyntheticMechanicalQuestion(badByIdOnly), true);
+
+  const badExamFallback = {
+    id: 'q-custom-99',
+    type: 'multiple-choice',
+    difficulty: 'hard',
+    topic: 'Dermatología',
+    question: 'Respecto a Dermatología, ¿cuál de los siguientes enunciados es conceptualmente correcto?',
+    options: [
+      'El vitíligo se caracteriza por despigmentación cutánea.',
+      'Inversión conceptual contradictoria sobre Dermatología.',
+      'Interpretación tangencial sin respaldo científico o doctrinal.',
+      'Afirmación genérica que altera el orden de causalidad.',
+    ],
+    correctIndex: 0,
+    explanation: 'Fallback viejo.',
+  };
+  assert.equal(isSyntheticMechanicalQuestion(badExamFallback), true);
+  assert.equal(filterCompliantQuestions([badExamFallback]).length, 0);
+
+  const validDermAI = {
+    id: 'q-pedagogical-derm-1',
+    type: 'multiple-choice',
+    difficulty: 'medium',
+    topic: 'Patogenia del acné vulgar',
+    question: '¿Cuál es el papel de Cutibacterium acnes dentro de la patogenia del acné inflamatorio?',
+    options: [
+      'Hidroliza triglicéridos del sebo en ácidos grasos libres proinflamatorios y activa TLR-2.',
+      'Destruye directamente los melanocitos epidérmicos mediante anticuerpos IgG.',
+      'Inhibe completamente la queratinización del infundíbulo folicular.',
+      'Aumenta la producción de insulina pancreática en folículos pilosos.',
+    ],
+    correctIndex: 0,
+    explanation: 'C. acnes promueve la inflamación mediante activación de TLR-2 y liberación de citocinas.',
+  };
+  assert.equal(isSyntheticMechanicalQuestion(validDermAI), false);
+  assert.equal(filterCompliantQuestions([validDermAI]).length, 1);
+
+  const mockKit: any = {
+    id: 'kit-mock-derm',
+    title: 'Acné y Vitíligo',
+    category: 'Dermatología',
+    sourceText: 'Texto corto de prueba sin estructura copulativa clara para el generador.',
+    chunks: [],
+    flashcards: [{ id: 'f1', term: 'Vitíligo', definition: 'Pérdida de melanocitos.', mastery: 'to-learn' }],
+    questions: [],
+    studyGuideMarkdown: '',
+  };
+  assert.deepEqual(generateKitQuestions(mockKit), []);
 });
 
 async function runAsyncSharePackageTests() {
