@@ -1072,10 +1072,11 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                       />
                     </div>
 
-                    <div className={`text-[12px] tabular-nums truncate pt-0.5 ${theme === 'dark' ? 'text-[#8b7f87]' : theme === 'kitty' ? 'text-pink-800/65' : 'text-[#776b70]'}`}>
-                      {kStats.flashcardsMastered}/{kStats.flashcardsTotal} cards
-                      {kStats.assetsCount > 0 ? ` · ${kStats.assetsCount} img` : ''}
-                    </div>
+                    {kStats.assetsCount > 0 && (
+                      <div className={`text-[12px] tabular-nums truncate pt-0.5 ${theme === 'dark' ? 'text-[#8b7f87]' : theme === 'kitty' ? 'text-pink-800/65' : 'text-[#776b70]'}`}>
+                        {kStats.assetsCount} img
+                      </div>
+                    )}
                   </div>
                 </div>
               );
