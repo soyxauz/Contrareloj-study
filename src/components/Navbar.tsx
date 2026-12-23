@@ -8,8 +8,8 @@ import { hasPersonalApiKey } from '../services/aiService';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { HELLO_KITTY_PNG_DATA_URL } from '../utils/kittyAsset';
 import { useDragScroll } from '../utils/useDragScroll';
+import { FlameIcon } from './ui/FlameIcon';
 import {
-  Flame,
   BookOpen,
   Brain,
   Headphones,
@@ -219,7 +219,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 : 'thea-glass-pill text-slate-800'
             }`}
           >
-            <Flame className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+            <FlameIcon className="w-3.5 h-3.5 text-amber-500 shrink-0" />
             <span className={theme === 'dark' ? 'text-slate-200' : 'text-zinc-950'}>{realStreak}</span>
           </div>
 

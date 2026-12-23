@@ -5,7 +5,6 @@ import {
   BarChart3,
   CheckCircle2,
   XCircle,
-  Flame,
   Award,
   Clock,
   Brain,
@@ -23,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { getBookRealStats, getGlobalRealStats, type BookStats } from '../services/statsService';
+import { FlameIcon } from './ui/FlameIcon';
 import { authService } from '../services/authService';
 import { FormattedText } from './FormattedText';
 import { QuestionPrompt } from './QuestionPrompt';
@@ -944,7 +944,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <div className="p-4 rounded-2xl bg-thea-surface border border-thea-border">
               <span className="text-[11px] text-slate-400 font-semibold block mb-1">Racha Real</span>
               <div className="text-2xl font-black text-orange-400 flex items-center gap-1">
-                <Flame className="w-5 h-5 fill-orange-500" />
+                <FlameIcon className="w-5 h-5 text-orange-400 shrink-0" />
                 <span>{globalStats.realStreakDays} {globalStats.realStreakDays === 1 ? 'día' : 'días'}</span>
               </div>
               <span className="text-[10px] text-slate-400 font-medium">Actividad continua</span>
