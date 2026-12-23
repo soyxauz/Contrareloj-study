@@ -521,14 +521,13 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
   const featuredKitTheme = featuredKit
     ? (materiaThemeMap.get((featuredKit.category || 'General').trim().toLowerCase()) || getMateriaTheme(featuredKit.category, kits, userId))
     : null;
-  const globalAccuracyPct = Math.round(Math.max(0, Math.min(100, globalStats.overallAccuracy || 0)));
 
   return (
     <div className="w-full max-w-[1680px] mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 py-3 sm:py-5 min-w-0 overflow-x-hidden">
 
       {/* ── Hero Cinematográfico Opción A (Oscuro, Claro y Kitty con su paleta rosa pastel) ── */}
       <section aria-label="Resumen de sesión" className="mb-5 sm:mb-7 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
-        <div className="lg:col-span-7 flex flex-col gap-2 min-w-0">
+        <div className="lg:col-span-7 flex flex-col min-w-0">
           <h1
             className={`font-bold text-2xl sm:text-[30px] leading-[1.15] tracking-[-0.03em] truncate ${
               theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-zinc-950' : 'text-[#181215]'
@@ -536,43 +535,6 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
           >
             {firstUserName ? `${heroGreeting}, ${firstUserName}` : heroGreeting}
           </h1>
-
-          <div className="flex items-center gap-3 max-w-xl pt-0.5">
-            <span
-              className={`text-[12px] whitespace-nowrap ${
-                theme === 'dark' ? 'text-[#a89ca4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
-              }`}
-            >
-              Precisión global
-            </span>
-            <div
-              className={`flex-1 h-1.5 rounded-full overflow-hidden ${
-                theme === 'dark'
-                  ? 'bg-white/[0.08]'
-                  : theme === 'kitty'
-                  ? 'bg-pink-200/70'
-                  : 'bg-[#181215]/[0.08]'
-              }`}
-            >
-              <div
-                className={`h-full w-full rounded-full origin-left transition-transform duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] ${
-                  theme === 'kitty'
-                    ? 'bg-pink-500'
-                    : theme === 'light'
-                    ? 'bg-[#be123c]'
-                    : 'bg-[#e11d48]'
-                }`}
-                style={{ transform: `scaleX(${Math.max(0.02, globalAccuracyPct / 100)})` }}
-              />
-            </div>
-            <span
-              className={`text-[12px] font-semibold tabular-nums whitespace-nowrap ${
-                theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#181215]'
-              }`}
-            >
-              {globalAccuracyPct}% · {globalStats.totalAnswered} resp.
-            </span>
-          </div>
         </div>
 
         {featuredKit && featuredKitStats && featuredKitTheme && (() => {
