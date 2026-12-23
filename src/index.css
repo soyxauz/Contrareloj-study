@@ -1177,7 +1177,7 @@ img[alt*="Gráfico"],
 [data-theme="light"] button.bg-rose-500 *,
 [data-theme="light"] button.bg-indigo-600 *,
 [data-theme="light"] button.bg-zinc-900 *,
-[data-theme="kitty"] button.bg-pink-500 *,
+[data-theme="kitty"] button.bg-pink-500 *:not(.bg-white):not(.bg-white *):not([class*="bg-white/"]):not([class*="bg-white/"] *),
 [data-theme="kitty"] button.bg-pink-600 *,
 [data-theme="kitty"] button.bg-violet-600 *,
 [data-theme="kitty"] button.bg-zinc-900 * {

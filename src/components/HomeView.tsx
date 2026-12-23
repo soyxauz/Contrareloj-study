@@ -789,7 +789,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
         {availableMateriasList.length > 0 && (
           <div
             {...materiaDragScroll.dragProps}
-            className={`w-full max-w-full min-w-0 flex items-center gap-2 mb-5 overflow-x-auto pb-1.5 scrollbar-none touch-pan-x select-none ${
+            className={`w-full max-w-full min-w-0 flex items-center gap-2 mb-3.5 overflow-x-auto py-1.5 px-0.5 scrollbar-none touch-pan-x select-none ${
               materiaDragScroll.isDragging ? 'cursor-grabbing [&_*]:cursor-grabbing' : 'cursor-grab'
             }`}
           >
@@ -802,31 +802,33 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
             <button
               type="button"
               onClick={() => setSelectedMateria('all')}
-              className={`active-press px-3.5 py-1.5 rounded-full text-xs font-medium shrink-0 cursor-pointer tabular-nums flex items-center gap-2 border transition-[transform,background-color,border-color] ${
+              className={`active-press pl-3.5 pr-1.5 py-1 rounded-full text-xs font-medium shrink-0 cursor-pointer tabular-nums flex items-center gap-2 border transition-[transform,background-color,border-color,color] duration-150 [transition-timing-function:var(--ease-out)] ${
                 selectedMateria === 'all'
                   ? theme === 'dark'
-                    ? 'bg-[#e11d48] text-white border-[#e11d48] shadow-[0_2px_10px_rgba(225,29,72,0.35)]'
+                    ? 'bg-[#e11d48] text-white border-[#fb7185]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_2px_rgba(0,0,0,0.45)]'
                     : theme === 'kitty'
-                    ? 'bg-pink-500 text-white border-pink-500 shadow-sm shadow-pink-500/25'
-                    : 'bg-[#be123c] text-white border-[#be123c] shadow-[0_2px_10px_rgba(190,18,60,0.28)]'
+                    ? 'bg-pink-500 text-white border-pink-400/50 shadow-[inset_0_1px_0_rgba(255,255,255,0.32),0_1px_2px_rgba(219,39,119,0.22)]'
+                    : 'bg-[#be123c] text-white border-[#9f1239] shadow-[inset_0_1px_0_rgba(255,255,255,0.24),0_1px_2px_rgba(24,18,21,0.14)]'
                   : theme === 'dark'
-                  ? 'bg-white/[0.04] border-white/[0.09] text-[#a89ca4] hover:text-[#f6f2f4] hover:border-white/20 hover:bg-white/[0.07]'
+                  ? 'bg-white/[0.04] border-white/[0.10] text-[#b9adb3] hover:text-[#f6f2f4] hover:border-white/20 hover:bg-white/[0.08]'
                   : theme === 'kitty'
                   ? 'thea-glass-pill thea-glass-pill-hover text-pink-900'
-                  : 'bg-white border-[#eae3df] text-[#64595e] hover:text-[#181215] hover:border-[#dcd1cb]'
+                  : 'bg-white border-[#e4dad4] text-[#594f54] hover:text-[#181215] hover:border-[#d4c7c0]'
               }`}
             >
               <span>Todas</span>
-              <span className={`text-[10px] px-1.5 py-0.5 rounded-md font-semibold border ${
+              <span className={`min-w-[20px] h-[18px] px-1.5 inline-flex items-center justify-center rounded-full text-[11px] font-bold leading-none tabular-nums ${
                 selectedMateria === 'all'
                   ? theme === 'dark'
-                    ? 'bg-white/[0.10] text-white border-white/15'
-                    : 'bg-white/25 text-white keep-white border-transparent'
+                    ? 'bg-white/95 text-[#9f1239]'
+                    : theme === 'kitty'
+                    ? 'bg-white text-[#be185d]'
+                    : 'bg-white/95 text-[#9f1239]'
                   : theme === 'dark'
-                  ? 'bg-white/[0.05] text-slate-400 border-white/[0.06]'
+                  ? 'bg-white/[0.10] text-[#dfd5da]'
                   : theme === 'kitty'
-                  ? 'bg-pink-100 text-pink-700 border-pink-200'
-                  : 'bg-slate-100 text-slate-700 border-slate-200'
+                  ? 'bg-pink-100/90 text-pink-700'
+                  : 'bg-[#f3ece8] text-[#4a3f44]'
               }`}>
                 {kits.length}
               </span>
@@ -840,31 +842,33 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                   key={materia.name}
                   type="button"
                   onClick={() => setSelectedMateria(materia.name)}
-                  className={`active-press px-3.5 py-1.5 rounded-full text-xs font-medium shrink-0 cursor-pointer flex items-center gap-2 border tabular-nums transition-[transform,background-color,border-color] ${
+                  className={`active-press pl-3.5 pr-1.5 py-1 rounded-full text-xs font-medium shrink-0 cursor-pointer flex items-center gap-2 border tabular-nums transition-[transform,background-color,border-color,color] duration-150 [transition-timing-function:var(--ease-out)] ${
                     isSelected
                       ? theme === 'dark'
-                        ? 'bg-[#e11d48] text-white border-[#e11d48] shadow-[0_2px_10px_rgba(225,29,72,0.35)]'
+                        ? 'bg-[#e11d48] text-white border-[#fb7185]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_2px_rgba(0,0,0,0.45)]'
                         : theme === 'kitty'
-                        ? 'bg-pink-500 text-white border-pink-500 shadow-sm shadow-pink-500/25'
-                        : 'bg-[#be123c] text-white border-[#be123c] shadow-[0_2px_10px_rgba(190,18,60,0.28)]'
+                        ? 'bg-pink-500 text-white border-pink-400/50 shadow-[inset_0_1px_0_rgba(255,255,255,0.32),0_1px_2px_rgba(219,39,119,0.22)]'
+                        : 'bg-[#be123c] text-white border-[#9f1239] shadow-[inset_0_1px_0_rgba(255,255,255,0.24),0_1px_2px_rgba(24,18,21,0.14)]'
                       : theme === 'dark'
-                      ? 'bg-white/[0.04] border-white/[0.09] text-[#a89ca4] hover:text-[#f6f2f4] hover:border-white/20 hover:bg-white/[0.07]'
+                      ? 'bg-white/[0.04] border-white/[0.10] text-[#b9adb3] hover:text-[#f6f2f4] hover:border-white/20 hover:bg-white/[0.08]'
                       : theme === 'kitty'
                       ? 'thea-glass-pill thea-glass-pill-hover text-pink-900'
-                      : 'bg-white border-[#eae3df] text-[#64595e] hover:text-[#181215] hover:border-[#dcd1cb]'
+                      : 'bg-white border-[#e4dad4] text-[#594f54] hover:text-[#181215] hover:border-[#d4c7c0]'
                   }`}
                 >
                   <span className="tracking-tight">{materia.name}</span>
-                  <span className={`text-[10px] px-1.5 py-0.5 rounded-md font-semibold border ${
+                  <span className={`min-w-[20px] h-[18px] px-1.5 inline-flex items-center justify-center rounded-full text-[11px] font-bold leading-none tabular-nums ${
                     isSelected
                       ? theme === 'dark'
-                        ? 'bg-white/[0.10] text-white border-white/15'
-                        : 'bg-white/25 text-white keep-white border-transparent'
+                        ? 'bg-white/95 text-[#9f1239]'
+                        : theme === 'kitty'
+                        ? 'bg-white text-[#be185d]'
+                        : 'bg-white/95 text-[#9f1239]'
                       : theme === 'dark'
-                      ? 'bg-white/[0.05] text-slate-400 border-white/[0.06]'
+                      ? 'bg-white/[0.10] text-[#dfd5da]'
                       : theme === 'kitty'
-                      ? 'bg-pink-100 text-pink-700 border-pink-200'
-                      : 'bg-slate-100 text-slate-700 border-slate-200'
+                      ? 'bg-pink-100/90 text-pink-700'
+                      : 'bg-[#f3ece8] text-[#4a3f44]'
                   }`}>
                     {materia.count}
                   </span>
