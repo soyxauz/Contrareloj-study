@@ -760,7 +760,7 @@ export function getAllAvailableMaterias(kits: StudyKit[], userId?: string | null
     }));
 }
 
-export interface LightMateriaTokens {
+export interface ThemeMateriaTokens {
   accent: string;
   deep: string;
   pillText: string;
@@ -773,6 +773,8 @@ export interface LightMateriaTokens {
   pillBorder: string;
   trackBg: string;
 }
+
+export type LightMateriaTokens = ThemeMateriaTokens;
 
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
@@ -836,7 +838,7 @@ function rgbCss(rgb: [number, number, number], alpha?: number): string {
  * Deriva tokens cromáticos de alto contraste y lavado tonal completo para Modo Claro
  * (referencia Stitch: ClaroColoresVivos.html), compatibles con todos los navegadores.
  */
-export function getLightMateriaTokens(hex: string): LightMateriaTokens {
+export function getLightMateriaTokens(hex: string): ThemeMateriaTokens {
   const baseRgb = hexToRgb(hex);
   const [h, s] = rgbToHsl(baseRgb[0], baseRgb[1], baseRgb[2]);
   const isNeutral = s < 0.22;
@@ -844,13 +846,9 @@ export function getLightMateriaTokens(hex: string): LightMateriaTokens {
   const vividS = isNeutral ? Math.min(s, 0.2) : Math.max(s, 0.68);
   const deepS = isNeutral ? Math.min(s, 0.22) : Math.max(s, 0.72);
 
-  // Tono medio vibrante para barra de progreso, CTA y lavado superior
   const accentRgb = hslToRgb(h, vividS, isNeutral ? 0.48 : 0.46);
-  // Tono profundo para borde, línea de luz superior y marca de agua legible
   const deepRgb = hslToRgb(h, deepS, isNeutral ? 0.36 : 0.37);
-  // Tono oscuro WCAG AA para texto de píldora de categoría y eyebrow
   const pillTextRgb = hslToRgb(h, deepS, isNeutral ? 0.24 : 0.26);
-  // Pastel suave para la cola inferior del degradado (evita fondo blanco lavado)
   const softMidRgb = hslToRgb(h, isNeutral ? 0.14 : Math.min(0.85, s + 0.08), 0.90);
   const softTailRgb = hslToRgb(h, isNeutral ? 0.10 : Math.min(0.75, s), 0.965);
 
@@ -865,6 +863,72 @@ export function getLightMateriaTokens(hex: string): LightMateriaTokens {
     topBar: `linear-gradient(90deg, ${rgbCss(deepRgb)} 0%, ${rgbCss(accentRgb, 0.48)} 65%, transparent 100%)`,
     pillBg: rgbCss(accentRgb, 0.16),
     pillBorder: rgbCss(deepRgb, 0.32),
+    trackBg: rgbCss(pillTextRgb, 0.11),
+  };
+}
+
+/**
+ * Deriva tokens cromáticos profundos y vívidos para Modo Oscuro Obsidiana Burdeos
+ * (referencia Stitch: OscuroColoresVivos.html), con contraste nítido para texto marfil.
+ */
+export function getDarkMateriaTokens(hex: string): ThemeMateriaTokens {
+  const baseRgb = hexToRgb(hex);
+  const [h, s] = rgbToHsl(baseRgb[0], baseRgb[1], baseRgb[2]);
+  const isNeutral = s < 0.22;
+
+  const vividS = isNeutral ? Math.min(s, 0.20) : Math.max(s, 0.72);
+  const midS = isNeutral ? Math.min(s, 0.22) : Math.min(0.76, Math.max(0.58, s * 0.85));
+  const darkS = isNeutral ? Math.min(s, 0.18) : Math.min(0.55, Math.max(0.36, s * 0.55));
+
+  const accentRgb = hslToRgb(h, vividS, isNeutral ? 0.64 : 0.60);
+  const midRgb = hslToRgb(h, midS, isNeutral ? 0.17 : 0.145);
+  const tailRgb = hslToRgb(h, darkS, isNeutral ? 0.095 : 0.075);
+  const pillTextRgb = hslToRgb(h, isNeutral ? 0.18 : 0.88, isNeutral ? 0.86 : 0.87);
+
+  return {
+    accent: rgbCss(accentRgb),
+    deep: rgbCss(accentRgb),
+    pillText: rgbCss(pillTextRgb),
+    cardBg: `linear-gradient(145deg, ${rgbCss(baseRgb, 0.27)} 0%, ${rgbCss(midRgb, 1)} 48%, ${rgbCss(tailRgb, 1)} 100%)`,
+    heroBg: `linear-gradient(145deg, ${rgbCss(baseRgb, 0.28)} 0%, ${rgbCss(midRgb, 1)} 50%, ${rgbCss(tailRgb, 1)} 100%)`,
+    border: rgbCss(baseRgb, 0.39),
+    shadow: `inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 10px 26px -6px ${rgbCss(baseRgb, 0.17)}`,
+    topBar: `linear-gradient(90deg, ${rgbCss(baseRgb)} 0%, ${rgbCss(baseRgb, 0.42)} 65%, transparent 100%)`,
+    pillBg: rgbCss(baseRgb, 0.20),
+    pillBorder: rgbCss(baseRgb, 0.42),
+    trackBg: 'rgba(255, 255, 255, 0.10)',
+  };
+}
+
+/**
+ * Deriva tokens pastel armónicos para Modo Kitty (referencia Stitch: KittyColoresArmonicos.html):
+ * el rosa pastel (#fff3f7) ancla la atmósfera y cola de cada tarjeta, mientras el matiz propio
+ * de cada materia se distingue claramente desde la esquina superior izquierda, borde y etiqueta.
+ */
+export function getKittyMateriaTokens(hex: string): ThemeMateriaTokens {
+  const baseRgb = hexToRgb(hex);
+  const [h, s] = rgbToHsl(baseRgb[0], baseRgb[1], baseRgb[2]);
+  const isNeutral = s < 0.22;
+
+  const vividS = isNeutral ? Math.min(s, 0.20) : Math.max(s, 0.68);
+  const deepS = isNeutral ? Math.min(s, 0.22) : Math.max(s, 0.72);
+
+  const accentRgb = hslToRgb(h, vividS, isNeutral ? 0.48 : 0.46);
+  const deepRgb = hslToRgb(h, deepS, isNeutral ? 0.36 : 0.38);
+  const pillTextRgb = hslToRgb(h, deepS, isNeutral ? 0.24 : 0.26);
+  const softMidRgb = hslToRgb(h, isNeutral ? 0.16 : Math.min(0.85, s + 0.10), 0.905);
+
+  return {
+    accent: rgbCss(accentRgb),
+    deep: rgbCss(deepRgb),
+    pillText: rgbCss(pillTextRgb),
+    cardBg: `linear-gradient(145deg, ${rgbCss(baseRgb, 0.26)} 0%, ${rgbCss(softMidRgb, 0.60)} 52%, #fff3f7 100%)`,
+    heroBg: 'linear-gradient(135deg, rgba(236, 72, 153, 0.20) 0%, rgba(252, 231, 243, 0.62) 52%, #fff4f8 100%)',
+    border: rgbCss(deepRgb, 0.34),
+    shadow: `inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 8px 20px -6px ${rgbCss(deepRgb, 0.14)}`,
+    topBar: `linear-gradient(90deg, ${rgbCss(deepRgb)} 0%, ${rgbCss(accentRgb, 0.46)} 65%, transparent 100%)`,
+    pillBg: rgbCss(accentRgb, 0.16),
+    pillBorder: rgbCss(deepRgb, 0.30),
     trackBg: rgbCss(pillTextRgb, 0.11),
   };
 }

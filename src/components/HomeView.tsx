@@ -63,6 +63,8 @@ import {
   OPAQUE_DARK_PALETTES,
   getMateriaTheme,
   getLightMateriaTokens,
+  getDarkMateriaTokens,
+  getKittyMateriaTokens,
   getAllAvailableMaterias,
   addCustomMateria,
   updateCustomMateria,
@@ -572,42 +574,37 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
         </div>
 
         {featuredKit && featuredKitStats && featuredKitTheme && (() => {
-          const featuredLight = theme === 'light' ? getLightMateriaTokens(featuredKitTheme.hex) : null;
+          const featuredTokens =
+            theme === 'light'
+              ? getLightMateriaTokens(featuredKitTheme.hex)
+              : theme === 'kitty'
+              ? getKittyMateriaTokens(featuredKitTheme.hex)
+              : getDarkMateriaTokens(featuredKitTheme.hex);
           return (
           <div className="lg:col-span-5 min-w-0">
             <div
               style={{
-                background: theme === 'dark'
-                  ? `radial-gradient(ellipse 90% 110% at 0% 0%, ${featuredKitTheme.hex}26 0%, rgba(24, 15, 23, 0.90) 65%)`
-                  : theme === 'kitty'
-                  ? 'radial-gradient(ellipse 90% 110% at 0% 0%, rgba(236, 72, 153, 0.14) 0%, rgba(255, 248, 252, 0.92) 65%)'
-                  : featuredLight!.heroBg,
-                borderColor: theme === 'kitty'
-                  ? 'rgba(244, 114, 182, 0.40)'
-                  : theme === 'light'
-                  ? featuredLight!.border
-                  : `${featuredKitTheme.hex}3d`,
-                boxShadow: theme === 'dark'
-                  ? 'inset 0 1px 0 rgba(255,255,255,0.10), 0 8px 24px -6px rgba(0,0,0,0.55)'
-                  : theme === 'kitty'
-                  ? 'inset 0 1px 0 rgba(255,255,255,0.95), 0 6px 20px -6px rgba(236,72,153,0.14)'
-                  : featuredLight!.shadow,
+                background: featuredTokens.heroBg,
+                borderColor: theme === 'kitty' ? 'rgba(236, 72, 153, 0.38)' : featuredTokens.border,
+                boxShadow: theme === 'kitty'
+                  ? 'inset 0 1px 0 rgba(255,255,255,0.95), 0 8px 22px -6px rgba(236,72,153,0.16)'
+                  : featuredTokens.shadow,
               }}
               className="rounded-2xl p-3.5 border flex items-center justify-between gap-3 relative overflow-hidden"
             >
               <div className="flex items-center gap-3.5 min-w-0 pl-0.5">
-                <div className="shrink-0 flex items-center justify-center opacity-90">
+                <div className="shrink-0 flex items-center justify-center opacity-95">
                   {renderKitIcon(
                     featuredKit.icon,
-                    theme === 'kitty' ? '#db2777' : theme === 'light' ? featuredLight!.deep : featuredKitTheme.hex,
+                    theme === 'kitty' ? '#db2777' : featuredTokens.deep,
                     'w-[22px] h-[22px]'
                   )}
                 </div>
-                <div className={`w-px h-8 shrink-0 ${theme === 'dark' ? 'bg-white/[0.08]' : theme === 'kitty' ? 'bg-pink-200/80' : 'bg-[#181215]/[0.12]'}`} />
+                <div className={`w-px h-8 shrink-0 ${theme === 'dark' ? 'bg-white/[0.14]' : theme === 'kitty' ? 'bg-pink-300/60' : 'bg-[#181215]/[0.12]'}`} />
                 <div className="min-w-0">
                   <div
                     className="text-[11px] font-semibold uppercase tracking-wide"
-                    style={{ color: theme === 'kitty' ? '#db2777' : theme === 'light' ? featuredLight!.pillText : featuredKitTheme.hex }}
+                    style={{ color: theme === 'kitty' ? '#db2777' : featuredTokens.pillText }}
                   >
                     Continuar estudiando
                   </div>
@@ -620,7 +617,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                   </div>
                   <div
                     className={`text-[12px] tabular-nums truncate ${
-                      theme === 'dark' ? 'text-[#a89ca4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
+                      theme === 'dark' ? 'text-[#d8ced4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
                     }`}
                   >
                     Nivel {featuredKitStats.level || 1}: {featuredKitStats.smartStudyProgressPercent ?? 0}% · {featuredKitStats.totalQuestions} preg.
@@ -640,13 +637,19 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                         borderColor: 'transparent',
                         color: '#ffffff',
                       }
+                    : theme === 'dark'
+                    ? {
+                        backgroundColor: featuredTokens.accent,
+                        borderColor: 'transparent',
+                        color: '#120d11',
+                      }
                     : {
-                        backgroundColor: theme === 'dark' ? `${featuredKitTheme.hex}26` : featuredLight!.deep,
-                        borderColor: theme === 'dark' ? `${featuredKitTheme.hex}55` : 'transparent',
-                        color: theme === 'dark' ? featuredKitTheme.hex : '#ffffff',
+                        backgroundColor: featuredTokens.deep,
+                        borderColor: 'transparent',
+                        color: '#ffffff',
                       }
                 }
-                className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-full border text-[12px] font-semibold whitespace-nowrap cursor-pointer active:scale-[0.97] transition-[transform,opacity,background-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] hover:opacity-90 keep-white"
+                className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-full border text-[12px] font-semibold whitespace-nowrap cursor-pointer active:scale-[0.97] transition-[transform,opacity,background-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] hover:opacity-90"
               >
                 <span>Retomar</span>
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -917,7 +920,12 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               const kStats = bookStatsMap.get(kit.id) || getBookRealStats(kit, userId);
               const catKey = (kit.category || 'General').trim().toLowerCase();
               const mTheme = materiaThemeMap.get(catKey) || getMateriaTheme(kit.category, kits, userId);
-              const lightTokens = theme === 'light' ? getLightMateriaTokens(mTheme.hex) : null;
+              const tokens =
+                theme === 'light'
+                  ? getLightMateriaTokens(mTheme.hex)
+                  : theme === 'kitty'
+                  ? getKittyMateriaTokens(mTheme.hex)
+                  : getDarkMateriaTokens(mTheme.hex);
               const isMenuOpen = kitMenuOpenId === kit.id;
               const smartStudyPct = kStats.smartStudyProgressPercent ?? 0;
               const progressPercent = smartStudyPct > 0
@@ -952,47 +960,33 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                     }
                   }}
                   style={{
-                    background: theme === 'light'
-                      ? lightTokens!.cardBg
-                      : theme === 'kitty'
-                      ? `radial-gradient(ellipse 125% 92% at 0% 0%, ${mTheme.hex}12 0%, rgba(255, 248, 252, 0.86) 58%, rgba(253, 232, 244, 0.72) 100%)`
-                      : `radial-gradient(ellipse 120% 90% at 0% 0%, ${mTheme.hex}18 0%, ${mTheme.cardBgHex} 45%, #120e14 100%)`,
-                    borderColor: theme === 'light'
-                      ? lightTokens!.border
-                      : theme === 'kitty'
-                      ? 'rgba(244, 114, 182, 0.30)'
-                      : `${mTheme.hex}2e`,
-                    ...(theme === 'light' ? { boxShadow: lightTokens!.shadow } : {}),
+                    background: tokens.cardBg,
+                    borderColor: tokens.border,
+                    boxShadow: tokens.shadow,
                     animationDelay: `${Math.min(index * 25, 200)}ms`,
                   }}
                   className={`animate-stagger-item study-kit-card glass-specular group relative text-left p-5 rounded-[20px] border cursor-pointer overflow-hidden flex flex-col justify-between min-h-[168px] transition-transform duration-160 ease-out hover:scale-[1.012] hover:-translate-y-0.5 active:scale-[0.985] ${
                     isSelectionMode && isKitSelected
                       ? 'ring-2 ring-white/50 border-white shadow-2xl'
                       : isActive
-                      ? theme === 'dark' ? 'ring-1 ring-white/25 border-white/30 shadow-xl' : theme === 'kitty' ? 'ring-1 ring-pink-400/55 border-pink-400/65' : 'ring-1 ring-[#181215]/15'
+                      ? theme === 'dark' ? 'ring-1 ring-white/25' : theme === 'kitty' ? 'ring-1 ring-pink-400/55' : 'ring-1 ring-[#181215]/15'
                       : ''
                   }`}
                 >
                   {/* Línea de luz superior con el color distintivo de la materia */}
                   <div
-                    className={`absolute top-0 left-0 right-0 pointer-events-none transition-opacity duration-200 ${
-                      theme === 'light' ? 'h-[2.5px] opacity-90 group-hover:opacity-100' : 'h-[1.5px] opacity-70 group-hover:opacity-100'
-                    }`}
-                    style={{
-                      background: theme === 'light'
-                        ? lightTokens!.topBar
-                        : `linear-gradient(90deg, ${mTheme.hex} 0%, ${mTheme.hex}45 55%, transparent 100%)`,
-                    }}
+                    className="absolute top-0 left-0 right-0 h-[2.5px] pointer-events-none opacity-92 group-hover:opacity-100 transition-opacity duration-200"
+                    style={{ background: tokens.topBar }}
                   />
 
                   {/* Marca de agua ilustrativa */}
                   <div
-                    style={{ color: theme === 'light' ? lightTokens!.deep : mTheme.hex }}
+                    style={{ color: tokens.deep }}
                     className={`absolute -bottom-3 -right-2.5 pointer-events-none select-none z-0 origin-bottom-right transition-transform duration-200 ease-out rotate-[12deg] translate-y-2.5 translate-x-1 ${
                       theme === 'dark'
-                        ? 'opacity-[0.08] group-hover:opacity-[0.18]'
+                        ? 'opacity-[0.13] group-hover:opacity-[0.22]'
                         : theme === 'kitty'
-                        ? 'opacity-[0.09] group-hover:opacity-[0.18]'
+                        ? 'opacity-[0.13] group-hover:opacity-[0.20]'
                         : 'opacity-[0.13] group-hover:opacity-[0.21]'
                     } group-hover:rotate-0 group-hover:-translate-y-1 group-hover:translate-x-0`}
                   >
@@ -1022,9 +1016,9 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                       <span
                         className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold border truncate max-w-full"
                         style={{
-                          backgroundColor: theme === 'dark' ? `${mTheme.hex}18` : theme === 'light' ? lightTokens!.pillBg : `${mTheme.hex}14`,
-                          borderColor: theme === 'dark' ? `${mTheme.hex}33` : theme === 'light' ? lightTokens!.pillBorder : `${mTheme.hex}30`,
-                          color: theme === 'dark' ? mTheme.hex : theme === 'kitty' ? '#9d174d' : lightTokens!.pillText,
+                          backgroundColor: tokens.pillBg,
+                          borderColor: tokens.pillBorder,
+                          color: tokens.pillText,
                         }}
                       >
                         {kit.category || 'General'}
@@ -1122,13 +1116,13 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                     </div>
 
                     <div
-                      className={`w-full h-1 rounded-full overflow-hidden ${theme === 'dark' ? 'bg-white/[0.08]' : theme === 'kitty' ? 'bg-pink-200/70' : ''}`}
-                      style={theme === 'light' ? { backgroundColor: lightTokens!.trackBg } : undefined}
+                      className="w-full h-1 rounded-full overflow-hidden"
+                      style={{ backgroundColor: tokens.trackBg }}
                     >
                       <div
                         style={{
                           transform: `scaleX(${Math.max(0, Math.min(1, progressPercent / 100))})`,
-                          backgroundColor: theme === 'light' ? lightTokens!.accent : mTheme.hex,
+                          backgroundColor: theme === 'dark' ? mTheme.hex : tokens.accent,
                         }}
                         className="h-full w-full rounded-full origin-left transition-transform duration-300 ease-[cubic-bezier(0.23,1,0.32,1)]"
                       />
