@@ -379,9 +379,38 @@ const lastSyncedMateriasDigests = new Map<string, string>();
 const lastSyncedPodcastsFileDigests = new Map<string, string>();
 const lastSyncedTombstonesDigests = new Map<string, string>();
 const knownUploadedDriveAssetIds = new Set<string>();
+const cachedDriveAssetsByRawId = new Map<string, { id: string; name: string; modifiedTime?: string }>();
+let cachedDriveAssetsTimestamp = 0;
+const DRIVE_ASSETS_LIST_CACHE_TTL_MS = 60_000;
 let lastSyncedUsersDigest: string | null = null;
 let lastSyncedAIDigest: string | null = null;
 let lastSyncedPodcastDigest: string | null = null;
+
+/**
+ * Deduplica archivos de la carpeta `assets/` en Google Drive por su `rawId` (sin extensión),
+ * conservando únicamente la copia más reciente (`modifiedTime`) para evitar descargas repetidas.
+ */
+function deduplicateDriveAssetFiles(
+  files: Array<{ id: string; name: string; modifiedTime?: string }>
+): Map<string, { id: string; name: string; modifiedTime?: string }> {
+  const byRawId = new Map<string, { id: string; name: string; modifiedTime?: string }>();
+  for (const f of files) {
+    if (!f?.id || !f?.name) continue;
+    const rawId = f.name.replace(/\.[^/.]+$/, '');
+    if (!rawId) continue;
+    const prev = byRawId.get(rawId);
+    if (!prev) {
+      byRawId.set(rawId, f);
+      continue;
+    }
+    const prevTs = prev.modifiedTime ? (Date.parse(prev.modifiedTime) || 0) : 0;
+    const nextTs = f.modifiedTime ? (Date.parse(f.modifiedTime) || 0) : 0;
+    if (nextTs >= prevTs) {
+      byRawId.set(rawId, f);
+    }
+  }
+  return byRawId;
+}
 
 function recordUploadServerModifiedTime(modifiedTime?: string): void {
   if (!modifiedTime) return;
@@ -1580,6 +1609,8 @@ export const googleDriveService = {
     lastSyncedPodcastsFileDigests.clear();
     lastSyncedTombstonesDigests.clear();
     knownUploadedDriveAssetIds.clear();
+    cachedDriveAssetsByRawId.clear();
+    cachedDriveAssetsTimestamp = 0;
     lastSyncedUsersDigest = null;
     lastSyncedAIDigest = null;
     lastSyncedPodcastDigest = null;
@@ -2296,6 +2327,16 @@ export const googleDriveService = {
         }
 
         const fileData = await res.json();
+        if (fileData?.id) {
+          knownUploadedDriveAssetIds.add(asset.id);
+          if (cachedDriveAssetsTimestamp > 0) {
+            cachedDriveAssetsByRawId.set(asset.id, {
+              id: fileData.id,
+              name: fileName,
+              modifiedTime: new Date().toISOString(),
+            });
+          }
+        }
         return fileData.id;
       }
       return null;
@@ -2413,11 +2454,21 @@ export const googleDriveService = {
 
       if (driveAssetFiles.length === 0) return;
 
+      const dedupedByRawId = deduplicateDriveAssetFiles(driveAssetFiles);
+      cachedDriveAssetsByRawId.clear();
+      dedupedByRawId.forEach((file, rawId) => {
+        cachedDriveAssetsByRawId.set(rawId, file);
+        knownUploadedDriveAssetIds.add(rawId);
+      });
+      cachedDriveAssetsTimestamp = Date.now();
+
       const localAssetKeys = await getAllStoredAssetKeys();
       const localIds = new Set(localAssetKeys);
-      const assetsToDownload = driveAssetFiles.filter(f => {
-        const rawId = f.name.replace(/\.[^/.]+$/, '');
-        return !localIds.has(rawId);
+      const assetsToDownload: Array<{ id: string; name: string; modifiedTime?: string }> = [];
+      dedupedByRawId.forEach((file, rawId) => {
+        if (!localIds.has(rawId)) {
+          assetsToDownload.push(file);
+        }
       });
 
       if (assetsToDownload.length === 0) return;
@@ -2481,15 +2532,30 @@ export const googleDriveService = {
     if (!token) return result;
 
     try {
-      const rootFolderId = await this.getOrCreateFolder(token, DRIVE_ROOT_FOLDER);
-      const assetsFolderId = await this.getOrCreateFolder(token, DRIVE_ASSETS_FOLDER, rootFolderId);
-      const driveAssetFiles = await this.listFilesInFolder(token, assetsFolderId);
+      const now = Date.now();
+      let dedupedByRawId = cachedDriveAssetsByRawId;
+      const cacheIsFresh = dedupedByRawId.size > 0 && (now - cachedDriveAssetsTimestamp < DRIVE_ASSETS_LIST_CACHE_TTL_MS);
+      const uniqueAssetIds = Array.from(new Set(assetIds.filter(Boolean)));
+      const hasUncachedTarget = cacheIsFresh && uniqueAssetIds.some(id => !dedupedByRawId.has(id));
 
-      const targetSet = new Set(assetIds);
-      const filesToDownload = driveAssetFiles.filter(f => {
-        const rawId = f.name.replace(/\.[^/.]+$/, '');
-        return targetSet.has(rawId);
-      });
+      if (!cacheIsFresh || hasUncachedTarget) {
+        const rootFolderId = await this.getOrCreateFolder(token, DRIVE_ROOT_FOLDER);
+        const assetsFolderId = await this.getOrCreateFolder(token, DRIVE_ASSETS_FOLDER, rootFolderId);
+        const driveAssetFiles = await this.listFilesInFolder(token, assetsFolderId);
+        dedupedByRawId = deduplicateDriveAssetFiles(driveAssetFiles);
+        cachedDriveAssetsByRawId.clear();
+        dedupedByRawId.forEach((file, rawId) => {
+          cachedDriveAssetsByRawId.set(rawId, file);
+          knownUploadedDriveAssetIds.add(rawId);
+        });
+        cachedDriveAssetsTimestamp = Date.now();
+      }
+
+      const filesToDownload: Array<{ id: string; name: string; modifiedTime?: string }> = [];
+      for (const rawId of uniqueAssetIds) {
+        const match = dedupedByRawId.get(rawId);
+        if (match) filesToDownload.push(match);
+      }
 
       if (filesToDownload.length === 0) return result;
 
