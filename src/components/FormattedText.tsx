@@ -6,6 +6,11 @@ import type { GlossaryConcept } from '../utils/glossaryExtractor';
 import { buildGlossaryMatcherRegex } from '../utils/glossaryExtractor';
 import { escapeHtml, safeExternalHref } from '../utils/urlSafety';
 import { cleanHeadingDisplayText, sanitizeMarkdownHeadings } from '../utils/markdownHeadingSanitizer';
+import {
+  repairJsonMangledLatex,
+  splitTextAndMathSegments,
+  autoWrapBareLatexIfNeeded,
+} from '../utils/mathDomainDetector';
 
 export type { GlossaryConcept };
 
@@ -132,10 +137,11 @@ const katexRenderCache = new Map<string, string>();
 const MAX_KATEX_CACHE = 500;
 
 const renderKatexSafe = (math: string, displayMode: boolean = false): string => {
-  const cacheKey = `${displayMode ? 'D' : 'I'}:${math}`;
+  const repairedInput = repairJsonMangledLatex(math);
+  const cacheKey = `${displayMode ? 'D' : 'I'}:${repairedInput}`;
   const cached = katexRenderCache.get(cacheKey);
   if (cached !== undefined) return cached;
-  const repaired = repairMathString(math);
+  const repaired = repairMathString(repairedInput);
   let out: string;
   try {
     out = katex.renderToString(repaired, {
@@ -146,8 +152,8 @@ const renderKatexSafe = (math: string, displayMode: boolean = false): string => 
     });
   } catch (err) {
     console.warn('[KaTeX Render Recovered with Visual Flow]', err);
-    const flow = escapeHtml(latexToCleanVisualFlow(math));
-    out = `<span class="katex-visual-flow inline-flex flex-wrap items-center gap-1.5 px-3 py-1 my-1 rounded-xl bg-white/[0.04] border border-white/[0.08] text-xs font-semibold text-zinc-200 tracking-wide">${flow}</span>`;
+    const flow = escapeHtml(latexToCleanVisualFlow(repairedInput));
+    out = `<span class="katex-visual-flow inline-flex flex-wrap items-center gap-1.5 px-3 py-1 my-1 rounded-xl border text-xs font-semibold tracking-wide">${flow}</span>`;
   }
   if (katexRenderCache.size >= MAX_KATEX_CACHE) {
     const firstKey = katexRenderCache.keys().next().value;
@@ -271,7 +277,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
   // Reemplazar "Perla Clave:" por "Nota:", suprimir "diapositiva" y normalizar fórmulas KaTeX
   const safeText = useMemo(() => {
     if (!text) return '';
-    let out = text.replace(/\bPerlas?\s+Claves?\b\s*:/gi, 'Nota:');
+    let out = repairJsonMangledLatex(text).replace(/\bPerlas?\s+Claves?\b\s*:/gi, 'Nota:');
 
     // No mencionar la palabra diapositiva en la guía de estudio
     out = out
@@ -302,8 +308,13 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
     out = out.replace(/(\*{1,2}|_{1,2})#{1,6}\s*/g, (_m, p1) => p1);
     out = sanitizeMarkdownHeadings(out);
 
+    // En textos cortos inline (opciones, fichas, pasos, vista previa), envolver comandos LaTeX sueltos
+    if (inlineOnly) {
+      out = autoWrapBareLatexIfNeeded(out);
+    }
+
     return out;
-  }, [text]);
+  }, [text, inlineOnly]);
 
   // Mapa de conceptos en minúsculas para resolución O(1)
   const glossaryMap = useMemo(() => {
@@ -396,17 +407,15 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
     return nodes.length > 0 ? nodes : [plainStr];
   };
 
-  // Renderizado inline de matemáticas, negrita, cursiva, código y enlaces
+  // Renderizado inline de matemáticas (aisladas primero con escáner consciente de llaves y moneda),
+  // negrita, cursiva, código y enlaces
   const renderInline = (
     str: string,
     keyPrefix: string = 'inline',
     allowGlossary: boolean = true
   ): React.ReactNode[] => {
-    // Regex tokens: $$block$$, \\[block\\], $inline$, \\(inline\\), **negrita**, __negrita__, `código`, *cursiva*, _cursiva_, [link](url)
-    const tokenRegex = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\$[^$\n]+?\$|\\\([\s\S]+?\\\)|\*\*[\s\S]+?\*\*|__[\s\S]+?__|`[^`]+`|\*[^*]+?\*|_([^_]+)_|\[([^\]]+)\]\(([^)]+)\))/g;
+    const mathSegments = splitTextAndMathSegments(str);
     const parts: React.ReactNode[] = [];
-    let lastIndex = 0;
-    let match: RegExpExecArray | null;
 
     const pushPlain = (rawText: string, idxKey: string | number) => {
       const cleaned = cleanPlainGapText(rawText);
@@ -418,142 +427,133 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       }
     };
 
-    while ((match = tokenRegex.exec(str)) !== null) {
-      // Texto previo sin formato (reemplazando símbolos matemáticos sueltos y limpiando ** huérfanos)
-      if (match.index > lastIndex) {
-        pushPlain(str.substring(lastIndex, match.index), `pre-${match.index}`);
-      }
+    const renderMarkdownTextSegment = (textSeg: string, segIdx: number) => {
+      const mdRegex = /(\*\*[\s\S]+?\*\*|__[\s\S]+?__|`[^`]+`|\*[^*]+?\*|_([^_]+)_|\[([^\]]+)\]\(([^)]+)\))/g;
+      let lastIndex = 0;
+      let match: RegExpExecArray | null;
 
-      const token = match[0];
+      while ((match = mdRegex.exec(textSeg)) !== null) {
+        if (match.index > lastIndex) {
+          pushPlain(textSeg.substring(lastIndex, match.index), `${segIdx}-pre-${match.index}`);
+        }
 
-      if (token.startsWith('$$') && token.endsWith('$$')) {
-        const math = token.slice(2, -2);
-        const html = renderKatexSafe(math, true);
-        parts.push(
-          <span
-            key={`katex-block-${match.index}`}
-            className="katex-display-inline my-1 mx-1.5 inline-block max-w-full overflow-x-auto align-middle text-amber-200"
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
-        );
-      } else if (token.startsWith('\\[') && token.endsWith('\\]')) {
-        const math = token.slice(2, -2);
-        const html = renderKatexSafe(math, true);
-        parts.push(
-          <span
-            key={`katex-block-${match.index}`}
-            className="katex-display-inline my-1 mx-1.5 inline-block max-w-full overflow-x-auto align-middle text-amber-200"
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
-        );
-      } else if (token.startsWith('$') && token.endsWith('$')) {
-        const math = token.slice(1, -1);
-        const html = renderKatexSafe(math, false);
-        parts.push(
-          <span
-            key={`katex-inline-${match.index}`}
-            className="katex-inline mx-0.5 inline-block text-amber-200 font-sans"
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
-        );
-      } else if (token.startsWith('\\(') && token.endsWith('\\)')) {
-        const math = token.slice(2, -2);
-        const html = renderKatexSafe(math, false);
-        parts.push(
-          <span
-            key={`katex-inline-${match.index}`}
-            className="katex-inline mx-0.5 inline-block text-amber-200 font-sans"
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
-        );
-      } else if (token.startsWith('**') && token.endsWith('**')) {
-        const content = token.slice(2, -2);
-        const isBoldDefinitionLabel = content.trim().endsWith(':');
-        parts.push(
-          <strong key={`b-${match.index}`} className={`font-bold tracking-normal ${
-            theme === 'kitty' ? 'text-[#be185d]' : theme === 'dark' ? 'text-white' : 'text-zinc-950 font-black'
-          }`}>
-            {renderInline(content, `b-${match.index}`, allowGlossary && !isBoldDefinitionLabel)}
-          </strong>
-        );
-      } else if (token.startsWith('__') && token.endsWith('__')) {
-        const content = token.slice(2, -2);
-        const isBoldDefinitionLabel = content.trim().endsWith(':');
-        parts.push(
-          <strong key={`b-${match.index}`} className={`font-bold tracking-normal ${
-            theme === 'kitty' ? 'text-[#be185d]' : theme === 'dark' ? 'text-white' : 'text-zinc-950 font-black'
-          }`}>
-            {renderInline(content, `b-${match.index}`, allowGlossary && !isBoldDefinitionLabel)}
-          </strong>
-        );
-      } else if (token.startsWith('`') && token.endsWith('`')) {
-        const content = token.slice(1, -1);
-        parts.push(
-          <code
-            key={`c-${match.index}`}
-            className={`px-1.5 py-0.5 rounded-md border font-mono text-[11px] sm:text-xs ${
-              theme === 'light'
-                ? 'bg-slate-100 border-slate-300 text-indigo-700 font-semibold'
-                : theme === 'kitty'
-                ? 'bg-pink-100 border-pink-200 text-pink-900 font-semibold'
-                : 'bg-thea-surfaceLight border-thea-border/80 text-amber-300'
-            }`}
-          >
-            {content}
-          </code>
-        );
-      } else if (token.startsWith('*') && token.endsWith('*')) {
-        const content = token.slice(1, -1);
-        parts.push(
-          <em key={`i-${match.index}`} className={`italic ${
-            theme === 'dark' ? 'text-slate-200' : 'text-zinc-800'
-          }`}>
-            {renderInline(content, `i-${match.index}`, allowGlossary)}
-          </em>
-        );
-      } else if (token.startsWith('_') && token.endsWith('_')) {
-        const content = token.slice(1, -1);
-        parts.push(
-          <em key={`i-${match.index}`} className={`italic ${
-            theme === 'dark' ? 'text-slate-200' : 'text-zinc-800'
-          }`}>
-            {renderInline(content, `i-${match.index}`, allowGlossary)}
-          </em>
-        );
-      } else if (token.startsWith('[') && token.includes('](')) {
-        const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-        const validatedHref = linkMatch ? safeExternalHref(linkMatch[2]) : undefined;
-        if (linkMatch && validatedHref) {
+        const token = match[0];
+        if (token.startsWith('**') && token.endsWith('**')) {
+          const content = token.slice(2, -2);
+          const isBoldDefinitionLabel = content.trim().endsWith(':');
           parts.push(
-            <a
-              key={`a-${match.index}`}
-              href={validatedHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={`underline underline-offset-2 transition-colors ${
-                theme === 'kitty'
-                  ? 'text-pink-600 hover:text-pink-700'
-                  : theme === 'light'
-                  ? 'text-[#be123c] hover:text-[#e11d48]'
-                  : 'text-[#fb7185] hover:text-[#fda4af]'
+            <strong key={`${keyPrefix}-${segIdx}-b-${match.index}`} className={`font-bold tracking-normal ${
+              theme === 'kitty' ? 'text-[#be185d]' : theme === 'dark' ? 'text-white' : 'text-zinc-950 font-black'
+            }`}>
+              {renderInline(content, `${keyPrefix}-${segIdx}-b-${match.index}`, allowGlossary && !isBoldDefinitionLabel)}
+            </strong>
+          );
+        } else if (token.startsWith('__') && token.endsWith('__')) {
+          const content = token.slice(2, -2);
+          const isBoldDefinitionLabel = content.trim().endsWith(':');
+          parts.push(
+            <strong key={`${keyPrefix}-${segIdx}-b-${match.index}`} className={`font-bold tracking-normal ${
+              theme === 'kitty' ? 'text-[#be185d]' : theme === 'dark' ? 'text-white' : 'text-zinc-950 font-black'
+            }`}>
+              {renderInline(content, `${keyPrefix}-${segIdx}-b-${match.index}`, allowGlossary && !isBoldDefinitionLabel)}
+            </strong>
+          );
+        } else if (token.startsWith('`') && token.endsWith('`')) {
+          const content = token.slice(1, -1);
+          parts.push(
+            <code
+              key={`${keyPrefix}-${segIdx}-c-${match.index}`}
+              className={`px-1.5 py-0.5 rounded-md border font-mono text-[11px] sm:text-xs ${
+                theme === 'light'
+                  ? 'bg-slate-100 border-slate-300 text-indigo-700 font-semibold'
+                  : theme === 'kitty'
+                  ? 'bg-pink-100 border-pink-200 text-pink-900 font-semibold'
+                  : 'bg-thea-surfaceLight border-thea-border/80 text-amber-300'
               }`}
             >
-              {linkMatch[1]}
-            </a>
+              {content}
+            </code>
           );
+        } else if (token.startsWith('*') && token.endsWith('*')) {
+          const content = token.slice(1, -1);
+          parts.push(
+            <em key={`${keyPrefix}-${segIdx}-i-${match.index}`} className={`italic ${
+              theme === 'dark' ? 'text-slate-200' : 'text-zinc-800'
+            }`}>
+              {renderInline(content, `${keyPrefix}-${segIdx}-i-${match.index}`, allowGlossary)}
+            </em>
+          );
+        } else if (token.startsWith('_') && token.endsWith('_')) {
+          const content = token.slice(1, -1);
+          parts.push(
+            <em key={`${keyPrefix}-${segIdx}-i-${match.index}`} className={`italic ${
+              theme === 'dark' ? 'text-slate-200' : 'text-zinc-800'
+            }`}>
+              {renderInline(content, `${keyPrefix}-${segIdx}-i-${match.index}`, allowGlossary)}
+            </em>
+          );
+        } else if (token.startsWith('[') && token.includes('](')) {
+          const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+          const validatedHref = linkMatch ? safeExternalHref(linkMatch[2]) : undefined;
+          if (linkMatch && validatedHref) {
+            parts.push(
+              <a
+                key={`${keyPrefix}-${segIdx}-a-${match.index}`}
+                href={validatedHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`underline underline-offset-2 transition-colors ${
+                  theme === 'kitty'
+                    ? 'text-pink-600 hover:text-pink-700'
+                    : theme === 'light'
+                    ? 'text-[#be123c] hover:text-[#e11d48]'
+                    : 'text-[#fb7185] hover:text-[#fda4af]'
+                }`}
+              >
+                {linkMatch[1]}
+              </a>
+            );
+          } else {
+            parts.push(linkMatch ? linkMatch[1] : token);
+          }
         } else {
-          parts.push(linkMatch ? linkMatch[1] : token);
+          parts.push(token);
         }
-      } else {
-        parts.push(token);
+
+        lastIndex = mdRegex.lastIndex;
       }
 
-      lastIndex = tokenRegex.lastIndex;
-    }
+      if (lastIndex < textSeg.length) {
+        pushPlain(textSeg.substring(lastIndex), `${segIdx}-tail-${lastIndex}`);
+      }
+    };
 
-    if (lastIndex < str.length) {
-      pushPlain(str.substring(lastIndex), `tail-${lastIndex}`);
-    }
+    mathSegments.forEach((seg, segIdx) => {
+      if (seg.type === 'math') {
+        const html = renderKatexSafe(seg.value, seg.display);
+        if (seg.display) {
+          parts.push(
+            <span
+              key={`${keyPrefix}-katex-block-${segIdx}-${seg.start}`}
+              className={`katex-display-inline max-w-full overflow-x-auto overflow-y-hidden py-1 align-middle text-inherit ${
+                inlineOnly ? 'my-0.5 mx-1 inline-block' : 'my-1.5 block text-center'
+              }`}
+              dangerouslySetInnerHTML={{ __html: html }}
+            />
+          );
+        } else {
+          parts.push(
+            <span
+              key={`${keyPrefix}-katex-inline-${segIdx}-${seg.start}`}
+              className="katex-inline mx-0.5 text-inherit"
+              dangerouslySetInnerHTML={{ __html: html }}
+            />
+          );
+        }
+      } else {
+        renderMarkdownTextSegment(seg.value, segIdx);
+      }
+    });
 
     if (parts.length === 0) {
       pushPlain(str, 'empty');

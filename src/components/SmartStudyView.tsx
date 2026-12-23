@@ -92,6 +92,12 @@ import {
 import { FormattedText } from './FormattedText';
 import { QuestionPrompt, stripEmbeddedOptionsFromStem } from './QuestionPrompt';
 import {
+  detectMathDomain,
+  hasBlankPlaceholderOutsideMath,
+  evaluateMathEquivalence,
+  splitTemplateByBlanksOutsideMath,
+} from '../utils/mathDomainDetector';
+import {
   MultipleChoiceRenderer,
   MultiSelectRenderer,
   MatchingRenderer,
@@ -857,6 +863,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const [customDirections, setCustomDirections] = useState<string>(() => {
     return typeof savedSession?.customDirections === 'string' ? savedSession.customDirections.slice(0, 400) : '';
   });
+  const kitMathProfile = useMemo(() => {
+    const sample =
+      kit.chunks && kit.chunks.length > 0
+        ? kit.chunks
+            .slice(0, 6)
+            .map(c => c.text || '')
+            .join('\n')
+            .slice(0, 4500)
+        : (kit.sourceText || '').slice(0, 4500);
+    return detectMathDomain({
+      title: kit.title,
+      category: kit.category,
+      targetTopic: kit.targetTopic,
+      customDirections,
+      sampleText: sample,
+    });
+  }, [kit.title, kit.category, kit.targetTopic, kit.chunks, kit.sourceText, customDirections]);
   const [activePracticeLevel, setActivePracticeLevel] = useState<1 | 2 | 3>(() => {
     const raw = (savedSession as any)?.activePracticeLevel || savedSession?.level || 1;
     return Math.min(3, Math.max(1, Number(raw) || 1)) as 1 | 2 | 3;
@@ -3033,18 +3056,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   // ── Drag & Drop Resiliency & Normalized State ─────────────────────────────
   const effectiveTemplateSentence = useMemo(() => {
-    if (currentQ?.templateSentence && /\{\d+\}/.test(currentQ.templateSentence)) {
+    if (currentQ?.templateSentence && hasBlankPlaceholderOutsideMath(currentQ.templateSentence)) {
       return currentQ.templateSentence;
     }
-    if (currentQ?.question && /\{\d+\}/.test(currentQ.question)) {
+    if (currentQ?.question && hasBlankPlaceholderOutsideMath(currentQ.question)) {
       return currentQ.question;
     }
     return currentQ?.templateSentence || undefined;
   }, [currentQ?.templateSentence, currentQ?.question]);
 
   const effectiveBlanksCorrect = useMemo(() => {
-    const slotMatches = effectiveTemplateSentence ? effectiveTemplateSentence.match(/\{\d+\}/g) : null;
-    const numSlots = slotMatches ? slotMatches.length : 0;
+    const numSlots = effectiveTemplateSentence
+      ? splitTemplateByBlanksOutsideMath(effectiveTemplateSentence).filter(p => p.type === 'blank').length
+      : 0;
 
     let blanks: string[] = [];
     if (Array.isArray(currentQ?.blanksCorrect) && currentQ.blanksCorrect.length > 0) {
@@ -3072,8 +3096,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   const effectiveWordBank = useMemo(() => {
     const bank = Array.isArray(currentQ?.wordBank) ? [...currentQ.wordBank] : [];
-    const slotMatches = effectiveTemplateSentence ? effectiveTemplateSentence.match(/\{\d+\}/g) : null;
-    const numSlots = slotMatches ? slotMatches.length : effectiveBlanksCorrect.length;
+    const numSlots = effectiveTemplateSentence
+      ? splitTemplateByBlanksOutsideMath(effectiveTemplateSentence).filter(p => p.type === 'blank').length
+      : effectiveBlanksCorrect.length;
 
     // Contar cuántas veces se necesita cada token en las respuestas correctas
     const neededCounts = new Map<string, number>();
@@ -3118,7 +3143,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const qType = useMemo(() => {
     const baseType = currentQ?.type || 'multiple-choice';
     if (baseType === 'drag-drop') {
-      if (effectiveTemplateSentence && /\{\d+\}/.test(effectiveTemplateSentence) && effectiveBlanksCorrect.length > 0) {
+      if (effectiveTemplateSentence && hasBlankPlaceholderOutsideMath(effectiveTemplateSentence) && effectiveBlanksCorrect.length > 0) {
         return 'drag-drop';
       }
       return 'multiple-choice';
@@ -4454,8 +4479,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const currentPlaced: (string | null)[] = Array.isArray(latestSessionRef.current?.placedChips)
       ? latestSessionRef.current.placedChips
       : placedChips;
-    const slotMatches = effectiveTemplateSentence ? effectiveTemplateSentence.match(/\{\d+\}/g) : null;
-    const totalSlots = slotMatches ? slotMatches.length : effectiveBlanksCorrect.length;
+    const totalSlots = effectiveTemplateSentence
+      ? splitTemplateByBlanksOutsideMath(effectiveTemplateSentence).filter(p => p.type === 'blank').length
+      : effectiveBlanksCorrect.length;
     const newPlaced = [...currentPlaced];
     while (newPlaced.length < totalSlots) {
       newPlaced.push(null);
@@ -4493,7 +4519,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const allCorrect = placedChips.length >= correctBlanks.length && correctBlanks.every((blank, idx) => {
       const chip = placedChips[idx];
       if (!chip) return false;
-      return chip.trim().toLowerCase() === blank?.trim().toLowerCase();
+      const expected = blank || '';
+      return (
+        chip.trim().toLowerCase() === expected.trim().toLowerCase() ||
+        evaluateMathEquivalence(chip, expected).isEquivalent
+      );
     });
 
     const userAns = placedChips
@@ -6639,7 +6669,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             <QuestionPrompt
               as="h2"
               text={
-                qType === 'drag-drop' && (/\{\d+\}/.test(currentQ.question) || !currentQ.question || currentQ.question === effectiveTemplateSentence)
+                qType === 'drag-drop' && (hasBlankPlaceholderOutsideMath(currentQ.question) || !currentQ.question || currentQ.question === effectiveTemplateSentence)
                   ? (currentQ.topic
                       ? `Completa los espacios en blanco sobre **${currentQ.topic}**:`
                       : 'Completa los espacios en blanco del siguiente enunciado:')
@@ -6744,6 +6774,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             shortAnswerEvalResult={shortAnswerEvalResult}
             answerStatus={currentAnswerStatus || undefined}
             idealAnswerOrExplanation={currentQ.idealAnswer || currentQ.explanation}
+            isMathQuestion={
+              kitMathProfile.isMathSuggested ||
+              /\$|\\\(|\\\[|\\frac|\\sqrt|=/.test(currentQ.question || '')
+            }
             onInputChange={(val: string) => {
               hasUserInteractedRef.current = true;
               hasPendingLocalChangeRef.current = true;
@@ -6870,7 +6904,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                             }`}>
                               Referencia en el texto:
                             </span>
-                            <span className="italic opacity-90">&quot;{parsedFeedback.reference}&quot;</span>
+                            <span className="italic opacity-90">
+                              &quot;<FormattedText text={parsedFeedback.reference} inlineOnly={true} />&quot;
+                            </span>
                           </div>
                         </div>
                       )}
@@ -7656,15 +7692,28 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 maxLength={400}
                 value={customDirections}
                 onChange={e => setCustomDirections(e.target.value)}
-                placeholder="Ej: Enfócate en dosis, excepciones y diferencias entre tratamientos..."
+                placeholder={
+                  kitMathProfile.isMathSuggested
+                    ? 'Ej: Ejercicios de cálculo paso a paso, despejes y trampas de signo...'
+                    : 'Ej: Enfócate en dosis, excepciones y diferencias entre tratamientos...'
+                }
                 className="w-full px-3.5 py-2.5 rounded-2xl bg-thea-surfaceLight border border-thea-border text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-hidden focus:border-amber-500/80 transition-colors resize-none"
               />
               <div className="flex flex-wrap gap-1.5 mt-2">
-                {[
-                  'Casos clínicos aplicados',
-                  'Cifras y criterios exactos',
-                  'Diagnóstico diferencial',
-                ].map(chip => (
+                {(kitMathProfile.isMathSuggested
+                  ? [
+                      'Ejercicios prácticos con cálculos',
+                      'Problemas paso a paso con fórmulas',
+                      'Trampas algebraicas y signos',
+                      'Aplicación numérica de teoremas',
+                    ]
+                  : [
+                      'Casos clínicos aplicados',
+                      'Cifras y criterios exactos',
+                      'Diagnóstico diferencial',
+                      'Ejercicios con cálculos',
+                    ]
+                ).map(chip => (
                   <button
                     key={chip}
                     type="button"

@@ -29,6 +29,13 @@ import {
   isNoisyOrGenericSectionTitle,
 } from '../engine/smartStudyPlanner';
 import {
+  detectMathDomain,
+  buildMathPromptDirective,
+  repairJsonMangledLatex,
+  evaluateMathEquivalence,
+  hasBlankPlaceholderOutsideMath,
+} from '../utils/mathDomainDetector';
+import {
   computePodcastLengthPlan,
   buildPodcastActPrompts,
   buildDeficitContinuationPrompts,
@@ -186,16 +193,23 @@ export function getOllamaBaseUrl(): string {
  */
 export function cleanExplanationBullet(text: string): string {
   if (!text) return '';
-  const isDocReference = /^(?:referencia en el texto|referencia textual)[:\s*-]*/i.test(text.trim());
-  let cleaned = text
+  const repaired = repairJsonMangledLatex(text);
+  const isDocReference = /^(?:referencia en el texto|referencia textual)[:\s*-]*/i.test(repaired.trim());
+  let cleaned = repaired
     .replace(/^(?:desmonte del error previo|referencia en el texto|referencia textual|descarte de opciones|discriminación de distractores|fundamentación académica|explicación lógica)[:\s*-]*/gi, '')
     .replace(/^[\s•*,\-:;"]+/, '')
     .replace(/[\s"]+$/, '')
-    .replace(/\*{2,}/g, '')
     .trim();
+  const boldMarkers = cleaned.match(/\*\*/g);
+  if (boldMarkers && boldMarkers.length % 2 !== 0) {
+    cleaned = cleaned.replace(/\*{2,}/g, '');
+  }
   if (!cleaned) return '';
   if (isDocReference && cleaned.length < 80 && !/principio fundamental|mecanismo causal/i.test(cleaned)) {
     return `Fundamento y marco conceptual correspondiente a ${cleaned.charAt(0).toLowerCase() + cleaned.slice(1)}.`;
+  }
+  if (/^[$\\]/.test(cleaned)) {
+    return cleaned;
   }
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
@@ -3365,6 +3379,64 @@ export function repairTruncatedJSON(str: string): string | null {
  * 4. Sanitización de trailing commas, caracteres de control no imprimibles y escapes ilegales.
  * 5. Reparación heurística ante truncamientos de tokens.
  */
+/**
+ * Escapa barras invertidas de comandos LaTeX dentro de cadenas JSON entrecomilladas
+ * antes de `JSON.parse` (p. ej. `\frac`, `\theta`, `\times`, `\beta`, `\sqrt`, `\pi`, `\(`, `\[`),
+ * evitando que `\f`, `\t`, `\b`, `\r`, `\n` se conviertan en caracteres de control o que
+ * `\s`/`\p`/`\l` lancen SyntaxError.
+ */
+function escapeBareLatexInJsonStrings(input: string): string {
+  if (!input || !input.includes('\\')) return input;
+  let out = '';
+  let inString = false;
+
+  const isBareLatexEscape = (s: string, slashIdx: number): boolean => {
+    const next = s[slashIdx + 1];
+    if (next === undefined) return false;
+    if (next === '"' || next === '\\' || next === '/') return false;
+    if (next === 'u') {
+      return !/^[0-9a-fA-F]{4}$/.test(s.slice(slashIdx + 2, slashIdx + 6));
+    }
+    const tail = s.slice(slashIdx + 2);
+    if (next === 'f') return /^(?:rac\b|orall\b|lat\b|rown\b|box\b)/.test(tail);
+    if (next === 't') return /^(?:heta\b|imes\b|ext(?:bf|it|rm|sf|tt)?\b|frac\b|au\b|an(?:h)?\b|ilde\b|o(?![a-zA-Z])|op\b|riangle|herefore\b|iny\b)/.test(tail);
+    if (next === 'b') return /^(?:eta\b|inom\b|ar\b|egin\b|ig(?:l|r|g|gl|gr)?\b|m\b|mod\b|ot\b|ullet\b|oldsymbol\b|f\b|oxed\b)/.test(tail);
+    if (next === 'r') return /^(?:ho\b|ight(?:arrow)?\b|m\b|angle\b|ceil\b|floor\b|e(?![a-zA-Z]))/.test(tail);
+    if (next === 'n') return /^(?:eq\b|abla\b|eg\b|atural\b|warrow\b|earrow\b|less\b|gtr\b|sim\b|mid\b|ot\b|u\b|exists\b)/.test(tail);
+    return true;
+  };
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (!inString) {
+      out += ch;
+      if (ch === '"') inString = true;
+      continue;
+    }
+
+    if (ch === '\\') {
+      const next = input[i + 1];
+      if (next === '\\') {
+        out += '\\\\';
+        i++;
+        continue;
+      }
+      if (isBareLatexEscape(input, i)) {
+        out += '\\\\';
+        continue;
+      }
+      out += ch + (next ?? '');
+      i++;
+      continue;
+    }
+
+    out += ch;
+    if (ch === '"') inString = false;
+  }
+
+  return out;
+}
+
 export function safeParseAIJSON<T = any>(raw: string): T | null {
   if (!raw || typeof raw !== 'string') return null;
 
@@ -3374,19 +3446,30 @@ export function safeParseAIJSON<T = any>(raw: string): T | null {
     .trim();
   const trimmed = withoutThink.length > 0 ? withoutThink : raw.trim();
 
-  // 1. Intento directo
-  try {
-    return JSON.parse(trimmed) as T;
-  } catch {}
+  const tryParseJsonWithLatexGuard = (text: string): T | null => {
+    const candidate = text.includes('\\') ? escapeBareLatexInJsonStrings(text) : text;
+    try {
+      return JSON.parse(candidate) as T;
+    } catch {}
+    if (candidate !== text) {
+      try {
+        return JSON.parse(text) as T;
+      } catch {}
+    }
+    return null;
+  };
+
+  // 1. Intento directo protegiendo comandos LaTeX con barra simple (\frac, \theta, \beta, \sqrt...)
+  const direct = tryParseJsonWithLatexGuard(trimmed);
+  if (direct !== null) return direct;
 
   // 2. Extracción de bloque de código Markdown
   let snippet = trimmed;
   const codeBlockMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   if (codeBlockMatch && codeBlockMatch[1]) {
     snippet = codeBlockMatch[1].trim();
-    try {
-      return JSON.parse(snippet) as T;
-    } catch {}
+    const fromCode = tryParseJsonWithLatexGuard(snippet);
+    if (fromCode !== null) return fromCode;
   }
 
   // 3. Delimitación de llaves y corchetes principales
@@ -3416,28 +3499,28 @@ export function safeParseAIJSON<T = any>(raw: string): T | null {
     const lastEnd = snippet.lastIndexOf(endChar);
     if (lastEnd > startIdx) {
       snippet = snippet.substring(startIdx, lastEnd + 1);
-      try {
-        return JSON.parse(snippet) as T;
-      } catch {}
+      const fromSlice = tryParseJsonWithLatexGuard(snippet);
+      if (fromSlice !== null) return fromSlice;
     } else {
       snippet = snippet.substring(startIdx);
     }
   }
 
-  // 4. Sanitización sintáctica segura (escapa saltos/tabs SOLO dentro de cadenas JSON entrecomilladas)
+  // 4. Sanitización sintáctica segura (escapa LaTeX sin duplicar y saltos/tabs SOLO dentro de cadenas JSON)
   const sanitize = (str: string): string => {
+    const latexSafe = escapeBareLatexInJsonStrings(str);
     let out = '';
     let inString = false;
     let escaped = false;
-    for (let i = 0; i < str.length; i++) {
-      const ch = str[i];
-      const code = str.charCodeAt(i);
+    for (let i = 0; i < latexSafe.length; i++) {
+      const ch = latexSafe[i];
+      const code = latexSafe.charCodeAt(i);
       if (inString) {
         if (escaped) {
           out += ch;
           escaped = false;
         } else if (ch === '\\') {
-          const next = str[i + 1];
+          const next = latexSafe[i + 1];
           if (next !== undefined && /["\\/bfnrtu]/.test(next)) {
             out += ch;
             escaped = true;
@@ -5678,7 +5761,7 @@ Revisa CADA pregunta frente al MATERIAL DE REFERENCIA para impedir preguntas il�
 CRITERIOS:
 1. Coherencia y autosuficiencia: sin tautologías ni premisas absurdas.
 2. Fidelidad y polaridad estricta: respuesta correcta 100% fiel (revisa Verdadero/Falso, "NO"/"EXCEPTO"/"INCORRECTA" y cifras).
-3. Distractores plausibles y excluyentes.
+3. Distractores plausibles y excluyentes (en ejercicios matemáticos: sin opciones equivalentes duplicadas como $0.5$ y $\\frac{1}{2}$, y verifica cálculos y signos aunque usen números nuevos inspirados en la fórmula del material).
 4. Si tiene "alerta_previa", corrígela o descártala (nunca "ok").
 5. Si no es recuperable, usa "estado": "descartar".
 
@@ -5845,7 +5928,8 @@ export function isQuestionGroundedInSourceText(q: Question, sourceText: string):
     ...(Array.isArray(q.orderingItems) ? q.orderingItems : []),
     q.templateSentence || '',
   ];
-  const qTokens = extractGroundingTokens(qParts.join(' '));
+  const qCombined = qParts.join(' ');
+  const qTokens = extractGroundingTokens(qCombined);
   if (qTokens.size === 0) return true;
 
   const sourceList = Array.from(sourceTokens);
@@ -5860,6 +5944,18 @@ export function isQuestionGroundedInSourceText(q: Question, sourceText: string):
       }
     }
     if (matches >= 2) return true;
+  }
+
+  // En ejercicios matemáticos/cuantitativos con números frescos, aceptar con >= 1 coincidencia
+  // léxica o del mismo subdominio cuantitativo (sin debilitar el umbral >= 2 en materias teóricas)
+  const srcMath = detectMathDomain({ sampleText: sourceText.slice(0, 5000) });
+  const qHasMath = /(?:\$|\\\(|\\\[|\\(?:frac|dfrac|sqrt|int|sum|lim|pi|theta|alpha|beta|times|cdot)|[=^√∫∑πθ])/.test(qCombined);
+  if (srcMath.isMathSuggested && qHasMath) {
+    if (matches >= 1) return true;
+    const qMath = detectMathDomain({ title: q.topic, sampleText: qCombined });
+    if (qMath.detectedSubdomains.some(d => srcMath.detectedSubdomains.includes(d))) {
+      return true;
+    }
   }
 
   return qTokens.size < 5 && matches >= 1;
@@ -6184,9 +6280,18 @@ export function normalizeRawAIQuestionItem(
         )
     : [];
 
-  const rawStemText = String(p.pregunta ?? p.question ?? '').trim();
-  const hasRealDragDropTemplate = Boolean(templateSentence && /\{\d+\}|_{3,}/.test(templateSentence));
-  const hasStemPlaceholders = Boolean(rawStemText && /\{\d+\}/.test(rawStemText));
+  const rawStemText = repairJsonMangledLatex(String(p.pregunta ?? p.question ?? '').trim());
+  if (templateSentence) {
+    templateSentence = repairJsonMangledLatex(templateSentence);
+  }
+  if (blanksCorrect) {
+    blanksCorrect = blanksCorrect.map(b => repairJsonMangledLatex(b));
+  }
+  if (wordBank) {
+    wordBank = wordBank.map(w => repairJsonMangledLatex(w));
+  }
+  const hasRealDragDropTemplate = Boolean(templateSentence && hasBlankPlaceholderOutsideMath(templateSentence));
+  const hasStemPlaceholders = Boolean(rawStemText && hasBlankPlaceholderOutsideMath(rawStemText));
 
   // Descartar objetos truncados al final del JSON (sin enunciado ni plantilla fill-blank real)
   if (isTruncatedOrDummyStem(rawStemText) && !hasRealDragDropTemplate) {
@@ -6641,6 +6746,38 @@ export async function generateAIPedagogicalQuestions(
     typeFieldSchemas.push('   - Si tipo="short-answer": añade SOLO "respuesta_modelo": "..." y "puntos_clave": ["...","..."].');
   }
 
+  const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
+  const effectiveCount = hasSlotPlan ? slotPlan!.slots.length : count;
+  const effectiveChunks = hasSlotPlan && slotPlan!.selectedChunks.length > 0 ? slotPlan!.selectedChunks : chunks;
+
+  const cleanedRawText = stripNonAcademicSlideNoise(rawText);
+  let sourceRepresentation = '';
+  if (hasSlotPlan) {
+    sourceRepresentation = slotPlan!.compactSourceText;
+  } else if (sectionMeta && cleanedRawText) {
+    sourceRepresentation = cleanedRawText.slice(0, 6200);
+  } else if (effectiveChunks && effectiveChunks.length > 0) {
+    sourceRepresentation = formatChunksWithinBudget(effectiveChunks, 6200);
+  } else {
+    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 6200);
+  }
+
+  const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
+    .replace(/\[FRAGMENTO[^\]]*\]/g, '')
+    .replace(/[^a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ]/g, '');
+  if (effectiveSourceAlpha.length < 60) {
+    return [];
+  }
+
+  const mathProfile = detectMathDomain({
+    title: kitContext?.title,
+    category: kitContext?.category,
+    targetTopic: sectionMeta?.sectionTitle,
+    customDirections: customOptions?.customDirections,
+    sampleText: sourceRepresentation,
+  });
+  const mathDirective = buildMathPromptDirective(mathProfile, 'smart-study');
+
   const systemPrompt = `Eres el motor pedagógico de ContraReloj Study. Analiza el texto fuente y genera preguntas académicas precisas, variadas y fieles al material.
 
 ${translationDirective}
@@ -6653,7 +6790,7 @@ ${formatSpecs.join('\n')}
 4. Diversidad: asigna un "chunk_id_origen", "concepto_evaluado" granular y "angulo_cognitivo" distinto por pregunta (definicion, mecanismo, caso_practico, comparacion, dato_exacto, excepcion, secuencia).
 5. Cero muletillas y enunciados limpios: PROHIBIDO escribir "según el texto", "en el material", "en las diapositivas", poner opciones A/B/C/D dentro de "pregunta", usar comillas «», placeholders ("Opción A") ni títulos sueltos sin verbo/interrogación.
 6. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
-7. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${
+7. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${mathDirective ? `\n${mathDirective}` : ''}${
     kitContext?.title || kitContext?.category
       ? `\n8. Contexto disciplinar: "${kitContext?.title || 'Material de Estudio'}" (${kitContext?.category || 'General'}).`
       : ''
@@ -6672,7 +6809,7 @@ JSON ESTRICTO (sin texto fuera del JSON):
       "dificultad": "easy | medium | hard",
       "angulo_cognitivo": "definicion | mecanismo | caso_practico | comparacion | dato_exacto | excepcion | secuencia",
       "tipo": "${activeTypeNames}",
-      "concepto_evaluado": "Subtema específico y distinto",
+      "concepto_evaluado": "Subtema específico y distinto",${mathProfile.isMathSuggested ? '\n      "verificacion_calculo": "Desarrollo numérico/algebraico paso a paso antes de redactar opciones",' : ''}
       "pregunta": "Enunciado completo directo en español",
       "opciones": { "A": "...", "B": "...", "C": "...", "D": "..." },
       "respuesta_correcta": "A",
@@ -6692,30 +6829,6 @@ JSON ESTRICTO (sin texto fuera del JSON):
     }
   ]
 }`;
-
-  const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
-  const effectiveCount = hasSlotPlan ? slotPlan!.slots.length : count;
-  const effectiveChunks = hasSlotPlan && slotPlan!.selectedChunks.length > 0 ? slotPlan!.selectedChunks : chunks;
-
-  const cleanedRawText = stripNonAcademicSlideNoise(rawText);
-  let sourceRepresentation = '';
-  if (hasSlotPlan) {
-    sourceRepresentation = slotPlan!.compactSourceText;
-  } else if (sectionMeta && cleanedRawText) {
-    // Usar el texto representativo estratificado de la sección acotado al presupuesto TPM (<= 6200 caracteres)
-    sourceRepresentation = cleanedRawText.slice(0, 6200);
-  } else if (effectiveChunks && effectiveChunks.length > 0) {
-    sourceRepresentation = formatChunksWithinBudget(effectiveChunks, 6200);
-  } else {
-    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 6200);
-  }
-
-  const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
-    .replace(/\[FRAGMENTO[^\]]*\]/g, '')
-    .replace(/[^a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ]/g, '');
-  if (effectiveSourceAlpha.length < 60) {
-    return [];
-  }
 
   const sectionDirective = sectionMeta
     ? `\n- SECCIÓN TEMÁTICA ASIGNADA:
@@ -6737,13 +6850,16 @@ JSON ESTRICTO (sin texto fuera del JSON):
     customOptions?.customDirections,
     customOptions?.revisitRound
   );
+  const mathUserNote = mathProfile.isMathSuggested
+    ? `\n- ENFOQUE CUANTITATIVO ACTIVO (${mathProfile.detectedSubdomains.join(', ')}): ~${Math.round(mathProfile.exerciseTargetRatio * 100)}% del lote DEBE consistir en ejercicios prácticos resolubles con cálculo/despeje y formato KaTeX (\`$...$\` / \`$$...$$\`) en enunciado, opciones y explicación paso a paso.`
+    : '';
   const allowedTypesDirective = `\n- FORMATOS PERMITIDOS EXCLUSIVAMENTE (en español, cero meta-referencias): ${allowedList.length > 0 ? allowedList.join(', ') : '"multiple-choice"'}.`;
 
   const userPrompt = `MATERIAL DE ESTUDIO:
 ${sourceRepresentation}
 
 PARÁMETROS:
-- Cantidad exacta: ${effectiveCount} preguntas | Nivel: ${difficulty.toUpperCase()}${sectionDirective}${slotPlanDirective}${customDirectionsDirective}${allowedTypesDirective}${exclusionDirective}${stemsDirective}
+- Cantidad exacta: ${effectiveCount} preguntas | Nivel: ${difficulty.toUpperCase()}${sectionDirective}${slotPlanDirective}${customDirectionsDirective}${mathUserNote}${allowedTypesDirective}${exclusionDirective}${stemsDirective}
 - Distribuye las preguntas entre todos los fragmentos sin concentrarte en el inicio. Usa español académico 100% directo sobre la disciplina.
 
 Genera el JSON estricto:`;
@@ -9424,6 +9540,11 @@ export async function generateSocraticReformulatedQuestion(
   }
 
   const translationDirective = getSpanishTranslationDirective();
+  const socraticMathProfile = detectMathDomain({
+    targetTopic: concept,
+    sampleText: `${originalQuestion.question} ${originalQuestion.explanation || ''} ${contextChunkText || ''}`,
+  });
+  const socraticMathDirective = buildMathPromptDirective(socraticMathProfile, 'socratic');
   const systemPrompt = `Eres el motor de tutoría socrática de ContraReloj Study, plataforma adaptativa de alto rendimiento académico.
 Tu misión pedagógica es verificar la comprensión profunda y el dominio conceptual real de un estudiante mediante Active Recall y reformulación socrática.
 
@@ -9451,7 +9572,7 @@ PRINCIPIOS SOCRÁTICOS DE REFORMULACIÓN OBLIGATORIOS:
 6. PREGUNTAS DIRECTAS (CERO REFERENCIAS AL TEXTO O MATERIAL):
    - Queda TERMINANTEMENTE PROHIBIDO incluir frases meta-documentales como "descritas en el material", "citadas en el texto", "expuesto en el documento", "según el texto", "en la lectura" o similares.
    - Si mencionas una institución, guía o norma real (OMS, ADA, etc.), consérvala directamente ("Según la OMS...") sin añadir "citadas en el texto".
-7. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+7. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}${socraticMathDirective}
 
 FORMATO DE SALIDA (JSON ÚNICAMENTE):
 {
@@ -9668,6 +9789,14 @@ export async function generateTargetedPedagogicalQuestions(
 
   const langDetection = detectDocumentLanguage(rawText);
   const translationDirective = getSpanishTranslationDirective(langDetection.detectedLanguage);
+  const targetedMathProfile = detectMathDomain({
+    title: options?.kitTitle,
+    category: options?.kitCategory,
+    targetTopic: topicQuery,
+    customDirections: options?.customDirections,
+    sampleText: sourceRepresentation,
+  });
+  const targetedMathDirective = buildMathPromptDirective(targetedMathProfile, 'targeted');
 
   const systemPrompt = `Eres el evaluador de alta exigencia académica de ContraReloj Study.
 Tu objetivo es formular preguntas de evaluación altamente especializadas, enfocadas rigurosamente en el subtema solicitado por el usuario y calibradas al nivel pedagógico elegido.
@@ -9711,7 +9840,7 @@ DIRECTRICES GENERALES DE GENERACIÓN:
 13. CERO PREFIJOS EN OPCIONES:
    - Queda PROHIBIDO incluir prefijos como "A)", "B)", "Literal C)" dentro del texto de las opciones. Cada opción debe contener únicamente el texto sustantivo.
 14. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
-15. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}
+15. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${targetedMathDirective}
 16. MODO DE ANCLAJE TEMÁTICO Y DISCIPLINAR:
 ${
   options?.kitTitle || options?.kitCategory
@@ -10720,6 +10849,23 @@ export async function evaluateShortAnswer(
     };
   }
 
+  // Verificación determinista de equivalencia matemática/algebraica (ej. 1/2 = 0.5 = \frac{1}{2}, 2x+3 = 3+2x)
+  const mathEqDirect = evaluateMathEquivalence(trimmedUser, trimmedIdeal);
+  const mathEqAlt =
+    !mathEqDirect.isEquivalent && acceptableAnswers
+      ? acceptableAnswers.find(a => evaluateMathEquivalence(trimmedUser, a).isEquivalent)
+      : undefined;
+  if (mathEqDirect.isEquivalent || mathEqAlt) {
+    return {
+      similarity: 100,
+      isCorrect: true,
+      score: 1.0,
+      feedback: 'Respuesta matemáticamente equivalente a la solución exacta.',
+      keyPointsCovered: ['Resultado numérico/algebraico equivalente verificado'],
+      keyPointsMissed: [],
+    };
+  }
+
   const systemPrompt = `Eres un catedrático universitario y evaluador académico riguroso de ContraReloj Study.
 Tu cometido es analizar una respuesta abierta formulada por un alumno y contrastarla con la respuesta modelo del profesor para cuantificar su similitud conceptual y exactitud técnica (0% a 100%).
 
@@ -10729,7 +10875,8 @@ CRITERIOS DE CALIFICACIÓN:
    - 70-89: Aprobado / Sólido. Refleja los principios centrales y la deducción fundamental, con detalles secundarios omitidos.
    - 50-69: Parcialmente correcto. Captura nociones generales pero carece de precisión, rigor o elementos nucleares.
    - Menos de 50: Incorrecto, confuso, tangencial o conceptualmente erróneo.
-2. "isCorrect": true si la similitud es >= 65, false en caso contrario.
+2. EQUIVALENCIA MATEMÁTICA: Si la pregunta es de cálculo, física, química o estadística, acepta como 100% correctas formas equivalentes (fracciones y decimales equivalentes, reordenamientos algebraicos, raíces racionalizadas o unidades equivalentes); otorga crédito parcial (50-75) si el procedimiento es correcto pero hay un pequeño error aritmético o de redondeo.
+3. "isCorrect": true si la similitud es >= 65, false en caso contrario.
 3. "score": Decimal entre 0 y 1 proporcional a la similitud (ej: 0.82).
 4. "feedback": 1 o 2 oraciones analíticas y constructivas en español explicando aciertos y omisiones.
 5. "keyPointsCovered": Array de conceptos o nociones que el alumno SÍ expresó correctamente.
@@ -10889,6 +11036,13 @@ export async function generateFollowUpLearningQuestions(params: {
   const contextSnippet = stripMetaDocumentReferences(
     String(sourceContext || question.sourceChunkText || question.sourceExcerpt || '').trim()
   ).slice(0, 1800);
+  const followUpMathProfile = detectMathDomain({
+    title: kitTitle,
+    category: kitCategory,
+    targetTopic: question.topic,
+    sampleText: `${question.question} ${question.explanation || ''} ${contextSnippet}`,
+  });
+  const followUpMathDirective = buildMathPromptDirective(followUpMathProfile, 'followup');
 
   const systemPrompt = `Eres un tutor universitario socrático y conciso de ContraReloj Study.
 Responde ÚNICAMENTE con un objeto JSON válido en español académico:
@@ -10907,7 +11061,7 @@ REGLAS:
   2) Trampa o diagnóstico/criterio diferencial frente a conceptos parecidos;
   3) Implicación o aplicación práctica real.
 - Mantente fiel al contexto del material${kitTitle ? ` ("${kitTitle}"${kitCategory ? `, ${kitCategory}` : ''})` : ''}.
-- Prohibido decir "según el texto", "en el documento" o "en la diapositiva".`;
+- Prohibido decir "según el texto", "en el documento" o "en la diapositiva".${followUpMathDirective}`;
 
   const userPrompt = `TEMA: ${question.topic || 'Concepto de estudio'}
 PREGUNTA BASE: ${question.question}
@@ -10994,6 +11148,13 @@ export async function generateSpecializedExamQuestions(
       ? 'Genera EXCLUSIVAMENTE preguntas de opción múltiple rigurosa ("multiple-choice") con 4 alternativas.'
       : 'Genera un formato MIXTO balanceado: 50% de preguntas de opción múltiple ("multiple-choice") y 50% de preguntas abiertas cortas ("short-answer").';
 
+  const examMathProfile = detectMathDomain({
+    category: effectiveDiscipline,
+    customDirections: customInstructions,
+    sampleText: sourceRepresentation,
+  });
+  const examMathDirective = buildMathPromptDirective(examMathProfile, 'exam');
+
   const systemPrompt = `Eres el Catedrático y Diseñador Principal de Evaluaciones Universitarias de ContraReloj Study.
 Tu objetivo es elaborar un examen formal, de alto rigor analítico y adaptado con absoluta fidelidad a la disciplina académica: "${effectiveDiscipline}".
 
@@ -11017,7 +11178,7 @@ DIRECTRICES DE EXCELENCIA ACADÉMICA:
 5. TODA PREGUNTA debe incluir una explicación exhaustiva fundamentada en la evidencia científica o doctrinal del tema.
 6. INTEGRIDAD Y AUTOSUFICIENCIA DEL ENUNCIADO: Si la pregunta describe un caso clínico, paciente, litigio o escenario fáctico concreto, ES OBLIGATORIO redactar la descripción completa de los hechos y síntomas en el campo "pregunta" antes de la interrogación. Queda terminantemente prohibido preguntar por "este paciente" o "el caso citado" sin haber expuesto los antecedentes completos en ese mismo enunciado.
 7. PROHIBICIÓN ABSOLUTA DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS): Queda prohibido escribir "según el texto", "descritas en el material", "citadas en el texto", "expuesto en el documento", "en la lectura" o similares. Formula SIEMPRE preguntas directas sobre la materia (conserva instituciones reales como OMS o ADA sin añadir "citadas en el texto").
-8. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+8. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}${examMathDirective}
 9. TODO EL CONTENIDO DEBE ESTAR 100% EN ESPAÑOL ACADÉMICO.
 
 FORMATO DE SALIDA (ESTRICTAMENTE JSON VÁLIDO):

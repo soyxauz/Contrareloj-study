@@ -2,6 +2,42 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, MicOff, Send } from 'lucide-react';
 import { useTheme } from '../../services/themeService';
 import type { ShortAnswerEvaluation } from '../../types';
+import { FormattedText } from '../FormattedText';
+import { autoWrapBareLatexIfNeeded } from '../../utils/mathDomainDetector';
+
+const MATH_TOOLBAR_SYMBOLS: Array<{ label: string; insert: string; cursorOffset?: number; title: string }> = [
+  { label: 'a/b', insert: '\\frac{}{}', cursorOffset: 6, title: 'Fracción' },
+  { label: '√', insert: '\\sqrt{}', cursorOffset: 6, title: 'Raíz cuadrada' },
+  { label: 'xⁿ', insert: '^{}', cursorOffset: 2, title: 'Potencia / exponente' },
+  { label: 'xₙ', insert: '_{}', cursorOffset: 2, title: 'Subíndice' },
+  { label: 'π', insert: '\\pi ', title: 'Pi' },
+  { label: '±', insert: '\\pm ', title: 'Más menos' },
+  { label: '≤', insert: '\\le ', title: 'Menor o igual' },
+  { label: '≥', insert: '\\ge ', title: 'Mayor o igual' },
+  { label: '≠', insert: '\\neq ', title: 'Diferente de' },
+  { label: '∞', insert: '\\infty ', title: 'Infinito' },
+];
+
+const HAS_MATH_INPUT_REGEX = /\$|\\\(|\\\[|\\[a-zA-Z]+|\^|_|\d+\s*\/\s*\d+|[√π±≤≥≠∞=]/;
+
+function buildLiveMathPreviewText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/(?:\$\$|\$|\\\(|\\\[)/.test(trimmed)) return trimmed;
+  const wrapped = autoWrapBareLatexIfNeeded(trimmed);
+  if (wrapped !== trimmed) return wrapped;
+  // Si parece una fracción o potencia simple (ej: "1/2", "x^2", "2x/3", "√16"), convertir para vista previa
+  const normalized = trimmed
+    .replace(/(\d+)\s*\/\s*(\d+)/g, '\\frac{$1}{$2}')
+    .replace(/√\s*\(([^)]+)\)/g, '\\sqrt{$1}')
+    .replace(/√\s*(\d+|[a-zA-Z])/g, '\\sqrt{$1}')
+    .replace(/([a-zA-Z0-9)])\^([a-zA-Z0-9+-]+)/g, '$1^{$2}')
+    .replace(/π/g, '\\pi');
+  if (normalized !== trimmed) {
+    return autoWrapBareLatexIfNeeded(normalized);
+  }
+  return trimmed;
+}
 
 export interface ShortAnswerRendererProps {
   shortAnswerInput: string;
@@ -10,6 +46,7 @@ export interface ShortAnswerRendererProps {
   shortAnswerEvalResult: ShortAnswerEvaluation | null;
   answerStatus?: 'correct' | 'partial' | 'incorrect';
   idealAnswerOrExplanation?: string;
+  isMathQuestion?: boolean;
   onInputChange: (val: string) => void;
   onSubmit: () => void;
 }
@@ -39,11 +76,35 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
   shortAnswerEvalResult,
   answerStatus,
   idealAnswerOrExplanation = '',
+  isMathQuestion = false,
   onInputChange,
   onSubmit,
 }) => {
   const { theme } = useTheme();
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const wordCount = shortAnswerInput.trim().split(/\s+/).filter(Boolean).length;
+  const hasMathSyntaxInInput = HAS_MATH_INPUT_REGEX.test(shortAnswerInput);
+  const showMathToolbar = !isAnswered && (isMathQuestion || hasMathSyntaxInInput);
+  const showMathPreview = !isAnswered && hasMathSyntaxInInput && shortAnswerInput.trim().length > 0;
+  const mathPreviewText = showMathPreview ? buildLiveMathPreviewText(shortAnswerInput) : '';
+
+  const insertMathSymbol = (snippet: string, cursorOffset?: number) => {
+    if (isAnswered || isEvaluatingShortAnswer) return;
+    const el = textareaRef.current;
+    if (!el) {
+      onInputChange(`${shortAnswerInput}${snippet}`);
+      return;
+    }
+    const start = el.selectionStart ?? shortAnswerInput.length;
+    const end = el.selectionEnd ?? start;
+    const nextValue = shortAnswerInput.slice(0, start) + snippet + shortAnswerInput.slice(end);
+    onInputChange(nextValue);
+    const nextPos = start + (cursorOffset ?? snippet.length);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextPos, nextPos);
+    });
+  };
   const [speechSupported] = useState<boolean>(() => Boolean(getSpeechRecognitionCtor()));
   const [isListening, setIsListening] = useState(false);
   const recognitionRef = useRef<InstanceType<SpeechRecognitionConstructor> | null>(null);
@@ -162,6 +223,7 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
           </span>
         </div>
         <textarea
+          ref={textareaRef}
           rows={2}
           disabled={isAnswered || isEvaluatingShortAnswer}
           value={shortAnswerInput}
@@ -175,7 +237,11 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
               }
             }
           }}
-          placeholder="Escribe o dicta tu respuesta (1 a 4 líneas). Pulsa Enter para enviar o Shift+Enter para salto de línea..."
+          placeholder={
+            isMathQuestion
+              ? 'Escribe tu resultado o fórmula (ej: 1/2, 0.5, \\frac{1}{2}, x^2 + 1). Enter para enviar...'
+              : 'Escribe o dicta tu respuesta (1 a 4 líneas). Pulsa Enter para enviar o Shift+Enter para salto de línea...'
+          }
           className={`w-full rounded-xl p-3 text-xs sm:text-sm focus:outline-none transition-[border-color,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] resize-y disabled:opacity-60 border ${
             theme === 'kitty'
               ? 'bg-pink-50/50 border-pink-200 focus:border-pink-500 text-pink-950 placeholder-pink-400/80'
@@ -184,6 +250,52 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
               : 'bg-[#140e13] border-white/[0.10] focus:border-white/30 text-[#f6f2f4] placeholder-[#a89ca4]/60'
           }`}
         />
+
+        {showMathToolbar && (
+          <div className="flex flex-wrap items-center gap-1.5" role="toolbar" aria-label="Símbolos matemáticos">
+            {MATH_TOOLBAR_SYMBOLS.map(sym => (
+              <button
+                key={sym.label}
+                type="button"
+                disabled={isEvaluatingShortAnswer}
+                title={sym.title}
+                onClick={() => insertMathSymbol(sym.insert, sym.cursorOffset)}
+                className={`px-2 py-1 rounded-lg border text-xs font-semibold tabular-nums transition-[transform,background-color,border-color,color] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer disabled:opacity-40 ${
+                  theme === 'kitty'
+                    ? 'bg-pink-50 hover:bg-pink-100 border-pink-200 text-pink-800'
+                    : theme === 'light'
+                    ? 'bg-[#fbf8f6] hover:bg-[#f3ece8] border-[#e4d8d2] text-[#181215]'
+                    : 'bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.10] text-[#f6f2f4]'
+                }`}
+              >
+                {sym.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {showMathPreview && mathPreviewText && (
+          <div
+            className={`px-3 py-2 rounded-xl border flex flex-wrap items-center gap-2 text-xs sm:text-sm ${
+              theme === 'kitty'
+                ? 'bg-pink-50/60 border-pink-200/80 text-pink-950'
+                : theme === 'light'
+                ? 'bg-[#fbf8f6] border-[#eae3df] text-[#181215]'
+                : 'bg-white/[0.03] border-white/[0.08] text-[#f6f2f4]'
+            }`}
+          >
+            <span
+              className={`text-[10px] font-semibold uppercase tracking-wider shrink-0 ${
+                theme === 'kitty' ? 'text-pink-600' : theme === 'light' ? 'text-[#64595e]' : 'text-[#a89ca4]'
+              }`}
+            >
+              Vista previa:
+            </span>
+            <span className="min-w-0 break-words">
+              <FormattedText text={mathPreviewText} inlineOnly={true} />
+            </span>
+          </div>
+        )}
         <div className={`flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums ${
           theme === 'kitty' ? 'text-pink-600 font-medium' : theme === 'light' ? 'text-slate-500 font-medium' : 'text-slate-400'
         }`}>
@@ -288,7 +400,7 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
             <strong className={theme === 'dark' ? 'text-white' : 'text-slate-950 font-black'}>
               Diagnóstico de la IA:
             </strong>{' '}
-            {shortAnswerEvalResult.feedback}
+            <FormattedText text={shortAnswerEvalResult.feedback} inlineOnly={true} />
           </p>
           <div className={`p-3.5 rounded-xl border space-y-1 ${
             theme === 'kitty'
@@ -305,7 +417,7 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
             <span className={`text-[13px] sm:text-sm font-medium ${
               theme === 'dark' ? 'text-slate-200' : 'text-slate-800'
             }`}>
-              {idealAnswerOrExplanation}
+              <FormattedText text={idealAnswerOrExplanation} inlineOnly={!idealAnswerOrExplanation.includes('$$') && !idealAnswerOrExplanation.includes('\\[') && !idealAnswerOrExplanation.includes('\n')} />
             </span>
           </div>
           {shortAnswerEvalResult.keyPointsCovered.length > 0 && (
@@ -322,7 +434,7 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
                       : 'bg-emerald-100 text-emerald-800 border-emerald-300'
                   }`}
                 >
-                  {kp}
+                  <FormattedText text={kp} inlineOnly={true} />
                 </span>
               ))}
             </div>
@@ -341,7 +453,7 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
                       : 'bg-rose-100 text-rose-800 border-rose-300'
                   }`}
                 >
-                  {kp}
+                  <FormattedText text={kp} inlineOnly={true} />
                 </span>
               ))}
             </div>

@@ -1,4 +1,30 @@
 import type { Question, QuestionType } from '../types';
+import {
+  repairJsonMangledLatex,
+  hasBlankPlaceholderOutsideMath,
+  parseSafeNumericExpression,
+  splitTextAndMathSegments,
+} from './mathDomainDetector';
+
+/**
+ * Detecta si una cadena es un valor numérico, variable/símbolo matemático o expresión LaTeX válida
+ * (p. ej. "0", "1", "-3.5", "3/4", "$2x$", "\\frac{1}{2}", "5 m/s", "90°", "π", "∞").
+ */
+export function isMathOrNumericValue(text: string | null | undefined): boolean {
+  if (typeof text !== 'string') return false;
+  const trimmed = repairJsonMangledLatex(text).trim();
+  if (!trimmed) return false;
+  // Delimitadores matemáticos explícitos o comandos LaTeX
+  if (/(?:\$\$|\$|\\\(|\\\[)/.test(trimmed)) return true;
+  if (/\\[a-zA-Z]+/.test(trimmed)) return true;
+  // Número puro, decimal, fracción o porcentaje (opcional unidad corta)
+  if (/^[+-]?\d+(?:[.,/]\d+)?(?:\s*%|\s*[a-zA-Z°Ωµμ]{1,5}(?:\/[a-zA-Z0-9²³^]{1,4})?)?$/.test(trimmed)) return true;
+  // Símbolos/constantes matemáticas puras
+  if (/^[π∞√±ΔθλμσΩαβγ]|^[xyztkn]\^[\d{+-]|^[a-z]\s*=\s*[+-]?\d/i.test(trimmed)) return true;
+  // Variable matemática simple o expresión algebraica corta (evitar confundir con 'A', 'B', 'C', 'D', 'E' opción)
+  if (/^[fghxyztnk](?:\([a-z]\))?$/i.test(trimmed) && !/^[a-e]$/i.test(trimmed)) return true;
+  return false;
+}
 
 /**
  * Expresiones regulares para detectar opciones de relleno, tautológicas o vacías
@@ -21,10 +47,12 @@ export function isPlaceholderMatchingValue(
 ): boolean {
   if (typeof text !== 'string') return true;
   const trimmed = text.trim();
-  const minLen = role === 'term' ? 2 : 4;
-  if (trimmed.length < minLen) return true;
+  if (trimmed.length === 0) return true;
   if (PLACEHOLDER_MATCHING_VALUE_REGEX.test(trimmed)) return true;
   if (/^(?:sin|falta)\s+(?:definici[oó]n|concepto|descripci[oó]n)$/i.test(trimmed)) return true;
+  if (isMathOrNumericValue(trimmed)) return false;
+  const minLen = role === 'term' ? 2 : 4;
+  if (trimmed.length < minLen) return true;
   return false;
 }
 
@@ -34,10 +62,15 @@ export function isPlaceholderMatchingValue(
 export function isPlaceholderOption(text: string | null | undefined): boolean {
   if (typeof text !== 'string') return true;
   const trimmed = text.trim();
-  if (trimmed.length < 2) return true;
+  if (trimmed.length === 0) return true;
 
   if (SINGLE_LETTER_REGEX.test(trimmed)) return true;
   if (PLACEHOLDER_OPTION_REGEX.test(trimmed)) return true;
+
+  // Permitir respuestas numéricas, símbolos y expresiones LaTeX cortas (ej. "0", "1", "5", "$x$", "$e$")
+  if (isMathOrNumericValue(trimmed)) return false;
+
+  if (trimmed.length < 2) return true;
 
   // Fragmentos huérfanos que terminan en dos puntos o frases como "las siguientes:"
   if (/^(?:las|los)\s+siguientes:?$/i.test(trimmed)) return true;
@@ -219,10 +252,21 @@ export function isValidQuestionStem(
   if (typeof stem !== 'string') return false;
   const trimmed = stem.trim();
   const unquoted = trimmed.replace(/^["'“«\s]+|["'”»\s]+$/g, '').trim();
-  if (unquoted.length < 18) return false;
-
+  const hasMathSyntax = /(?:\$|\\\(|\\\[|\\(?:frac|dfrac|tfrac|sqrt|int|sum|lim|pi|theta|alpha|beta)|[=^√∫∑πθ±≤≥≠])/.test(
+    unquoted
+  );
+  const isMathExerciseStem =
+    hasMathSyntax &&
+    /\b(?:calcula|resuelve|deriva|integra|halla|determina|simplifica|eval[uú]a|factoriza|encuentra|demuestra|convierte|balancea|cu[aá]l|qu[eé])\b/i.test(
+      unquoted
+    );
   const words = unquoted.split(/\s+/).filter(Boolean);
-  if (words.length < 4) return false;
+  if (isMathExerciseStem) {
+    if (unquoted.length < 12 || words.length < 2) return false;
+  } else {
+    if (unquoted.length < 18) return false;
+    if (words.length < 4) return false;
+  }
 
   if (isNonAcademicMetaTrivia(unquoted, topic, hasAttachedVisual)) return false;
 
@@ -420,8 +464,8 @@ export function explainQuestionNonCompliance(q: any): string | null {
 
   if (type === 'drag-drop') {
     const template = q.templateSentence || q.oracion_plantilla || '';
-    if (!template.includes('{0}') && !template.includes('____')) {
-      return 'Pregunta drag-drop sin marcador de hueco {0} en la oración plantilla';
+    if (!hasBlankPlaceholderOutsideMath(template)) {
+      return 'Pregunta drag-drop sin marcador de hueco {0} fuera de fórmulas en la oración plantilla';
     }
     const blanks = q.blanksCorrect || q.huecos_correctos;
     if (!Array.isArray(blanks) || blanks.length === 0) {
@@ -453,7 +497,8 @@ export function explainQuestionNonCompliance(q: any): string | null {
   if (type === 'short-answer') {
     const ideal = (q.idealAnswer || '').trim();
     const keys = Array.isArray(q.keyPoints) ? q.keyPoints : [];
-    if (ideal.length < 5 && keys.length === 0) {
+    const validIdeal = ideal.length >= 5 || (ideal.length >= 1 && isMathOrNumericValue(ideal));
+    if (!validIdeal && keys.length === 0) {
       return 'Pregunta de respuesta corta sin respuesta modelo ni puntos clave';
     }
     return null;
@@ -466,10 +511,12 @@ export function explainQuestionNonCompliance(q: any): string | null {
     }
     const seen = new Set<string>();
     for (let i = 0; i < items.length; i++) {
-      if (typeof items[i] !== 'string' || items[i].trim().length < 3 || isPlaceholderOption(items[i])) {
+      const itemStr = typeof items[i] === 'string' ? items[i].trim() : '';
+      const validItemLen = itemStr.length >= 3 || (itemStr.length >= 1 && isMathOrNumericValue(itemStr));
+      if (!validItemLen || isPlaceholderOption(itemStr)) {
         return `Elemento de secuencia ${i + 1} vacío o marcador inválido`;
       }
-      const key = items[i].trim().toLowerCase();
+      const key = itemStr.toLowerCase();
       if (seen.has(key)) {
         return `Elemento de secuencia ${i + 1} duplicado ("${items[i]}")`;
       }
@@ -666,8 +713,34 @@ export function sanitizeGeneratedQuestionDirectness(q: Question): Question {
 export function repairQuestionStructure(q: Question): Question {
   if (!q || typeof q !== 'object') return q;
 
-  let currentType: QuestionType = q.type || 'multiple-choice';
-  let promptText = String(q.question || '').trim();
+  // Reparar comandos LaTeX corrompidos por escapes JSON (\frac -> \f, \theta -> \t, \beta -> \b, etc.)
+  const fixLatex = (s: unknown): string => (typeof s === 'string' ? repairJsonMangledLatex(s) : '');
+  const patchedBase: Question = {
+    ...q,
+    question: fixLatex(q.question),
+    options: Array.isArray(q.options) ? q.options.map(fixLatex) : q.options,
+    matchingPairs: Array.isArray(q.matchingPairs)
+      ? q.matchingPairs.map(p => ({ term: fixLatex(p?.term), definition: fixLatex(p?.definition) }))
+      : q.matchingPairs,
+    templateSentence: typeof q.templateSentence === 'string' ? repairJsonMangledLatex(q.templateSentence) : q.templateSentence,
+    blanksCorrect: Array.isArray(q.blanksCorrect) ? q.blanksCorrect.map(fixLatex) : q.blanksCorrect,
+    wordBank: Array.isArray(q.wordBank) ? q.wordBank.map(fixLatex) : q.wordBank,
+    orderingItems: Array.isArray(q.orderingItems) ? q.orderingItems.map(fixLatex) : q.orderingItems,
+    idealAnswer: typeof q.idealAnswer === 'string' ? repairJsonMangledLatex(q.idealAnswer) : q.idealAnswer,
+    explanation: typeof q.explanation === 'string' ? repairJsonMangledLatex(q.explanation) : q.explanation,
+    googleOverview: q.googleOverview
+      ? {
+          ...q.googleOverview,
+          bullets: Array.isArray(q.googleOverview.bullets)
+            ? q.googleOverview.bullets.map(fixLatex)
+            : q.googleOverview.bullets,
+        }
+      : q.googleOverview,
+  };
+
+  let currentType: QuestionType = patchedBase.type || 'multiple-choice';
+  let promptText = String(patchedBase.question || '').trim();
+  q = patchedBase;
 
   // 1. Limpieza de preámbulos, metatexto y fórmulas redundantes
   promptText = promptText
@@ -874,7 +947,7 @@ export function repairQuestionStructure(q: Question): Question {
   // 5. Normalización de arrastrar y soltar (drag-drop)
   if (currentType === 'drag-drop') {
     let template = q.templateSentence || (q as any).oracion_plantilla || '';
-    if (!template && /\{\d+\}/.test(promptText)) {
+    if (!template && hasBlankPlaceholderOutsideMath(promptText)) {
       template = promptText;
       promptText = 'Arrastra y coloca los conceptos en los espacios correspondientes para completar el enunciado:';
     }
@@ -896,7 +969,7 @@ export function repairQuestionStructure(q: Question): Question {
             .replace(/^(?:Paso|Etapa|Fase)\s+\d+\s*[:.\-]\s*/i, '')
             .trim()
         )
-        .filter((it: string) => it.length >= 3 && !isPlaceholderOption(it));
+        .filter((it: string) => (it.length >= 3 || (it.length >= 1 && isMathOrNumericValue(it))) && !isPlaceholderOption(it));
       return {
         ...q,
         type: 'ordering',
@@ -1003,6 +1076,8 @@ export function detectCircularTautology(q: any): string | null {
   if (!q || typeof q !== 'object') return null;
   const type: QuestionType = q.type || 'multiple-choice';
   const rawStem = String(q.question || '').replace(/^["'“«]+|["'”»]+$/g, '').trim();
+  const hasMathContent = (s: string) => /(?:\$|\\\(|\\\[|\\(?:frac|sqrt|int|sum|lim|cdot|times)|[=^√∫∑])/.test(s);
+  if (hasMathContent(rawStem)) return null;
 
   if (type === 'true-false') {
     const copulaMatch = rawStem.match(
@@ -1040,7 +1115,7 @@ export function detectCircularTautology(q: any): string | null {
       const pair = q.matchingPairs[i];
       const term = String(pair?.term || '').trim();
       const def = String(pair?.definition || '').trim();
-      if (/\d/.test(def)) continue;
+      if (/\d/.test(def) || hasMathContent(term) || hasMathContent(def)) continue;
 
       const termTokens = extractLogicTokens(term, true, true);
       const defConcrete = extractLogicTokens(def, false, false);
@@ -1061,7 +1136,7 @@ export function detectCircularTautology(q: any): string | null {
 
   if (type === 'multiple-choice' && Array.isArray(q.options) && typeof q.correctIndex === 'number') {
     const correctOpt = String(q.options[q.correctIndex] || '').trim();
-    if (!correctOpt || /\d/.test(correctOpt) || correctOpt.split(/\s+/).length > 12) return null;
+    if (!correctOpt || /\d/.test(correctOpt) || hasMathContent(correctOpt) || correctOpt.split(/\s+/).length > 12) return null;
 
     const stemTokens = extractLogicTokens(rawStem, true, true);
     const optConcrete = extractLogicTokens(correctOpt, false, false);
@@ -1457,6 +1532,75 @@ export function detectAnswerExplanationContradiction(q: any): string | null {
 }
 
 /**
+ * Detecta defectos específicos en ejercicios matemáticos:
+ * - Opciones numéricamente equivalentes duplicadas (ej. "$0.5$" y "$\\frac{1}{2}$").
+ * - Delimitadores LaTeX sin cerrar (`$$`, `\[`, `\(`) o fórmulas vacías (`$$`, `$ $`).
+ */
+export function detectMathExerciseDefect(q: any): string | null {
+  if (!q || typeof q !== 'object') return null;
+  const textsToCheck: Array<{ label: string; value: string }> = [];
+  if (typeof q.question === 'string') textsToCheck.push({ label: 'enunciado', value: q.question });
+  if (Array.isArray(q.options)) {
+    q.options.forEach((opt: unknown, i: number) => {
+      if (typeof opt === 'string') textsToCheck.push({ label: `opción ${i + 1}`, value: opt });
+    });
+  }
+
+  for (const item of textsToCheck) {
+    const s = repairJsonMangledLatex(item.value);
+    if (/\$\$\s*\$\$|\$\s+\$/.test(s)) {
+      return `Fórmula LaTeX vacía en ${item.label}`;
+    }
+    const openBlockDollar = (s.match(/\$\$/g) || []).length;
+    if (openBlockDollar % 2 !== 0) {
+      return `Delimitador matemático "$$" sin cerrar en ${item.label}`;
+    }
+    const openBracket = (s.match(/\\\[/g) || []).length;
+    const closeBracket = (s.match(/\\\]/g) || []).length;
+    if (openBracket !== closeBracket) {
+      return `Delimitador matemático "\\[...\\]" desbalanceado en ${item.label}`;
+    }
+    const openParen = (s.match(/\\\(/g) || []).length;
+    const closeParen = (s.match(/\\\)/g) || []).length;
+    if (openParen !== closeParen) {
+      return `Delimitador matemático "\\(...\\)" desbalanceado en ${item.label}`;
+    }
+    // Verificar si una fórmula contiene un cierre corrupto detectado por splitTextAndMathSegments
+    if (/\\[a-zA-Z]+\s*\{[^}]*$/.test(s) && splitTextAndMathSegments(s).some(seg => seg.type === 'math')) {
+      return `Comando LaTeX truncado con llave sin cerrar en ${item.label}`;
+    }
+  }
+
+  const type: QuestionType = q.type || 'multiple-choice';
+  if ((type === 'multiple-choice' || type === 'multi-select') && Array.isArray(q.options) && q.options.length >= 2) {
+    const evaluated: Array<{ idx: number; raw: string; val: number }> = [];
+    for (let i = 0; i < q.options.length; i++) {
+      const rawOpt = String(q.options[i] || '').trim();
+      if (!rawOpt || rawOpt.length > 60) continue;
+      // Solo comparar opciones que sean puramente numéricas / matemáticas sin prosa extensa
+      const proseCheck = rawOpt
+        .replace(/\$\$|\$|\\\(|\\\)|\\\[|\\\]|\\[a-zA-Z]+/g, ' ')
+        .replace(/[0-9.,+\-*/^(){}\s%π√]/g, '');
+      if (proseCheck.length > 0) continue;
+      const val = parseSafeNumericExpression(rawOpt);
+      if (val !== null) {
+        evaluated.push({ idx: i, raw: rawOpt, val });
+      }
+    }
+
+    for (let i = 0; i < evaluated.length; i++) {
+      for (let j = i + 1; j < evaluated.length; j++) {
+        if (Math.abs(evaluated[i].val - evaluated[j].val) <= 1e-6) {
+          return `Opciones matemáticamente equivalentes duplicadas: "${evaluated[i].raw}" y "${evaluated[j].raw}" (ambas valen ${Number(evaluated[i].val.toFixed(6))})`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
  * Audita de forma estricta la calidad lógica, anti-tautología y coherencia matemática
  * de una pregunta RECIÉN GENERADA (sin alterar bancos guardados previos).
  */
@@ -1466,6 +1610,9 @@ export function explainStrictGeneratedQuestionLogicalDefect(q: any): string | nu
 
   const tautErr = detectCircularTautology(q);
   if (tautErr) return tautErr;
+
+  const mathExerciseErr = detectMathExerciseDefect(q);
+  if (mathExerciseErr) return mathExerciseErr;
 
   const mathErr = detectClinicalMathDefect(q);
   if (mathErr) return mathErr;

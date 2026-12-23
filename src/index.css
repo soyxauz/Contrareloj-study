@@ -950,18 +950,47 @@ img[alt*="Gráfico"],
 }
 
 /* Fórmulas matemáticas KaTeX y Encabezados en Guía y Vistas */
-[data-theme="light"] .katex,
-[data-theme="light"] .katex-inline,
-[data-theme="light"] .katex-display-inline,
-[data-theme="light"] .katex-display-wrapper {
-  color: #b45309 !important;
+.katex {
+  color: inherit;
+  font-size: 1.04em;
+  line-height: 1.2;
 }
 
-[data-theme="kitty"] .katex,
-[data-theme="kitty"] .katex-inline,
-[data-theme="kitty"] .katex-display-inline,
-[data-theme="kitty"] .katex-display-wrapper {
-  color: #db2777 !important;
+.katex-display {
+  margin: 0.45em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  padding: 0.15em 0;
+}
+
+.katex-inline {
+  display: inline;
+  white-space: nowrap;
+  vertical-align: baseline;
+  overflow: visible;
+}
+
+.katex-display-inline {
+  scrollbar-width: thin;
+}
+
+.katex-visual-flow {
+  background-color: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #f4eef1;
+}
+
+[data-theme="light"] .katex-visual-flow {
+  background-color: #f6f1ef;
+  border-color: #e4d8d2;
+  color: #181215;
+}
+
+[data-theme="kitty"] .katex-visual-flow {
+  background-color: #fdf2f8;
+  border-color: #fbcfe8;
+  color: #831843;
 }
 
 [data-theme="light"] .text-amber-200,

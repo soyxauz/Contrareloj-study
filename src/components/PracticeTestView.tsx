@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import type { StudyKit, Question, ShortAnswerEvaluation } from '../types';
 import { QuestionPrompt } from './QuestionPrompt';
+import { FormattedText } from './FormattedText';
+import { autoWrapBareLatexIfNeeded } from '../utils/mathDomainDetector';
 import {
   FileCheck2,
   Clock,
@@ -443,9 +445,38 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                     rows={4}
                     value={String(userAnswers[currentIdx] || '')}
                     onChange={e => setUserAnswers(prev => ({ ...prev, [currentIdx]: e.target.value }))}
-                    placeholder="Escribe tu respuesta de forma precisa (2 a 4 oraciones). La IA evaluará la similitud conceptual con el modelo..."
+                    placeholder="Escribe tu respuesta de forma precisa (2 a 4 oraciones o fórmula en LaTeX). La IA evaluará la similitud conceptual y equivalencia matemática..."
                     className="w-full bg-white/[0.02] border border-white/[0.08] rounded-xl p-3.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-white/25 transition-colors resize-y"
                   />
+                  {(() => {
+                    const rawVal = String(userAnswers[currentIdx] || '').trim();
+                    if (!rawVal || !/\$|\\\(|\\\[|\\[a-zA-Z]+|\^|_|\d+\s*\/\s*\d+|[√π±≤≥≠∞=]/.test(rawVal)) {
+                      return null;
+                    }
+                    const preview = /(?:\$\$|\$|\\\(|\\\[)/.test(rawVal)
+                      ? rawVal
+                      : autoWrapBareLatexIfNeeded(
+                          rawVal
+                            .replace(/(\d+)\s*\/\s*(\d+)/g, '\\frac{$1}{$2}')
+                            .replace(/√\s*\(([^)]+)\)/g, '\\sqrt{$1}')
+                            .replace(/√\s*(\d+|[a-zA-Z])/g, '\\sqrt{$1}')
+                            .replace(/([a-zA-Z0-9)])\^([a-zA-Z0-9+-]+)/g, '$1^{$2}')
+                        );
+                    return (
+                      <div className={`mt-2 px-3 py-2 rounded-xl border text-xs sm:text-sm flex flex-wrap items-center gap-2 ${
+                        theme === 'kitty'
+                          ? 'bg-pink-50/70 border-pink-200 text-pink-950'
+                          : theme === 'light'
+                          ? 'bg-[#fbf8f6] border-[#eae3df] text-[#181215]'
+                          : 'bg-white/[0.03] border-white/[0.08] text-[#f6f2f4]'
+                      }`}>
+                        <span className="text-[10px] font-semibold uppercase tracking-wider opacity-70 shrink-0">
+                          Vista previa:
+                        </span>
+                        <FormattedText text={preview} inlineOnly={true} />
+                      </div>
+                    );
+                  })()}
                   <div className="flex items-center justify-between mt-2 text-[11px] text-slate-400 tabular-nums">
                     <span>Sé conciso e incluye términos clave relevantes.</span>
                     <span>{String(userAnswers[currentIdx] || '').trim().split(/\s+/).filter(Boolean).length} palabras</span>
@@ -480,7 +511,9 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                       >
                         {String.fromCharCode(65 + optIdx)}
                       </div>
-                      <span className="font-medium text-sm sm:text-base leading-snug">{option}</span>
+                      <span className="font-medium text-sm sm:text-base leading-snug">
+                        <FormattedText text={option} inlineOnly={true} />
+                      </span>
                     </button>
                   );
                 })}
@@ -666,7 +699,11 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                         <div>
                           <span className="font-semibold text-slate-400 block mb-0.5">Tu respuesta escrita:</span>
                           <span className="text-white font-medium">
-                            {userChoice ? String(userChoice) : 'Sin responder'}
+                            {userChoice ? (
+                              <FormattedText text={String(userChoice)} inlineOnly={true} />
+                            ) : (
+                              'Sin responder'
+                            )}
                           </span>
                         </div>
                         <div className="pt-2 border-t border-thea-border/60">
@@ -674,7 +711,10 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                             Respuesta modelo esperada:
                           </span>
                           <span className="text-emerald-200">
-                            {q.idealAnswer || q.explanation}
+                            <FormattedText
+                              text={q.idealAnswer || q.explanation || ''}
+                              inlineOnly={!(q.idealAnswer || q.explanation || '').includes('$$') && !(q.idealAnswer || q.explanation || '').includes('\n')}
+                            />
                           </span>
                         </div>
                       </div>
@@ -684,7 +724,8 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                         <div className="text-xs p-3 rounded-xl bg-violet-950/25 border border-violet-500/30 space-y-2">
                           {shortEval.feedback && (
                             <p className="text-violet-200 leading-relaxed">
-                              <strong>Evaluación de la IA:</strong> {shortEval.feedback}
+                              <strong>Evaluación de la IA:</strong>{' '}
+                              <FormattedText text={shortEval.feedback} inlineOnly={true} />
                             </p>
                           )}
                           {shortEval.keyPointsCovered.length > 0 && (
@@ -695,7 +736,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                                   key={kIdx}
                                   className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px]"
                                 >
-                                  {kp}
+                                  <FormattedText text={kp} inlineOnly={true} />
                                 </span>
                               ))}
                             </div>
@@ -708,7 +749,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                                   key={kIdx}
                                   className="px-2 py-0.5 rounded-md bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[10px]"
                                 >
-                                  {kp}
+                                  <FormattedText text={kp} inlineOnly={true} />
                                 </span>
                               ))}
                             </div>
@@ -736,16 +777,22 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                       <div>
                         Tu respuesta:{' '}
                         <span className="font-semibold text-white">
-                          {userChoice !== undefined && q.options ? q.options[Number(userChoice)] : 'Sin responder'}
+                          {userChoice !== undefined && q.options ? (
+                            <FormattedText text={q.options[Number(userChoice)] || ''} inlineOnly={true} />
+                          ) : (
+                            'Sin responder'
+                          )}
                         </span>
                       </div>
                       {!correct && (
                         <div className="text-emerald-400">
                           Respuesta correcta:{' '}
                           <span className="font-semibold">
-                            {q.options && q.options[Number(q.correctIndex ?? 0)]
-                              ? q.options[Number(q.correctIndex ?? 0)]
-                              : 'Ver explicación'}
+                            {q.options && q.options[Number(q.correctIndex ?? 0)] ? (
+                              <FormattedText text={q.options[Number(q.correctIndex ?? 0)]} inlineOnly={true} />
+                            ) : (
+                              'Ver explicación'
+                            )}
                           </span>
                         </div>
                       )}
@@ -753,7 +800,8 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                   )}
 
                   <div className="text-xs text-slate-400 bg-thea-surface p-3 rounded-xl border border-thea-border">
-                    <span className="font-semibold text-slate-300">Explicación Académica:</span> {q.explanation}
+                    <span className="font-semibold text-slate-300 block mb-1">Explicación Académica:</span>
+                    <FormattedText text={q.explanation || ''} />
                   </div>
                 </div>
               );

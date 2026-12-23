@@ -6,19 +6,30 @@ import { useTheme } from '../services/themeService';
 import { cleanImageBlackBackground } from '../utils/imageCleaner';
 import { isGenericBoilerplateBullet } from '../services/aiService';
 import { safeExternalHref, safeImageSrc } from '../utils/urlSafety';
+import { FormattedText } from './FormattedText';
+import { stripLatexToPlainText, repairJsonMangledLatex } from '../utils/mathDomainDetector';
 
 export function cleanExplanationBullet(text: string): string {
   if (!text || typeof text !== 'string') return '';
-  const isDocReference = /^(?:referencia en el texto|referencia textual)[:\s*-]*/i.test(text.trim());
-  let cleaned = text
+  const repaired = repairJsonMangledLatex(text);
+  const isDocReference = /^(?:referencia en el texto|referencia textual)[:\s*-]*/i.test(repaired.trim());
+  let cleaned = repaired
     .replace(/^(?:desmonte del error previo|referencia en el texto|referencia textual|descarte de opciones|discriminación de distractores|fundamentación académica|explicación lógica)[:\s*-]*/gi, '')
     .replace(/^[\s•*,\-:;"]+/, '')
     .replace(/[\s"]+$/, '')
-    .replace(/\*{2,}/g, '')
     .trim();
+  // Quitar ** huérfanos solo si hay un número impar de pares **
+  const boldMarkers = cleaned.match(/\*\*/g);
+  if (boldMarkers && boldMarkers.length % 2 !== 0) {
+    cleaned = cleaned.replace(/\*{2,}/g, '');
+  }
   if (!cleaned) return '';
   if (isDocReference && cleaned.length < 80 && !/principio fundamental|mecanismo causal/i.test(cleaned)) {
     return `Fundamento y marco conceptual correspondiente a ${cleaned.charAt(0).toLowerCase() + cleaned.slice(1)}.`;
+  }
+  // No alterar mayúscula si inicia con delimitador o comando LaTeX
+  if (/^[$\\]/.test(cleaned)) {
+    return cleaned;
   }
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
@@ -146,26 +157,30 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
   // 2. Término de búsqueda para la consulta e ilustración web
   // REQUISITO ESTRICTO: La figura y la búsqueda DEBEN relacionarse prioritariamente con la respuesta de la pregunta y su pregunta
   const searchTerm = React.useMemo(() => {
-    // 1. Si la respuesta es un concepto clínico/sustantivo (no booleano ni letra)
-    const normAns = cleanExplanationBullet(correctOption).toLowerCase();
+    const plainCorrect = stripLatexToPlainText(correctOption);
+    // 1. Si la respuesta es un concepto clínico/sustantivo (no booleano, letra, número puro ni fórmula pura)
+    const normAns = cleanExplanationBullet(plainCorrect).toLowerCase();
     const isBooleanOrLetter = /^(verdadero|falso|verdad|falsa|todas|ninguna|[a-d])$/i.test(normAns);
-    if (correctOption.length >= 3 && !isBooleanOrLetter && correctOption.split(/\s+/).length <= 4) {
-      return correctOption;
+    const isPureNumericOrFormula =
+      /^[+-]?\d+(?:[.,/]\d+)?(?:\s*%|[a-zA-Z°/·^²³]{0,5})?$/.test(plainCorrect) ||
+      (/[=^_\\+\-*/()]/.test(correctOption) && plainCorrect.split(/\s+/).length <= 3);
+    if (plainCorrect.length >= 3 && !isBooleanOrLetter && !isPureNumericOrFormula && plainCorrect.split(/\s+/).length <= 4) {
+      return plainCorrect;
     }
 
     // 2. imageSearchTerm específico de la IA si es conciso (1 a 4 palabras)
     if (question?.googleOverview?.imageSearchTerm && question.googleOverview.imageSearchTerm.trim().length > 2) {
-      const raw = question.googleOverview.imageSearchTerm.trim();
+      const raw = stripLatexToPlainText(question.googleOverview.imageSearchTerm.trim());
       const words = raw.split(/\s+/);
-      if (!raw.includes('[') && !raw.includes(']') && !raw.toLowerCase().includes('palabras clave') && words.length <= 4) {
+      if (raw.length > 2 && !raw.includes('[') && !raw.includes(']') && !raw.toLowerCase().includes('palabras clave') && words.length <= 4) {
         return raw;
       }
     }
 
     // 3. Subtema conciso si tiene hasta 4 palabras
     if (question?.topic && question.topic.trim().length > 2 && question.topic.toLowerCase() !== 'general') {
-      const cleanT = question.topic.replace(/[¿?¡!.]/g, '').trim();
-      if (cleanT.split(/\s+/).length <= 4) {
+      const cleanT = stripLatexToPlainText(question.topic.replace(/[¿?¡!.]/g, '').trim());
+      if (cleanT.split(/\s+/).length <= 4 && cleanT.length > 2) {
         return cleanT;
       }
     }
@@ -173,17 +188,17 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
     // 4. Si la pregunta o el tema es una frase larga (ej: "Contraindicaciones de la fototerapia en psoriasis"),
     // extraer la entidad clínica nuclear de mayor relevancia:
     const entities = extractCoreEntityTerms({
-      query: question?.googleOverview?.query,
-      imageSearchTerm: question?.googleOverview?.imageSearchTerm,
-      topic: question?.topic,
-      questionText: question?.question,
-      correctAnswer: correctOption
+      query: stripLatexToPlainText(question?.googleOverview?.query || ''),
+      imageSearchTerm: stripLatexToPlainText(question?.googleOverview?.imageSearchTerm || ''),
+      topic: stripLatexToPlainText(question?.topic || ''),
+      questionText: stripLatexToPlainText(question?.question || ''),
+      correctAnswer: plainCorrect,
     });
     if (entities.length > 0) {
       return entities[0].charAt(0).toUpperCase() + entities[0].slice(1);
     }
 
-    return question?.topic || 'Concepto de estudio';
+    return stripLatexToPlainText(question?.topic || '') || 'Concepto de estudio';
   }, [question, correctOption]);
 
   // 3. Buscar ilustración en la web (Wikipedia / Wikimedia / Fallback con estricta pertinencia)
@@ -340,7 +355,10 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
                 <span className={`flex-1 min-w-0 w-full overflow-hidden break-words font-normal leading-relaxed text-[15px] sm:text-base ${
                   theme === 'dark' ? 'text-slate-200' : 'text-zinc-900'
                 }`}>
-                  {bullet}
+                  <FormattedText
+                    text={bullet}
+                    inlineOnly={!bullet.includes('$$') && !bullet.includes('\\[') && !bullet.includes('\n')}
+                  />
                 </span>
               </li>
             ))}

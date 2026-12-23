@@ -1,6 +1,10 @@
 import React, { useMemo } from 'react';
 import { FormattedText } from './FormattedText';
 import { useTheme } from '../services/themeService';
+import {
+  replaceBlankPlaceholdersOutsideMath,
+  maskMathSpansWithPUA,
+} from '../utils/mathDomainDetector';
 
 export interface QuestionPromptProps {
   text: string;
@@ -54,21 +58,30 @@ function getEmphasizedQuestionMarkdown(text: string, topic?: string): string {
   if (!text) return '';
   // 0. Eliminar opciones residuales incrustadas en el tallo para que no se dupliquen con los botones de respuesta
   const cleanStem = stripEmbeddedOptionsFromStem(text);
-  // Sanitizar marcadores de plantilla residuales ({0}, {1}) para que nunca se muestren como código crudo
-  const sanitized = cleanStem.replace(/\{(\d+)\}/g, (_m, num) => `[Espacio ${Number(num) + 1}]`);
+  // Sanitizar marcadores de plantilla residuales ({0}, {1}) SOLO fuera de fórmulas LaTeX
+  const sanitized = replaceBlankPlaceholdersOutsideMath(cleanStem, (num) => `[Espacio ${num + 1}]`);
   const trimmed = sanitized.trim();
 
   // 1. Si el texto ya tiene negritas explícitas en Markdown (**...** o __...__), balancearlas por línea si cruzan saltos de línea
   if (/\*\*[\s\S]+?\*\*|__[\s\S]+?__/.test(trimmed)) {
-    return trimmed.replace(/\*\*([\s\S]+?)\*\*/g, (_m, inner) => wrapMultilineBold(inner));
+    const { masked, restore } = maskMathSpansWithPUA(trimmed);
+    const processed = masked.replace(/\*\*([\s\S]+?)\*\*/g, (_m, inner) => wrapMultilineBold(inner));
+    return restore(processed);
   }
 
+  // Enmascarar segmentos LaTeX antes de aplicar heurísticas de énfasis Markdown
+  const { masked, restore } = maskMathSpansWithPUA(trimmed);
+  const emphasized = applyEmphasisHeuristics(masked, topic);
+  return restore(emphasized);
+}
+
+function applyEmphasisHeuristics(trimmed: string, topic?: string): string {
   // 2. Prefijos con dos puntos (ej: "Caso Clínico:", "Aplicación Intermedia:", "Análisis Relacional:")
   const prefixMatch = trimmed.match(/^([A-Za-zÁÉÍÓÚáéíóúñ\s]{3,30}:)\s+(.+)$/);
   if (prefixMatch) {
     const prefix = prefixMatch[1];
     const rest = prefixMatch[2];
-    return `${prefix} ${getEmphasizedQuestionMarkdown(rest, topic)}`;
+    return `${prefix} ${applyEmphasisHeuristics(rest, topic)}`;
   }
 
   // 3. Conceptos en comillas (ej: ¿Qué función desempeña "hemoglobina" en el contexto...?)
@@ -118,7 +131,7 @@ function getEmphasizedQuestionMarkdown(text: string, topic?: string): string {
   }
 
   // 7. Enunciados imperativos o de selección
-  const imperativeMatch = trimmed.match(/^(Selecciona|Identifica|Determina|Empareja|Indica|Señala|Elige|Ordena)\s+([^:]+)(:?)$/i);
+  const imperativeMatch = trimmed.match(/^(Selecciona|Identifica|Determina|Empareja|Indica|Señala|Elige|Ordena|Calcula|Resuelve|Deriva|Integra|Halla|Simplifica|Evalúa|Evalua|Factoriza|Encuentra|Demuestra|Convierte|Balancea)\s+([^:]+)(:?)$/i);
   if (imperativeMatch) {
     const verb = imperativeMatch[1];
     const rest = imperativeMatch[2];
@@ -142,13 +155,29 @@ function getEmphasizedQuestionMarkdown(text: string, topic?: string): string {
 function splitClinicalContextAndQuestion(text: string): { context: string; question: string } | null {
   if (!text) return null;
   const cleanStem = stripEmbeddedOptionsFromStem(text);
-  const sanitized = cleanStem.replace(/\{(\d+)\}/g, (_m, num) => `[Espacio ${Number(num) + 1}]`).trim();
+  const sanitized = replaceBlankPlaceholdersOutsideMath(cleanStem, (num) => `[Espacio ${num + 1}]`).trim();
   const qMarkIndex = sanitized.indexOf('¿');
-  if (qMarkIndex <= 15) return null;
-  const rawContext = sanitized.slice(0, qMarkIndex).trim();
-  const directQuestion = sanitized.slice(qMarkIndex).trim();
-  if (!rawContext || !directQuestion) return null;
-  return { context: rawContext, question: directQuestion };
+  if (qMarkIndex > 15) {
+    const rawContext = sanitized.slice(0, qMarkIndex).trim();
+    const directQuestion = sanitized.slice(qMarkIndex).trim();
+    if (rawContext && directQuestion) {
+      return { context: rawContext, question: directQuestion };
+    }
+  }
+
+  // Soporte para enunciados matemáticos de 2+ líneas sin signo "¿" (ej. "Sea $f(x) = x^3 - 3x$.\nDetermina $f'(2)$.")
+  const nlIdx = sanitized.lastIndexOf('\n');
+  if (nlIdx > 15) {
+    const rawContext = sanitized.slice(0, nlIdx).trim();
+    const directiveLine = sanitized.slice(nlIdx + 1).trim();
+    const mathDirectiveRegex =
+      /^(?:calcula|resuelve|determina|halla|deriva|integra|simplifica|eval[uú]a|encuentra|demuestra|factoriza|convierte|balancea|¿)/i;
+    if (rawContext && directiveLine && mathDirectiveRegex.test(directiveLine)) {
+      return { context: rawContext, question: directiveLine };
+    }
+  }
+
+  return null;
 }
 
 export const QuestionPrompt: React.FC<QuestionPromptProps> = ({
@@ -191,27 +220,30 @@ export const QuestionPrompt: React.FC<QuestionPromptProps> = ({
       : 'text-[#cfc5cb]';
 
   if (splitPrompt) {
+    const contextHasBlock = /\$\$|\\\[|\n/.test(splitPrompt.context);
+    const questionHasBlock = /\$\$|\\\[|\n/.test(splitPrompt.question);
     return (
       <Component
         data-question-prompt
         className={`question-prompt select-text break-words max-w-full overflow-hidden tracking-[-0.015em] ${baseTextColor} ${className}`}
       >
         <span className={`block text-[15px] sm:text-[16px] font-medium leading-[1.45] mb-2 ${contextTextColor}`}>
-          <FormattedText text={splitPrompt.context} inlineOnly={true} />
+          <FormattedText text={splitPrompt.context} inlineOnly={!contextHasBlock} />
         </span>
         <span className={`block text-[17px] sm:text-[19px] font-semibold leading-[1.35] tracking-[-0.02em] ${baseTextColor}`}>
-          <FormattedText text={splitPrompt.question} inlineOnly={true} />
+          <FormattedText text={splitPrompt.question} inlineOnly={!questionHasBlock} />
         </span>
       </Component>
     );
   }
 
+  const promptHasBlock = /\$\$|\\\[|\n/.test(formattedMarkdown);
   return (
     <Component
       data-question-prompt
       className={`question-prompt font-semibold ${baseTextColor} tracking-[-0.015em] select-text leading-[1.38] break-words max-w-full overflow-hidden [&_strong]:font-bold [&_strong]:tracking-[-0.015em] [&_b]:font-bold ${strongColorClass} ${className}`}
     >
-      <FormattedText text={formattedMarkdown} inlineOnly={inlineOnly} />
+      <FormattedText text={formattedMarkdown} inlineOnly={inlineOnly || !promptHasBlock} />
     </Component>
   );
 };

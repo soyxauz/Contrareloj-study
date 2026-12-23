@@ -202,6 +202,14 @@ export function extractTermVariants(term: string): string[] {
  */
 export function maskTermInDefinition(term: string, definition: string): string {
   if (!term || !definition) return definition || '';
+  const trimmedTerm = term.trim();
+  // No enmascarar términos matemáticos, fórmulas ni variables/números cortos dentro de definiciones matemáticas
+  if (
+    /[$\\^=√∫∑]|(?:\b[a-zA-Z]\s*'\s*\()/.test(trimmedTerm) ||
+    (trimmedTerm.length <= 3 && !/^[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ]{3}$/.test(trimmedTerm))
+  ) {
+    return definition;
+  }
   let res = definition.trim();
   const variants = extractTermVariants(term);
 

@@ -183,7 +183,7 @@ export const LearnMoreAccordion: React.FC<LearnMoreAccordionProps> = ({
                             : 'text-slate-100'
                         }`}
                       >
-                        {item.question}
+                        <FormattedText text={item.question} inlineOnly={true} />
                       </span>
                       <ChevronDown
                         className={`w-4 h-4 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${

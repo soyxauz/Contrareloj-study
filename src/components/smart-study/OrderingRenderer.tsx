@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowDown, ArrowUp, CheckCircle2, GripVertical, ListOrdered, XCircle } from 'lucide-react';
 import { useTheme } from '../../services/themeService';
+import { FormattedText } from '../FormattedText';
 
 export interface OrderingRendererProps {
   orderingItems: string[];
@@ -78,7 +79,7 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
                 : 'bg-white/[0.06] border-white/[0.10] text-[#a89ca4]'
             }`}
           >
-            Criterio: {orderingHint}
+            Criterio: <FormattedText text={orderingHint} inlineOnly={true} />
           </span>
         )}
       </div>
@@ -192,7 +193,7 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
               </span>
 
               <span className="flex-1 text-xs sm:text-sm font-medium leading-snug">
-                {text}
+                <FormattedText text={text} inlineOnly={true} />
               </span>
 
               {isAnswered ? (
@@ -273,7 +274,7 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
           <ol className="space-y-1 list-decimal list-inside tabular-nums">
             {orderingItems.map((item, idx) => (
               <li key={idx} className="leading-snug">
-                {item}
+                <FormattedText text={item} inlineOnly={true} />
               </li>
             ))}
           </ol>

@@ -1,6 +1,11 @@
 import React from 'react';
 import { X, Check } from 'lucide-react';
 import { useTheme } from '../../services/themeService';
+import { FormattedText } from '../FormattedText';
+import {
+  splitTemplateByBlanksOutsideMath,
+  evaluateMathEquivalence,
+} from '../../utils/mathDomainDetector';
 
 export interface DragDropRendererProps {
   effectiveTemplateSentence: string;
@@ -45,12 +50,16 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
           ? 'bg-white border-[#eae3df] text-[#181215]'
           : 'apple-glass-inner text-[#f6f2f4]'
       }`}>
-        {effectiveTemplateSentence.split(/(\{\d+\})/).map((part, pIdx) => {
-          const match = part.match(/\{(\d+)\}/);
-          if (match) {
-            const slotIdx = parseInt(match[1], 10);
+        {splitTemplateByBlanksOutsideMath(effectiveTemplateSentence).map((part, pIdx) => {
+          if (part.type === 'blank') {
+            const slotIdx = part.slotIdx;
             const placed = placedChips[slotIdx];
-            const isCorrectSlot = dragDropChecked && placed?.trim().toLowerCase() === effectiveBlanksCorrect?.[slotIdx]?.trim().toLowerCase();
+            const expected = effectiveBlanksCorrect?.[slotIdx] || '';
+            const isCorrectSlot =
+              dragDropChecked &&
+              Boolean(placed) &&
+              (placed!.trim().toLowerCase() === expected.trim().toLowerCase() ||
+                evaluateMathEquivalence(placed!, expected).isEquivalent);
 
             let slotBorder = theme === 'kitty'
               ? 'border-dashed border-pink-300 bg-pink-50/70 text-pink-700'
@@ -89,12 +98,14 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
                 onClick={() => placed && onRemovePlacedChip(slotIdx)}
                 className={`inline-flex items-center gap-1 px-2.5 py-0.5 mx-1 rounded-xl border text-xs sm:text-sm font-semibold transition-colors duration-150 cursor-pointer ${slotBorder}`}
               >
-                <span>{placed || `[ Espacio ${slotIdx + 1} ]`}</span>
+                <span>
+                  {placed ? <FormattedText text={placed} inlineOnly={true} /> : `[ Espacio ${slotIdx + 1} ]`}
+                </span>
                 {placed && !isAnswered && <X className={`w-3 h-3 ${theme === 'dark' ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-black'}`} />}
               </button>
             );
           }
-          return <span key={pIdx}>{part}</span>;
+          return <FormattedText key={pIdx} text={part.text} inlineOnly={true} />;
         })}
       </div>
 
@@ -140,7 +151,7 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
                     : 'border-[rgba(255,228,234,0.16)] bg-[#1f171e] text-[#f6f2f4] hover:border-[#fb7185]/55 hover:bg-[#2a1e28] shadow-[inset_0_1px_0_rgba(255,255,255,0.11),0_2px_0_rgba(0,0,0,0.45)]'
                 }`}
               >
-                {chip}
+                <FormattedText text={chip} inlineOnly={true} />
               </button>
             );
           })}
@@ -172,10 +183,9 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
           <p className={`text-[14px] sm:text-[15px] leading-relaxed ${
             theme === 'kitty' ? 'text-pink-950 font-medium' : theme === 'light' ? 'text-slate-800 font-medium' : 'text-slate-100'
           }`}>
-            {effectiveTemplateSentence.split(/(\{\d+\})/).map((part, pIdx) => {
-              const match = part.match(/\{(\d+)\}/);
-              if (match) {
-                const slotIdx = parseInt(match[1], 10);
+            {splitTemplateByBlanksOutsideMath(effectiveTemplateSentence).map((part, pIdx) => {
+              if (part.type === 'blank') {
+                const slotIdx = part.slotIdx;
                 const correctWord = effectiveBlanksCorrect?.[slotIdx] || '';
                 return (
                   <strong
@@ -188,11 +198,11 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
                         : 'bg-emerald-500/20 border border-emerald-500/50 text-emerald-300'
                     }`}
                   >
-                    {correctWord}
+                    <FormattedText text={correctWord} inlineOnly={true} />
                   </strong>
                 );
               }
-              return <span key={pIdx}>{part}</span>;
+              return <FormattedText key={pIdx} text={part.text} inlineOnly={true} />;
             })}
           </p>
         </div>
