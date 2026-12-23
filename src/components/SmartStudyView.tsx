@@ -152,29 +152,29 @@ const LevelIndicator: React.FC<{ currentLevel: number; onResetClick?: () => void
           ? 'Dominio'
           : 'Maestría Continua'
       } (clic para reiniciar progreso)`}
-      className={`active-press flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-xl transition-colors cursor-pointer select-none text-xs tabular-nums shrink-0 ${
+      className={`active-press flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer select-none text-xs tabular-nums shrink-0 ${
         isMasteryPlus
           ? theme === 'dark'
-            ? 'bg-amber-500/15 border border-amber-400/50 hover:bg-amber-500/25 text-amber-200 shadow-sm'
-            : 'bg-amber-100 border border-amber-300 hover:bg-amber-200/80 text-amber-900 shadow-xs'
+            ? 'bg-amber-500/15 border border-amber-400/50 hover:bg-amber-500/25 text-amber-200'
+            : 'bg-amber-100 border border-amber-300 hover:bg-amber-200/80 text-amber-900'
           : theme === 'light'
-          ? 'bg-rose-50/90 border border-rose-200/90 hover:bg-rose-100/90 text-rose-950 shadow-xs'
+          ? 'bg-[#f3ece8] border border-[#eae3df] hover:bg-[#ebe1dc] text-[#64595e]'
           : theme === 'kitty'
-          ? 'bg-pink-100/90 border border-pink-300/80 hover:bg-pink-200/90 text-pink-950 shadow-xs'
-          : 'bg-white/[0.03] border border-white/[0.08] hover:border-white/20 hover:bg-white/[0.06] text-white shadow-sm'
+          ? 'bg-pink-100/85 border border-pink-200 hover:bg-pink-200/80 text-pink-700'
+          : 'bg-white/[0.06] border border-white/[0.10] hover:border-white/[0.18] hover:bg-white/[0.10] text-[#a89ca4]'
       }`}
     >
       <span
-        className={`text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider ${
+        className={`text-[10.5px] sm:text-[11px] font-medium tracking-wide ${
           isMasteryPlus
             ? theme === 'dark'
               ? 'text-amber-300'
               : 'text-amber-900'
             : theme === 'light'
-            ? 'text-rose-700'
+            ? 'text-[#64595e]'
             : theme === 'kitty'
             ? 'text-pink-700'
-            : 'text-slate-400'
+            : 'text-[#a89ca4]'
         }`}
       >
         {isMasteryPlus ? `★ Nivel ${currentLevel}` : `Nivel ${currentLevel}`}
@@ -183,15 +183,17 @@ const LevelIndicator: React.FC<{ currentLevel: number; onResetClick?: () => void
         {[1, 2, 3].map(lvl => (
           <span
             key={lvl}
-            className={`w-2.5 sm:w-3.5 h-1.5 rounded-full transition-colors duration-150 ${
+            className={`w-2.5 sm:w-3 h-1 rounded-full transition-colors duration-150 ${
               isMasteryPlus
                 ? 'bg-amber-400'
                 : currentLevel >= lvl
                 ? theme === 'kitty'
                   ? 'bg-pink-500'
-                  : 'bg-rose-500'
+                  : theme === 'light'
+                  ? 'bg-[#be123c]'
+                  : 'bg-[#e11d48]'
                 : theme === 'light'
-                ? 'bg-rose-200'
+                ? 'bg-[#dfd4ce]'
                 : theme === 'kitty'
                 ? 'bg-pink-200'
                 : 'bg-white/[0.12]'
@@ -5953,62 +5955,57 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-3">
               {/* Pill sincronizada con HomeView: Nivel X: N/25 (Y%) */}
               <div
-                className={`flex items-center gap-1 sm:gap-2 px-2 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold shrink-0 tabular-nums select-none ${
+                className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold shrink-0 tabular-nums select-none ${
                   theme === 'light'
-                    ? 'bg-rose-50 border border-rose-200/90 text-rose-950 shadow-xs'
+                    ? 'bg-[#f3ece8] border border-[#eae3df] text-[#181215]'
                     : theme === 'kitty'
-                    ? 'bg-pink-100 border border-pink-300/80 text-pink-950 shadow-xs'
-                    : 'bg-white/[0.04] border border-white/[0.08] text-white shadow-sm'
+                    ? 'bg-pink-100/90 border border-pink-200 text-pink-950'
+                    : 'bg-white/[0.06] border border-white/[0.10] text-[#f6f2f4]'
                 }`}
-                style={{
-                  boxShadow:
-                    theme === 'light'
-                      ? '0 1px 2px rgba(0,0,0,0.04), inset 0 1px 0 rgba(255, 255, 255, 0.95)'
-                      : theme === 'kitty'
-                      ? '0 1px 2px rgba(236, 72, 153, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9)'
-                      : '0 1px 2px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255, 255, 255, 0.08)'
-                }}
               >
                 <Brain
+                  strokeWidth={1.5}
                   className={`w-3.5 h-3.5 shrink-0 ${
                     theme === 'light'
-                      ? 'text-rose-600'
+                      ? 'text-[#be123c]'
                       : theme === 'kitty'
                       ? 'text-pink-600'
-                      : 'text-rose-400'
+                      : 'text-[#e11d48]'
                   }`}
                 />
-                <span className="font-bold whitespace-nowrap">Niv. {level}:</span>
+                <span className="font-semibold whitespace-nowrap">Niv. {level}:</span>
                 <span
-                  className={`font-bold tabular-nums ${
+                  className={`font-semibold tabular-nums ${
                     theme === 'light'
-                      ? 'text-zinc-950'
+                      ? 'text-[#181215]'
                       : theme === 'kitty'
                       ? 'text-pink-950'
-                      : 'text-white'
+                      : 'text-[#f6f2f4]'
                   }`}
                 >
                   {Math.min(100, Math.round((currentLevelCorrect / levelTarget) * 100))}%
                 </span>
               </div>
 
-              {/* Pista de Barra de Progreso GPU-nativa (transform: scaleX sin reflow ni shadow repaint) */}
+              {/* Pista de Barra de Progreso GPU-nativa sólida (cero degradado) */}
               <div
-                className={`flex-1 min-w-[24px] sm:min-w-[60px] h-2 sm:h-2.5 rounded-full relative overflow-hidden ${
+                className={`flex-1 min-w-[24px] sm:min-w-[60px] h-1.5 rounded-full relative overflow-hidden ${
                   theme === 'light'
-                    ? 'bg-slate-200/80 border border-slate-300/50'
+                    ? 'bg-[#181215]/[0.08]'
                     : theme === 'kitty'
-                    ? 'bg-pink-200/60 border border-pink-300/60'
-                    : 'bg-white/[0.06] border border-white/[0.08]'
+                    ? 'bg-pink-200/70'
+                    : 'bg-white/[0.10]'
                 }`}
               >
                 <div
-                  className={`w-full h-full rounded-full origin-left transition-transform duration-180 ease-[var(--ease-out)] ${
+                  className={`w-full h-full rounded-full origin-left transition-transform duration-[200ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
                     level >= 4
-                      ? 'bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-300'
+                      ? 'bg-amber-400'
                       : theme === 'kitty'
-                      ? 'bg-gradient-to-r from-pink-500 via-rose-400 to-pink-400'
-                      : 'bg-gradient-to-r from-rose-700 via-rose-600 to-rose-400'
+                      ? 'bg-pink-500'
+                      : theme === 'light'
+                      ? 'bg-[#be123c]'
+                      : 'bg-[#e11d48]'
                   }`}
                   style={{
                     transform: `scaleX(${Math.min(100, Math.round((currentLevelCorrect / levelTarget) * 100)) / 100})`
@@ -6018,20 +6015,20 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             </div>
 
             {/* Right: Hydrating Badge + Share + LevelIndicator + Settings Gear */}
-            <div className="flex items-center gap-1 sm:gap-2.5 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
 
               {isHydratingQuestions && (
                 <span
                   title="Completando preguntas de las demás secciones en segundo plano"
                   className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border tabular-nums ${
                     theme === 'light'
-                      ? 'bg-slate-100/90 border-slate-300/80 text-slate-600'
+                      ? 'bg-[#f3ece8] border-[#eae3df] text-[#64595e]'
                       : theme === 'kitty'
-                      ? 'bg-pink-100/90 border-pink-300 text-pink-700'
-                      : 'bg-white/[0.04] border-white/10 text-slate-300'
+                      ? 'bg-pink-100/90 border-pink-200 text-pink-700'
+                      : 'bg-white/[0.06] border-white/[0.10] text-[#a89ca4]'
                   }`}
                 >
-                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.5} />
                   <span>Completando...</span>
                 </span>
               )}
@@ -6041,15 +6038,24 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                   type="button"
                   onClick={() => onShareKit(kit)}
                   title="Compartir contenido base de este kit con enlace público de Google Drive"
-                  className={`p-1.5 px-2.5 rounded-full border text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer active-press ${
+                  className={`px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border text-xs font-medium flex items-center gap-1.5 transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] ${
                     theme === 'light'
-                      ? 'bg-slate-100/90 hover:bg-slate-200 border-slate-300/80 text-sky-700 shadow-xs'
+                      ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#181215]'
                       : theme === 'kitty'
-                      ? 'bg-pink-100/90 hover:bg-pink-200 border-pink-300 text-pink-700 shadow-xs'
-                      : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/10 text-sky-400 shadow-sm'
+                      ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700'
+                      : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/[0.10] text-[#f6f2f4]'
                   }`}
                 >
-                  <Share2 className="w-3.5 h-3.5" />
+                  <Share2
+                    strokeWidth={1.5}
+                    className={`w-3.5 h-3.5 ${
+                      theme === 'light'
+                        ? 'text-[#64595e]'
+                        : theme === 'kitty'
+                        ? 'text-pink-600'
+                        : 'text-[#a89ca4]'
+                    }`}
+                  />
                   <span className="hidden sm:inline">Compartir</span>
                 </button>
               )}
@@ -6060,23 +6066,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 type="button"
                 onClick={() => setShowConfigDrawer(true)}
                 title="Calibrar Dificultad y Enfoque Temático"
-                className={`p-1.5 rounded-xl transition-colors cursor-pointer active-press ${
+                className={`w-8 h-8 rounded-full border flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.96] ${
                   theme === 'light'
-                    ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+                    ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#64595e] hover:text-[#181215]'
                     : theme === 'kitty'
-                    ? 'text-pink-600 hover:text-pink-900 hover:bg-pink-200/60'
-                    : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
+                    ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-600 hover:text-pink-900'
+                    : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/[0.10] text-[#a89ca4] hover:text-[#f6f2f4]'
                 }`}
               >
-                <Settings
-                  className={`w-5 h-5 ${
-                    theme === 'light'
-                      ? 'text-slate-700'
-                      : theme === 'kitty'
-                      ? 'text-pink-700'
-                      : 'text-slate-300'
-                  }`}
-                />
+                <Settings strokeWidth={1.5} className="w-4 h-4" />
               </button>
             </div>
           </div>
@@ -6090,17 +6088,36 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
           {/* Notificación ligera de Nivel Completado / Subida de Nivel (120 FPS compositor-only) */}
           {levelUpBanner && (
-            <div className="mb-4 px-3.5 py-2.5 rounded-2xl bg-violet-950/90 border border-violet-500/40 text-xs sm:text-sm text-violet-100 flex items-center justify-between shadow-sm animate-level-up">
+            <div
+              className={`mb-4 px-3.5 py-2.5 rounded-2xl border text-xs sm:text-sm flex items-center justify-between animate-level-up ${
+                theme === 'light'
+                  ? 'bg-white border-[#eae3df] text-[#181215] shadow-sm'
+                  : theme === 'kitty'
+                  ? 'bg-pink-50 border-pink-200 text-pink-950 shadow-sm'
+                  : 'apple-glass-inner text-[#f6f2f4]'
+              }`}
+            >
               <div className="flex items-center gap-2.5">
-                <TrendingUp className="w-4 h-4 text-rose-300 shrink-0" />
-                <span className="font-bold">{levelUpBanner}</span>
+                <TrendingUp
+                  strokeWidth={1.5}
+                  className={`w-4 h-4 shrink-0 ${
+                    theme === 'kitty' ? 'text-pink-600' : theme === 'light' ? 'text-[#be123c]' : 'text-[#e11d48]'
+                  }`}
+                />
+                <span className="font-semibold">{levelUpBanner}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setLevelUpBanner('')}
-                className="text-violet-300 hover:text-white p-1 rounded-lg hover:bg-violet-800/40 cursor-pointer transition-transform duration-150 ease-[var(--ease-out)] active:scale-[0.95]"
+                className={`p-1 rounded-full cursor-pointer transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.95] ${
+                  theme === 'dark'
+                    ? 'text-[#a89ca4] hover:text-[#f6f2f4] hover:bg-white/[0.08]'
+                    : theme === 'kitty'
+                    ? 'text-pink-600 hover:bg-pink-200/60'
+                    : 'text-[#64595e] hover:bg-[#f3ece8]'
+                }`}
               >
-                <X className="w-4 h-4" />
+                <X className="w-4 h-4" strokeWidth={1.5} />
               </button>
             </div>
           )}
@@ -6594,63 +6611,44 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             </div>
           )}
 
-          {/* Píldora de Subtema Granular (Diseño Apple / Emil Kowalski / Linear con soporte multitema y sin backdrop-blur) */}
+          {/* Línea editorial de Subtema (Apple Editorial Glass — sin caja ni mayúsculas pesadas) */}
           {currentSubtopic && (
             <div
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold tracking-wide mb-2 sm:mb-2.5 select-none animate-fadeIn max-w-full min-w-0 overflow-hidden ${
+              className={`flex items-center gap-2 text-[12.5px] font-medium mb-2.5 select-none animate-fadeIn max-w-full min-w-0 ${
                 theme === 'light'
-                  ? 'bg-rose-50 border border-rose-200/90 text-rose-950 shadow-xs'
+                  ? 'text-[#64595e]'
                   : theme === 'kitty'
-                  ? 'bg-pink-100 border border-pink-300/80 text-pink-950 shadow-xs'
-                  : 'bg-white/[0.04] border border-white/[0.08] text-rose-200 shadow-sm'
+                  ? 'text-pink-700/85'
+                  : 'text-[#a89ca4]'
               }`}
-              style={{
-                boxShadow:
-                  theme === 'light'
-                    ? '0 1px 2px rgba(0,0,0,0.04), inset 0 1px 0 rgba(255, 255, 255, 0.95)'
-                    : theme === 'kitty'
-                    ? '0 1px 2px rgba(219, 39, 119, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9)'
-                    : '0 1px 2px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255, 255, 255, 0.08)'
-              }}
             >
               <span
-                className={`uppercase tracking-wider text-[10px] font-bold shrink-0 ${
-                  theme === 'light'
-                    ? 'text-rose-700'
-                    : theme === 'kitty'
-                    ? 'text-pink-700'
-                    : 'text-slate-400'
+                aria-hidden="true"
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  theme === 'light' ? 'bg-[#be123c]' : theme === 'kitty' ? 'bg-pink-500' : 'bg-[#e11d48]'
                 }`}
-              >
-                Subtema:
-              </span>
-              <span
-                className={`font-medium truncate max-w-[220px] xs:max-w-[320px] sm:max-w-none ${
-                  theme === 'light'
-                    ? 'text-rose-950 font-semibold'
-                    : theme === 'kitty'
-                    ? 'text-pink-950 font-semibold'
-                    : 'text-rose-200'
-                }`}
-              >
+              />
+              <span className="truncate sm:whitespace-normal">
                 {currentSubtopic.replace(/[•●▪]/g, '').trim()}
               </span>
             </div>
           )}
 
-          {/* Question Title */}
-          <QuestionPrompt
-            as="h2"
-            text={
-              qType === 'drag-drop' && (/\{\d+\}/.test(currentQ.question) || !currentQ.question || currentQ.question === effectiveTemplateSentence)
-                ? (currentQ.topic
-                    ? `Completa los espacios en blanco sobre **${currentQ.topic}**:`
-                    : 'Completa los espacios en blanco del siguiente enunciado:')
-                : (currentQ.question || '')
-            }
-            topic={currentQ.topic}
-            className="text-base sm:text-lg font-bold tracking-tight mb-3 sm:mb-4 leading-snug w-full max-w-full min-w-0 break-words"
-          />
+          {/* Question Title en contenedor interior Apple Glass */}
+          <div className="apple-glass-inner rounded-2xl border px-4 sm:px-5 py-3.5 sm:py-4 mb-4 sm:mb-5">
+            <QuestionPrompt
+              as="h2"
+              text={
+                qType === 'drag-drop' && (/\{\d+\}/.test(currentQ.question) || !currentQ.question || currentQ.question === effectiveTemplateSentence)
+                  ? (currentQ.topic
+                      ? `Completa los espacios en blanco sobre **${currentQ.topic}**:`
+                      : 'Completa los espacios en blanco del siguiente enunciado:')
+                  : (currentQ.question || '')
+              }
+              topic={currentQ.topic}
+              className="w-full max-w-full min-w-0 break-words"
+            />
+          </div>
 
           {/* ── QUESTION TYPE RENDERERS ────────────────────────────────────── */}
 
@@ -6911,17 +6909,17 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 onClick={handleGiveUp}
                 disabled={isAdvancing || isLoaderVisible}
                 title="Revela la respuesta correcta y agenda repaso de este concepto"
-                className={`active-press flex-1 sm:flex-none justify-center px-5 sm:px-6 py-2.5 sm:py-3 rounded-2xl font-bold text-xs sm:text-sm shadow-sm transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer ${
+                className={`active-press flex-1 sm:flex-none justify-center px-5 sm:px-6 py-2.5 rounded-full font-semibold text-xs sm:text-[13px] transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer ${
                   isAdvancing || isLoaderVisible ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
                 } ${
                   theme === 'dark'
-                    ? 'bg-slate-800/90 hover:bg-slate-700/90 border border-slate-600/80 hover:border-slate-500 text-white'
+                    ? 'bg-[#f6f2f4] hover:bg-white text-[#150f15] shadow-[inset_0_1px_0_rgba(255,255,255,0.65),0_4px_14px_rgba(0,0,0,0.35)]'
                     : theme === 'kitty'
-                    ? 'bg-pink-100 hover:bg-pink-200 border border-pink-300 text-pink-950'
-                    : 'bg-white hover:bg-slate-100 border border-slate-300 text-slate-900'
+                    ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
+                    : 'bg-[#181215] hover:bg-[#2b2026] text-white shadow-sm'
                 }`}
               >
-                <Eye className="w-4 h-4 shrink-0" />
+                <Eye className="w-4 h-4 shrink-0" strokeWidth={1.5} />
                 <span>Mostrar respuesta</span>
               </button>
               <button
@@ -6929,18 +6927,18 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 onClick={handleSkipQuestion}
                 disabled={isAdvancing || isLoaderVisible}
                 title="Saltar pregunta ahora sin afectar tu precisión ni estadísticas"
-                className={`active-press justify-center px-5 sm:px-6 py-2.5 sm:py-3 rounded-2xl font-semibold text-xs sm:text-sm transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer border ${
+                className={`active-press justify-center px-5 sm:px-6 py-2.5 rounded-full font-medium text-xs sm:text-[13px] transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer border ${
                   isAdvancing || isLoaderVisible ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
                 } ${
                   theme === 'dark'
-                    ? 'bg-white/[0.03] hover:bg-white/[0.08] border-white/10 text-slate-300 hover:text-white'
+                    ? 'bg-white/[0.07] hover:bg-white/[0.12] border-white/[0.10] text-[#f6f2f4]'
                     : theme === 'kitty'
-                    ? 'bg-white/80 hover:bg-pink-50 border-pink-200 text-pink-700'
-                    : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-600 hover:text-slate-900'
+                    ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-800'
+                    : 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#181215]'
                 }`}
               >
                 <span>Saltar</span>
-                <SkipForward className="w-4 h-4 shrink-0" />
+                <SkipForward className="w-4 h-4 shrink-0" strokeWidth={1.5} />
               </button>
             </>
           ) : (
@@ -6949,16 +6947,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               onClick={handleNext}
               disabled={isAdvancing || isLoaderVisible}
               title="Avanzar a la siguiente pregunta"
-              className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-2xl font-bold text-sm sm:text-base shadow-md transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
+              className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-full font-semibold text-sm sm:text-[15px] transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
                 isAdvancing || isLoaderVisible ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
               } ${
                 currentLevelCorrect >= levelTarget
-                  ? 'bg-gradient-to-r from-amber-400 to-amber-300 text-zinc-950 shadow-amber-500/20 font-extrabold hover:from-amber-300 hover:to-amber-200'
+                  ? 'bg-amber-400 hover:bg-amber-300 text-zinc-950 font-bold shadow-sm'
                   : theme === 'dark'
-                  ? 'bg-white hover:bg-zinc-200 text-zinc-950 shadow-black/40'
+                  ? 'bg-[#f6f2f4] hover:bg-white text-[#150f15] shadow-[inset_0_1px_0_rgba(255,255,255,0.65),0_4px_14px_rgba(0,0,0,0.35)]'
                   : theme === 'kitty'
-                  ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-pink-500/25'
-                  : 'thea-glass-card thea-glass-pill-hover border text-zinc-950'
+                  ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
+                  : 'bg-[#181215] hover:bg-[#2b2026] text-white shadow-sm'
               }`}
             >
               <span>
@@ -6966,76 +6964,68 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                   ? `Ver resumen del Nivel ${level}`
                   : 'Siguiente pregunta'}
               </span>
-              <ArrowRight className="w-4 h-4 stroke-[2.5]" />
+              <ArrowRight className="w-4 h-4" strokeWidth={2} />
             </button>
           )}
         </div>
 
         {/* ── ACTION ROW: HISTORIAL + FEEDBACK ────── */}
-        <div className="flex items-center justify-between gap-2.5 pt-1 mb-3 sm:mb-4 w-full max-w-full min-w-0">
+        <div
+          className={`flex items-center justify-between gap-2.5 pt-3 mt-1 border-t mb-3 sm:mb-4 w-full max-w-full min-w-0 ${
+            theme === 'light'
+              ? 'border-[#eae3df]'
+              : theme === 'kitty'
+              ? 'border-pink-200/80'
+              : 'border-white/[0.08]'
+          }`}
+        >
           <button
             type="button"
             onClick={() => setActiveTab('history')}
-            className={`active-press px-3.5 sm:px-4 py-1.5 sm:py-2 rounded-xl border text-xs font-semibold transition-colors shadow-sm flex items-center gap-1.5 cursor-pointer ${
+            className={`active-press px-3.5 py-1.5 rounded-full border text-xs font-medium transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex items-center gap-1.5 cursor-pointer ${
               theme === 'light'
-                ? 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700 hover:text-slate-900 shadow-xs'
+                ? 'bg-transparent hover:bg-[#f3ece8] border-transparent text-[#64595e] hover:text-[#181215]'
                 : theme === 'kitty'
-                ? 'bg-pink-100/80 hover:bg-pink-200/80 border-pink-200 text-pink-900 shadow-xs'
-                : 'bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] hover:border-white/15 text-slate-300 hover:text-white'
+                ? 'bg-transparent hover:bg-pink-100/70 border-transparent text-pink-700 hover:text-pink-950'
+                : 'bg-transparent hover:bg-white/[0.07] border-transparent text-[#a89ca4] hover:text-[#f6f2f4]'
             }`}
           >
-            <History
-              className={`w-3.5 h-3.5 ${
-                theme === 'light'
-                  ? 'text-slate-500'
-                  : theme === 'kitty'
-                  ? 'text-pink-600'
-                  : 'text-slate-400'
-              }`}
-            />
+            <History strokeWidth={1.5} className="w-3.5 h-3.5" />
             <span>Historial</span>
           </button>
 
-          <div
-            className={`flex items-center gap-1 border-l pl-2 ${
-              theme === 'light'
-                ? 'border-slate-200'
-                : theme === 'kitty'
-                ? 'border-pink-200'
-                : 'border-white/[0.08]'
-            }`}
-          >
+          <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => setFeedbackGiven(feedbackGiven === 'up' ? null : 'up')}
               title="Pregunta clara y de alta calidad"
-              className={`active-press w-7 h-7 sm:w-8 sm:h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer border ${
+              className={`active-press w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
                 feedbackGiven === 'up'
-                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 shadow-sm'
+                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/35'
                   : theme === 'light'
-                  ? 'bg-white hover:bg-slate-50 border-slate-200 text-slate-500 hover:text-slate-800'
+                  ? 'bg-transparent hover:bg-[#f3ece8] border-transparent text-[#64595e] hover:text-[#181215]'
                   : theme === 'kitty'
-                  ? 'bg-pink-50 hover:bg-pink-100 border-pink-200 text-pink-600 hover:text-pink-900'
-                  : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-slate-400 hover:text-slate-200'
+                  ? 'bg-transparent hover:bg-pink-100/70 border-transparent text-pink-600 hover:text-pink-950'
+                  : 'bg-transparent hover:bg-white/[0.08] border-transparent text-[#a89ca4] hover:text-[#f6f2f4]'
               }`}
             >
-              <ThumbsUp className="w-3.5 h-3.5" />
+              <ThumbsUp className="w-3.5 h-3.5" strokeWidth={1.5} />
             </button>
             <button
               type="button"
               onClick={() => setFeedbackGiven(feedbackGiven === 'down' ? null : 'down')}
               title="Reportar pregunta o redacción confusa"
-              className={`active-press w-7 h-7 sm:w-8 sm:h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer border ${
+              className={`active-press w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
                 feedbackGiven === 'down'
-                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 shadow-sm'
+                  ? 'bg-rose-500/15 text-rose-400 border-rose-500/35'
                   : theme === 'light'
-                  ? 'bg-white hover:bg-slate-50 border-slate-200 text-slate-500 hover:text-slate-800'
+                  ? 'bg-transparent hover:bg-[#f3ece8] border-transparent text-[#64595e] hover:text-[#181215]'
                   : theme === 'kitty'
-                  ? 'bg-pink-50 hover:bg-pink-100 border-pink-200 text-pink-600 hover:text-pink-900'
-                  : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-slate-400 hover:text-slate-200'
+                  ? 'bg-transparent hover:bg-pink-100/70 border-transparent text-pink-600 hover:text-pink-950'
+                  : 'bg-transparent hover:bg-white/[0.08] border-transparent text-[#a89ca4] hover:text-[#f6f2f4]'
               }`}
             >
-              <ThumbsDown className="w-3.5 h-3.5" />
+              <ThumbsDown className="w-3.5 h-3.5" strokeWidth={1.5} />
             </button>
           </div>
         </div>
@@ -7050,23 +7040,39 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             <div className="flex items-center justify-between sm:justify-end gap-2 mb-3 w-full max-w-full min-w-0">
               <button
                 onClick={() => handleOpenRAGModal(currentQ, safeOptions[safeCorrectIndex])}
-                className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-slate-400 hover:text-slate-200 text-xs flex items-center gap-1.5 transition-colors cursor-pointer active:scale-[0.98]"
+                className={`px-3 py-1 rounded-full border text-xs flex items-center gap-1.5 transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.98] ${
+                  theme === 'light'
+                    ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#64595e] hover:text-[#181215]'
+                    : theme === 'kitty'
+                    ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700 hover:text-pink-950'
+                    : 'bg-white/[0.05] hover:bg-white/[0.10] border-white/[0.10] text-[#a89ca4] hover:text-[#f6f2f4]'
+                }`}
                 title="Ver fragmento original del documento (RAG)"
               >
-                <FileSearch className="w-3.5 h-3.5 text-violet-400" />
+                <FileSearch className="w-3.5 h-3.5" strokeWidth={1.5} />
                 <span>Fragmento RAG</span>
               </button>
               <button
                 onClick={() => handleReadAloud(currentQ.explanation)}
-                className={`p-1.5 rounded-lg border border-white/10 text-xs flex items-center transition-colors cursor-pointer ${
-                  isSpeaking || isReadAloudLoading ? 'bg-violet-600 text-white' : 'bg-white/5 text-slate-400 hover:text-white hover:bg-white/10'
+                className={`w-7 h-7 rounded-full border text-xs flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.96] ${
+                  isSpeaking || isReadAloudLoading
+                    ? theme === 'kitty'
+                      ? 'bg-pink-500 border-pink-500 text-white'
+                      : theme === 'light'
+                      ? 'bg-[#be123c] border-[#be123c] text-white'
+                      : 'bg-[#e11d48] border-[#e11d48] text-white'
+                    : theme === 'light'
+                    ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#64595e] hover:text-[#181215]'
+                    : theme === 'kitty'
+                    ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700 hover:text-pink-950'
+                    : 'bg-white/[0.05] hover:bg-white/[0.10] border-white/[0.10] text-[#a89ca4] hover:text-[#f6f2f4]'
                 }`}
                 title={isReadAloudLoading ? 'Cargando audio Azure...' : 'Escuchar explicación con Azure Neural'}
               >
                 {isReadAloudLoading ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
                 ) : (
-                  <Volume2 className="w-3.5 h-3.5" />
+                  <Volume2 className="w-3.5 h-3.5" strokeWidth={1.5} />
                 )}
               </button>
             </div>

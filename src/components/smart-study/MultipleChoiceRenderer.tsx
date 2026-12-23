@@ -27,18 +27,18 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
         const isCorrect = idx === safeCorrectIndex;
 
         let cardClasses = theme === 'light'
-          ? 'thea-glass-pill thea-glass-pill-hover border text-zinc-950 hover:-translate-y-0.5'
+          ? 'bg-white hover:bg-[#fdfaf9] border border-[#eae3df] hover:border-[#d5c8c2] text-[#181215] shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_6px_rgba(24,18,21,0.04)] hover:-translate-y-0.5'
           : theme === 'kitty'
-          ? 'thea-glass-pill thea-glass-pill-hover border text-zinc-950 hover:-translate-y-0.5'
-          : 'bg-[#1e0711]/75 hover:bg-[#2c0b19]/90 border border-[#881337]/40 hover:border-[#be123c]/60 text-slate-100 shadow-md shadow-[#28030d]/30 hover:-translate-y-0.5';
+          ? 'bg-white hover:bg-pink-50/60 border border-pink-200 hover:border-pink-300 text-pink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_8px_rgba(236,72,153,0.08)] hover:-translate-y-0.5'
+          : 'bg-[rgba(31,22,29,0.74)] hover:bg-[rgba(42,30,39,0.88)] border border-[rgba(255,228,234,0.09)] hover:border-[rgba(255,228,234,0.20)] text-[#f6f2f4] hover:-translate-y-0.5';
 
         let badgeClasses = theme === 'light'
-          ? 'bg-slate-100 text-slate-700 border border-slate-200 group-hover:bg-slate-200'
+          ? 'bg-[#f3ece8] text-[#64595e] border border-[#eae3df] group-hover:bg-[#ebe1dc] group-hover:text-[#181215]'
           : theme === 'kitty'
-          ? 'bg-pink-100 text-pink-700 border border-pink-200 group-hover:bg-pink-200'
-          : 'bg-[#881337]/30 text-rose-200 border border-[#9f1239]/50 group-hover:bg-[#881337]/50 group-hover:text-white group-hover:border-[#be123c]/70';
+          ? 'bg-pink-50 text-pink-700 border border-pink-200 group-hover:bg-pink-100'
+          : 'bg-white/[0.07] text-[#a89ca4] border border-white/[0.10] group-hover:bg-white/[0.12] group-hover:text-[#f6f2f4]';
 
-        let textClasses = theme === 'dark' ? 'text-slate-200 group-hover:text-white' : 'text-zinc-900 group-hover:text-black';
+        let textClasses = theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#181215]';
 
         if (isAnswered) {
           if (isCorrect) {
@@ -55,12 +55,12 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
             textClasses = theme === 'dark' ? 'text-white' : 'text-rose-950 font-semibold';
           } else {
             cardClasses = theme === 'light'
-              ? 'border border-slate-200 bg-slate-100/60 text-slate-400 opacity-40'
+              ? 'border border-[#eae3df]/70 bg-[#f6f1ef]/60 text-[#64595e]/60 opacity-45'
               : theme === 'kitty'
-              ? 'border border-pink-100 bg-pink-50/40 text-pink-300 opacity-40'
-              : 'border border-[#4c0519]/30 bg-[#14040b]/40 text-slate-500 opacity-40';
-            badgeClasses = 'bg-transparent text-slate-400 border border-slate-200/40';
-            textClasses = 'text-slate-400';
+              ? 'border border-pink-100 bg-pink-50/40 text-pink-300 opacity-45'
+              : 'border border-white/[0.05] bg-white/[0.02] text-[#a89ca4]/60 opacity-40';
+            badgeClasses = 'bg-transparent text-slate-400 border border-white/[0.08]';
+            textClasses = theme === 'dark' ? 'text-[#a89ca4]' : 'text-slate-500';
           }
         }
 
@@ -71,8 +71,8 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
             disabled={isAnswered}
             style={{
               animationDelay: `${idx * 30}ms`,
-              boxShadow: theme === 'dark'
-                ? 'inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 4px 16px -2px rgba(40, 3, 13, 0.4)'
+              boxShadow: theme === 'dark' && !isAnswered
+                ? 'inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 4px 16px -4px rgba(0, 0, 0, 0.38)'
                 : undefined
             }}
             onClick={(e) => {
@@ -80,13 +80,13 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
               e.stopPropagation();
               onSelectOption(idx);
             }}
-            className={`animate-stagger-item active-press w-full text-left p-3 sm:p-3.5 rounded-xl min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-150 ease-out flex items-center gap-3 group cursor-pointer ${cardClasses}`}
+            className={`animate-stagger-item active-press w-full text-left p-3.5 sm:p-4 rounded-2xl min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex items-center gap-3 group cursor-pointer ${cardClasses}`}
           >
-            <div className={`w-7 h-7 rounded-lg flex items-center justify-center font-bold text-xs shrink-0 tabular-nums transition-[transform,background-color,border-color] duration-150 shadow-sm ${badgeClasses}`}>
+            <div className={`w-6 h-6 rounded-full flex items-center justify-center font-semibold text-[11px] shrink-0 tabular-nums transition-[transform,background-color,border-color,color] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${badgeClasses}`}>
               {isAnswered && isCorrect ? (
-                <Check className="w-3.5 h-3.5 stroke-[3]" />
+                <Check className="w-3.5 h-3.5 stroke-[2.5]" />
               ) : isAnswered && isSelected ? (
-                <X className="w-3.5 h-3.5 stroke-[3]" />
+                <X className="w-3.5 h-3.5 stroke-[2.5]" />
               ) : (
                 <span>{idx + 1}</span>
               )}

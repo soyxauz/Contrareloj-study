@@ -52,8 +52,8 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
               theme === 'kitty'
                 ? 'text-pink-600'
                 : theme === 'light'
-                ? 'text-indigo-600'
-                : 'text-rose-300'
+                ? 'text-[#64595e]'
+                : 'text-[#a89ca4]'
             }`}
           />
           <p
@@ -70,12 +70,12 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
         </div>
         {orderingHint && (
           <span
-            className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${
+            className={`text-[11px] font-medium px-2.5 py-0.5 rounded-full border ${
               theme === 'kitty'
                 ? 'bg-pink-100/80 border-pink-200 text-pink-700'
                 : theme === 'light'
-                ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
-                : 'bg-[#881337]/25 border-[#9f1239]/40 text-rose-200'
+                ? 'bg-[#f3ece8] border-[#eae3df] text-[#64595e]'
+                : 'bg-white/[0.06] border-white/[0.10] text-[#a89ca4]'
             }`}
           >
             Criterio: {orderingHint}
@@ -94,8 +94,8 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
             theme === 'kitty'
               ? 'bg-white/95 border-pink-200/90 text-pink-950 hover:border-pink-400 shadow-xs'
               : theme === 'light'
-              ? 'bg-white border-slate-200 text-slate-900 hover:border-indigo-300 shadow-xs'
-              : 'bg-[#1e0711]/75 border-[#881337]/40 text-slate-100 hover:border-[#be123c]/65 glass-specular';
+              ? 'bg-white border-[#eae3df] text-[#181215] hover:border-[#d5c8c2] shadow-xs'
+              : 'bg-[rgba(31,22,29,0.74)] border-[rgba(255,228,234,0.09)] text-[#f6f2f4] hover:border-[rgba(255,228,234,0.20)]';
 
           if (isAnswered) {
             if (isPositionCorrect) {
@@ -172,7 +172,7 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
               )}
 
               <span
-                className={`w-6 h-6 rounded-lg flex items-center justify-center text-xs font-bold tabular-nums shrink-0 border ${
+                className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-semibold tabular-nums shrink-0 border ${
                   isAnswered
                     ? isPositionCorrect
                       ? theme === 'dark'
@@ -182,10 +182,10 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
                       ? 'bg-rose-500/20 border-rose-400/50 text-rose-300'
                       : 'bg-rose-100 border-rose-300 text-rose-800'
                     : theme === 'kitty'
-                    ? 'bg-pink-100 border-pink-200 text-pink-700'
+                    ? 'bg-pink-50 border-pink-200 text-pink-700'
                     : theme === 'light'
-                    ? 'bg-slate-100 border-slate-200 text-slate-700'
-                    : 'bg-[#881337]/35 border-[#be123c]/40 text-rose-200'
+                    ? 'bg-[#f3ece8] border-[#eae3df] text-[#64595e]'
+                    : 'bg-white/[0.07] border-white/[0.10] text-[#a89ca4]'
                 }`}
               >
                 {pos + 1}
@@ -285,12 +285,12 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
           <button
             type="button"
             onClick={onCheckOrdering}
-            className={`px-6 py-2.5 rounded-xl font-bold text-xs sm:text-sm shadow-md transition-[transform,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
+            className={`px-6 py-2.5 rounded-full font-semibold text-xs sm:text-sm transition-[transform,background-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
               theme === 'kitty'
-                ? 'bg-gradient-to-r from-pink-500 to-rose-500 hover:from-pink-600 hover:to-rose-600 text-white shadow-pink-300/40'
+                ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
                 : theme === 'light'
-                ? 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-200/50'
-                : 'bg-white hover:bg-zinc-200 text-zinc-950'
+                ? 'bg-[#181215] hover:bg-[#2b2026] text-white shadow-sm'
+                : 'bg-[#f6f2f4] hover:bg-white text-[#150f15] shadow-[inset_0_1px_0_rgba(255,255,255,0.65),0_4px_14px_rgba(0,0,0,0.35)]'
             }`}
           >
             Comprobar Orden

@@ -25,10 +25,10 @@ export const TrueFalseRenderer: React.FC<TrueFalseRendererProps> = ({
         const isVerdadero = idx === 0;
 
         let cardClasses = theme === 'light'
-          ? 'thea-glass-pill thea-glass-pill-hover border text-zinc-950 hover:-translate-y-0.5'
+          ? 'bg-white hover:bg-[#fdfaf9] border border-[#eae3df] hover:border-[#d5c8c2] text-[#181215] shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_6px_rgba(24,18,21,0.04)] hover:-translate-y-0.5'
           : theme === 'kitty'
-          ? 'thea-glass-pill thea-glass-pill-hover border text-zinc-950 hover:-translate-y-0.5'
-          : 'bg-[#1e0711]/75 hover:bg-[#2c0b19]/90 border border-[#881337]/40 hover:border-[#be123c]/60 text-slate-100 shadow-md shadow-[#28030d]/30 hover:-translate-y-0.5';
+          ? 'bg-white hover:bg-pink-50/60 border border-pink-200 hover:border-pink-300 text-pink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_8px_rgba(236,72,153,0.08)] hover:-translate-y-0.5'
+          : 'bg-[rgba(31,22,29,0.74)] hover:bg-[rgba(42,30,39,0.88)] border border-[rgba(255,228,234,0.09)] hover:border-[rgba(255,228,234,0.20)] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_16px_-4px_rgba(0,0,0,0.38)] hover:-translate-y-0.5';
 
         let iconClasses = isVerdadero
           ? (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-600')
@@ -36,7 +36,7 @@ export const TrueFalseRenderer: React.FC<TrueFalseRendererProps> = ({
 
         let iconBgClasses = isVerdadero
           ? (theme === 'dark' ? 'bg-emerald-500/10 border-emerald-500/20' : 'bg-emerald-50 border-emerald-200')
-          : (theme === 'dark' ? 'bg-rose-500/10 border-rose-500/20' : theme === 'kitty' ? 'bg-pink-100/70 border-pink-200' : 'bg-rose-50 border-rose-200');
+          : (theme === 'dark' ? 'bg-white/[0.06] border-white/[0.10]' : theme === 'kitty' ? 'bg-pink-100/70 border-pink-200' : 'bg-rose-50 border-rose-200');
 
         if (isAnswered) {
           if (isCorrect) {
@@ -53,10 +53,10 @@ export const TrueFalseRenderer: React.FC<TrueFalseRendererProps> = ({
             iconBgClasses = 'bg-rose-500 text-white font-bold border-rose-400 scale-105';
           } else {
             cardClasses = theme === 'light'
-              ? 'border border-slate-200 bg-slate-100/60 text-slate-400 opacity-40'
+              ? 'border border-[#eae3df]/70 bg-[#f6f1ef]/60 text-[#64595e]/60 opacity-45'
               : theme === 'kitty'
-              ? 'border border-pink-100 bg-pink-50/40 text-pink-300 opacity-40'
-              : 'border border-[#4c0519]/30 bg-[#14040b]/40 text-slate-500 opacity-40';
+              ? 'border border-pink-100 bg-pink-50/40 text-pink-300 opacity-45'
+              : 'border border-white/[0.05] bg-white/[0.02] text-[#a89ca4]/60 opacity-40';
             iconClasses = 'text-slate-400';
             iconBgClasses = 'bg-transparent border-transparent';
           }
@@ -73,17 +73,17 @@ export const TrueFalseRenderer: React.FC<TrueFalseRendererProps> = ({
               e.stopPropagation();
               onSelectOption(idx);
             }}
-            className={`animate-stagger-item active-press w-full py-4 sm:py-5 px-3 sm:px-4 rounded-2xl min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-150 ease-out flex flex-col items-center justify-center gap-2 cursor-pointer ${cardClasses}`}
+            className={`animate-stagger-item active-press w-full py-4 sm:py-5 px-3 sm:px-4 rounded-2xl min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex flex-col items-center justify-center gap-2 cursor-pointer ${cardClasses}`}
           >
-            <div className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-all shadow-sm ${iconBgClasses}`}>
+            <div className={`w-9 h-9 rounded-full border flex items-center justify-center transition-[transform,background-color,border-color] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${iconBgClasses}`}>
               {isVerdadero ? (
-                <Check className={`w-5 h-5 stroke-[2.5] ${iconClasses}`} />
+                <Check className={`w-4 h-4 stroke-[2] ${iconClasses}`} />
               ) : (
-                <X className={`w-5 h-5 stroke-[2.5] ${iconClasses}`} />
+                <X className={`w-4 h-4 stroke-[2] ${iconClasses}`} />
               )}
             </div>
-            <span className={`font-bold text-base sm:text-lg tracking-tight ${
-              theme === 'dark' ? 'text-white' : 'text-zinc-950'
+            <span className={`font-semibold text-base sm:text-lg tracking-[-0.015em] ${
+              theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#181215]'
             }`}>
               {label}
             </span>

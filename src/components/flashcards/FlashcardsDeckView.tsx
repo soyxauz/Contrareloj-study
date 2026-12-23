@@ -10,6 +10,7 @@ import { gameAudio } from './games/gameAudio';
 import { cleanConceptDefinition, cleanConceptTerm } from './flashcardSanitizer';
 import { FormattedText } from '../FormattedText';
 import { useTheme } from '../../services/themeService';
+import { SegmentedControl } from '../ui/SegmentedControl';
 
 interface FlashcardsDeckViewProps {
   cards: Flashcard[];
@@ -114,267 +115,308 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
       theme === 'kitty' ? 'text-pink-950' : theme === 'light' ? 'text-slate-900' : 'text-slate-100'
     }`}>
       {/* Top Stats & Progress Bar */}
-      <div className={`w-full max-w-2xl flex items-center justify-between mb-2 text-xs font-semibold tabular-nums ${
-        theme === 'kitty' ? 'text-pink-800' : theme === 'light' ? 'text-slate-600' : 'text-slate-400'
+      <div className={`w-full max-w-2xl flex items-center justify-between mb-2 text-xs font-medium tabular-nums ${
+        theme === 'kitty' ? 'text-pink-800' : theme === 'light' ? 'text-[#64595e]' : 'text-[#a89ca4]'
       }`}>
         <div>
-          Tarjeta <strong className={`text-sm ${
-            theme === 'kitty' ? 'text-pink-950 font-black' : theme === 'light' ? 'text-slate-950 font-black' : 'text-white'
+          Tarjeta <strong className={`text-sm font-semibold ${
+            theme === 'kitty' ? 'text-pink-950' : theme === 'light' ? 'text-[#181215]' : 'text-[#f6f2f4]'
           }`}>{currentIdx + 1}</strong> de {deck.length}
         </div>
 
         <div className="flex items-center gap-3">
-          <span className="flex items-center gap-1 text-emerald-500 dark:text-emerald-400 font-bold">
-            <CheckCircle2 className="w-3.5 h-3.5" />
+          <span className="flex items-center gap-1 text-emerald-500 font-semibold">
+            <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.5} />
             <span>{masteredCount} dominadas</span>
           </span>
           <button
             type="button"
             onClick={handleShuffle}
             title="Rebarajar tarjetas"
-            className={`p-1.5 rounded-lg transition-colors cursor-pointer active:scale-95 ${
+            aria-label="Rebarajar tarjetas"
+            className={`w-7 h-7 rounded-full border flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-95 ${
               theme === 'kitty'
-                ? 'bg-pink-100/70 hover:bg-pink-200 text-pink-700'
+                ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700'
                 : theme === 'light'
-                ? 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                : 'bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 hover:text-white'
+                ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#64595e] hover:text-[#181215]'
+                : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/[0.10] text-[#a89ca4] hover:text-[#f6f2f4]'
             }`}
           >
-            <Shuffle className="w-4 h-4" />
+            <Shuffle className="w-3.5 h-3.5" strokeWidth={1.5} />
           </button>
         </div>
       </div>
 
-      {/* Progress Line */}
-      <div className={`w-full max-w-2xl h-1.5 rounded-full overflow-hidden mb-3.5 ${
-        theme === 'kitty' ? 'bg-pink-100' : theme === 'light' ? 'bg-slate-200' : 'bg-white/[0.08]'
+      {/* Progress Line sólida (GPU scaleX, cero degradado) */}
+      <div className={`w-full max-w-2xl h-1.5 rounded-full overflow-hidden mb-4 ${
+        theme === 'kitty' ? 'bg-pink-200/70' : theme === 'light' ? 'bg-[#181215]/[0.08]' : 'bg-white/[0.10]'
       }`}>
         <div
-          className={`h-full transition-all duration-200 ${
+          className={`h-full w-full origin-left rounded-full transition-transform duration-[220ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
             theme === 'kitty'
-              ? 'bg-gradient-to-r from-pink-400 to-rose-500'
-              : 'bg-gradient-to-r from-purple-500 to-indigo-500'
+              ? 'bg-pink-500'
+              : theme === 'light'
+              ? 'bg-[#be123c]'
+              : 'bg-[#e11d48]'
           }`}
-          style={{ width: `${((currentIdx + 1) / deck.length) * 100}%` }}
+          style={{ transform: `scaleX(${(currentIdx + 1) / deck.length})` }}
         />
       </div>
 
-      {/* ── AUTÉNTICA PERSPECTIVA 3D QUE VOLTEA LA TARJETA SUAVEMENTE ── */}
-      <div className="perspective-card w-full max-w-2xl h-[250px] sm:h-[280px] md:h-[300px] max-h-[46vh]">
+      {/* ── MAZO APILADO SUTIL + PERSPECTIVA 3D APPLE EDITORIAL GLASS ── */}
+      <div className="relative w-full max-w-2xl pb-3">
+        {deck.length > 2 && (
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-x-6 top-3 -bottom-1 rounded-3xl border z-0 opacity-45 ${
+              theme === 'kitty'
+                ? 'bg-pink-50 border-pink-200'
+                : theme === 'light'
+                ? 'bg-[#f6f1ef] border-[#eae3df]'
+                : 'bg-[#140e13] border-white/[0.07]'
+            }`}
+          />
+        )}
+        {deck.length > 1 && (
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-x-3 top-1.5 bottom-1 rounded-3xl border z-0 opacity-75 ${
+              theme === 'kitty'
+                ? 'bg-pink-50/90 border-pink-200'
+                : theme === 'light'
+                ? 'bg-[#fbf8f6] border-[#eae3df]'
+                : 'bg-[#171016] border-white/[0.09]'
+            }`}
+          />
+        )}
+
+      <div className="relative z-10 perspective-card w-full h-[250px] sm:h-[280px] md:h-[300px] max-h-[46vh]">
         <div
           onClick={handleFlip}
           className={`card-inner ${isFlipped ? 'is-flipped' : ''} cursor-pointer select-none group h-full rounded-3xl relative`}
         >
           {/* CARA FRONTAL (TÉRMINO O CONCEPTO) */}
           <div
-            className={`card-face rounded-3xl border p-5 sm:p-8 shadow-2xl flex flex-col justify-between select-none ${
+            className={`card-face rounded-3xl border p-5 sm:p-8 flex flex-col justify-between select-none transition-[background-color,border-color] duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
               theme === 'kitty'
-                ? 'bg-white hover:bg-pink-50/30 border-2 border-pink-200 hover:border-pink-300 text-pink-950 shadow-[0_12px_40px_rgba(236,72,153,0.12)]'
+                ? 'bg-white hover:bg-pink-50/30 border-pink-200 hover:border-pink-300 text-pink-950'
                 : theme === 'light'
-                ? 'bg-white hover:bg-slate-50 border border-slate-200 hover:border-slate-300 text-slate-900 shadow-xl'
-                : 'bg-[#140e2b]/95 hover:bg-[#191136] border-white/[0.12] hover:border-purple-400/40 text-white'
+                ? 'bg-white hover:bg-[#fdfaf9] border-[#eae3df] hover:border-[#d5c8c2] text-[#181215]'
+                : 'bg-[#1a1219] hover:bg-[#211720] border-[rgba(255,228,234,0.12)] hover:border-[rgba(255,228,234,0.22)] text-[#f6f2f4]'
             }`}
             style={{
               boxShadow:
                 theme === 'kitty'
-                  ? '0 12px 40px rgba(236, 72, 153, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.95)'
+                  ? '0 14px 36px -10px rgba(236, 72, 153, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96)'
                   : theme === 'light'
-                  ? '0 8px 30px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.95)'
-                  : '0 12px 40px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.1)',
+                  ? '0 12px 30px -10px rgba(24, 18, 21, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98)'
+                  : '0 16px 40px -10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.11)',
             }}
           >
             {/* Top hint tag */}
-            <div className={`flex items-center justify-between text-xs font-bold uppercase tracking-wider ${
-              theme === 'kitty' ? 'text-pink-600' : theme === 'light' ? 'text-indigo-600' : 'text-purple-300/80'
-            }`}>
-              <span>Concepto</span>
-              <span className={`font-normal lowercase text-[11px] transition-colors ${
-                theme === 'kitty' ? 'text-pink-400 group-hover:text-pink-600' : theme === 'light' ? 'text-slate-400 group-hover:text-slate-600' : 'text-slate-500 group-hover:text-slate-400'
+            <div className="flex items-center justify-between gap-2">
+              <span className={`text-[11px] font-medium tracking-wide ${
+                theme === 'kitty' ? 'text-pink-600' : theme === 'light' ? 'text-[#64595e]' : 'text-[#a89ca4]'
               }`}>
-                clic o espacio para voltear
+                Concepto
+              </span>
+              <span className={`text-[10.5px] font-medium px-2.5 py-0.5 rounded-full border ${
+                currentCard?.mastery === 'mastered'
+                  ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
+                  : currentCard?.mastery === 'known'
+                  ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
+                  : theme === 'kitty'
+                  ? 'bg-pink-50 text-pink-700 border-pink-200'
+                  : theme === 'light'
+                  ? 'bg-[#f3ece8] text-[#64595e] border-[#eae3df]'
+                  : 'bg-white/[0.06] text-[#a89ca4] border-white/[0.10]'
+              }`}>
+                {currentCard?.mastery === 'mastered'
+                  ? 'Dominada'
+                  : currentCard?.mastery === 'known'
+                  ? 'En repaso'
+                  : 'Por aprender'}
               </span>
             </div>
 
             {/* Card Main Term */}
             <div className="my-auto text-center py-3 overflow-y-auto max-h-[28vh]">
-              <div className={`text-xl sm:text-2xl md:text-3xl font-extrabold tracking-tight leading-relaxed ${
-                theme === 'kitty' ? 'text-pink-950 font-black' : theme === 'light' ? 'text-slate-950 font-black' : 'text-white'
+              <div className={`text-xl sm:text-2xl md:text-3xl font-bold tracking-[-0.02em] leading-snug ${
+                theme === 'kitty' ? 'text-pink-950' : theme === 'light' ? 'text-[#181215]' : 'text-[#f6f2f4]'
               }`}>
                 <FormattedText text={currentCard ? getCardTerm(currentCard) : ''} inlineOnly />
               </div>
             </div>
 
-            {/* Current mastery status badge */}
-            <div className="flex items-center justify-center">
-              <span className={`text-[11px] font-bold px-3 py-1 rounded-full uppercase tracking-wider ${
-                currentCard?.mastery === 'mastered'
-                  ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
-                  : currentCard?.mastery === 'known'
-                  ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/30'
-                  : theme === 'kitty'
-                  ? 'bg-pink-100 text-pink-700 border border-pink-200'
-                  : theme === 'light'
-                  ? 'bg-slate-100 text-slate-600 border border-slate-200'
-                  : 'bg-slate-700/40 text-slate-400 border border-white/[0.08]'
-              }`}>
-                {currentCard?.mastery === 'mastered'
-                  ? 'Dominada'
-                  : currentCard?.mastery === 'known'
-                  ? 'En Repaso'
-                  : 'Por Aprender'}
+            {/* Subtle flip hint with real keyboard shortcut on desktop */}
+            <div className={`flex items-center justify-center gap-1.5 text-[11px] ${
+              theme === 'kitty' ? 'text-pink-500/80' : theme === 'light' ? 'text-[#64595e]/75' : 'text-[#a89ca4]/80'
+            }`}>
+              <span className="sm:hidden">toca para voltear</span>
+              <span className="hidden sm:inline-flex items-center gap-1.5">
+                <span>clic o</span>
+                <kbd className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono leading-none ${
+                  theme === 'kitty'
+                    ? 'bg-pink-50 border-pink-200 text-pink-700'
+                    : theme === 'light'
+                    ? 'bg-[#f3ece8] border-[#eae3df] text-[#181215]'
+                    : 'bg-white/[0.06] border-white/[0.12] text-[#f6f2f4]'
+                }`}>
+                  Espacio
+                </kbd>
+                <span>para voltear</span>
               </span>
             </div>
           </div>
 
           {/* CARA TRASERA (DEFINICIÓN) */}
           <div
-            className={`card-face card-back rounded-3xl border p-5 sm:p-8 shadow-2xl flex flex-col justify-between select-none ${
+            className={`card-face card-back rounded-3xl border p-5 sm:p-8 flex flex-col justify-between select-none transition-[background-color,border-color] duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
               theme === 'kitty'
-                ? 'bg-white hover:bg-pink-50/30 border-2 border-pink-200 hover:border-pink-300 text-pink-950 shadow-[0_12px_40px_rgba(236,72,153,0.12)]'
+                ? 'bg-white hover:bg-pink-50/30 border-pink-200 hover:border-pink-300 text-pink-950'
                 : theme === 'light'
-                ? 'bg-white hover:bg-slate-50 border border-slate-200 hover:border-slate-300 text-slate-900 shadow-xl'
-                : 'bg-[#16102c]/95 hover:bg-[#1b1338] border-white/[0.12] hover:border-purple-400/40 text-white'
+                ? 'bg-white hover:bg-[#fdfaf9] border-[#eae3df] hover:border-[#d5c8c2] text-[#181215]'
+                : 'bg-[#1d141c] hover:bg-[#241a23] border-[rgba(255,228,234,0.12)] hover:border-[rgba(255,228,234,0.22)] text-[#f6f2f4]'
             }`}
             style={{
               boxShadow:
                 theme === 'kitty'
-                  ? '0 12px 40px rgba(236, 72, 153, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.95)'
+                  ? '0 14px 36px -10px rgba(236, 72, 153, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96)'
                   : theme === 'light'
-                  ? '0 8px 30px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.95)'
-                  : '0 12px 40px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.1)',
+                  ? '0 12px 30px -10px rgba(24, 18, 21, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98)'
+                  : '0 16px 40px -10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.11)',
             }}
           >
             {/* Top hint tag */}
-            <div className={`flex items-center justify-between text-xs font-bold uppercase tracking-wider ${
-              theme === 'kitty' ? 'text-pink-600' : theme === 'light' ? 'text-indigo-600' : 'text-purple-300/80'
-            }`}>
-              <span>Definición</span>
-              <span className={`font-normal lowercase text-[11px] transition-colors ${
-                theme === 'kitty' ? 'text-pink-400 group-hover:text-pink-600' : theme === 'light' ? 'text-slate-400 group-hover:text-slate-600' : 'text-slate-500 group-hover:text-slate-400'
+            <div className="flex items-center justify-between gap-2">
+              <span className={`text-[11px] font-medium tracking-wide ${
+                theme === 'kitty' ? 'text-pink-600' : theme === 'light' ? 'text-[#64595e]' : 'text-[#a89ca4]'
               }`}>
-                clic o espacio para voltear
+                Definición
+              </span>
+              <span className={`text-[10.5px] font-medium px-2.5 py-0.5 rounded-full border ${
+                currentCard?.mastery === 'mastered'
+                  ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
+                  : currentCard?.mastery === 'known'
+                  ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
+                  : theme === 'kitty'
+                  ? 'bg-pink-50 text-pink-700 border-pink-200'
+                  : theme === 'light'
+                  ? 'bg-[#f3ece8] text-[#64595e] border-[#eae3df]'
+                  : 'bg-white/[0.06] text-[#a89ca4] border-white/[0.10]'
+              }`}>
+                {currentCard?.mastery === 'mastered'
+                  ? 'Dominada'
+                  : currentCard?.mastery === 'known'
+                  ? 'En repaso'
+                  : 'Por aprender'}
               </span>
             </div>
 
             {/* Card Main Definition */}
             <div className="my-auto text-center py-4 overflow-y-auto max-h-[28vh]">
               <div className={`text-sm sm:text-base md:text-lg font-normal leading-relaxed ${
-                theme === 'kitty' ? 'text-pink-900 font-medium' : theme === 'light' ? 'text-slate-700 font-normal' : 'text-slate-200 font-normal'
+                theme === 'kitty' ? 'text-pink-950 font-medium' : theme === 'light' ? 'text-[#181215]/90' : 'text-[#d8ced4]'
               }`}>
                 <FormattedText text={currentCard ? getCardDef(currentCard) : ''} inlineOnly />
               </div>
             </div>
 
-            {/* Current mastery status badge */}
-            <div className="flex items-center justify-center">
-              <span className={`text-[11px] font-bold px-3 py-1 rounded-full uppercase tracking-wider ${
-                currentCard?.mastery === 'mastered'
-                  ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
-                  : currentCard?.mastery === 'known'
-                  ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/30'
-                  : theme === 'kitty'
-                  ? 'bg-pink-100 text-pink-700 border border-pink-200'
-                  : theme === 'light'
-                  ? 'bg-slate-100 text-slate-600 border border-slate-200'
-                  : 'bg-slate-700/40 text-slate-400 border border-white/[0.08]'
-              }`}>
-                {currentCard?.mastery === 'mastered'
-                  ? 'Dominada'
-                  : currentCard?.mastery === 'known'
-                  ? 'En Repaso'
-                  : 'Por Aprender'}
+            {/* Subtle flip hint */}
+            <div className={`flex items-center justify-center gap-1.5 text-[11px] ${
+              theme === 'kitty' ? 'text-pink-500/80' : theme === 'light' ? 'text-[#64595e]/75' : 'text-[#a89ca4]/80'
+            }`}>
+              <span className="sm:hidden">toca para voltear</span>
+              <span className="hidden sm:inline-flex items-center gap-1.5">
+                <span>clic o</span>
+                <kbd className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono leading-none ${
+                  theme === 'kitty'
+                    ? 'bg-pink-50 border-pink-200 text-pink-700'
+                    : theme === 'light'
+                    ? 'bg-[#f3ece8] border-[#eae3df] text-[#181215]'
+                    : 'bg-white/[0.06] border-white/[0.12] text-[#f6f2f4]'
+                }`}>
+                  Espacio
+                </kbd>
+                <span>para voltear</span>
               </span>
             </div>
           </div>
         </div>
       </div>
+      </div>
 
       {/* Navigation & Mastery Controls */}
-      <div className="w-full max-w-2xl mt-3 sm:mt-4 flex flex-col sm:flex-row items-center justify-between gap-2.5 sm:gap-3">
+      <div className="w-full max-w-2xl mt-3 sm:mt-4 flex flex-col sm:flex-row items-center justify-between gap-3">
         {/* Prev Card */}
         <button
           type="button"
           onClick={handlePrev}
           disabled={currentIdx === 0}
-          className={`p-3 rounded-2xl disabled:opacity-30 border transition-all cursor-pointer disabled:cursor-not-allowed shadow-md active:scale-95 ${
+          title="Tarjeta anterior (←)"
+          aria-label="Tarjeta anterior"
+          className={`w-10 h-10 rounded-full disabled:opacity-30 border flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer disabled:cursor-not-allowed active:scale-95 ${
             theme === 'kitty'
-              ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700 hover:text-pink-900'
+              ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700 hover:text-pink-950'
               : theme === 'light'
-              ? 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700 hover:text-slate-900'
-              : 'bg-[#1b1338] hover:bg-[#261b4f] border-white/[0.1] text-slate-200 hover:text-white'
+              ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#64595e] hover:text-[#181215]'
+              : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/[0.10] text-[#a89ca4] hover:text-[#f6f2f4]'
           }`}
         >
-          <ChevronLeft className="w-5 h-5" />
+          <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
         </button>
 
-        {/* 3 Spaced Repetition Buttons */}
-        <div className="flex items-center gap-2.5 flex-1 justify-center w-full sm:w-auto">
-          <button
-            type="button"
-            onClick={() => handleSetMastery('to-learn')}
-            className={`flex-1 sm:flex-initial px-4 py-2.5 rounded-xl border text-xs font-bold transition-transform duration-150 active:scale-[0.97] cursor-pointer shadow-sm ${
-              currentCard?.mastery === 'to-learn'
-                ? theme === 'kitty'
-                  ? 'bg-pink-200/80 border-pink-400 text-pink-900'
-                  : 'bg-slate-700/60 border-slate-500 text-white'
-                : theme === 'kitty'
-                ? 'bg-white/90 hover:bg-pink-50 border-pink-200 text-pink-800'
-                : theme === 'light'
-                ? 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
-                : 'bg-[#1b1338] hover:bg-[#261b4f] border-white/[0.08] text-slate-300'
-            }`}
-          >
-            Por Aprender
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleSetMastery('known')}
-            className={`flex-1 sm:flex-initial px-4 py-2.5 rounded-xl border text-xs font-bold transition-transform duration-150 active:scale-[0.97] cursor-pointer shadow-sm ${
-              currentCard?.mastery === 'known'
-                ? 'bg-amber-500/20 border-amber-400 text-amber-700 dark:text-amber-200'
-                : theme === 'kitty'
-                ? 'bg-white/90 hover:bg-pink-50 border-pink-200 text-pink-800'
-                : theme === 'light'
-                ? 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
-                : 'bg-[#1b1338] hover:bg-[#261b4f] border-white/[0.08] text-slate-300'
-            }`}
-          >
-            Lo Sé
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleSetMastery('mastered')}
-            className={`flex-1 sm:flex-initial px-4 py-2.5 rounded-xl border text-xs font-bold transition-transform duration-150 active:scale-[0.97] cursor-pointer shadow-sm ${
-              currentCard?.mastery === 'mastered'
-                ? 'bg-emerald-500/20 border-emerald-400 text-emerald-700 dark:text-emerald-200'
-                : theme === 'kitty'
-                ? 'bg-white/90 hover:bg-pink-50 border-pink-200 text-pink-800'
-                : theme === 'light'
-                ? 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
-                : 'bg-[#1b1338] hover:bg-[#261b4f] border-white/[0.08] text-slate-300'
-            }`}
-          >
-            Dominado
-          </button>
-        </div>
+        {/* 3 Spaced Repetition States — Segmented Control animado */}
+        <SegmentedControl<'to-learn' | 'known' | 'mastered'>
+          ariaLabel="Nivel de dominio de la tarjeta"
+          size="md"
+          value={currentCard?.mastery || 'to-learn'}
+          onChange={(lvl) => handleSetMastery(lvl)}
+          options={[
+            { value: 'to-learn', label: 'Por Aprender' },
+            { value: 'known', label: 'Lo Sé' },
+            { value: 'mastered', label: 'Dominado' },
+          ]}
+        />
 
         {/* Next Card */}
         <button
           type="button"
           onClick={handleNext}
           disabled={currentIdx === deck.length - 1}
-          className={`p-3 rounded-2xl disabled:opacity-30 border transition-all cursor-pointer disabled:cursor-not-allowed shadow-md active:scale-95 ${
+          title="Tarjeta siguiente (→)"
+          aria-label="Tarjeta siguiente"
+          className={`w-10 h-10 rounded-full disabled:opacity-30 border flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer disabled:cursor-not-allowed active:scale-95 ${
             theme === 'kitty'
-              ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700 hover:text-pink-900'
+              ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700 hover:text-pink-950'
               : theme === 'light'
-              ? 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700 hover:text-slate-900'
-              : 'bg-[#1b1338] hover:bg-[#261b4f] border-white/[0.1] text-slate-200 hover:text-white'
+              ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#64595e] hover:text-[#181215]'
+              : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/[0.10] text-[#a89ca4] hover:text-[#f6f2f4]'
           }`}
         >
-          <ChevronRight className="w-5 h-5" />
+          <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
         </button>
+      </div>
+
+      {/* Discrete desktop navigation hint (real shortcuts) */}
+      <div className={`hidden sm:flex items-center justify-center gap-1.5 mt-3 text-[11px] ${
+        theme === 'kitty' ? 'text-pink-600/65' : theme === 'light' ? 'text-[#64595e]/70' : 'text-[#a89ca4]/65'
+      }`}>
+        <kbd className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono leading-none ${
+          theme === 'kitty'
+            ? 'bg-pink-50 border-pink-200 text-pink-700'
+            : theme === 'light'
+            ? 'bg-[#f3ece8] border-[#eae3df] text-[#181215]'
+            : 'bg-white/[0.05] border-white/[0.10] text-[#a89ca4]'
+        }`}>←</kbd>
+        <kbd className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono leading-none ${
+          theme === 'kitty'
+            ? 'bg-pink-50 border-pink-200 text-pink-700'
+            : theme === 'light'
+            ? 'bg-[#f3ece8] border-[#eae3df] text-[#181215]'
+            : 'bg-white/[0.05] border-white/[0.10] text-[#a89ca4]'
+        }`}>→</kbd>
+        <span>navegar entre tarjetas</span>
       </div>
     </div>
   );

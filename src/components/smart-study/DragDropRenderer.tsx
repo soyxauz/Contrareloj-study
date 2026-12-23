@@ -38,12 +38,12 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
       </p>
 
       {/* Template sentence with interactive slots */}
-      <div className={`p-3.5 sm:p-4 rounded-2xl border text-[15px] sm:text-[16px] leading-relaxed shadow-inner w-full max-w-full min-w-0 break-words ${
+      <div className={`p-3.5 sm:p-4 rounded-2xl border text-[15px] sm:text-[16px] leading-relaxed w-full max-w-full min-w-0 break-words ${
         theme === 'kitty'
           ? 'bg-white/95 border-pink-200 text-pink-950 shadow-pink-100/50'
           : theme === 'light'
-          ? 'bg-white border-slate-200 text-slate-900 shadow-slate-100/50'
-          : 'bg-thea-surfaceLight/70 border-thea-border text-slate-100'
+          ? 'bg-white border-[#eae3df] text-[#181215]'
+          : 'apple-glass-inner text-[#f6f2f4]'
       }`}>
         {effectiveTemplateSentence.split(/(\{\d+\})/).map((part, pIdx) => {
           const match = part.match(/\{(\d+)\}/);
@@ -55,15 +55,15 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
             let slotBorder = theme === 'kitty'
               ? 'border-dashed border-pink-300 bg-pink-50/70 text-pink-700'
               : theme === 'light'
-              ? 'border-dashed border-slate-300 bg-slate-50 text-slate-700'
-              : 'border-dashed border-violet-400/80 bg-violet-950/30 text-violet-300';
+              ? 'border-dashed border-[#d5c8c2] bg-[#f3ece8]/70 text-[#64595e]'
+              : 'border-dashed border-white/25 bg-white/[0.04] text-[#a89ca4]';
 
             if (placed) {
               slotBorder = theme === 'kitty'
-                ? 'border-solid border-pink-400 bg-pink-100 text-pink-900 font-bold shadow-xs'
+                ? 'border-solid border-pink-400 bg-pink-100 text-pink-900 font-semibold'
                 : theme === 'light'
-                ? 'border-solid border-indigo-300 bg-indigo-50 text-indigo-900 font-bold shadow-xs'
-                : 'border-solid border-violet-500 bg-violet-600/30 text-white font-bold';
+                ? 'border-solid border-[#181215]/30 bg-[#f3ece8] text-[#181215] font-semibold'
+                : 'border-solid border-white/25 bg-white/[0.10] text-[#f6f2f4] font-semibold';
             }
 
             if (dragDropChecked) {
@@ -100,8 +100,8 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
 
       {/* Word Bank */}
       <div>
-        <span className={`text-[11px] font-bold uppercase tracking-wider block mb-1.5 ${
-          theme === 'kitty' ? 'text-pink-700 font-black' : theme === 'light' ? 'text-indigo-700 font-black' : 'text-violet-300'
+        <span className={`text-[11px] font-semibold uppercase tracking-wider block mb-1.5 ${
+          theme === 'kitty' ? 'text-pink-700' : theme === 'light' ? 'text-[#64595e]' : 'text-[#a89ca4]'
         }`}>
           Banco de Fichas (<span className="tabular-nums">{effectiveWordBank.length}</span>):
         </span>
@@ -136,8 +136,8 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
                     : theme === 'kitty'
                     ? 'border-pink-200 bg-white hover:border-pink-400 hover:bg-pink-50 text-pink-950 shadow-xs'
                     : theme === 'light'
-                    ? 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 text-slate-800 shadow-xs'
-                    : 'border-thea-border bg-thea-surfaceLight text-slate-200 hover:border-violet-500 hover:text-white hover:bg-violet-950/40'
+                    ? 'border-[#eae3df] bg-white hover:border-[#d5c8c2] hover:bg-[#fdfaf9] text-[#181215] shadow-xs'
+                    : 'border-[rgba(255,228,234,0.10)] bg-[rgba(31,22,29,0.78)] text-[#f6f2f4] hover:border-[rgba(255,228,234,0.22)] hover:bg-[rgba(42,30,39,0.90)]'
                 }`}
               >
                 {chip}
@@ -203,10 +203,12 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
           type="button"
           disabled={placedChips.some(c => c === null) || placedChips.length < effectiveBlanksCorrect.length}
           onClick={onCheckDragDrop}
-          className={`w-full py-2.5 sm:py-3 rounded-xl disabled:opacity-40 text-white font-extrabold text-xs sm:text-sm shadow-md transition-transform duration-160 ease-out active:scale-[0.985] cursor-pointer ${
+          className={`w-full py-2.5 sm:py-3 rounded-full disabled:opacity-40 font-semibold text-xs sm:text-sm transition-[transform,background-color,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] cursor-pointer ${
             theme === 'kitty'
-              ? 'bg-gradient-to-r from-pink-500 to-rose-500 hover:from-pink-600 hover:to-rose-600 shadow-pink-300/40'
-              : 'bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 shadow-violet-900/30'
+              ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
+              : theme === 'light'
+              ? 'bg-[#181215] hover:bg-[#2b2026] text-white shadow-sm'
+              : 'bg-[#f6f2f4] hover:bg-white text-[#150f15] shadow-[inset_0_1px_0_rgba(255,255,255,0.65),0_4px_14px_rgba(0,0,0,0.35)]'
           }`}
         >
           Comprobar Respuestas

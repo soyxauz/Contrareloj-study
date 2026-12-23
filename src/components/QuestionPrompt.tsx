@@ -139,6 +139,18 @@ function getEmphasizedQuestionMarkdown(text: string, topic?: string): string {
   return trimmed;
 }
 
+function splitClinicalContextAndQuestion(text: string): { context: string; question: string } | null {
+  if (!text) return null;
+  const cleanStem = stripEmbeddedOptionsFromStem(text);
+  const sanitized = cleanStem.replace(/\{(\d+)\}/g, (_m, num) => `[Espacio ${Number(num) + 1}]`).trim();
+  const qMarkIndex = sanitized.indexOf('¿');
+  if (qMarkIndex <= 15) return null;
+  const rawContext = sanitized.slice(0, qMarkIndex).trim();
+  const directQuestion = sanitized.slice(qMarkIndex).trim();
+  if (!rawContext || !directQuestion) return null;
+  return { context: rawContext, question: directQuestion };
+}
+
 export const QuestionPrompt: React.FC<QuestionPromptProps> = ({
   text,
   topic,
@@ -147,28 +159,57 @@ export const QuestionPrompt: React.FC<QuestionPromptProps> = ({
   as: Component = 'div',
 }) => {
   const { theme } = useTheme();
+  const splitPrompt = useMemo(() => {
+    if (inlineOnly) return null;
+    return splitClinicalContextAndQuestion(text);
+  }, [text, inlineOnly]);
+
   const formattedMarkdown = useMemo(() => {
+    if (splitPrompt) return '';
     return getEmphasizedQuestionMarkdown(text, topic);
-  }, [text, topic]);
+  }, [text, topic, splitPrompt]);
 
   const strongColorClass =
     theme === 'kitty'
       ? '[&_strong]:text-[#be185d] [&_b]:text-[#be185d]'
       : theme === 'light'
-      ? '[&_strong]:text-zinc-950 [&_b]:text-zinc-950'
-      : '[&_strong]:text-white [&_b]:text-white';
+      ? '[&_strong]:text-[#181215] [&_b]:text-[#181215]'
+      : '[&_strong]:text-[#f6f2f4] [&_b]:text-[#f6f2f4]';
 
   const baseTextColor =
     theme === 'kitty'
-      ? 'text-zinc-800'
+      ? 'text-pink-950'
       : theme === 'light'
-      ? 'text-slate-800'
-      : 'text-slate-200';
+      ? 'text-[#181215]'
+      : 'text-[#f6f2f4]';
+
+  const contextTextColor =
+    theme === 'kitty'
+      ? 'text-pink-800/80'
+      : theme === 'light'
+      ? 'text-[#64595e]'
+      : 'text-[#a89ca4]';
+
+  if (splitPrompt) {
+    return (
+      <Component
+        data-question-prompt
+        className={`question-prompt select-text break-words max-w-full overflow-hidden tracking-[-0.015em] ${baseTextColor} ${className}`}
+      >
+        <span className={`block text-[13px] sm:text-[14px] font-normal leading-relaxed mb-1.5 ${contextTextColor}`}>
+          <FormattedText text={splitPrompt.context} inlineOnly={true} />
+        </span>
+        <span className={`block text-[17px] sm:text-[19px] font-semibold leading-[1.35] tracking-[-0.02em] ${baseTextColor}`}>
+          <FormattedText text={splitPrompt.question} inlineOnly={true} />
+        </span>
+      </Component>
+    );
+  }
 
   return (
     <Component
       data-question-prompt
-      className={`question-prompt font-medium ${baseTextColor} tracking-normal select-text leading-snug break-words max-w-full overflow-hidden [&_strong]:font-extrabold [&_strong]:tracking-normal [&_b]:font-extrabold ${strongColorClass} ${className}`}
+      className={`question-prompt font-semibold ${baseTextColor} tracking-[-0.015em] select-text leading-[1.38] break-words max-w-full overflow-hidden [&_strong]:font-bold [&_strong]:tracking-[-0.015em] [&_b]:font-bold ${strongColorClass} ${className}`}
     >
       <FormattedText text={formattedMarkdown} inlineOnly={inlineOnly} />
     </Component>

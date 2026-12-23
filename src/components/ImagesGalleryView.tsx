@@ -7,12 +7,10 @@ import {
   Loader2,
   RefreshCw,
   Trash2,
-  Filter,
-  Eye,
   CheckCircle2
 } from 'lucide-react';
-import { GeminiIcon } from './GeminiIcon';
 import { ImageZoomModal } from './ImageZoomModal';
+import { SegmentedControl } from './ui/SegmentedControl';
 import { getAssetsMap, getAssetById, saveAssetsToIndexedDB } from '../services/storageService';
 import { googleDriveService } from '../services/googleDriveService';
 import { useTheme } from '../services/themeService';
@@ -373,46 +371,35 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
         </div>
       )}
 
-      {/* View Header */}
-      <div className={`mb-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4 pb-6 border-b ${
-        theme === 'dark' ? 'border-thea-border/60' : theme === 'kitty' ? 'border-pink-200' : 'border-slate-200'
+      {/* View Header — bare monoline icon & clean editorial metadata */}
+      <div className={`mb-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4 pb-5 border-b ${
+        theme === 'dark' ? 'border-white/[0.08]' : theme === 'kitty' ? 'border-pink-200' : 'border-[#eae3df]'
       }`}>
         <div>
-          <div className="flex items-center gap-2.5 mb-1.5 flex-wrap">
-            <div className={`w-9 h-9 rounded-xl border flex items-center justify-center ${
-              theme === 'kitty'
-                ? 'bg-pink-100 border-pink-200 text-pink-600'
-                : theme === 'light'
-                ? 'bg-rose-50 border-rose-200 text-rose-600'
-                : 'bg-violet-600/20 border-violet-500/40 text-violet-400'
-            }`}>
-              <ImageIcon className="w-5 h-5" />
-            </div>
-            <h1 className={`text-xl sm:text-2xl font-bold flex items-center gap-3 ${
-              theme === 'dark' ? 'text-white' : 'text-zinc-950'
-            }`}>
-              <span>Imágenes del Documento</span>
-              <span className={`text-xs px-2.5 py-0.5 rounded-full font-bold tabular-nums border ${
+          <div className="flex items-center gap-2.5 mb-1 flex-wrap">
+            <ImageIcon
+              strokeWidth={1.5}
+              className={`w-5 h-5 shrink-0 ${
                 theme === 'kitty'
-                  ? 'bg-pink-100 text-pink-700 border-pink-200'
+                  ? 'text-pink-600'
                   : theme === 'light'
-                  ? 'bg-slate-100 text-slate-700 border-slate-200'
-                  : 'bg-violet-500/20 text-violet-300 border-violet-500/30'
-              }`}>
-                {filteredAssets.length} {filteredAssets.length === 1 ? 'figura' : 'figuras'}
-                {decorativeCount > 0 && filterMode === 'pedagogical' && (
-                  <span className="opacity-75 font-normal ml-1">({decorativeCount} de diseño ocultadas)</span>
-                )}
-              </span>
+                  ? 'text-[#64595e]'
+                  : 'text-[#a89ca4]'
+              }`}
+            />
+            <h1 className={`text-xl sm:text-2xl font-bold tracking-[-0.02em] ${
+              theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#181215]'
+            }`}>
+              Imágenes del Documento
             </h1>
 
             {isHydrating && (
-              <span className={`text-xs px-2.5 py-0.5 rounded-full border font-semibold flex items-center gap-1.5 animate-pulse ${
+              <span className={`text-xs px-2.5 py-0.5 rounded-full border font-medium flex items-center gap-1.5 animate-pulse ${
                 theme === 'dark'
-                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
-                  : 'bg-amber-100 text-amber-900 border-amber-200'
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  : 'bg-amber-50 text-amber-900 border-amber-200'
               }`}>
-                <Loader2 className="w-3 h-3 animate-spin" />
+                <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.5} />
                 <span>
                   {syncProgress
                     ? `Restaurando imágenes (${syncProgress.completed}/${syncProgress.total})...`
@@ -421,64 +408,46 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
               </span>
             )}
           </div>
-          <p className={`text-xs sm:text-sm max-w-2xl ${
-            theme === 'dark' ? 'text-slate-400' : 'text-slate-500'
+          <div className={`text-xs sm:text-[13px] font-medium tabular-nums mb-0.5 ${
+            theme === 'kitty' ? 'text-pink-700/80' : theme === 'light' ? 'text-[#64595e]' : 'text-[#a89ca4]'
+          }`}>
+            {filteredAssets.length} {filteredAssets.length === 1 ? 'figura' : 'figuras'}
+            {decorativeCount > 0 && filterMode === 'pedagogical' && (
+              <span> · {decorativeCount} de diseño ocultadas</span>
+            )}
+          </div>
+          <p className={`text-xs max-w-2xl ${
+            theme === 'dark' ? 'text-[#a89ca4]/75' : theme === 'kitty' ? 'text-pink-700/65' : 'text-[#64595e]/80'
           }`}>
             Todas las figuras, diagramas, esquemas y tablas extraídos de &quot;{kit.title}&quot;.
           </p>
         </div>
 
         {/* Toolbar de Filtro y Limpieza */}
-        <div className="flex items-center gap-2 flex-wrap">
-          <div className={`p-1 rounded-xl border flex items-center gap-1 ${
-            theme === 'dark'
-              ? 'bg-[#120d24]/90 border-white/[0.08]'
-              : theme === 'kitty'
-              ? 'bg-pink-50 border-pink-200'
-              : 'bg-slate-100 border-slate-200'
-          }`}>
-            <button
-              type="button"
-              onClick={() => {
-                setFilterMode('pedagogical');
-                setCurrentPage(1);
-              }}
-              title="Mostrar solo diagramas y figuras pedagógicas (sin adornos ni logos)"
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-transform duration-150 cursor-pointer active:scale-95 flex items-center gap-1.5 ${
-                filterMode === 'pedagogical'
-                  ? theme === 'dark'
-                    ? 'bg-violet-600 text-white shadow-md shadow-violet-600/30'
-                    : theme === 'kitty'
-                    ? 'bg-pink-500 text-white shadow-md shadow-pink-500/30'
-                    : 'bg-indigo-600 text-white shadow-md shadow-indigo-600/20'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]'
-              }`}
-            >
-              <Filter className="w-3.5 h-3.5" />
-              <span>Diagramas ({assets.length - decorativeCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setFilterMode('all');
-                setCurrentPage(1);
-              }}
-              title="Mostrar todas las imágenes del documento incluyendo elementos de plantilla"
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-transform duration-150 cursor-pointer active:scale-95 flex items-center gap-1.5 ${
-                filterMode === 'all'
-                  ? theme === 'dark'
-                    ? 'bg-violet-600 text-white shadow-md shadow-violet-600/30'
-                    : theme === 'kitty'
-                    ? 'bg-pink-500 text-white shadow-md shadow-pink-500/30'
-                    : 'bg-indigo-600 text-white shadow-md shadow-indigo-600/20'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]'
-              }`}
-            >
-              <Eye className="w-3.5 h-3.5" />
-              <span>Todas ({assets.length})</span>
-            </button>
-          </div>
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <SegmentedControl<'pedagogical' | 'all'>
+            ariaLabel="Filtrar imágenes del documento"
+            size="sm"
+            value={filterMode === 'all' ? 'all' : 'pedagogical'}
+            onChange={(mode) => {
+              setFilterMode(mode);
+              setCurrentPage(1);
+            }}
+            options={[
+              {
+                value: 'pedagogical',
+                label: 'Diagramas',
+                count: Math.max(0, assets.length - decorativeCount),
+                title: 'Mostrar solo diagramas y figuras pedagógicas (sin adornos ni logos)',
+              },
+              {
+                value: 'all',
+                label: 'Todas',
+                count: assets.length,
+                title: 'Mostrar todas las imágenes del documento incluyendo elementos de plantilla',
+              },
+            ]}
+          />
 
           {/* Botón Purgar Adornos (solo visible si existen elementos decorativos) */}
           {decorativeCount > 0 && onUpdateKit && (
@@ -490,14 +459,16 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
                 }
               }}
               title="Eliminar permanentemente los fondos planos, logos de licencia y banners de plantilla"
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-transform duration-150 cursor-pointer active:scale-95 flex items-center gap-1.5 border shadow-sm ${
+              className={`px-3 py-1.5 rounded-full text-xs font-medium transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] flex items-center gap-1.5 border ${
                 theme === 'dark'
-                  ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/30 hover:border-amber-500/50'
-                  : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                  ? 'bg-white/[0.05] hover:bg-white/[0.10] text-[#d8ced4] border-white/[0.10]'
+                  : theme === 'kitty'
+                  ? 'bg-white hover:bg-pink-50 text-pink-700 border-pink-200'
+                  : 'bg-white hover:bg-[#f3ece8] text-[#181215] border-[#eae3df]'
               }`}
             >
-              <GeminiIcon className="w-3.5 h-3.5" variant="gradient" />
-              <span>Limpiar {decorativeCount} adornos</span>
+              <Trash2 className="w-3.5 h-3.5 opacity-80" strokeWidth={1.5} />
+              <span className="tabular-nums">Limpiar {decorativeCount} adornos</span>
             </button>
           )}
         </div>
@@ -505,21 +476,33 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
 
       {/* Empty State */}
       {filteredAssets.length === 0 ? (
-        <div className={`max-w-xl mx-auto my-12 p-8 rounded-3xl border text-center space-y-4 shadow-xl ${
+        <div className={`max-w-xl mx-auto my-12 p-8 rounded-3xl border text-center space-y-4 apple-glass-panel ${
           theme === 'dark'
-            ? 'bg-[#0e0b16]/95 border-white/[0.08] text-white'
-            : 'thea-glass-card text-zinc-950'
+            ? 'text-[#f6f2f4]'
+            : theme === 'kitty'
+            ? 'text-pink-950'
+            : 'text-[#181215]'
         }`}>
-          <div className="w-16 h-16 mx-auto rounded-2xl bg-white/[0.04] border border-white/10 flex items-center justify-center text-zinc-500">
-            <ImageIcon className="w-8 h-8" />
+          <div className={`w-14 h-14 mx-auto rounded-full border flex items-center justify-center ${
+            theme === 'dark'
+              ? 'bg-white/[0.05] border-white/[0.10] text-[#a89ca4]'
+              : theme === 'kitty'
+              ? 'bg-pink-50 border-pink-200 text-pink-500'
+              : 'bg-[#f3ece8] border-[#eae3df] text-[#64595e]'
+          }`}>
+            <ImageIcon className="w-6 h-6" strokeWidth={1.5} />
           </div>
           <div className="space-y-1">
-            <h3 className="text-base font-bold text-white tracking-tight">
+            <h3 className={`text-base font-semibold tracking-tight ${
+              theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#181215]'
+            }`}>
               {filterMode === 'pedagogical' && assets.length > 0
                 ? 'Solo se detectaron elementos decorativos de diseño'
                 : 'No hay imágenes en este kit'}
             </h3>
-            <p className="text-xs text-zinc-400 leading-relaxed">
+            <p className={`text-xs leading-relaxed ${
+              theme === 'dark' ? 'text-[#a89ca4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
+            }`}>
               {filterMode === 'pedagogical' && assets.length > 0
                 ? 'Las imágenes extraídas corresponden a fondos planos o adornos de plantilla. Puedes pulsar "Ver todas" para examinarlas.'
                 : 'Las figuras, diagramas y tablas se extraen automáticamente de archivos PDF, Word (DOCX) y presentaciones PowerPoint (PPTX) que contienen recursos visuales.'}
@@ -529,7 +512,13 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
             <button
               type="button"
               onClick={() => setFilterMode('all')}
-              className="px-4 py-2 rounded-xl bg-violet-600 text-white text-xs font-bold hover:bg-violet-500 transition-transform active:scale-95 cursor-pointer shadow-lg"
+              className={`px-4 py-2 rounded-full text-xs font-semibold transition-[background-color,transform] duration-[150ms] active:scale-[0.97] cursor-pointer tabular-nums ${
+                theme === 'kitty'
+                  ? 'bg-pink-500 hover:bg-pink-600 text-white'
+                  : theme === 'light'
+                  ? 'bg-[#181215] hover:bg-[#2b2026] text-white'
+                  : 'bg-[#f6f2f4] hover:bg-white text-[#150f15]'
+              }`}
             >
               Mostrar todas las imágenes ({assets.length})
             </button>
@@ -542,7 +531,7 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
             {visibleAssets.map((asset, index) => {
               const globalIndex = ((currentPage - 1) * PAGE_SIZE) + index;
               const isImage = asset.type === 'image';
-              const pageInfo = asset.pageOrSlide ? `Pág. / Diapositiva ${asset.pageOrSlide}` : `Elemento #${globalIndex + 1}`;
+              const pageInfo = asset.pageOrSlide ? `Pág. / Diap. ${asset.pageOrSlide}` : `Elemento #${globalIndex + 1}`;
               const isAssetLoading = loadingAssetIds.has(asset.id);
               const classInfo = classificationMap.get(asset.id);
               const isDec = asset.isDecorative === true || classInfo?.isDecorative === true;
@@ -557,19 +546,21 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
                       loadSingleAsset(asset.id);
                     }
                   }}
-                  className={`group relative border rounded-2xl overflow-hidden transition-[transform,border-color,box-shadow] duration-200 cursor-pointer flex flex-col hover:scale-[1.015] active:scale-[0.985] ${
+                  className={`group relative border rounded-2xl overflow-hidden transition-[transform,border-color,box-shadow] duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer flex flex-col hover:-translate-y-0.5 active:scale-[0.985] apple-glass-panel ${
                     theme === 'dark'
-                      ? 'bg-[#0e0b16]/95 border-white/[0.08] hover:border-white/25 hover:shadow-2xl'
-                      : 'thea-glass-card thea-glass-pill-hover text-zinc-950'
+                      ? 'hover:border-white/[0.22]'
+                      : theme === 'kitty'
+                      ? 'hover:border-pink-300'
+                      : 'hover:border-[#d5c8c2]'
                   }`}
                 >
-                  {/* Image Box - Pure White Background in all themes */}
-                  <div className="relative aspect-video overflow-hidden flex items-center justify-center p-2 border-b bg-white border-slate-200">
+                  {/* Image Box - Pure White Background in all themes (never deform image on hover) */}
+                  <div className="relative aspect-video overflow-hidden flex items-center justify-center p-2 border-b bg-white border-black/5">
                     {asset.dataUrl ? (
                       <img
                         src={asset.dataUrl}
                         alt={asset.caption || 'Figura del documento'}
-                        className="w-full h-full object-contain rounded-lg group-hover:scale-105 transition-transform duration-300 bg-white"
+                        className="w-full h-full object-contain rounded-lg bg-white"
                         loading="lazy"
                       />
                     ) : isAssetLoading ? (

@@ -2,10 +2,10 @@ import React, { useState, useRef, useCallback, useEffect } from 'react';
 import type { StudyKit, Flashcard } from '../types';
 import { authService } from '../services/authService';
 import { googleDriveService } from '../services/googleDriveService';
-import { Loader2, CheckCircle2 } from 'lucide-react';
-import { GeminiIcon } from './GeminiIcon';
+import { Loader2, CheckCircle2, Plus } from 'lucide-react';
 import { generateAdditionalAIFlashcards } from '../services/aiService';
 import { useTheme } from '../services/themeService';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 // Subcomponents
 import { FlashcardsListView } from './flashcards/FlashcardsListView';
@@ -398,116 +398,52 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     <div className="w-full max-w-5xl mx-auto px-3 sm:px-6 py-2 sm:py-3 pb-8 md:pb-6 flex-1 flex flex-col animate-fadeIn">
       <h1 className="sr-only">{kit.title} — Flashcards y Repaso Activo</h1>
       {/* Top Navigation Tabs Header */}
-      <div className={`flex items-center justify-between mb-4 pb-2 border-b ${
+      <div className={`flex items-center justify-between gap-3 mb-4 pb-3 border-b ${
         theme === 'kitty'
           ? 'border-pink-200/70'
           : theme === 'light'
-          ? 'border-slate-200'
+          ? 'border-[#eae3df]'
           : 'border-white/[0.08]'
       }`}>
-        {/* Pills Toggle: Lista | Mazo | Juegos */}
-        <div className={`inline-flex items-center gap-1.5 p-1 rounded-full ${
-          theme === 'kitty'
-            ? 'bg-pink-100/70 border border-pink-200/90 shadow-xs'
-            : theme === 'light'
-            ? 'bg-slate-100 border border-slate-200 shadow-xs'
-            : 'bg-white/[0.04] border border-white/[0.1]'
-        }`}>
-          <button
-            type="button"
-            onClick={() => {
-              gameAudio.playTap();
-              setActiveTab('lista');
-              setActiveGame(null);
-            }}
-            className={`px-5 py-1.5 rounded-full text-xs font-bold transition-all duration-150 cursor-pointer ${
-              activeTab === 'lista'
-                ? theme === 'kitty'
-                  ? 'bg-white text-pink-900 border border-pink-300 shadow-sm'
-                  : theme === 'light'
-                  ? 'bg-white text-slate-900 border border-slate-300 shadow-sm'
-                  : 'bg-transparent text-white border border-white/80 shadow-sm'
-                : theme === 'kitty'
-                ? 'text-pink-700/80 hover:text-pink-950'
-                : theme === 'light'
-                ? 'text-slate-600 hover:text-slate-900'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Lista
-          </button>
+        {/* Segmented Control animado: Lista | Mazo | Juegos */}
+        <SegmentedControl<MainTab>
+          ariaLabel="Vistas de flashcards"
+          size="sm"
+          value={activeTab}
+          onChange={(tab) => {
+            gameAudio.playTap();
+            setActiveTab(tab);
+            setActiveGame(null);
+          }}
+          options={[
+            { value: 'lista', label: 'Lista' },
+            { value: 'mazo', label: 'Mazo' },
+            { value: 'juegos', label: 'Juegos' },
+          ]}
+        />
 
-          <button
-            type="button"
-            onClick={() => {
-              gameAudio.playTap();
-              setActiveTab('mazo');
-              setActiveGame(null);
-            }}
-            className={`px-5 py-1.5 rounded-full text-xs font-bold transition-all duration-150 cursor-pointer ${
-              activeTab === 'mazo'
-                ? theme === 'kitty'
-                  ? 'bg-white text-pink-900 border border-pink-300 shadow-sm'
-                  : theme === 'light'
-                  ? 'bg-white text-slate-900 border border-slate-300 shadow-sm'
-                  : 'bg-transparent text-white border border-white/80 shadow-sm'
-                : theme === 'kitty'
-                ? 'text-pink-700/80 hover:text-pink-950'
-                : theme === 'light'
-                ? 'text-slate-600 hover:text-slate-900'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Mazo
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              gameAudio.playTap();
-              setActiveTab('juegos');
-              setActiveGame(null);
-            }}
-            className={`px-5 py-1.5 rounded-full text-xs font-bold transition-all duration-150 cursor-pointer ${
-              activeTab === 'juegos'
-                ? theme === 'kitty'
-                  ? 'bg-white text-pink-900 border border-pink-300 shadow-sm'
-                  : theme === 'light'
-                  ? 'bg-white text-slate-900 border border-slate-300 shadow-sm'
-                  : 'bg-transparent text-white border border-white/80 shadow-sm'
-                : theme === 'kitty'
-                ? 'text-pink-700/80 hover:text-pink-950'
-                : theme === 'light'
-                ? 'text-slate-600 hover:text-slate-900'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Juegos
-          </button>
-        </div>
-
-        {/* Generate more with IA button */}
+        {/* Generate more with IA button — cápsula Apple glass sobria (sin chispas degradadas ni glow) */}
         <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={handleAddMoreFlashcards}
             disabled={isGeneratingMore}
-            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-sm active-press ${
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border text-xs font-medium transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] disabled:opacity-50 ${
               theme === 'kitty'
-                ? 'bg-pink-100 hover:bg-pink-200/80 border border-pink-300 text-pink-700 hover:text-pink-900 shadow-xs'
+                ? 'bg-pink-100/90 hover:bg-pink-200/80 border-pink-300 text-pink-800 hover:text-pink-950'
                 : theme === 'light'
-                ? 'bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 hover:text-slate-950 shadow-xs'
-                : 'bg-purple-600/30 hover:bg-purple-600/50 border border-purple-500/40 text-purple-200 hover:text-white'
+                ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#181215]'
+                : 'bg-white/[0.07] hover:bg-white/[0.12] border-white/[0.11] text-[#f6f2f4]'
             }`}
           >
             {isGeneratingMore ? (
               <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
                 <span>Generando...</span>
               </>
             ) : (
               <>
-                <GeminiIcon className="w-3.5 h-3.5" variant="gradient" />
+                <Plus className="w-3.5 h-3.5 opacity-80" strokeWidth={1.5} />
                 <span>+ 10 con IA</span>
               </>
             )}
@@ -518,12 +454,12 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
       {/* Floating Status Notification */}
       {statusNotification && (
         <div className="fixed bottom-6 right-6 z-50 animate-fadeIn">
-          <div className={`px-4 py-3 rounded-2xl border shadow-2xl text-xs font-bold flex items-center gap-2 ${
+          <div className={`px-4 py-3 rounded-2xl border shadow-2xl text-xs font-semibold flex items-center gap-2 ${
             theme === 'kitty'
               ? 'bg-white border-pink-300 text-pink-950 shadow-pink-200/50'
               : theme === 'light'
-              ? 'bg-white border-slate-300 text-slate-900'
-              : 'bg-[#1f1542] border-purple-400/50 text-white'
+              ? 'bg-white border-[#eae3df] text-[#181215]'
+              : 'bg-[#1d141c]/95 border-white/[0.12] text-[#f6f2f4]'
           }`}>
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
             <span>{statusNotification}</span>

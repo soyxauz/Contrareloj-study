@@ -45,12 +45,12 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
           Haz clic en un concepto numerado de la izquierda y luego en su definición correspondiente a la derecha:
         </p>
         {matchingChecked && (
-          <span className={`text-xs font-bold px-3 py-1 rounded-full border shadow-xs ${
+          <span className={`text-xs font-semibold px-3 py-1 rounded-full border ${
             theme === 'kitty'
               ? 'bg-pink-100 text-pink-700 border-pink-300'
               : theme === 'light'
-              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-              : 'text-violet-300 bg-violet-950/70 border-violet-500/40'
+              ? 'bg-[#f3ece8] text-[#181215] border-[#eae3df]'
+              : 'text-[#f6f2f4] bg-white/[0.06] border-white/[0.10]'
           }`}>
             Solución: {correctMatchingFormula}
           </span>
@@ -61,8 +61,8 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
         {/* Left Column: Terms */}
         <div className="space-y-2 w-full max-w-full min-w-0">
           <div className="flex items-center justify-between px-1">
-            <span className={`text-xs font-bold uppercase tracking-wider block ${
-              theme === 'kitty' ? 'text-pink-700 font-black' : theme === 'light' ? 'text-indigo-700 font-black' : 'text-violet-300'
+            <span className={`text-xs font-semibold uppercase tracking-wider block ${
+              theme === 'kitty' ? 'text-pink-700' : theme === 'light' ? 'text-[#64595e]' : 'text-[#a89ca4]'
             }`}>
               Conceptos ({matchingPairs.length})
             </span>
@@ -95,18 +95,18 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                   : 'border-2 border-rose-400 bg-rose-50 text-rose-950 shadow-xs animate-cardError';
               }
             } else if (theme === 'light') {
-              borderStyles = 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 text-slate-900 shadow-xs';
-              if (isActive) borderStyles = 'border-2 border-indigo-500 bg-indigo-50 ring-2 ring-indigo-200 shadow-md text-slate-900';
-              if (isPaired && !matchingChecked) borderStyles = 'border-2 border-indigo-200 bg-indigo-50/50 text-slate-900 shadow-xs';
+              borderStyles = 'border-[#eae3df] bg-white hover:border-[#d5c8c2] hover:bg-[#fdfaf9] text-[#181215] shadow-xs';
+              if (isActive) borderStyles = 'border-[#181215] bg-[#fdfaf9] ring-1 ring-[#181215]/25 shadow-sm text-[#181215]';
+              if (isPaired && !matchingChecked) borderStyles = 'border-[#be123c]/40 bg-rose-50/40 text-[#181215] shadow-xs';
               if (matchingChecked) {
                 borderStyles = isMatchCorrect
                   ? 'border-2 border-emerald-400 bg-emerald-50 text-emerald-950 shadow-xs animate-cardCorrect'
                   : 'border-2 border-rose-400 bg-rose-50 text-rose-950 shadow-xs animate-cardError';
               }
             } else {
-              borderStyles = 'border-[#881337]/40 bg-[#1e0711]/75 hover:border-[#be123c]/60 hover:bg-[#2c0b19]/90 text-slate-100';
-              if (isActive) borderStyles = 'border-violet-400 bg-violet-950/50 ring-2 ring-violet-500 shadow-md text-white';
-              if (isPaired && !matchingChecked) borderStyles = 'border-indigo-500/60 bg-indigo-950/30 text-white';
+              borderStyles = 'border-[rgba(255,228,234,0.09)] bg-[rgba(31,22,29,0.74)] hover:border-[rgba(255,228,234,0.20)] hover:bg-[rgba(42,30,39,0.88)] text-[#f6f2f4]';
+              if (isActive) borderStyles = 'border-[#f6f2f4]/50 bg-[#2b1f29] ring-1 ring-white/15 shadow-md text-[#f6f2f4]';
+              if (isPaired && !matchingChecked) borderStyles = 'border-[#e11d48]/40 bg-[#261922] text-[#f6f2f4]';
               if (matchingChecked) {
                 borderStyles = isMatchCorrect
                   ? 'border-emerald-500 bg-emerald-950/30 text-emerald-200 animate-cardCorrect'
@@ -120,20 +120,20 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                 type="button"
                 disabled={isAnswered}
                 onClick={() => onTermClick(pair.term)}
-                className={`w-full text-left p-3.5 rounded-2xl border transition-colors duration-150 active:scale-[0.985] flex items-center justify-between gap-3 cursor-pointer ${borderStyles}`}
+                className={`w-full text-left p-3.5 rounded-2xl border transition-[transform,colors,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] flex items-center justify-between gap-3 cursor-pointer ${borderStyles}`}
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <span className={`w-7 h-7 rounded-xl font-extrabold text-xs flex items-center justify-center shrink-0 border ${
+                  <span className={`w-6 h-6 rounded-full font-semibold text-[11px] tabular-nums flex items-center justify-center shrink-0 border ${
                     theme === 'kitty'
-                      ? 'bg-pink-100 text-pink-700 border-pink-300'
+                      ? 'bg-pink-50 text-pink-700 border-pink-200'
                       : theme === 'light'
-                      ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                      : 'bg-violet-600/30 border-violet-500/40 text-violet-200'
+                      ? 'bg-[#f3ece8] text-[#64595e] border-[#eae3df]'
+                      : 'bg-white/[0.07] border-white/[0.10] text-[#a89ca4]'
                   }`}>
                     {leftNum}
                   </span>
-                  <span className={`font-semibold text-[15px] truncate sm:text-wrap leading-snug ${
-                    theme === 'kitty' ? 'text-pink-950 font-bold' : theme === 'light' ? 'text-slate-900 font-bold' : 'text-white'
+                  <span className={`font-semibold text-[14px] truncate sm:text-wrap leading-snug ${
+                    theme === 'kitty' ? 'text-pink-950' : theme === 'light' ? 'text-[#181215]' : 'text-[#f6f2f4]'
                   }`}>
                     <FormattedText text={pair.term} inlineOnly={true} />
                   </span>
@@ -141,12 +141,12 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
 
                 <div className="shrink-0 flex items-center gap-1.5">
                   {!matchingChecked && isPaired && pairedRightNum && (
-                    <span className={`text-[11px] font-bold px-2.5 py-1 rounded-full border shadow-xs ${
+                    <span className={`text-[11px] font-medium px-2.5 py-0.5 rounded-full border tabular-nums ${
                       theme === 'kitty'
-                        ? 'bg-pink-200 text-pink-900 border-pink-300'
+                        ? 'bg-pink-100 text-pink-800 border-pink-300'
                         : theme === 'light'
-                        ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
-                        : 'bg-indigo-500/30 text-indigo-200 border-indigo-400/40'
+                        ? 'bg-[#f3ece8] text-[#181215] border-[#eae3df]'
+                        : 'bg-white/[0.08] text-[#f6f2f4] border-white/[0.12]'
                     }`}>
                       Unido con [{pairedRightNum}]
                     </span>
@@ -182,8 +182,8 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
         {/* Right Column: Definitions */}
         <div className="space-y-3 w-full max-w-full min-w-0">
           <div className="flex items-center justify-between px-1">
-            <span className={`text-xs font-bold uppercase tracking-wider block ${
-              theme === 'kitty' ? 'text-pink-700 font-black' : theme === 'light' ? 'text-purple-700 font-black' : 'text-purple-300'
+            <span className={`text-xs font-semibold uppercase tracking-wider block ${
+              theme === 'kitty' ? 'text-pink-700' : theme === 'light' ? 'text-[#64595e]' : 'text-[#a89ca4]'
             }`}>
               Definiciones / Roles ({shuffledDefinitions.length})
             </span>
@@ -220,16 +220,16 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                   : 'border-2 border-rose-400 bg-rose-50 text-rose-950 shadow-xs animate-cardError';
               }
             } else if (theme === 'light') {
-              borderStyles = 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 text-slate-900 shadow-xs';
-              if (pairedTerm && !matchingChecked) borderStyles = 'border-2 border-purple-200 bg-purple-50/50 text-slate-900 shadow-xs';
+              borderStyles = 'border-[#eae3df] bg-white hover:border-[#d5c8c2] hover:bg-[#fdfaf9] text-[#181215] shadow-xs';
+              if (pairedTerm && !matchingChecked) borderStyles = 'border-[#be123c]/40 bg-rose-50/40 text-[#181215] shadow-xs';
               if (matchingChecked) {
                 borderStyles = isMatchCorrect
                   ? 'border-2 border-emerald-400 bg-emerald-50 text-emerald-950 shadow-xs animate-cardCorrect'
                   : 'border-2 border-rose-400 bg-rose-50 text-rose-950 shadow-xs animate-cardError';
               }
             } else {
-              borderStyles = 'border-[#881337]/40 bg-[#1e0711]/75 hover:border-[#be123c]/60 hover:bg-[#2c0b19]/90 text-slate-100';
-              if (pairedTerm && !matchingChecked) borderStyles = 'border-indigo-500/60 bg-indigo-950/30 text-white';
+              borderStyles = 'border-[rgba(255,228,234,0.09)] bg-[rgba(31,22,29,0.74)] hover:border-[rgba(255,228,234,0.20)] hover:bg-[rgba(42,30,39,0.88)] text-[#f6f2f4]';
+              if (pairedTerm && !matchingChecked) borderStyles = 'border-[#e11d48]/40 bg-[#261922] text-[#f6f2f4]';
               if (matchingChecked) {
                 borderStyles = isMatchCorrect
                   ? 'border-emerald-500 bg-emerald-950/30 text-emerald-200 animate-cardCorrect'
@@ -243,20 +243,20 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                 type="button"
                 disabled={isAnswered}
                 onClick={() => onDefClick(def)}
-                className={`w-full text-left p-3.5 rounded-2xl border transition-colors duration-150 active:scale-[0.985] flex items-start justify-between gap-3 cursor-pointer ${borderStyles}`}
+                className={`w-full text-left p-3.5 rounded-2xl border transition-[transform,colors,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] flex items-start justify-between gap-3 cursor-pointer ${borderStyles}`}
               >
                 <div className="flex items-start gap-3 min-w-0">
-                  <span className={`w-7 h-7 rounded-xl font-extrabold text-xs flex items-center justify-center shrink-0 mt-0.5 border ${
+                  <span className={`w-6 h-6 rounded-full font-semibold text-[11px] tabular-nums flex items-center justify-center shrink-0 mt-0.5 border ${
                     theme === 'kitty'
-                      ? 'bg-pink-100 text-pink-700 border-pink-300'
+                      ? 'bg-pink-50 text-pink-700 border-pink-200'
                       : theme === 'light'
-                      ? 'bg-purple-50 text-purple-700 border-purple-200'
-                      : 'bg-purple-600/30 border-purple-500/40 text-purple-200'
+                      ? 'bg-[#f3ece8] text-[#64595e] border-[#eae3df]'
+                      : 'bg-white/[0.07] border-white/[0.10] text-[#a89ca4]'
                   }`}>
                     {rightNum}
                   </span>
                   <span className={`text-[13px] sm:text-sm leading-relaxed ${
-                    theme === 'kitty' ? 'text-pink-900 font-medium' : theme === 'light' ? 'text-slate-700 font-normal' : 'text-slate-200'
+                    theme === 'kitty' ? 'text-pink-950 font-medium' : theme === 'light' ? 'text-[#181215]/85' : 'text-[#f6f2f4]/90'
                   }`}>
                     <FormattedText text={displayDef} inlineOnly={true} />
                   </span>
@@ -264,12 +264,12 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
 
                 <div className="shrink-0 flex items-center gap-1.5">
                   {!matchingChecked && pairedLeftNum && (
-                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 shadow-xs ${
+                    <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full border shrink-0 tabular-nums ${
                       theme === 'kitty'
-                        ? 'bg-pink-200 text-pink-900 border-pink-300'
+                        ? 'bg-pink-100 text-pink-800 border-pink-300'
                         : theme === 'light'
-                        ? 'bg-purple-100 text-purple-800 border-purple-300'
-                        : 'bg-violet-600/40 text-violet-200 border-violet-400/30'
+                        ? 'bg-[#f3ece8] text-[#181215] border-[#eae3df]'
+                        : 'bg-white/[0.08] text-[#f6f2f4] border-white/[0.12]'
                     }`}>
                       Unido a [{pairedLeftNum}]
                     </span>
@@ -307,10 +307,12 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
           type="button"
           disabled={Object.keys(matchingPairsMap).length < (matchingPairs.length || 4)}
           onClick={onCheckMatching}
-          className={`w-full py-2.5 sm:py-3 rounded-xl disabled:opacity-40 text-white font-extrabold text-xs sm:text-sm shadow-md transition-transform duration-160 ease-out active:scale-[0.985] cursor-pointer ${
+          className={`w-full py-2.5 sm:py-3 rounded-full disabled:opacity-40 font-semibold text-xs sm:text-sm transition-[transform,background-color,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] cursor-pointer tabular-nums ${
             theme === 'kitty'
-              ? 'bg-gradient-to-r from-pink-500 to-rose-500 hover:from-pink-600 hover:to-rose-600 shadow-pink-300/40'
-              : 'bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 shadow-violet-900/30'
+              ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
+              : theme === 'light'
+              ? 'bg-[#181215] hover:bg-[#2b2026] text-white shadow-sm'
+              : 'bg-[#f6f2f4] hover:bg-white text-[#150f15] shadow-[inset_0_1px_0_rgba(255,255,255,0.65),0_4px_14px_rgba(0,0,0,0.35)]'
           }`}
         >
           Comprobar Emparejamientos ({Object.keys(matchingPairsMap).length}/{matchingPairs.length || 4})

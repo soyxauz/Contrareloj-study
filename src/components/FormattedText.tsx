@@ -375,10 +375,10 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
           }}
           className={`border-b-2 border-dotted cursor-pointer select-text transition-[border-color,color] duration-150 inline font-inherit ${
             theme === 'dark'
-              ? 'border-violet-300/80 hover:border-violet-200 text-inherit hover:text-white'
+              ? 'border-[#fb7185]/65 hover:border-[#fb7185] text-inherit hover:text-[#f6f2f4]'
               : theme === 'kitty'
               ? 'border-pink-500/80 hover:border-pink-600 text-inherit hover:text-pink-950'
-              : 'border-indigo-600/80 hover:border-indigo-700 text-inherit hover:text-slate-950'
+              : 'border-[#be123c]/65 hover:border-[#be123c] text-inherit hover:text-[#181215]'
           }`}
           title={`Definición de "${concept.term}" (clic para ver)`}
         >
@@ -530,7 +530,13 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
               href={validatedHref}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-violet-400 underline underline-offset-2 hover:text-violet-300 transition-colors"
+              className={`underline underline-offset-2 transition-colors ${
+                theme === 'kitty'
+                  ? 'text-pink-600 hover:text-pink-700'
+                  : theme === 'light'
+                  ? 'text-[#be123c] hover:text-[#e11d48]'
+                  : 'text-[#fb7185] hover:text-[#fda4af]'
+              }`}
             >
               {linkMatch[1]}
             </a>
@@ -606,8 +612,8 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
             <li key={idx} className={`flex items-start gap-2.5 text-xs sm:text-sm leading-relaxed ${
               theme === 'dark' ? 'text-slate-300' : 'text-zinc-800'
             }`}>
-              <span className={`w-1.5 h-1.5 rounded-full mt-2 shrink-0 shadow-xs ${
-                theme === 'light' ? 'bg-indigo-600' : theme === 'kitty' ? 'bg-pink-500' : 'bg-violet-400'
+              <span className={`w-1.5 h-1.5 rounded-full mt-2 shrink-0 ${
+                theme === 'light' ? 'bg-[#be123c]/75' : theme === 'kitty' ? 'bg-pink-500' : 'bg-[#e11d48]/80'
               }`} />
               <span className="flex-1 min-w-0">{renderInline(item)}</span>
             </li>
@@ -755,12 +761,12 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
         blocks.push(
           <div
             key={`table-block-${i}`}
-            className={`my-5 overflow-hidden rounded-2xl border shadow-md transition-colors ${
+            className={`my-5 overflow-hidden rounded-2xl border transition-colors ${
               theme === 'light'
-                ? 'bg-white border-slate-200 shadow-slate-200/60'
+                ? 'bg-white border-[#eae3df] shadow-[0_2px_10px_-4px_rgba(24,18,21,0.06)]'
                 : theme === 'kitty'
-                ? 'bg-white border-pink-200 shadow-pink-100/60'
-                : 'bg-slate-950/85 border-thea-border/80 shadow-xl'
+                ? 'bg-white border-pink-200 shadow-[0_2px_10px_-4px_rgba(236,72,153,0.08)]'
+                : 'bg-[#150f15] border-white/[0.08] shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_6px_20px_-8px_rgba(0,0,0,0.45)]'
             }`}
           >
             <div className="overflow-x-auto">
@@ -768,21 +774,21 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
                 {headers.length > 0 && (
                   <thead className={`border-b transition-colors ${
                     theme === 'light'
-                      ? 'bg-slate-100/95 border-slate-200 text-slate-900'
+                      ? 'bg-[#f6f1ef] border-[#eae3df] text-[#181215]'
                       : theme === 'kitty'
-                      ? 'bg-pink-100/85 border-pink-200 text-pink-950'
-                      : 'bg-gradient-to-r from-violet-950/70 via-slate-900/90 to-indigo-950/60 border-thea-border text-violet-300'
+                      ? 'bg-pink-50 border-pink-200 text-pink-950'
+                      : 'bg-[#1d141c] border-white/[0.08] text-[#f6f2f4]'
                   }`}>
                     <tr>
                       {headers.map((h, colIdx) => (
                         <th
                           key={`th-${i}-${colIdx}`}
-                          className={`px-4 py-3.5 font-bold uppercase tracking-wider text-[11px] sm:text-xs border-r last:border-r-0 ${
+                          className={`px-4 py-3 font-semibold uppercase tracking-wider text-[11px] border-r last:border-r-0 ${
                             theme === 'light'
-                              ? 'border-slate-200 text-slate-800 font-extrabold'
+                              ? 'border-[#eae3df] text-[#181215]'
                               : theme === 'kitty'
-                              ? 'border-pink-200 text-pink-900 font-extrabold'
-                              : 'border-thea-border/30 text-violet-300 font-bold'
+                              ? 'border-pink-200 text-pink-950'
+                              : 'border-white/[0.06] text-[#f6f2f4]'
                           } ${alignments[colIdx] || 'text-left'}`}
                         >
                           {renderInline(h, `th-${i}-${colIdx}`, false)}
@@ -793,20 +799,20 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
                 )}
                 <tbody className={`divide-y transition-colors ${
                   theme === 'light'
-                    ? 'divide-slate-200/80'
+                    ? 'divide-[#eae3df]/80'
                     : theme === 'kitty'
                     ? 'divide-pink-100'
-                    : 'divide-thea-border/30'
+                    : 'divide-white/[0.06]'
                 }`}>
                   {rows.map((row, rIdx) => (
                     <tr
                       key={`tr-${i}-${rIdx}`}
                       className={`transition-colors ${
                         theme === 'light'
-                          ? 'odd:bg-slate-50/70 hover:bg-slate-100/80'
+                          ? 'odd:bg-[#fbf8f6]/70 hover:bg-[#f6f1ef]'
                           : theme === 'kitty'
-                          ? 'odd:bg-pink-50/40 hover:bg-pink-100/60'
-                          : 'odd:bg-slate-900/30 hover:bg-violet-500/10'
+                          ? 'odd:bg-pink-50/40 hover:bg-pink-50/80'
+                          : 'odd:bg-white/[0.015] hover:bg-white/[0.04]'
                       }`}
                     >
                       {row.map((cell, cIdx) => (
@@ -814,10 +820,10 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
                           key={`td-${i}-${rIdx}-${cIdx}`}
                           className={`px-4 py-3 leading-relaxed border-r last:border-r-0 ${
                             theme === 'light'
-                              ? 'text-zinc-900 font-medium border-slate-200/70'
+                              ? 'text-[#181215]/90 border-[#eae3df]/70'
                               : theme === 'kitty'
-                              ? 'text-zinc-900 font-medium border-pink-100'
-                              : 'text-slate-200 border-thea-border/20'
+                              ? 'text-pink-950/90 border-pink-100'
+                              : 'text-[#d8ced4] border-white/[0.05]'
                           } ${alignments[cIdx] || 'text-left'}`}
                         >
                           {renderInline(cell)}
@@ -857,12 +863,12 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       blocks.push(
         <div
           key={`math-multiline-${i}`}
-          className={`my-3 p-3.5 sm:p-4 rounded-2xl border overflow-x-auto text-center shadow-xs transition-colors ${
+          className={`my-3 p-3.5 sm:p-4 rounded-2xl border overflow-x-auto text-center transition-colors ${
             theme === 'light'
-              ? 'bg-slate-50 border-slate-200 text-zinc-900'
+              ? 'bg-[#fbf8f6] border-[#eae3df] text-[#181215]'
               : theme === 'kitty'
-              ? 'bg-pink-50/60 border-pink-200 text-zinc-900'
-              : 'bg-gradient-to-r from-violet-950/40 via-thea-surface to-indigo-950/30 border-violet-500/30 text-slate-100'
+              ? 'bg-pink-50/70 border-pink-200 text-pink-950'
+              : 'bg-[#1a1219] border-white/[0.09] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
           }`}
         >
           <div
@@ -898,10 +904,10 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
             key={`flow-block-${i}`}
             className={`my-3.5 p-3.5 sm:p-4 rounded-2xl border transition-colors ${
               theme === 'light'
-                ? 'bg-slate-50 border-slate-200/90 text-zinc-900'
+                ? 'bg-[#fbf8f6] border-[#eae3df] text-[#181215]'
                 : theme === 'kitty'
-                ? 'bg-pink-50/70 border-pink-200/90 text-pink-950'
-                : 'bg-white/[0.025] border-white/[0.08] text-slate-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                ? 'bg-pink-50/70 border-pink-200 text-pink-950'
+                : 'bg-[#1a1219] border-white/[0.09] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
             }`}
           >
             <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-2.5">
@@ -910,10 +916,10 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
                   <span
                     className={`px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-semibold leading-snug text-center border max-w-full ${
                       theme === 'light'
-                        ? 'bg-white border-slate-200 text-slate-900 shadow-sm'
+                        ? 'bg-white border-[#eae3df] text-[#181215] shadow-xs'
                         : theme === 'kitty'
-                        ? 'bg-white/90 border-pink-200 text-pink-950 shadow-sm'
-                        : 'bg-violet-500/10 border-violet-400/25 text-slate-100'
+                        ? 'bg-white/95 border-pink-200 text-pink-950 shadow-xs'
+                        : 'bg-white/[0.06] border-white/[0.10] text-[#f6f2f4]'
                     }`}
                   >
                     {step.node}
@@ -924,10 +930,10 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
                         <span
                           className={`text-[10px] font-medium leading-none mb-0.5 text-center max-w-[140px] ${
                             theme === 'light'
-                              ? 'text-indigo-600'
+                              ? 'text-[#64595e]'
                               : theme === 'kitty'
                               ? 'text-pink-600'
-                              : 'text-violet-300/90'
+                              : 'text-[#a89ca4]'
                           }`}
                         >
                           {step.label}
@@ -959,12 +965,12 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       blocks.push(
         <div
           key={`math-block-${i}`}
-          className={`my-3 p-3.5 sm:p-4 rounded-2xl border overflow-x-auto text-center shadow-sm transition-colors ${
+          className={`my-3 p-3.5 sm:p-4 rounded-2xl border overflow-x-auto text-center transition-colors ${
             theme === 'light'
-              ? 'bg-slate-50 border-slate-200 text-zinc-900'
+              ? 'bg-[#fbf8f6] border-[#eae3df] text-[#181215]'
               : theme === 'kitty'
-              ? 'bg-pink-50/60 border-pink-200 text-zinc-900'
-              : 'bg-gradient-to-r from-violet-950/40 via-thea-surface to-indigo-950/30 border-violet-500/30 text-slate-100'
+              ? 'bg-pink-50/70 border-pink-200 text-pink-950'
+              : 'bg-[#1a1219] border-white/[0.09] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
           }`}
         >
           <div
@@ -978,14 +984,14 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       continue;
     }
 
-    // Encabezados H1 a H4 sin sintaxis # (desactivando glosario para mantener títulos limpios e intactos)
+    // Encabezados H1 a H4 sin sintaxis # (Apple Books editorial — desactivando glosario para mantener títulos limpios)
     if (trimmed.startsWith('# ')) {
       if (currentList) flushList(`list-${i}`);
       blocks.push(
         <h1
           key={`h1-${i}`}
-          className={`block text-xl sm:text-2xl font-black mt-5 mb-2.5 tracking-tight ${
-            theme === 'light' ? 'text-zinc-950' : theme === 'kitty' ? 'text-pink-600' : 'text-amber-300'
+          className={`block text-xl sm:text-2xl font-bold mt-6 mb-2.5 tracking-[-0.025em] leading-[1.25] ${
+            theme === 'light' ? 'text-[#181215]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#f6f2f4]'
           }`}
         >
           {renderInline(cleanHeadingDisplayText(trimmed.replace(/^#\s+/, '')), `h1-${i}`, false)}
@@ -999,12 +1005,12 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       blocks.push(
         <h2
           key={`h2-${i}`}
-          className={`block text-lg sm:text-xl font-extrabold mt-4 mb-2 tracking-tight border-b pb-1 ${
+          className={`block text-lg sm:text-xl font-semibold mt-5 mb-2 tracking-[-0.02em] border-b pb-1.5 ${
             theme === 'light'
-              ? 'text-zinc-950 border-slate-200'
+              ? 'text-[#181215] border-[#eae3df]'
               : theme === 'kitty'
-              ? 'text-pink-600 border-pink-200'
-              : 'text-violet-300 border-thea-border/40'
+              ? 'text-pink-900 border-pink-200'
+              : 'text-[#f6f2f4]/95 border-white/[0.08]'
           }`}
         >
           {renderInline(cleanHeadingDisplayText(trimmed.replace(/^##\s+/, '')), `h2-${i}`, false)}
@@ -1018,8 +1024,8 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       blocks.push(
         <h3
           key={`h3-${i}`}
-          className={`block text-base sm:text-lg font-bold mt-3.5 mb-1.5 ${
-            theme === 'dark' ? 'text-white' : 'text-zinc-900 font-extrabold'
+          className={`block text-base sm:text-[17px] font-semibold mt-4 mb-1.5 tracking-[-0.015em] ${
+            theme === 'dark' ? 'text-[#d8ced4]' : theme === 'kitty' ? 'text-pink-800' : 'text-[#3b2f35]'
           }`}
         >
           {renderInline(cleanHeadingDisplayText(trimmed.replace(/^###\s+/, '')), `h3-${i}`, false)}
@@ -1033,8 +1039,8 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       blocks.push(
         <h4
           key={`h4-${i}`}
-          className={`block text-sm sm:text-base font-semibold mt-3 mb-1 ${
-            theme === 'dark' ? 'text-slate-200' : 'text-zinc-800 font-bold'
+          className={`block text-sm sm:text-[15px] font-semibold mt-3 mb-1 ${
+            theme === 'dark' ? 'text-[#c4b8c0]' : theme === 'kitty' ? 'text-pink-800/90' : 'text-[#4e4047]'
           }`}
         >
           {renderInline(cleanHeadingDisplayText(trimmed.replace(/^####\s+/, '')), `h4-${i}`, false)}

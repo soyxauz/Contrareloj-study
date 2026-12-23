@@ -33,17 +33,17 @@ export const MultiSelectRenderer: React.FC<MultiSelectRendererProps> = ({
           const isCorrect = safeCorrectIndices.includes(idx);
 
           let optionStyles = theme === 'light'
-            ? 'thea-glass-pill thea-glass-pill-hover border text-zinc-950 hover:-translate-y-0.5'
+            ? 'bg-white hover:bg-[#fdfaf9] border-[#eae3df] hover:border-[#d5c8c2] text-[#181215] shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_6px_rgba(24,18,21,0.04)] hover:-translate-y-0.5'
             : theme === 'kitty'
-            ? 'thea-glass-pill thea-glass-pill-hover border text-zinc-950 hover:-translate-y-0.5'
-            : 'border-[#881337]/40 bg-[#1e0711]/75 hover:bg-[#2c0b19]/90 hover:border-[#be123c]/60 text-slate-100 shadow-md shadow-[#28030d]/30 hover:-translate-y-0.5';
+            ? 'bg-white hover:bg-pink-50/60 border-pink-200 hover:border-pink-300 text-pink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_8px_rgba(236,72,153,0.08)] hover:-translate-y-0.5'
+            : 'border-[rgba(255,228,234,0.09)] bg-[rgba(31,22,29,0.74)] hover:bg-[rgba(42,30,39,0.88)] hover:border-[rgba(255,228,234,0.20)] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_16px_-4px_rgba(0,0,0,0.38)] hover:-translate-y-0.5';
 
           if (isSelected && !isAnswered) {
             optionStyles = theme === 'light'
-              ? 'border-zinc-900 bg-white/95 text-zinc-950 ring-2 ring-zinc-900 shadow-md'
+              ? 'border-[#181215] bg-white text-[#181215] ring-1 ring-[#181215]/25 shadow-sm'
               : theme === 'kitty'
-              ? 'border-pink-500 bg-pink-50/90 text-pink-950 ring-2 ring-pink-500 shadow-md'
-              : 'border-[#be123c]/70 bg-[#3d0e23]/90 text-white shadow-lg shadow-[#4c0519]/40 ring-1 ring-[#be123c]/50';
+              ? 'border-pink-500 bg-pink-50/90 text-pink-950 ring-1 ring-pink-400/50 shadow-sm'
+              : 'border-[#f6f2f4]/50 bg-[#2b1f29] text-[#f6f2f4] ring-1 ring-white/15 shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_6px_18px_-4px_rgba(0,0,0,0.45)]';
           }
           if (isAnswered) {
             if (isCorrect && isSelected) {
@@ -60,10 +60,10 @@ export const MultiSelectRenderer: React.FC<MultiSelectRendererProps> = ({
                 : 'border-amber-500 bg-amber-50 text-amber-950 ring-1 ring-amber-500/30';
             } else {
               optionStyles = theme === 'light'
-                ? 'border-slate-200 bg-slate-100/50 text-slate-400 opacity-40'
+                ? 'border-[#eae3df]/70 bg-[#f6f1ef]/60 text-[#64595e]/60 opacity-45'
                 : theme === 'kitty'
-                ? 'border-pink-100 bg-pink-50/30 text-pink-300 opacity-40'
-                : 'border border-[#4c0519]/30 bg-[#14040b]/40 text-slate-500 opacity-40';
+                ? 'border-pink-100 bg-pink-50/30 text-pink-300 opacity-45'
+                : 'border-white/[0.05] bg-white/[0.02] text-[#a89ca4]/60 opacity-40';
             }
           }
 
@@ -74,13 +74,13 @@ export const MultiSelectRenderer: React.FC<MultiSelectRendererProps> = ({
               disabled={isAnswered}
               style={{ animationDelay: `${idx * 30}ms` }}
               onClick={() => onToggleIndex(idx)}
-              className={`animate-stagger-item active-press w-full text-left p-2.5 sm:p-3 rounded-xl border min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-150 ease-out flex items-center justify-between cursor-pointer ${optionStyles}`}
+              className={`animate-stagger-item active-press w-full text-left p-3 sm:p-3.5 rounded-2xl border min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex items-center justify-between cursor-pointer ${optionStyles}`}
             >
               <div className="flex items-center gap-2.5 sm:gap-3 flex-1 min-w-0">
                 <div className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
                   isSelected
-                    ? (theme === 'dark' ? 'bg-white border-white text-zinc-950 font-bold shadow-sm' : theme === 'kitty' ? 'bg-pink-500 border-pink-500 text-white font-bold' : 'bg-zinc-900 border-zinc-900 text-white font-bold')
-                    : (theme === 'dark' ? 'border-white/20 bg-white/[0.04]' : theme === 'kitty' ? 'border-pink-300 bg-pink-50/50' : 'border-slate-300 bg-slate-100')
+                    ? (theme === 'dark' ? 'bg-[#f6f2f4] border-[#f6f2f4] text-[#150f15] font-bold shadow-sm' : theme === 'kitty' ? 'bg-pink-500 border-pink-500 text-white font-bold' : 'bg-[#181215] border-[#181215] text-white font-bold')
+                    : (theme === 'dark' ? 'border-white/20 bg-white/[0.04]' : theme === 'kitty' ? 'border-pink-300 bg-pink-50/50' : 'border-[#d5c8c2] bg-[#f3ece8]')
                 }`}>
                   {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
                 </div>
@@ -105,12 +105,12 @@ export const MultiSelectRenderer: React.FC<MultiSelectRendererProps> = ({
           type="button"
           disabled={selectedMultiIndices.length === 0}
           onClick={onCheckSelection}
-          className={`active-press w-full py-2.5 sm:py-3 rounded-xl font-bold text-xs sm:text-sm shadow-md transition-[transform,background-color] duration-150 cursor-pointer tabular-nums disabled:opacity-40 ${
+          className={`active-press w-full py-2.5 sm:py-3 rounded-full font-semibold text-xs sm:text-sm transition-[transform,background-color,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer tabular-nums disabled:opacity-40 ${
             theme === 'dark'
-              ? 'bg-white hover:bg-zinc-200 text-zinc-950 glass-specular'
+              ? 'bg-[#f6f2f4] hover:bg-white text-[#150f15] shadow-[inset_0_1px_0_rgba(255,255,255,0.65),0_4px_14px_rgba(0,0,0,0.35)]'
               : theme === 'kitty'
-              ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-pink-500/25'
-              : 'bg-zinc-900 hover:bg-zinc-800 text-white shadow-sm'
+              ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
+              : 'bg-[#181215] hover:bg-[#2b2026] text-white shadow-sm'
           }`}
         >
           Comprobar Selección ({selectedMultiIndices.length} seleccionada{selectedMultiIndices.length !== 1 ? 's' : ''})

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { safeImageSrc } from '../utils/urlSafety';
 import { exportStudyGuideToPdf } from '../utils/studyGuidePdfExporter';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 export const DEPTH_OPTIONS: Array<{
   id: StudyGuideDepth;
@@ -515,48 +516,105 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
 
   return (
     <div className="w-full max-w-5xl xl:max-w-6xl mx-auto px-4 sm:px-6 lg:px-10 py-4 sm:py-8 min-w-0 overflow-x-clip">
-      {/* Header & Tools */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 sm:gap-4 mb-5 sm:mb-6 pb-5 border-b border-thea-border w-full max-w-full min-w-0">
+      {/* Header & Tools — 1 sola fila compacta en desktop (Apple Editorial Glass) */}
+      <div
+        className={`flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-5 pb-4 border-b w-full max-w-full min-w-0 ${
+          theme === 'light' ? 'border-[#eae3df]' : theme === 'kitty' ? 'border-pink-200' : 'border-white/[0.08]'
+        }`}
+      >
         <div className="min-w-0">
           <div className="flex items-center gap-2 mb-1 flex-wrap">
             {currentKitState.studyGuideDepth === 'ultra' ? (
               <>
-                <span className="text-[11px] sm:text-xs uppercase font-extrabold px-2 py-0.5 rounded bg-violet-600 text-white shadow-xs">
+                <span
+                  className={`text-[10.5px] uppercase font-semibold px-2 py-0.5 rounded-full border tracking-wide ${
+                    theme === 'light'
+                      ? 'bg-[#f3ece8] border-[#eae3df] text-[#64595e]'
+                      : theme === 'kitty'
+                      ? 'bg-pink-100/80 border-pink-200 text-pink-700'
+                      : 'bg-white/[0.06] border-white/[0.10] text-[#a89ca4]'
+                  }`}
+                >
                   GUÍA ULTRA-EXHAUSTIVA (3X)
                 </span>
-                <span className="text-[11px] sm:text-xs text-zinc-400 font-medium">Sin límite de caracteres • Auto-generada</span>
+                <span
+                  className={`text-[11px] font-medium ${
+                    theme === 'light' ? 'text-[#64595e]/80' : theme === 'kitty' ? 'text-pink-700/70' : 'text-[#a89ca4]/80'
+                  }`}
+                >
+                  Sin límite de caracteres • Auto-generada
+                </span>
               </>
             ) : currentKitState.studyGuideDepth === 'complete' ? (
               <>
-                <span className="text-[11px] sm:text-xs uppercase font-bold text-zinc-300">
+                <span
+                  className={`text-[10.5px] uppercase font-semibold ${
+                    theme === 'light' ? 'text-[#64595e]' : theme === 'kitty' ? 'text-pink-700' : 'text-[#a89ca4]'
+                  }`}
+                >
                   GUÍA COMPLETA (2X)
                 </span>
-                <span className="text-[11px] sm:text-xs text-zinc-400 font-medium">Doble profundidad • Auto-generada</span>
+                <span
+                  className={`text-[11px] font-medium ${
+                    theme === 'light' ? 'text-[#64595e]/80' : theme === 'kitty' ? 'text-pink-700/70' : 'text-[#a89ca4]/80'
+                  }`}
+                >
+                  Doble profundidad • Auto-generada
+                </span>
               </>
             ) : currentKitState.studyGuideDepth === 'essential' ? (
               <>
-                <span className="text-[11px] sm:text-xs uppercase font-bold text-zinc-300">
+                <span
+                  className={`text-[10.5px] uppercase font-semibold ${
+                    theme === 'light' ? 'text-[#64595e]' : theme === 'kitty' ? 'text-pink-700' : 'text-[#a89ca4]'
+                  }`}
+                >
                   GUÍA ESENCIAL (1X)
                 </span>
-                <span className="text-[11px] sm:text-xs text-zinc-400 font-medium">Síntesis rápida • Auto-generada</span>
+                <span
+                  className={`text-[11px] font-medium ${
+                    theme === 'light' ? 'text-[#64595e]/80' : theme === 'kitty' ? 'text-pink-700/70' : 'text-[#a89ca4]/80'
+                  }`}
+                >
+                  Síntesis rápida • Auto-generada
+                </span>
               </>
             ) : (
               <>
-                <span className="text-[11px] sm:text-xs uppercase font-bold text-zinc-300">
+                <span
+                  className={`text-[10.5px] uppercase font-semibold ${
+                    theme === 'light' ? 'text-[#64595e]' : theme === 'kitty' ? 'text-pink-700' : 'text-[#a89ca4]'
+                  }`}
+                >
                   GUÍA ADAPTATIVA
                 </span>
-                <span className="text-[11px] sm:text-xs text-zinc-400 font-medium">Auto-generada y editable</span>
+                <span
+                  className={`text-[11px] font-medium ${
+                    theme === 'light' ? 'text-[#64595e]/80' : theme === 'kitty' ? 'text-pink-700/70' : 'text-[#a89ca4]/80'
+                  }`}
+                >
+                  Auto-generada y editable
+                </span>
               </>
             )}
           </div>
-          <h1 className="text-xl sm:text-2xl font-bold text-white flex items-center gap-2 tracking-tight">
-            <FileText className="w-5 h-5 sm:w-6 sm:h-6 text-zinc-400 shrink-0" />
+          <h1
+            className={`text-lg sm:text-xl font-bold flex items-center gap-2 tracking-[-0.02em] ${
+              theme === 'light' ? 'text-[#181215]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#f6f2f4]'
+            }`}
+          >
+            <FileText
+              strokeWidth={1.5}
+              className={`w-5 h-5 shrink-0 ${
+                theme === 'light' ? 'text-[#64595e]' : theme === 'kitty' ? 'text-pink-600' : 'text-[#a89ca4]'
+              }`}
+            />
             <span className="truncate">Guía de Estudio Inteligente</span>
           </h1>
         </div>
 
-        {/* Buttons */}
-        <div className="flex flex-wrap items-center gap-2 max-w-full min-w-0">
+        {/* Buttons — una sola fila horizontal en desktop */}
+        <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5 shrink-0 max-w-full min-w-0">
           {activeTab === 'guide' && (
             <>
               {/* Botón Exportar PDF vectorial (con opción de apéndice de figuras si existen) */}
@@ -580,12 +638,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                         void handleExportPdf(false);
                       }
                     }}
-                    className={`whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] disabled:opacity-50 ${
+                    className={`whitespace-nowrap flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full border text-xs font-medium transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] disabled:opacity-50 ${
                       theme === 'light'
-                        ? 'bg-white hover:bg-[#f4eeec] border-[#e2d8d5] text-[#181215]'
+                        ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#181215]'
                         : theme === 'kitty'
                         ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-900'
-                        : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.1] text-[#f6f2f4] hover:text-white'
+                        : 'bg-white/[0.05] hover:bg-white/[0.10] border-white/[0.09] text-[#d8ced4] hover:text-[#f6f2f4]'
                     }`}
                     title="Exportar esta guía de estudio en formato PDF vectorial"
                     aria-expanded={showExportMenu}
@@ -657,26 +715,32 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                   setShowDepthModal(true);
                 }}
                 disabled={isGenerating}
-                className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.1] text-zinc-300 hover:text-white text-xs font-semibold transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer shadow-sm active:scale-[0.97] disabled:opacity-50"
+                className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full border text-xs font-medium transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] disabled:opacity-50 ${
+                  theme === 'light'
+                    ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#181215]'
+                    : theme === 'kitty'
+                    ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-900'
+                    : 'bg-white/[0.05] hover:bg-white/[0.10] border-white/[0.09] text-[#d8ced4] hover:text-[#f6f2f4]'
+                }`}
                 title="Rehacer la guía de estudio con diferente nivel de extensión (1x, 2x o 3x)"
               >
-                <RotateCcw className="w-3.5 h-3.5 text-zinc-400" />
-                <span className="hidden sm:inline">Rehacer extensión</span>
-                <span className="sm:hidden">Extensión</span>
+                <RotateCcw className="w-3.5 h-3.5 opacity-80" strokeWidth={1.5} />
+                <span className="hidden xl:inline">Rehacer extensión</span>
+                <span className="xl:hidden">Extensión</span>
               </button>
 
-              {/* Smart Edit */}
+              {/* Smart Edit — cápsula Apple glass sobria (cero glow morado) */}
               <button
                 onClick={() => setShowSmartEditModal(true)}
-                className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3.5 py-2 rounded-xl font-semibold text-xs border transition-[transform,background-color,border-color,color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] ${
+                className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-1.5 rounded-full font-semibold text-xs border transition-[transform,background-color,border-color,color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] ${
                   theme === 'light'
-                    ? 'bg-violet-600 hover:bg-violet-700 border-violet-600 text-white shadow-sm'
+                    ? 'bg-[#181215] hover:bg-[#2b2026] border-[#181215] text-white'
                     : theme === 'kitty'
-                    ? 'bg-pink-500 hover:bg-pink-600 border-pink-500 text-white shadow-sm'
-                    : 'bg-violet-500/20 hover:bg-violet-500/30 border-violet-400/35 text-violet-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_4px_14px_-2px_rgba(139,92,246,0.28)]'
+                    ? 'bg-pink-500 hover:bg-pink-600 border-pink-500 text-white'
+                    : 'bg-white/[0.10] hover:bg-white/[0.16] border-white/[0.16] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
                 }`}
               >
-                <Wand2 className="w-3.5 h-3.5" />
+                <Wand2 className="w-3.5 h-3.5" strokeWidth={1.5} />
                 <span>Smart Edit</span>
               </button>
 
@@ -684,29 +748,48 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               <button
                 onClick={handleReadAloud}
                 disabled={isAudioLoading}
-                className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] disabled:opacity-50 ${
+                className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium border transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] disabled:opacity-50 ${
                   isSpeaking
-                    ? 'bg-sky-500/20 text-sky-200 border-sky-400/40 shadow-sm'
-                    : 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.1] text-zinc-300 hover:text-white shadow-sm'
+                    ? theme === 'kitty'
+                      ? 'bg-pink-100 border-pink-300 text-pink-700'
+                      : theme === 'light'
+                      ? 'bg-rose-50 border-rose-200 text-[#be123c]'
+                      : 'bg-[#e11d48]/15 border-[#e11d48]/40 text-[#f6f2f4]'
+                    : theme === 'light'
+                    ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#181215]'
+                    : theme === 'kitty'
+                    ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-900'
+                    : 'bg-white/[0.05] hover:bg-white/[0.10] border-white/[0.09] text-[#d8ced4] hover:text-[#f6f2f4]'
                 }`}
                 title={isSpeaking ? 'Detener lectura en voz alta' : 'Leer guía en voz alta'}
               >
                 {isAudioLoading ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-current" strokeWidth={1.5} />
                 ) : isSpeaking ? (
-                  <VolumeX className="w-3.5 h-3.5 text-sky-400" />
+                  <VolumeX
+                    className={`w-3.5 h-3.5 ${
+                      theme === 'kitty' ? 'text-pink-600' : theme === 'light' ? 'text-[#be123c]' : 'text-[#e11d48]'
+                    }`}
+                    strokeWidth={1.5}
+                  />
                 ) : (
-                  <Volume2 className="w-3.5 h-3.5 text-sky-400" />
+                  <Volume2 className="w-3.5 h-3.5 opacity-80" strokeWidth={1.5} />
                 )}
-                <span className="hidden sm:inline">{isAudioLoading ? 'Cargando audio...' : isSpeaking ? 'Detener' : 'Leer en voz alta'}</span>
-                <span className="sm:hidden">{isSpeaking ? 'Detener' : 'Audio'}</span>
+                <span className="hidden xl:inline">{isAudioLoading ? 'Cargando audio...' : isSpeaking ? 'Detener' : 'Leer en voz alta'}</span>
+                <span className="xl:hidden">{isSpeaking ? 'Detener' : 'Escuchar'}</span>
               </button>
 
               <button
                 onClick={handleCopy}
-                className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.1] text-xs font-medium text-zinc-300 hover:text-white transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97]"
+                className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full border text-xs font-medium transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] ${
+                  theme === 'light'
+                    ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#181215]'
+                    : theme === 'kitty'
+                    ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-900'
+                    : 'bg-white/[0.05] hover:bg-white/[0.10] border-white/[0.09] text-[#d8ced4] hover:text-[#f6f2f4]'
+                }`}
               >
-                {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" strokeWidth={1.5} /> : <Copy className="w-3.5 h-3.5 opacity-80" strokeWidth={1.5} />}
                 <span>{isCopied ? 'Copiado' : 'Copiar'}</span>
               </button>
             </>
@@ -773,70 +856,27 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
         </div>
       )}
 
-      {/* ── Subtabs: Guía Teórica vs Galería Visual ────────────────────────── */}
-      <div className={`w-full max-w-full min-w-0 flex items-center gap-1.5 sm:gap-2 mb-6 sm:mb-8 p-1 sm:p-1.5 rounded-2xl border shadow-sm ${
-        theme === 'light'
-          ? 'bg-slate-100/80 border-slate-200'
-          : theme === 'kitty'
-          ? 'bg-pink-100/50 border-pink-200'
-          : 'bg-white/[0.025] border-white/[0.08]'
-      }`}>
-        <button
-          onClick={() => setActiveTab('guide')}
-          className={`flex-1 flex items-center justify-center gap-1.5 sm:gap-2 py-2 sm:py-2.5 px-2.5 sm:px-4 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer active:scale-[0.985] ${
-            activeTab === 'guide'
-              ? theme === 'light'
-                ? 'bg-white text-zinc-950 border border-slate-200 shadow-xs'
-                : theme === 'kitty'
-                ? 'bg-white text-pink-700 border border-pink-200 shadow-xs'
-                : 'bg-white/10 text-white border border-white/10 shadow-sm'
-              : theme === 'light'
-              ? 'text-slate-600 hover:text-zinc-950 hover:bg-white/50'
-              : theme === 'kitty'
-              ? 'text-pink-600/80 hover:text-pink-900 hover:bg-white/50'
-              : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]'
-          }`}
-        >
-          <BookOpen className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-          <span className="truncate">Guía Teórica</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('gallery')}
-          className={`flex-1 flex items-center justify-center gap-1.5 sm:gap-2 py-2 sm:py-2.5 px-2.5 sm:px-4 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer active:scale-[0.985] relative ${
-            activeTab === 'gallery'
-              ? theme === 'light'
-                ? 'bg-white text-zinc-950 border border-slate-200 shadow-xs'
-                : theme === 'kitty'
-                ? 'bg-white text-pink-700 border border-pink-200 shadow-xs'
-                : 'bg-white/10 text-white border border-white/10 shadow-sm'
-              : theme === 'light'
-              ? 'text-slate-600 hover:text-zinc-950 hover:bg-white/50'
-              : theme === 'kitty'
-              ? 'text-pink-600/80 hover:text-pink-900 hover:bg-white/50'
-              : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]'
-          }`}
-        >
-          <ImageIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-zinc-400 shrink-0" />
-          <span className="truncate">Galería Visual</span>
-          {currentKitState.assets && currentKitState.assets.length > 0 && (
-            <span
-              className={`text-[11px] px-2 py-0.5 rounded-full font-bold tabular-nums ${
-                activeTab === 'gallery'
-                  ? theme === 'light' || theme === 'kitty'
-                    ? 'bg-zinc-900 text-white font-black'
-                    : 'bg-white text-zinc-950 font-black'
-                  : theme === 'kitty'
-                  ? 'bg-pink-200/70 text-pink-700 border border-pink-300'
-                  : theme === 'light'
-                  ? 'bg-slate-200 text-slate-700 border border-slate-300'
-                  : 'bg-white/[0.05] text-zinc-300 border border-white/[0.08]'
-              }`}
-            >
-              {currentKitState.assets.length}
-            </span>
-          )}
-        </button>
+      {/* ── Subtabs compactos con pulgar deslizante animado (Guía Teórica | Galería Visual) ── */}
+      <div className="mb-5 flex items-center justify-start max-w-full overflow-x-auto">
+        <SegmentedControl<'guide' | 'gallery'>
+          ariaLabel="Secciones de la guía de estudio"
+          size="md"
+          value={activeTab}
+          onChange={(tab) => setActiveTab(tab)}
+          options={[
+            {
+              value: 'guide',
+              label: 'Guía Teórica',
+              icon: <BookOpen className="w-3.5 h-3.5 sm:w-4 sm:h-4" strokeWidth={1.5} />,
+            },
+            {
+              value: 'gallery',
+              label: 'Galería Visual',
+              icon: <ImageIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4" strokeWidth={1.5} />,
+              count: currentKitState.assets?.length || 0,
+            },
+          ]}
+        />
       </div>
 
       {/* ── TAB 1: GUÍA TEÓRICA ────────────────────────────────────────────── */}
@@ -995,8 +1035,10 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                 ref={guideContentRef}
                 className={`w-full max-w-full overflow-hidden break-words rounded-2xl sm:rounded-3xl p-4 sm:p-8 md:p-10 border ${
                   theme === 'dark'
-                    ? 'bg-[#0e0b16]/95 border-white/[0.08] shadow-[0_12px_40px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.08)]'
-                    : 'thea-glass-card text-zinc-950'
+                    ? 'apple-glass-panel text-[#f6f2f4]'
+                    : theme === 'kitty'
+                    ? 'apple-glass-panel text-pink-950'
+                    : 'apple-glass-panel text-[#181215]'
                 }`}
               >
                 <FormattedText
@@ -1074,11 +1116,24 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
             <div>
               <div className="flex items-center justify-between mb-4">
                 <div>
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    <Layers className="w-4 h-4 text-violet-400" />
+                  <h3
+                    className={`text-base font-semibold flex items-center gap-2 ${
+                      theme === 'light' ? 'text-[#181215]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#f6f2f4]'
+                    }`}
+                  >
+                    <Layers
+                      strokeWidth={1.5}
+                      className={`w-4 h-4 ${
+                        theme === 'light' ? 'text-[#64595e]' : theme === 'kitty' ? 'text-pink-600' : 'text-[#a89ca4]'
+                      }`}
+                    />
                     <span>Diagramas, Esquemas y Figuras del Documento ({currentKitState.assets.length})</span>
                   </h3>
-                  <p className="text-xs text-slate-400">
+                  <p
+                    className={`text-xs ${
+                      theme === 'light' ? 'text-[#64595e]' : theme === 'kitty' ? 'text-pink-700/80' : 'text-[#a89ca4]'
+                    }`}
+                  >
                     Recursos visuales extraídos del archivo original listos para inspección o descarga.
                   </p>
                 </div>
@@ -1092,13 +1147,19 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                   return (
                     <div
                       key={asset.id || idx}
-                      className="bg-thea-surface border border-thea-border hover:border-violet-500/60 rounded-2xl overflow-hidden transition-[border-color,box-shadow] duration-200 shadow-md group flex flex-col justify-between"
+                      className={`apple-glass-panel border rounded-2xl overflow-hidden transition-[border-color,box-shadow] duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)] group flex flex-col justify-between ${
+                        theme === 'light'
+                          ? 'hover:border-[#d5c8c2]'
+                          : theme === 'kitty'
+                          ? 'hover:border-pink-300'
+                          : 'hover:border-white/[0.20]'
+                      }`}
                     >
                       <div>
                         {/* Image Preview Container */}
                         <div
                           onClick={() => handleOpenAssetZoom(asset)}
-                          className="relative aspect-video bg-slate-950 flex items-center justify-center cursor-pointer overflow-hidden p-2"
+                          className="relative aspect-video bg-white flex items-center justify-center cursor-pointer overflow-hidden p-2 border-b border-black/5"
                         >
                           {displayUrl ? (
                             <img
@@ -1108,17 +1169,17 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                               height={270}
                               loading="lazy"
                               decoding="async"
-                              className="max-h-full max-w-full object-contain rounded-lg group-hover:scale-105 transition-transform duration-300"
+                              className="max-h-full max-w-full object-contain rounded-lg"
                             />
                           ) : (
-                            <div className="text-slate-500 text-xs flex items-center gap-1.5 animate-pulse">
-                              <ImageIcon className="w-5 h-5 text-violet-400/60" />
+                            <div className="text-[#64595e] text-xs flex items-center gap-1.5 animate-pulse">
+                              <ImageIcon className="w-5 h-5 opacity-60" strokeWidth={1.5} />
                               <span>Cargando figura...</span>
                             </div>
                           )}
-                          <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
-                            <span className="px-3 py-1.5 rounded-xl bg-violet-600/90 text-white font-bold text-xs flex items-center gap-1.5 shadow-lg active:scale-[0.97] transition-transform duration-160">
-                              <ZoomIn className="w-3.5 h-3.5" />
+                          <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
+                            <span className="px-3 py-1.5 rounded-full bg-white text-[#181215] font-semibold text-xs flex items-center gap-1.5 shadow-lg active:scale-[0.97] transition-transform duration-160">
+                              <ZoomIn className="w-3.5 h-3.5" strokeWidth={1.5} />
                               Ampliar
                             </span>
                           </div>
@@ -1127,22 +1188,42 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                         {/* Card Body */}
                         <div className="p-4 space-y-2">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-300 border border-violet-500/30">
+                            <span
+                              className={`text-[10.5px] font-medium px-2 py-0.5 rounded-full border ${
+                                theme === 'light'
+                                  ? 'bg-[#f3ece8] border-[#eae3df] text-[#64595e]'
+                                  : theme === 'kitty'
+                                  ? 'bg-pink-100/80 border-pink-200 text-pink-700'
+                                  : 'bg-white/[0.06] border-white/[0.10] text-[#a89ca4]'
+                              }`}
+                            >
                               {asset.type === 'table' ? 'Tabla de Datos' : 'Esquema / Figura'}
                             </span>
                             {asset.pageOrSlide && (
-                              <span className="text-[11px] text-slate-400 font-mono tabular-nums">
+                              <span
+                                className={`text-[11px] font-mono tabular-nums ${
+                                  theme === 'light' ? 'text-[#64595e]' : theme === 'kitty' ? 'text-pink-700/75' : 'text-[#a89ca4]'
+                                }`}
+                              >
                                 Pág / Diap. {asset.pageOrSlide}
                               </span>
                             )}
                           </div>
 
-                          <h4 className="text-sm font-bold text-white line-clamp-2">
+                          <h4
+                            className={`text-sm font-semibold line-clamp-2 ${
+                              theme === 'light' ? 'text-[#181215]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#f6f2f4]'
+                            }`}
+                          >
                             {asset.caption || `Figura ${figureIndex}`}
                           </h4>
 
                           {asset.contextNearby && (
-                            <p className="text-xs text-slate-400 line-clamp-3 leading-relaxed">
+                            <p
+                              className={`text-xs line-clamp-3 leading-relaxed ${
+                                theme === 'light' ? 'text-[#64595e]' : theme === 'kitty' ? 'text-pink-800/80' : 'text-[#a89ca4]'
+                              }`}
+                            >
                               {asset.contextNearby}
                             </p>
                           )}
@@ -1150,12 +1231,26 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                       </div>
 
                       {/* Card Actions */}
-                      <div className="p-3 bg-thea-surfaceLight border-t border-thea-border/60 flex items-center justify-between gap-2">
+                      <div
+                        className={`p-3 border-t flex items-center justify-between gap-2 ${
+                          theme === 'light'
+                            ? 'bg-[#fbf8f6] border-[#eae3df]'
+                            : theme === 'kitty'
+                            ? 'bg-pink-50/50 border-pink-100'
+                            : 'bg-white/[0.02] border-white/[0.07]'
+                        }`}
+                      >
                         <button
                           onClick={() => handleOpenAssetZoom(asset)}
-                          className="text-xs font-semibold text-violet-300 hover:text-white transition-colors flex items-center gap-1 active:scale-[0.97] transition-transform duration-160"
+                          className={`text-xs font-medium flex items-center gap-1 active:scale-[0.97] transition-[color,transform] duration-160 cursor-pointer ${
+                            theme === 'light'
+                              ? 'text-[#181215] hover:text-[#be123c]'
+                              : theme === 'kitty'
+                              ? 'text-pink-700 hover:text-pink-950'
+                              : 'text-[#d8ced4] hover:text-[#f6f2f4]'
+                          }`}
                         >
-                          <ZoomIn className="w-3.5 h-3.5" />
+                          <ZoomIn className="w-3.5 h-3.5" strokeWidth={1.5} />
                           Ver detalle
                         </button>
 
@@ -1165,11 +1260,17 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                             {...(canDirectDownload
                               ? { download: `figura-${asset.pageOrSlide || figureIndex}.png` }
                               : { target: '_blank', rel: 'noopener noreferrer' })}
-                            className="p-1.5 rounded-lg border border-thea-border text-slate-400 hover:text-white hover:bg-thea-border/40 transition-[background-color,color,transform] duration-160 active:scale-[0.97]"
+                            className={`p-1.5 rounded-full border transition-[background-color,color,transform] duration-160 active:scale-[0.97] ${
+                              theme === 'light'
+                                ? 'border-[#eae3df] text-[#64595e] hover:text-[#181215] hover:bg-[#f3ece8]'
+                                : theme === 'kitty'
+                                ? 'border-pink-200 text-pink-600 hover:text-pink-950 hover:bg-pink-100'
+                                : 'border-white/[0.10] text-[#a89ca4] hover:text-[#f6f2f4] hover:bg-white/[0.08]'
+                            }`}
                             title={canDirectDownload ? 'Descargar imagen' : 'Abrir imagen en nueva pestaña'}
                             aria-label={canDirectDownload ? 'Descargar imagen' : 'Abrir imagen en nueva pestaña'}
                           >
-                            <Download className="w-3.5 h-3.5" />
+                            <Download className="w-3.5 h-3.5" strokeWidth={1.5} />
                           </a>
                         )}
                       </div>

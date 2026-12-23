@@ -138,25 +138,25 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
 
   return (
     <div className="space-y-2.5 mb-3 sm:mb-4">
-      <div className={`p-3.5 sm:p-4 rounded-2xl border space-y-2.5 shadow-lg ${
+      <div className={`p-3.5 sm:p-4 rounded-2xl border space-y-2.5 ${
         theme === 'kitty'
           ? 'bg-white/95 border-pink-200 text-pink-950 shadow-pink-100/50'
           : theme === 'light'
-          ? 'bg-white border-slate-200 text-slate-900 shadow-slate-100/50'
-          : 'bg-[#1e0711]/75 border-[#881337]/40 shadow-[#28030d]/30 glass-specular'
+          ? 'bg-white border-[#eae3df] text-[#181215]'
+          : 'apple-glass-inner text-[#f6f2f4]'
       }`}>
         <div className="flex items-center justify-between">
-          <label className={`block text-xs font-semibold uppercase tracking-wider ${
-            theme === 'kitty' ? 'text-pink-900 font-bold' : theme === 'light' ? 'text-slate-700 font-bold' : 'text-slate-300'
+          <label className={`block text-xs font-semibold tracking-wide ${
+            theme === 'kitty' ? 'text-pink-900' : theme === 'light' ? 'text-[#181215]' : 'text-[#f6f2f4]'
           }`}>
             Escribe tu respuesta analítica / técnica:
           </label>
-          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shadow-xs ${
+          <span className={`text-[10.5px] font-medium px-2.5 py-0.5 rounded-full border ${
             theme === 'kitty'
-              ? 'bg-pink-100 text-pink-700 border-pink-300'
+              ? 'bg-pink-100 text-pink-700 border-pink-200'
               : theme === 'light'
-              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-              : 'text-rose-300 bg-[#881337]/30 border-[#9f1239]/40'
+              ? 'bg-[#f3ece8] text-[#64595e] border-[#eae3df]'
+              : 'text-[#a89ca4] bg-white/[0.06] border-white/[0.10]'
           }`}>
             Respuesta Abierta Corta
           </span>
@@ -180,8 +180,8 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
             theme === 'kitty'
               ? 'bg-pink-50/50 border-pink-200 focus:border-pink-500 text-pink-950 placeholder-pink-400/80'
               : theme === 'light'
-              ? 'bg-slate-50 border-slate-200 focus:border-indigo-500 text-slate-900 placeholder-slate-400'
-              : 'bg-[#12030a]/60 border-[#881337]/35 focus:border-[#be123c]/60 text-white placeholder-slate-500'
+              ? 'bg-[#fbf8f6] border-[#eae3df] focus:border-[#181215]/40 text-[#181215] placeholder-[#64595e]/60'
+              : 'bg-[#140e13] border-white/[0.10] focus:border-white/30 text-[#f6f2f4] placeholder-[#a89ca4]/60'
           }`}
         />
         <div className={`flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums ${
@@ -225,12 +225,12 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
                   stopDictation();
                   onSubmit();
                 }}
-                className={`px-5 sm:px-6 py-2.5 rounded-xl disabled:opacity-40 font-bold text-xs sm:text-sm shadow-md transition-[transform,background-color,opacity,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer flex items-center gap-2 ${
+                className={`px-5 sm:px-6 py-2.5 rounded-full disabled:opacity-40 font-semibold text-xs sm:text-sm transition-[transform,background-color,opacity,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer flex items-center gap-2 ${
                   theme === 'kitty'
-                    ? 'bg-gradient-to-r from-pink-500 to-rose-500 hover:from-pink-600 hover:to-rose-600 text-white shadow-pink-300/40'
+                    ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
                     : theme === 'light'
-                    ? 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-200/50'
-                    : 'bg-white hover:bg-zinc-200 text-zinc-950'
+                    ? 'bg-[#181215] hover:bg-[#2b2026] text-white shadow-sm'
+                    : 'bg-[#f6f2f4] hover:bg-white text-[#150f15] shadow-[inset_0_1px_0_rgba(255,255,255,0.65),0_4px_14px_rgba(0,0,0,0.35)]'
                 }`}
               >
                 {isEvaluatingShortAnswer ? (
