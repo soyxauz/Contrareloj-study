@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import type { Flashcard } from '../../types';
 import {
   ChevronLeft,
@@ -34,10 +34,26 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
   }, [cards]);
 
   const currentCard = deck[currentIdx] || null;
+  const currentTerm = useMemo(
+    () => (currentCard ? getCardTerm(currentCard) : ''),
+    [currentCard]
+  );
+  const currentDef = useMemo(
+    () => (currentCard ? getCardDef(currentCard) : ''),
+    [currentCard]
+  );
+  const renderedTerm = useMemo(
+    () => <FormattedText text={currentTerm} inlineOnly />,
+    [currentTerm]
+  );
+  const renderedDef = useMemo(
+    () => <FormattedText text={currentDef} inlineOnly />,
+    [currentDef]
+  );
 
   const handleFlip = useCallback(() => {
-    gameAudio.playTap();
     setIsFlipped(prev => !prev);
+    gameAudio.playTap();
   }, []);
 
   const handlePrev = useCallback(() => {
@@ -197,20 +213,22 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
         >
           {/* CARA FRONTAL (TÉRMINO O CONCEPTO) */}
           <div
-            className={`card-face rounded-3xl border p-5 sm:p-8 flex flex-col justify-between select-none transition-[background-color,border-color] duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
+            className={`card-face card-front rounded-3xl border p-5 sm:p-8 flex flex-col justify-between select-none ${
+              isFlipped ? 'pointer-events-none' : ''
+            } ${
               theme === 'kitty'
-                ? 'bg-white hover:bg-pink-50/30 border-pink-200 hover:border-pink-300 text-pink-950'
+                ? 'bg-white border-pink-200 text-pink-950'
                 : theme === 'light'
-                ? 'bg-white hover:bg-[#fdfaf9] border-[#eae3df] hover:border-[#d5c8c2] text-[#181215]'
-                : 'bg-[#1a1219] hover:bg-[#211720] border-[rgba(255,228,234,0.12)] hover:border-[rgba(255,228,234,0.22)] text-[#f6f2f4]'
+                ? 'bg-white border-[#eae3df] text-[#181215]'
+                : 'bg-[#1a1219] border-[rgba(255,228,234,0.12)] text-[#f6f2f4]'
             }`}
             style={{
               boxShadow:
                 theme === 'kitty'
-                  ? '0 14px 36px -10px rgba(236, 72, 153, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96)'
+                  ? '0 10px 28px -8px rgba(236, 72, 153, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96)'
                   : theme === 'light'
-                  ? '0 12px 30px -10px rgba(24, 18, 21, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98)'
-                  : '0 16px 40px -10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.11)',
+                  ? '0 10px 24px -8px rgba(24, 18, 21, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98)'
+                  : '0 12px 30px -8px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.11)',
             }}
           >
             {/* Top hint tag */}
@@ -244,7 +262,7 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
               <div className={`text-xl sm:text-2xl md:text-3xl font-bold tracking-[-0.02em] leading-snug ${
                 theme === 'kitty' ? 'text-pink-950' : theme === 'light' ? 'text-[#181215]' : 'text-[#f6f2f4]'
               }`}>
-                <FormattedText text={currentCard ? getCardTerm(currentCard) : ''} inlineOnly />
+                {renderedTerm}
               </div>
             </div>
 
@@ -271,20 +289,22 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
 
           {/* CARA TRASERA (DEFINICIÓN) */}
           <div
-            className={`card-face card-back rounded-3xl border p-5 sm:p-8 flex flex-col justify-between select-none transition-[background-color,border-color] duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
+            className={`card-face card-back rounded-3xl border p-5 sm:p-8 flex flex-col justify-between select-none ${
+              !isFlipped ? 'pointer-events-none' : ''
+            } ${
               theme === 'kitty'
-                ? 'bg-white hover:bg-pink-50/30 border-pink-200 hover:border-pink-300 text-pink-950'
+                ? 'bg-white border-pink-200 text-pink-950'
                 : theme === 'light'
-                ? 'bg-white hover:bg-[#fdfaf9] border-[#eae3df] hover:border-[#d5c8c2] text-[#181215]'
-                : 'bg-[#1d141c] hover:bg-[#241a23] border-[rgba(255,228,234,0.12)] hover:border-[rgba(255,228,234,0.22)] text-[#f6f2f4]'
+                ? 'bg-white border-[#eae3df] text-[#181215]'
+                : 'bg-[#1d141c] border-[rgba(255,228,234,0.12)] text-[#f6f2f4]'
             }`}
             style={{
               boxShadow:
                 theme === 'kitty'
-                  ? '0 14px 36px -10px rgba(236, 72, 153, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96)'
+                  ? '0 10px 28px -8px rgba(236, 72, 153, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96)'
                   : theme === 'light'
-                  ? '0 12px 30px -10px rgba(24, 18, 21, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98)'
-                  : '0 16px 40px -10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.11)',
+                  ? '0 10px 24px -8px rgba(24, 18, 21, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98)'
+                  : '0 12px 30px -8px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.11)',
             }}
           >
             {/* Top hint tag */}
@@ -318,7 +338,7 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
               <div className={`text-sm sm:text-base md:text-lg font-normal leading-relaxed ${
                 theme === 'kitty' ? 'text-pink-950 font-medium' : theme === 'light' ? 'text-[#181215]/90' : 'text-[#d8ced4]'
               }`}>
-                <FormattedText text={currentCard ? getCardDef(currentCard) : ''} inlineOnly />
+                {renderedDef}
               </div>
             </div>
 
