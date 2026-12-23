@@ -113,6 +113,13 @@ export class LocalVectorStore {
     if (!settings.enabled) return;
 
     const cleanBase = settings.baseUrl.replace(/\/+$/, '');
+    const isOllamaEndpoint =
+      settings.provider === 'ollama' ||
+      /(?:^https?:\/\/(?:localhost|127\.0\.0\.1)\b|ollama\.com)/i.test(cleanBase);
+    if (!isOllamaEndpoint || /api\.groq\.com|api\.openai\.com|api\.x\.ai/i.test(cleanBase)) {
+      return;
+    }
+
     const endpoint = cleanBase.includes('/v1')
       ? `${cleanBase.replace(/\/v1$/, '')}/api/embeddings`
       : `${cleanBase}/api/embeddings`;

@@ -2169,15 +2169,16 @@ export function buildGroqCascadeRoutes(
   preferredRole: GroqKeyRole = 'general',
   primaryModel: string = GROQ_PRIMARY_MODEL,
   explicitPrimaryKey?: string,
-  preferHighOutput: boolean = false
+  _preferHighOutput: boolean = false
 ): GroqCascadeRoute[] {
   const pool = getGroqKeyPool(preferredRole, explicitPrimaryKey);
   if (pool.length === 0) return [];
 
+  void _preferHighOutput;
   const cleanPrimary = (primaryModel || '').trim() || GROQ_PRIMARY_MODEL;
-  const modelSequence = preferHighOutput
-    ? [GROQ_SECONDARY_MODEL, GROQ_PRIMARY_MODEL]
-    : /qwen/i.test(cleanPrimary)
+  // Prioridad estricta en toda la app: Qwen (API 1 -> API 2) primero (mayor TPM, reasoning_effort: 'none')
+  // y GPT-OSS 120B (techo estricto 8,000 TPM) únicamente como respaldo automático si Qwen falla o entra en pausa.
+  const modelSequence = /qwen/i.test(cleanPrimary)
     ? [cleanPrimary, GROQ_SECONDARY_MODEL]
     : [cleanPrimary];
 
@@ -6887,7 +6888,7 @@ Genera el JSON estricto:`;
       ],
       true,
       undefined,
-      { max_tokens: targetMaxTokens, preferHighOutputModel: effectiveCount >= 4 }
+      { max_tokens: targetMaxTokens, preferHighOutputModel: false }
     );
 
     const extractParsedQuestionsArray = (parsedObj: any): any[] | null => {
@@ -6903,7 +6904,7 @@ Genera el JSON estricto:`;
     let finalParsed = parsed;
     let parsedQuestions = extractParsedQuestionsArray(parsed);
 
-    if (!parsedQuestions && !getGroqQuotaGateStatus(effectiveCount >= 4).allInCooldown) {
+    if (!parsedQuestions && !getGroqQuotaGateStatus(false).allInCooldown) {
       const recoveryRaw = await queryAICompletion(
         [
           { role: 'system', content: systemPrompt },
@@ -6914,7 +6915,7 @@ Genera el JSON estricto:`;
         ],
         true,
         undefined,
-        { preferredRole: 'oral', max_tokens: targetMaxTokens, preferHighOutputModel: effectiveCount >= 4 }
+        { preferredRole: 'oral', max_tokens: targetMaxTokens, preferHighOutputModel: false }
       ).catch(() => '');
       const recovered = recoveryRaw ? safeParseAIJSON<any>(recoveryRaw) : null;
       const recoveredQs = extractParsedQuestionsArray(recovered);
@@ -10016,7 +10017,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
         ],
         true,
         undefined,
-        { max_tokens: targetMaxTokens, preferHighOutputModel: effectiveCount >= 4 }
+        { max_tokens: targetMaxTokens, preferHighOutputModel: false }
       );
 
       const parsed = safeParseAIJSON<any>(rawResponse);

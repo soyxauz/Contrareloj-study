@@ -2056,7 +2056,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   checkAndPrefetchQuestionsRef.current = checkAndPrefetchQuestions;
 
   // Disparar verificación y generación continua solo cuando cambia el kit, nivel o índice
-  // (sin depender de la identidad de la función; al abrir en currentIndex === 0 solo omite prefetch si ya hay >= 6 preguntas en el nivel activo)
+  // (al abrir en currentIndex === 0 solo omite prefetch si ya hay >= 6 en el nivel activo y >= 12 totales en el kit)
   useEffect(() => {
     if (currentIndex === 0) {
       const activeDiff =
@@ -2064,7 +2064,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       const activeLevelCount = compliantKitQuestionsRef.current.filter(
         q => (q.difficulty || 'easy') === activeDiff && isQuestionAllowedByFilters(q, typeFiltersRef.current)
       ).length;
-      if (activeLevelCount >= 6) return;
+      if (activeLevelCount >= 6 && compliantKitQuestionsRef.current.length >= 12) return;
     }
     void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
       isManualAction: false,
@@ -2084,7 +2084,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       lastPrefetchAttemptAtRef.current > 0
         ? Date.now() - lastPrefetchAttemptAtRef.current
         : Infinity;
-    if (msSinceLast < 12000) return;
+    if (msSinceLast < 8000) return;
 
     const nextLevel = (level + 1) as 1 | 2 | 3;
     const nextDiff = nextLevel === 2 ? 'medium' : 'hard';
@@ -2482,11 +2482,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }
 
-    // Prioridad 3: Si ya se respondieron/dominaron todas las preguntas del nivel activo:
-    // Esperar automáticamente al siguiente bloque de IA (cero repetición y cero mezclas de dificultad).
-    // Solo se recurre a otro nivel si el kit heredado NO tiene ninguna pregunta en `targetDiff` en modo Auto.
+    // Prioridad 3: Si se agotaron las preguntas sin responder del nivel activo, disparar recarga en
+    // segundo plano y servir de puente otra pregunta sin responder (nunca repetida) del mismo kit,
+    // priorizando la dificultad más cercana al nivel activo para evitar la pantalla de carga.
     checkAndPrefetchQuestions(targetLevel, targetIndex, true);
-    if (!isFixedDifficulty && pool.length === 0) {
+    {
+      const diffRank = (d?: string): number => (d === 'hard' ? 3 : d === 'medium' ? 2 : 1);
       const unmasteredAnywhere = compliantKit.filter(
         q =>
           q.id !== excludeQuestionId &&
@@ -2497,6 +2498,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       );
       if (unmasteredAnywhere.length > 0) {
         unmasteredAnywhere.sort((a, b) => {
+          const distA = Math.abs(diffRank(a.difficulty) - targetLevel);
+          const distB = Math.abs(diffRank(b.difficulty) - targetLevel);
+          if (distA !== distB) return distA - distB;
           const penA = calculateInterleavingPenalty(
             a,
             extractQuestionStemTokens(a, kit.title),
@@ -2596,7 +2600,32 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       return finalizeQuestionSelection(failedUnmastered[0]);
     }
 
-    // 4.2. Si absolutamente todas las preguntas del nivel activo fueron respondidas/saltadas:
+    // 4.2. Puente no bloqueante antes de la pantalla de espera:
+    // Si no quedan preguntas inéditas pero existen preguntas falladas/no dominadas distintas a la actual,
+    // mostrar la menos reciente mientras la IA prepara el nuevo bloque en segundo plano.
+    const bridgeFailedCandidates = compliantKit.filter(
+      q =>
+        q.id !== excludeQuestionId &&
+        !skippedQuestionIdsRef.current.has(q.id) &&
+        !isQuestionCorrectlyAnswered(q.id) &&
+        isCategoryAllowed(q)
+    );
+    if (bridgeFailedCandidates.length > 0) {
+      checkAndPrefetchQuestions(targetLevel, targetIndex, true);
+      const newestFirstHistoryQIdsForBridge = (historyRef.current || [])
+        .map((h: any) => h?.questionId)
+        .filter(Boolean);
+      const nextFailed =
+        pickLeastRecentlySeenQuestion(
+          bridgeFailedCandidates,
+          newestFirstHistoryQIdsForBridge,
+          excludeQuestionId,
+          seenQuestionIdsRef.current
+        ) || bridgeFailedCandidates[0];
+      return finalizeQuestionSelection(nextFailed);
+    }
+
+    // 4.3. Si absolutamente todas las preguntas del nivel activo fueron respondidas/saltadas:
     // Esperar al siguiente bloque de IA en vez de entrar en ping-pong Q1 <-> Q2.
     if (fallbackPool.length === 0) {
       checkAndPrefetchQuestions(targetLevel, targetIndex, true);
