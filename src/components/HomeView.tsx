@@ -961,7 +961,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                     {renderWatermarkIcon(kit.icon, kit.category, kit.title)}
                   </div>
 
-                  {/* Top Area: Píldora discreta de categoría + Activo + Menú */}
+                  {/* Top Area: Píldora discreta de categoría + Menú */}
                   <div className="flex items-start justify-between gap-2 relative z-10 w-full max-w-full min-w-0">
                     <div className="flex items-center gap-2 flex-1 min-w-0">
                       {isSelectionMode && (
@@ -1000,22 +1000,6 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
-                      {isActive && (
-                        <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full border whitespace-nowrap ${
-                          theme === 'dark'
-                            ? 'bg-white/[0.06] text-[#f6f2f4] border-white/[0.12]'
-                            : theme === 'kitty'
-                            ? 'bg-pink-100/90 text-pink-700 border-pink-200/90'
-                            : 'bg-white/90 text-[#181215] border-[#eae3df]'
-                        }`}>
-                          <span
-                            className="w-1.5 h-1.5 rounded-full shrink-0"
-                            style={{ backgroundColor: mTheme.hex }}
-                          />
-                          Activo
-                        </span>
-                      )}
-
                       {!isSelectionMode && (
                         <div className="relative">
                           <button
