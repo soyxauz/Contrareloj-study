@@ -517,7 +517,6 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
     return raw.split(/\s+/)[0].replace(/[,.;:]+$/, '');
   }, [userName]);
   const featuredKit = currentKit && kits.some((k) => k.id === currentKit.id) ? currentKit : kits[0] || null;
-  const featuredKitStats = featuredKit ? (bookStatsMap.get(featuredKit.id) || getBookRealStats(featuredKit, userId)) : null;
   const featuredKitTheme = featuredKit
     ? (materiaThemeMap.get((featuredKit.category || 'General').trim().toLowerCase()) || getMateriaTheme(featuredKit.category, kits, userId))
     : null;
@@ -537,7 +536,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
           </h1>
         </div>
 
-        {featuredKit && featuredKitStats && featuredKitTheme && (() => {
+        {featuredKit && featuredKitTheme && (() => {
           const featuredTokens =
             theme === 'light'
               ? getLightMateriaTokens(featuredKitTheme.hex)
@@ -578,13 +577,6 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                     }`}
                   >
                     {featuredKit.title}
-                  </div>
-                  <div
-                    className={`text-[12px] tabular-nums truncate ${
-                      theme === 'dark' ? 'text-[#d8ced4]' : theme === 'kitty' ? 'text-pink-800/75' : 'text-[#64595e]'
-                    }`}
-                  >
-                    Nivel {featuredKitStats.level || 1}: {featuredKitStats.smartStudyProgressPercent ?? 0}% · {featuredKitStats.totalQuestions} preg.
                   </div>
                 </div>
               </div>
