@@ -7,11 +7,14 @@ import {
   isCorruptedKit,
   saveKitsToIndexedDB,
   getKitsFromIndexedDB,
+  getSlimmedKitsFromIndexedDB,
+  getSingleKitFromIndexedDB,
   mergeKitsByUpdatedAt,
   getDeletedKitIds,
   notifyQuotaExceeded,
   safeLocalStorageSetItem,
   stripAssetDataUrlsFromKit,
+  stripInternalRamMeta,
   type StudyKitIndexItem,
 } from './storageService';
 
@@ -229,6 +232,8 @@ export const kitRepositoryService = {
                 studyGuideMarkdown: '',
                 podcast: null,
                 updatedAt: item.updatedAt || 0,
+                _isIndexPlaceholder: true,
+                _isRamSlimmed: true,
               } as any));
               const hydrated = hydrateFlashcardsMastery(userId, partialKits);
               inMemoryKitsCache.set(key, hydrated);
@@ -272,26 +277,29 @@ export const kitRepositoryService = {
   },
 
   /**
-   * Restaura los kits asincronamente desde IndexedDB con tolerancia a fallos.
-   * Evita perdidas de datos si LocalStorage fue purgado o se alcanzo la cuota.
+   * Restaura los kits asincronamente desde IndexedDB manteniendo completo en RAM solo el kit activo
+   * y aligerando los inactivos dentro del cursor para evitar clonar 25 kits pesados simultáneamente.
    */
   async restoreUserKitsAsync(userId: string | null): Promise<StudyKit[]> {
     try {
       const key = userId ? `thea_user_kits_${userId}` : 'thea_guest_kits';
       const deletedIds = getDeletedKitIds();
+      const activeKitId = typeof localStorage !== 'undefined' ? localStorage.getItem('thea_currentkit_id') : null;
 
-      // 1. Intentar leer de IndexedDB primero para recuperar kits integros con sus activos
-      const primaryIdbKits = await getKitsFromIndexedDB(key);
-      let idbKits = primaryIdbKits;
-      if (!idbKits || idbKits.length === 0) {
-        idbKits = await getKitsFromIndexedDB('thea_study_kits_v2');
+      // 1. Leer por cursor aligerando kits inactivos en streaming (0 co-residencia de 25 kits completos en RAM)
+      const { slimmed: primarySlimmed } = await getSlimmedKitsFromIndexedDB(key, activeKitId);
+      let idbKits = primarySlimmed;
+      let usedFallbackLegacy = false;
+      if (idbKits.length === 0) {
+        const legacyFallback = await getSlimmedKitsFromIndexedDB('thea_study_kits_v2', activeKitId);
+        idbKits = legacyFallback.slimmed;
+        usedFallbackLegacy = idbKits.length > 0;
       }
 
       const memKits = inMemoryKitsCache.get(key) || [];
       let merged: StudyKit[] = [];
 
-      if (idbKits && idbKits.length > 0) {
-        // Si memKits tiene elementos completos, fusionar por updatedAt sin perder episodios largos de podcast.
+      if (idbKits.length > 0) {
         merged = mergeKitsByUpdatedAt(memKits, idbKits, deletedIds);
       } else if (memKits.length > 0) {
         merged = memKits.filter(k => !deletedIds.has(k.id));
@@ -299,30 +307,26 @@ export const kitRepositoryService = {
 
       if (merged.length > 0) {
         const sanitizedMerged = filterNonCompliantKitQuestions(merged);
-        const activeKitId = typeof localStorage !== 'undefined' ? localStorage.getItem('thea_currentkit_id') : null;
-        const strippedMerged = sanitizedMerged.map(k => stripAssetDataUrlsFromKit(k, k.id === activeKitId));
+        const strippedMerged = sanitizedMerged.map(k => stripAssetDataUrlsFromKit(k, Boolean(activeKitId && k.id === activeKitId)));
         const hydrated = hydrateFlashcardsMastery(userId, strippedMerged);
-        const losslessMerged = hydrateFlashcardsMastery(userId, sanitizedMerged);
         inMemoryKitsCache.set(key, hydrated);
         this.writeIndexToLocalStorage(userId, hydrated, false);
 
-        // Solo reescribir IndexedDB al abrir si faltaba clave primaria o la fusión reparó/actualizó datos (conservando texto completo)
-        const primaryMap = new Map((primaryIdbKits || []).map(k => [k.id, k]));
+        // Solo reescribir IndexedDB si se usó clave heredada o memoria aportó cambios más nuevos/completos
+        const primaryMap = new Map(primarySlimmed.map(k => [k.id, k]));
         const shouldPersistIdb =
-          !primaryIdbKits ||
-          primaryIdbKits.length !== losslessMerged.length ||
-          losslessMerged.some((hk) => {
+          usedFallbackLegacy ||
+          hydrated.some((hk) => {
             const pk = primaryMap.get(hk.id);
             if (!pk) return true;
             return (
               (hk.updatedAt || 0) > (pk.updatedAt || 0) ||
-              (hk.podcast?.dialogue?.length || 0) !== (pk.podcast?.dialogue?.length || 0) ||
-              (hk.questions?.length || 0) !== (pk.questions?.length || 0) ||
-              (hk.sourceText?.length || 0) > (pk.sourceText?.length || 0)
+              (hk.podcast?.dialogue?.length || hk._podcastDialogueCount || 0) > (pk.podcast?.dialogue?.length || pk._podcastDialogueCount || 0) ||
+              (hk.questions?.length || 0) !== (pk.questions?.length || 0)
             );
           });
         if (shouldPersistIdb) {
-          saveKitsToIndexedDB(key, losslessMerged).catch(() => {});
+          saveKitsToIndexedDB(key, sanitizedMerged).catch(() => {});
         }
         return hydrated;
       }
@@ -345,6 +349,51 @@ export const kitRepositoryService = {
       console.error('[kitRepositoryService] Error al restaurar kits asincronamente:', e);
       return this.getUserKits(userId);
     }
+  },
+
+  /**
+   * Hidrata bajo demanda un único kit completo desde IndexedDB (sin escanear ni cargar los demás kits).
+   */
+  async getFullKitAsync(userId: string | null, kitId: string): Promise<StudyKit | null> {
+    if (!kitId) return null;
+    try {
+      const key = userId ? `thea_user_kits_${userId}` : 'thea_guest_kits';
+      const deletedIds = getDeletedKitIds();
+      const idbKit = await getSingleKitFromIndexedDB(key, kitId);
+      const memMatch = (inMemoryKitsCache.get(key) || []).find(k => k.id === kitId) || null;
+
+      let chosen: StudyKit | null = null;
+      if (idbKit && memMatch) {
+        chosen = mergeKitsByUpdatedAt([idbKit], [memMatch], deletedIds)[0] || idbKit;
+      } else {
+        chosen = idbKit || memMatch;
+      }
+      if (!chosen || isCorruptedKit(chosen) || deletedIds.has(chosen.id)) return null;
+
+      const sanitized = filterNonCompliantKitQuestions([chosen])[0] || chosen;
+      const hydrated = hydrateFlashcardsMastery(userId, [sanitized])[0] || sanitized;
+      return stripAssetDataUrlsFromKit(hydrated, true);
+    } catch (e) {
+      console.warn('[kitRepositoryService] Error hidratando kit individual desde IndexedDB:', e);
+      return null;
+    }
+  },
+
+  /**
+   * Carga los kits completos desde IndexedDB fusionados con cualquier cambio en RAM,
+   * listos para subir sin pérdida a Google Drive.
+   */
+  async getFullKitsForSyncAsync(userId: string | null, inMemoryKits?: StudyKit[]): Promise<StudyKit[]> {
+    const key = userId ? `thea_user_kits_${userId}` : 'thea_guest_kits';
+    const deletedIds = getDeletedKitIds();
+    const idbKits = (await getKitsFromIndexedDB(key)) || [];
+    const memList = Array.isArray(inMemoryKits) && inMemoryKits.length > 0
+      ? inMemoryKits
+      : (inMemoryKitsCache.get(key) || []);
+
+    const merged = mergeKitsByUpdatedAt(idbKits, memList, deletedIds);
+    const hydrated = hydrateFlashcardsMastery(userId, filterNonCompliantKitQuestions(merged));
+    return hydrated.map(stripInternalRamMeta);
   },
 
   /**
@@ -412,9 +461,15 @@ export const kitRepositoryService = {
       this.saveUserKits(userId, kits);
     }
     const key = userId ? `thea_user_kits_${userId}` : 'thea_guest_kits';
+    const kitsWithLiveAssets = kits.filter(
+      k =>
+        k?.assets?.some(a => Boolean(a?.dataUrl)) ||
+        k?.questions?.some(q => Boolean(q?.sourceAsset?.dataUrl)) ||
+        k?.flashcards?.some(f => Boolean(f?.sourceAsset?.dataUrl))
+    );
     await Promise.all([
       saveKitsToIndexedDB(key, kits),
-      saveAssetsFromKits(kits),
+      kitsWithLiveAssets.length > 0 ? saveAssetsFromKits(kitsWithLiveAssets) : Promise.resolve(),
     ]);
   },
 
@@ -490,10 +545,18 @@ export const kitRepositoryService = {
       console.warn('[kitRepositoryService] Error guardando kits en IndexedDB:', err);
     });
 
-    // 5. Extraer y persistir activos pesados en IndexedDB
-    saveAssetsFromKits(cleanKits).catch((err) => {
-      console.warn('[kitRepositoryService] Error guardando activos en IndexedDB:', err);
-    });
+    // 5. Extraer y persistir activos pesados en IndexedDB únicamente para kits que contengan dataUrl en RAM
+    const kitsWithLiveAssets = cleanKits.filter(
+      k =>
+        k?.assets?.some(a => Boolean(a?.dataUrl)) ||
+        k?.questions?.some(q => Boolean(q?.sourceAsset?.dataUrl)) ||
+        k?.flashcards?.some(f => Boolean(f?.sourceAsset?.dataUrl))
+    );
+    if (kitsWithLiveAssets.length > 0) {
+      saveAssetsFromKits(kitsWithLiveAssets).catch((err) => {
+        console.warn('[kitRepositoryService] Error guardando activos en IndexedDB:', err);
+      });
+    }
   },
 
   /**

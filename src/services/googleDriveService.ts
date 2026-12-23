@@ -19,7 +19,7 @@ import {
   RETIRED_TEST_KIT_IDS,
   registerDriveAssetDownloader,
   safeLocalStorageSetItem,
-  hydrateKitAssets,
+  purgeAssetMemoryCache,
   stripAssetDataUrlsFromKit,
   unrecordDeletedKitId
 } from './storageService';
@@ -376,6 +376,10 @@ let latestUploadedServerModifiedMs = 0;
 const lastSyncedProgressDigests = new Map<string, string>();
 const lastSyncedKitsDigests = new Map<string, string>();
 const lastSyncedMateriasDigests = new Map<string, string>();
+const lastSyncedPodcastsFileDigests = new Map<string, string>();
+const lastSyncedTombstonesDigests = new Map<string, string>();
+const knownUploadedDriveAssetIds = new Set<string>();
+let lastSyncedUsersDigest: string | null = null;
 let lastSyncedAIDigest: string | null = null;
 let lastSyncedPodcastDigest: string | null = null;
 
@@ -520,10 +524,10 @@ function computeKitsDigest(kits: StudyKit[], tombstones?: Record<string, number>
         k.flashcards?.length || 0,
         k.archivedFlashcards?.length || 0,
         fcStates,
-        k.studyGuideMarkdown?.length || 0,
+        k.studyGuideMarkdown?.length || k._studyGuideLength || 0,
         k.podcast?.id || '',
         k.podcast?.updatedAt || 0,
-        k.podcast?.dialogue?.length || 0,
+        k.podcast?.dialogue?.length || k._podcastDialogueCount || 0,
         k.assets?.length || 0,
       ].join(':');
     });
@@ -562,9 +566,9 @@ function kitsHaveMeaningfulDifference(beforeKits: StudyKit[], afterKits: StudyKi
     if (!bk) return true;
     return (
       (ak.podcast?.id || '') !== (bk.podcast?.id || '') ||
-      (ak.podcast?.dialogue?.length || 0) !== (bk.podcast?.dialogue?.length || 0) ||
+      (ak.podcast?.dialogue?.length || ak._podcastDialogueCount || 0) !== (bk.podcast?.dialogue?.length || bk._podcastDialogueCount || 0) ||
       (ak.podcast?.updatedAt || 0) !== (bk.podcast?.updatedAt || 0) ||
-      (ak.studyGuideMarkdown?.length || 0) !== (bk.studyGuideMarkdown?.length || 0) ||
+      (ak.studyGuideMarkdown?.length || ak._studyGuideLength || 0) !== (bk.studyGuideMarkdown?.length || bk._studyGuideLength || 0) ||
       (ak.questions?.length || 0) !== (bk.questions?.length || 0) ||
       (ak.flashcards?.length || 0) !== (bk.flashcards?.length || 0) ||
       (ak.updatedAt || 0) > (bk.updatedAt || 0) + 1000
@@ -1401,16 +1405,29 @@ export const googleDriveService = {
       );
       const remoteMaxMs = getMaxModifiedTimeMs(relevantRemoteFiles);
       const localWatermark = getRemoteWatermark(userId);
-      const localKits = await authService.restoreUserKitsAsync(userId);
-      const localSessions = await authService.getAllSmartStudySessionsAsync(userId);
-      const localFlashcards = await flashcardProgressService.getAllFlashcardProgressAsync(userId);
-      const hasLocalProgress =
-        Object.values(localSessions).some(s => Array.isArray(s.history) && s.history.length > 0) ||
-        Object.keys(localFlashcards).length > 0;
+      let fastKits = authService.getUserKits(userId);
+      if (fastKits.length === 0) {
+        fastKits = await authService.restoreUserKitsAsync(userId);
+      }
 
       const hasRemoteProgressFiles = relevantRemoteFiles.some(
         f => f.name.startsWith('thea_progress_') || f.name === 'thea_progress.json'
       );
+      const syncSessions = authService.getAllSmartStudySessions(userId);
+      const syncFlashcards = flashcardProgressService.getAllFlashcardProgress(userId);
+      let hasLocalProgress =
+        Object.values(syncSessions).some(s => Array.isArray(s.history) && s.history.length > 0) ||
+        Object.keys(syncFlashcards).length > 0;
+      if (!hasLocalProgress && hasRemoteProgressFiles) {
+        const [asyncSessions, asyncFlashcards] = await Promise.all([
+          authService.getAllSmartStudySessionsAsync(userId),
+          flashcardProgressService.getAllFlashcardProgressAsync(userId),
+        ]);
+        hasLocalProgress =
+          Object.values(asyncSessions).some(s => Array.isArray(s.history) && s.history.length > 0) ||
+          Object.keys(asyncFlashcards).length > 0;
+      }
+
       const hasRemoteKitsFiles = relevantRemoteFiles.some(
         f => f.name.startsWith('thea_kits_') || f.name.startsWith('thea_study_kits')
       );
@@ -1426,14 +1443,14 @@ export const googleDriveService = {
       const hasRemotePodcastsFile = relevantRemoteFiles.some(
         f => f.name === `thea_podcasts_${userId}.json`
       );
-      const hasAnyLocalPodcast = localKits.some(
-        k => Boolean(k.podcast && Array.isArray(k.podcast.dialogue) && k.podcast.dialogue.length > 0)
+      const hasAnyLocalPodcast = fastKits.some(
+        k => Boolean(k.podcast && ((k.podcast.dialogue?.length || 0) > 0 || (k._podcastDialogueCount || 0) > 0))
       );
       const localAi = getAISettings();
       const hasLocalAiKeys = Boolean(localAi.apiKey?.trim() || localAi.groqApiKey?.trim());
       const hasRemoteFiles = relevantRemoteFiles.length > 0;
       const needsPull =
-        (localKits.length === 0 && hasRemoteKitsFiles) ||
+        (fastKits.length === 0 && hasRemoteKitsFiles) ||
         (!hasLocalProgress && hasRemoteProgressFiles) ||
         (!hasLocalMaterias && hasRemoteMateriasFiles) ||
         (!hasLocalAiKeys && hasRemoteAiSettings) ||
@@ -1557,6 +1574,13 @@ export const googleDriveService = {
     }
 
     // Limpiar digests sincronizados y APIs locales por privacidad al desconectar/cerrar sesión (sin borrar de Drive)
+    lastSyncedProgressDigests.clear();
+    lastSyncedKitsDigests.clear();
+    lastSyncedMateriasDigests.clear();
+    lastSyncedPodcastsFileDigests.clear();
+    lastSyncedTombstonesDigests.clear();
+    knownUploadedDriveAssetIds.clear();
+    lastSyncedUsersDigest = null;
     lastSyncedAIDigest = null;
     lastSyncedPodcastDigest = null;
     lastRemoteCheckTime = 0;
@@ -2001,9 +2025,18 @@ export const googleDriveService = {
 
   /**
    * Escribe o actualiza un archivo JSON en una carpeta de Google Drive.
+   * Si se proporciona `knownExistingFileId` (obtenido de `listFilesInFolder`), omite la llamada `findFileInFolder`.
    */
-  async uploadOrUpdateJson(token: string, folderId: string, fileName: string, jsonData: any): Promise<string> {
-    const existing = await this.findFileInFolder(token, folderId, fileName);
+  async uploadOrUpdateJson(
+    token: string,
+    folderId: string,
+    fileName: string,
+    jsonData: any,
+    knownExistingFileId?: string
+  ): Promise<string> {
+    const existing = knownExistingFileId
+      ? { id: knownExistingFileId, name: fileName }
+      : await this.findFileInFolder(token, folderId, fileName);
     const jsonStr = JSON.stringify(jsonData);
 
     if (existing) {
@@ -2656,7 +2689,12 @@ export const googleDriveService = {
 
         let validPulledKits: StudyKit[] | null = null;
         if (mergedKits.length > 0 || allKitsFiles.length > 0 || Boolean(podcastsFile)) {
-          validPulledKits = mergedKits;
+          const activeKitIdForPull = typeof localStorage !== 'undefined'
+            ? (localStorage.getItem('thea_currentkit_id') || localStorage.getItem('thea_current_kit_id'))
+            : null;
+          validPulledKits = mergedKits.map((k, idx) =>
+            stripAssetDataUrlsFromKit(k, activeKitIdForPull ? k.id === activeKitIdForPull : idx === 0)
+          );
           await authService.saveUserKitsAsync(userId, mergedKits);
           authService.markKitsSyncedWithDrive(userId, mergedKits.map(k => k.id));
 
@@ -2977,74 +3015,129 @@ export const googleDriveService = {
       const userMateriasFileName = `thea_materias_${userId}.json`;
 
       const rootFiles = await this.listFilesInFolder(token, rootFolderId);
-      const deletedFile = rootFiles.find(f => f.name === DELETED_KITS_DRIVE_FILE);
-      const podcastsFile = rootFiles.find(f => f.name === userPodcastsFileName) ||
-                           rootFiles.find(f => f.name.startsWith('thea_podcasts_'));
-      const allDriveKitsFiles = rootFiles.filter(f =>
-        f.name.startsWith('thea_kits_') || f.name === 'thea_study_kits.json' || f.name === 'thea_study_kits_v2.json'
+      const rootFilesByName = new Map(rootFiles.map(f => [f.name, f]));
+      const relevantRemoteFiles = rootFiles.filter(f =>
+        f.name.endsWith('.json') &&
+        (f.name.startsWith('thea_') || f.name === DELETED_KITS_DRIVE_FILE)
       );
-      const allProgressFiles = sortProgressFilesChronologically(rootFiles, userId);
-      const allMateriasFiles = rootFiles.filter(f =>
-        f.name.startsWith('thea_materias_') || f.name === 'thea_custom_materias.json'
-      );
+      const remoteMaxMs = getMaxModifiedTimeMs(relevantRemoteFiles);
+      const localWatermark = getRemoteWatermark(userId);
+      const canUseIncrementalUpload = !options?.force && localWatermark > 0 && remoteMaxMs <= localWatermark;
 
-      const [remoteDeletedPayload, remoteKitsLists, remoteProgressLists, remoteMateriasLists, remotePodcastsPayload] = await Promise.all([
-        deletedFile ? this.readJsonFromDrive<any>(token, deletedFile.id).catch(() => null) : null,
-        Promise.all(allDriveKitsFiles.map(f => this.readJsonFromDrive<StudyKit[]>(token, f.id).catch(() => null))),
-        Promise.all(allProgressFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))),
-        Promise.all(allMateriasFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))),
-        podcastsFile ? this.readJsonFromDrive<CloudPodcastsPayload>(token, podcastsFile.id).catch(() => null) : null,
-      ]);
+      // Hidratar SIEMPRE kits completos desde IndexedDB antes de armar el payload para Drive
+      // (garantiza que un kit inactivo aligerado en RAM jamás suba campos vacíos a la nube)
+      const fullLocalKits = await authService.getFullKitsForSyncAsync(userId, cleanKits);
 
-      const remoteTombMap = remoteDeletedPayload?.tombstones && typeof remoteDeletedPayload.tombstones === 'object'
-        ? remoteDeletedPayload.tombstones
-        : null;
-      const remoteTombArr = Array.isArray(remoteDeletedPayload?.deletedIds)
-        ? remoteDeletedPayload.deletedIds
-        : (Array.isArray(remoteDeletedPayload) ? remoteDeletedPayload : null);
-      const mergedTombstones = mergeDeletedKitTombstones(remoteTombMap, remoteTombArr, localTombstonesPre);
-      const mergedDelSet = new Set(Object.keys(mergedTombstones));
-
-      // Integrar progreso remoto antes de leer el progreso unificado (evita sobrescribir avance de otro dispositivo)
-      const validRemoteProg = remoteProgressLists.filter(p => p && typeof p === 'object');
-      if (validRemoteProg.length > 0) {
-        applyRemoteProgressPayloads(userId, validRemoteProg);
-      }
-
-      // Integrar materias remotas antes de subir
-      const localMaterias = getStoredCustomMaterias(userId);
-      const mergedMatState = mergeAndPersistRemoteMaterias(userId, remoteMateriasLists, localMaterias);
-
-      // Integrar kits y podcasts remotos respetando tombstones y updatedAt
-      let driveMergedKits: StudyKit[] = cleanKits.filter(k => !isKitDeletedByTombstone(k, mergedDelSet, mergedTombstones));
-      for (const remoteKits of remoteKitsLists) {
-        if (Array.isArray(remoteKits) && remoteKits.length > 0) {
-          driveMergedKits = mergeKitsByUpdatedAt(remoteKits, driveMergedKits, mergedDelSet, mergedTombstones);
-        }
-      }
-      const podcastMergeRes = mergeCloudPodcastsPayload(userId, driveMergedKits, remotePodcastsPayload);
+      let mergedTombstones = localTombstonesPre;
+      let mergedDelSet = new Set(Object.keys(mergedTombstones));
+      let mergedMatState = {
+        materias: getStoredCustomMaterias(userId),
+        deletedMaterias: getDeletedCustomMaterias(userId),
+      };
+      let driveMergedKits: StudyKit[] = fullLocalKits.filter(k => !isKitDeletedByTombstone(k, mergedDelSet, mergedTombstones));
+      let podcastMergeRes = mergeCloudPodcastsPayload(userId, driveMergedKits, null);
       driveMergedKits = podcastMergeRes.mergedKits;
 
-      if (podcastMergeRes.positionsUpdated && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('contrareloj_podcast_position_synced', { detail: { userId } }));
-      }
+      if (!canUseIncrementalUpload) {
+        const deletedFile = rootFilesByName.get(DELETED_KITS_DRIVE_FILE);
+        const podcastsFile = rootFilesByName.get(userPodcastsFileName) ||
+                             rootFiles.find(f => f.name.startsWith('thea_podcasts_'));
+        const allDriveKitsFiles = rootFiles.filter(f =>
+          f.name.startsWith('thea_kits_') || f.name === 'thea_study_kits.json' || f.name === 'thea_study_kits_v2.json'
+        );
+        const allProgressFiles = sortProgressFilesChronologically(rootFiles, userId);
+        const allMateriasFiles = rootFiles.filter(f =>
+          f.name.startsWith('thea_materias_') || f.name === 'thea_custom_materias.json'
+        );
 
-      // Si los kits o podcasts locales difieren tras la fusión remota, sincronizar IndexedDB + UI
-      const kitsChangedByMerge = kitsHaveMeaningfulDifference(cleanKits, driveMergedKits);
+        const [remoteDeletedPayload, remoteKitsLists, remoteProgressLists, remoteMateriasLists, remotePodcastsPayload] = await Promise.all([
+          deletedFile ? this.readJsonFromDrive<any>(token, deletedFile.id).catch(() => null) : null,
+          Promise.all(allDriveKitsFiles.map(f => this.readJsonFromDrive<StudyKit[]>(token, f.id).catch(() => null))),
+          Promise.all(allProgressFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))),
+          Promise.all(allMateriasFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))),
+          podcastsFile ? this.readJsonFromDrive<CloudPodcastsPayload>(token, podcastsFile.id).catch(() => null) : null,
+        ]);
 
-      if (kitsChangedByMerge) {
-        await authService.saveUserKitsAsync(userId, driveMergedKits);
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('thea_drive_kits_updated', {
-            detail: { userId, kits: driveMergedKits, deletedIds: Array.from(mergedDelSet) }
-          }));
+        const remoteTombMap = remoteDeletedPayload?.tombstones && typeof remoteDeletedPayload.tombstones === 'object'
+          ? remoteDeletedPayload.tombstones
+          : null;
+        const remoteTombArr = Array.isArray(remoteDeletedPayload?.deletedIds)
+          ? remoteDeletedPayload.deletedIds
+          : (Array.isArray(remoteDeletedPayload) ? remoteDeletedPayload : null);
+        mergedTombstones = mergeDeletedKitTombstones(remoteTombMap, remoteTombArr, localTombstonesPre);
+        mergedDelSet = new Set(Object.keys(mergedTombstones));
+
+        // Integrar progreso remoto antes de leer el progreso unificado (evita sobrescribir avance de otro dispositivo)
+        const validRemoteProg = remoteProgressLists.filter(p => p && typeof p === 'object');
+        if (validRemoteProg.length > 0) {
+          applyRemoteProgressPayloads(userId, validRemoteProg);
+        }
+
+        // Integrar materias remotas antes de subir
+        mergedMatState = mergeAndPersistRemoteMaterias(userId, remoteMateriasLists, mergedMatState.materias);
+
+        // Integrar kits y podcasts remotos respetando tombstones y updatedAt
+        driveMergedKits = fullLocalKits.filter(k => !isKitDeletedByTombstone(k, mergedDelSet, mergedTombstones));
+        for (const remoteKits of remoteKitsLists) {
+          if (Array.isArray(remoteKits) && remoteKits.length > 0) {
+            driveMergedKits = mergeKitsByUpdatedAt(remoteKits, driveMergedKits, mergedDelSet, mergedTombstones);
+          }
+        }
+        podcastMergeRes = mergeCloudPodcastsPayload(userId, driveMergedKits, remotePodcastsPayload);
+        driveMergedKits = podcastMergeRes.mergedKits;
+
+        if (podcastMergeRes.positionsUpdated && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('contrareloj_podcast_position_synced', { detail: { userId } }));
+        }
+
+        // Si los kits o podcasts locales difieren tras la fusión remota, sincronizar IndexedDB + UI
+        if (kitsHaveMeaningfulDifference(cleanKits, driveMergedKits)) {
+          await authService.saveUserKitsAsync(userId, driveMergedKits);
+          if (typeof window !== 'undefined') {
+            const activeIdForMerge = typeof localStorage !== 'undefined'
+              ? (localStorage.getItem('thea_currentkit_id') || localStorage.getItem('thea_current_kit_id'))
+              : null;
+            window.dispatchEvent(new CustomEvent('thea_drive_kits_updated', {
+              detail: {
+                userId,
+                kits: driveMergedKits.map((k, idx) =>
+                  stripAssetDataUrlsFromKit(k, activeIdForMerge ? k.id === activeIdForMerge : idx === 0)
+                ),
+                deletedIds: Array.from(mergedDelSet),
+              }
+            }));
+          }
         }
       }
 
       const localUsers = authService.getRawStoredUsers();
-      const lightweightKits = prepareKitsForDriveUpload(driveMergedKits);
       const { sessions: userSessions, revealedQuestions: userRevealed, flashcards: userFlashcards } =
         await readUnifiedProgressAsync(userId);
+      const currentTheme = getStoredTheme();
+      const currentPodcastSettings = getPodcastSettings();
+
+      const cloudSafeUsers = localUsers.map(({ passwordHash: _ph, ...safeRecord }: any) => ({
+        ...safeRecord,
+        passwordHash: '',
+      }));
+      const usersDigest = JSON.stringify(cloudSafeUsers);
+      const nextKitsDigest = computeKitsDigest(driveMergedKits, mergedTombstones);
+      const nextMateriasDigest = computeMateriasDigest(mergedMatState.materias, mergedMatState.deletedMaterias);
+      const nextPodcastDigest = computePodcastSettingsDigest(currentPodcastSettings);
+      const nextProgressDigest = computeProgressDigest(userSessions, userRevealed, userFlashcards, currentTheme);
+      const nextTombstonesDigest = Object.entries(mergedTombstones)
+        .filter(([id]) => !RETIRED_TEST_KIT_IDS.includes(id))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([id, ts]) => `${id}=${ts}`)
+        .join(',');
+      const nextPodcastsFileDigest = JSON.stringify({
+        episodes: Object.entries(podcastMergeRes.mergedPayload.episodes || {})
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([id, ep]) => `${id}:${ep.id}:${ep.updatedAt || 0}:${ep.dialogue?.length || 0}`),
+        positions: Object.entries(podcastMergeRes.mergedPayload.positions || {})
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([id, pos]) => `${id}:${pos.lineIndex}:${pos.wordIndexInSegment}:${pos.updatedAt || 0}`),
+      });
 
       const deletedPayload = {
         version: 1,
@@ -3060,19 +3153,47 @@ export const googleDriveService = {
         deletedMaterias: mergedMatState.deletedMaterias,
       };
 
-      const currentPodcastSettings = getPodcastSettings();
-      const cloudSafeUsers = localUsers.map(({ passwordHash: _ph, ...safeRecord }: any) => ({
-        ...safeRecord,
-        passwordHash: '',
-      }));
-      const uploadPromises: Promise<any>[] = [
-        this.uploadOrUpdateJson(token, rootFolderId, 'thea_auth_users.json', cloudSafeUsers),
-        this.uploadOrUpdateJson(token, rootFolderId, userKitsFileName, lightweightKits),
-        this.uploadOrUpdateJson(token, rootFolderId, userPodcastsFileName, podcastMergeRes.mergedPayload),
-        this.uploadOrUpdateJson(token, rootFolderId, DELETED_KITS_DRIVE_FILE, deletedPayload),
-        this.uploadOrUpdateJson(token, rootFolderId, userMateriasFileName, materiasPayload),
-        this.uploadOrUpdateJson(token, rootFolderId, 'thea_podcast_settings.json', currentPodcastSettings),
-      ];
+      const uploadPromises: Promise<any>[] = [];
+      const shouldUpload = (fileName: string, changed: boolean) =>
+        Boolean(options?.force) || !rootFilesByName.has(fileName) || changed;
+
+      if (shouldUpload('thea_auth_users.json', usersDigest !== lastSyncedUsersDigest)) {
+        uploadPromises.push(
+          this.uploadOrUpdateJson(token, rootFolderId, 'thea_auth_users.json', cloudSafeUsers, rootFilesByName.get('thea_auth_users.json')?.id)
+            .then(() => { lastSyncedUsersDigest = usersDigest; })
+        );
+      }
+      if (shouldUpload(userKitsFileName, nextKitsDigest !== getStoredSyncDigest('kits', userId))) {
+        const lightweightKits = prepareKitsForDriveUpload(driveMergedKits);
+        uploadPromises.push(
+          this.uploadOrUpdateJson(token, rootFolderId, userKitsFileName, lightweightKits, rootFilesByName.get(userKitsFileName)?.id)
+            .then(() => { setStoredSyncDigest('kits', userId, nextKitsDigest); })
+        );
+      }
+      if (shouldUpload(userPodcastsFileName, nextPodcastsFileDigest !== lastSyncedPodcastsFileDigests.get(userId))) {
+        uploadPromises.push(
+          this.uploadOrUpdateJson(token, rootFolderId, userPodcastsFileName, podcastMergeRes.mergedPayload, rootFilesByName.get(userPodcastsFileName)?.id)
+            .then(() => { lastSyncedPodcastsFileDigests.set(userId, nextPodcastsFileDigest); })
+        );
+      }
+      if (shouldUpload(DELETED_KITS_DRIVE_FILE, nextTombstonesDigest !== lastSyncedTombstonesDigests.get(userId))) {
+        uploadPromises.push(
+          this.uploadOrUpdateJson(token, rootFolderId, DELETED_KITS_DRIVE_FILE, deletedPayload, rootFilesByName.get(DELETED_KITS_DRIVE_FILE)?.id)
+            .then(() => { lastSyncedTombstonesDigests.set(userId, nextTombstonesDigest); })
+        );
+      }
+      if (shouldUpload(userMateriasFileName, nextMateriasDigest !== getStoredSyncDigest('materias', userId))) {
+        uploadPromises.push(
+          this.uploadOrUpdateJson(token, rootFolderId, userMateriasFileName, materiasPayload, rootFilesByName.get(userMateriasFileName)?.id)
+            .then(() => { setStoredSyncDigest('materias', userId, nextMateriasDigest); })
+        );
+      }
+      if (shouldUpload('thea_podcast_settings.json', nextPodcastDigest !== lastSyncedPodcastDigest)) {
+        uploadPromises.push(
+          this.uploadOrUpdateJson(token, rootFolderId, 'thea_podcast_settings.json', currentPodcastSettings, rootFilesByName.get('thea_podcast_settings.json')?.id)
+            .then(() => { lastSyncedPodcastDigest = nextPodcastDigest; })
+        );
+      }
 
       // Solo subir progreso si hay datos reales (y tras haber fusionado lo remoto) para jamás pisar progreso ajeno con {}
       const hasAnyProgressToUpload =
@@ -3080,7 +3201,7 @@ export const googleDriveService = {
         Object.keys(userFlashcards).length > 0 ||
         Object.keys(userRevealed).length > 0;
 
-      if (hasAnyProgressToUpload) {
+      if (hasAnyProgressToUpload && shouldUpload(userProgressFileName, nextProgressDigest !== getStoredSyncDigest('progress', userId))) {
         const userProgressPayload = {
           version: 1,
           updatedAt: Date.now(),
@@ -3088,44 +3209,63 @@ export const googleDriveService = {
           sessions: userSessions,
           revealedQuestions: userRevealed,
           flashcards: userFlashcards,
-          theme: getStoredTheme(),
+          theme: currentTheme,
           themeUpdatedAt: getStoredThemeUpdatedAt(),
         };
-        uploadPromises.push(this.uploadOrUpdateJson(token, rootFolderId, userProgressFileName, userProgressPayload));
+        uploadPromises.push(
+          this.uploadOrUpdateJson(token, rootFolderId, userProgressFileName, userProgressPayload, rootFilesByName.get(userProgressFileName)?.id)
+            .then(() => { setStoredSyncDigest('progress', userId, nextProgressDigest); })
+        );
       }
 
-      await Promise.all(uploadPromises);
+      if (uploadPromises.length > 0) {
+        await Promise.all(uploadPromises);
+      }
 
       authService.markKitsSyncedWithDrive(userId, driveMergedKits.map(k => k.id));
 
-      // 2. Comprobación O(1) de memoria para activos visuales:
-      const assetsFolderId = await this.getOrCreateFolder(token, DRIVE_ASSETS_FOLDER, rootFolderId);
-      const existingDriveAssets = await this.listFilesInFolder(token, assetsFolderId);
-      const driveAssetNames = new Set(existingDriveAssets.map(f => f.name));
-
+      // 2. Comprobación incremental de activos visuales (omite listar assets/ si todos ya están confirmados en esta sesión):
       const allLocalAssetKeys = await getAllStoredAssetKeys();
-      const missingKeys = allLocalAssetKeys.filter(key => {
-        return !driveAssetNames.has(`${key}.png`) && !driveAssetNames.has(`${key}.jpg`);
-      });
-
+      const uncheckedKeys = allLocalAssetKeys.filter(key => !knownUploadedDriveAssetIds.has(key));
       let uploadedCount = 0;
-      if (missingKeys.length > 0) {
-        const BATCH_SIZE = 4;
-        for (let i = 0; i < missingKeys.length; i += BATCH_SIZE) {
-          await yieldIfScrolling();
-          const batchKeys = missingKeys.slice(i, i + BATCH_SIZE);
-          const loadedAssets = (await Promise.all(batchKeys.map(k => getAssetById(k)))).filter((a): a is DocumentAsset => Boolean(a && a.dataUrl));
-          const results = await Promise.all(
-            loadedAssets.map(asset => this.uploadAssetDirectly(token, assetsFolderId, asset))
-          );
-          uploadedCount += results.filter(Boolean).length;
-          if (i + BATCH_SIZE < missingKeys.length) {
-            await new Promise(r => setTimeout(r, 100));
+      let totalAssetsKnown = knownUploadedDriveAssetIds.size;
+
+      if (uncheckedKeys.length > 0) {
+        const assetsFolderId = await this.getOrCreateFolder(token, DRIVE_ASSETS_FOLDER, rootFolderId);
+        const existingDriveAssets = await this.listFilesInFolder(token, assetsFolderId);
+        const driveAssetNames = new Set(existingDriveAssets.map(f => f.name));
+        for (const f of existingDriveAssets) {
+          knownUploadedDriveAssetIds.add(f.name.replace(/\.[^/.]+$/, ''));
+        }
+        totalAssetsKnown = knownUploadedDriveAssetIds.size;
+
+        const missingKeys = allLocalAssetKeys.filter(key => {
+          return !driveAssetNames.has(`${key}.png`) && !driveAssetNames.has(`${key}.jpg`);
+        });
+
+        if (missingKeys.length > 0) {
+          const BATCH_SIZE = 4;
+          for (let i = 0; i < missingKeys.length; i += BATCH_SIZE) {
+            await yieldIfScrolling();
+            const batchKeys = missingKeys.slice(i, i + BATCH_SIZE);
+            const loadedAssets = (await Promise.all(batchKeys.map(k => getAssetById(k, { skipCache: true })))).filter((a): a is DocumentAsset => Boolean(a && a.dataUrl));
+            const results = await Promise.all(
+              loadedAssets.map(async (asset) => {
+                const id = await this.uploadAssetDirectly(token, assetsFolderId, asset);
+                if (id) knownUploadedDriveAssetIds.add(asset.id);
+                return id;
+              })
+            );
+            uploadedCount += results.filter(Boolean).length;
+            if (i + BATCH_SIZE < missingKeys.length) {
+              await new Promise(r => setTimeout(r, 100));
+            }
           }
+          totalAssetsKnown = knownUploadedDriveAssetIds.size;
         }
       }
 
-      // 3. Guardar configuración de IA y API propia en Google Drive si tiene clave personal, de voz o Gemini
+      // 3. Guardar configuración de IA y API propia en Google Drive solo si cambió o no existe en Drive
       const currentAISettings = getAISettings();
       const hasAiKey = Boolean(
         (currentAISettings.apiKey && currentAISettings.apiKey.trim().length > 0) ||
@@ -3133,19 +3273,11 @@ export const googleDriveService = {
         (currentAISettings.groqApiKey && currentAISettings.groqApiKey.trim().length > 0)
       );
       if (hasAiKey) {
-        await this.uploadOrUpdateJson(token, rootFolderId, 'thea_ai_settings.json', currentAISettings);
-        lastSyncedAIDigest = computeAISettingsDigest(currentAISettings);
-      }
-
-      lastSyncedPodcastDigest = computePodcastSettingsDigest(currentPodcastSettings);
-      setStoredSyncDigest('kits', userId, computeKitsDigest(driveMergedKits, mergedTombstones));
-      setStoredSyncDigest('materias', userId, computeMateriasDigest(mergedMatState.materias, mergedMatState.deletedMaterias));
-      if (hasAnyProgressToUpload) {
-        setStoredSyncDigest(
-          'progress',
-          userId,
-          computeProgressDigest(userSessions, userRevealed, userFlashcards, getStoredTheme())
-        );
+        const aiDigest = computeAISettingsDigest(currentAISettings);
+        if (options?.force || !rootFilesByName.has('thea_ai_settings.json') || aiDigest !== lastSyncedAIDigest) {
+          await this.uploadOrUpdateJson(token, rootFolderId, 'thea_ai_settings.json', currentAISettings, rootFilesByName.get('thea_ai_settings.json')?.id);
+          lastSyncedAIDigest = aiDigest;
+        }
       }
 
       const now = Date.now();
@@ -3155,7 +3287,7 @@ export const googleDriveService = {
       updateState({
         status: 'synced',
         lastSyncTime: now,
-        filesSyncedCount: existingDriveAssets.length + uploadedCount + uploadPromises.length,
+        filesSyncedCount: totalAssetsKnown + rootFiles.length,
         errorMessage: null,
       });
     } catch (err: any) {
@@ -3896,12 +4028,16 @@ export const googleDriveService = {
         ? await this.readJsonFromDrive<CloudPodcastsPayload>(token, existingFile.id).catch(() => null)
         : null;
 
-      const sourceKits = Array.isArray(kitsOverride) && kitsOverride.length > 0
-        ? kitsOverride
-        : await authService.restoreUserKitsAsync(userId);
+      const needsFullHydrationForPodcasts =
+        !Array.isArray(kitsOverride) ||
+        kitsOverride.length === 0 ||
+        kitsOverride.some(k => k?._isRamSlimmed);
+      const sourceKits = needsFullHydrationForPodcasts
+        ? await authService.getFullKitsForSyncAsync(userId, kitsOverride)
+        : kitsOverride;
       const mergeRes = mergeCloudPodcastsPayload(userId, sourceKits, remotePayload);
 
-      await this.uploadOrUpdateJson(token, rootFolderId, fileName, mergeRes.mergedPayload);
+      await this.uploadOrUpdateJson(token, rootFolderId, fileName, mergeRes.mergedPayload, existingFile?.id);
 
       const hasNewRemotePodcast = kitsHaveMeaningfulDifference(sourceKits, mergeRes.mergedKits);
       if (hasNewRemotePodcast) {
@@ -3979,59 +4115,73 @@ export const googleDriveService = {
     const rootFolderId = await this.getOrCreateFolder(token, DRIVE_ROOT_FOLDER);
     const sharedFolderId = await this.getOrCreateFolder(token, 'shared_kits', rootFolderId);
 
-    // 2. Hidratar imágenes desde IndexedDB/Drive antes de empaquetar
+    // 2. Hidratar metadatos completos si el kit está aligerado en RAM (las imágenes se leen en streaming de 4 en 4)
     onProgress?.('Preparando material base e imágenes...');
-    let hydratedKit = kit;
-    try {
-      hydratedKit = await hydrateKitAssets(kit);
-    } catch (e) {
-      console.warn('[GoogleDriveService] Aviso hidratando activos para compartir:', e);
+    let sourceKit = kit;
+    if (kit._isRamSlimmed || (!kit.chunks?.length && !kit.sourceText)) {
+      const full = await authService.getFullKitAsync(authService.getCurrentUser()?.id || null, kit.id);
+      if (full) sourceKit = full;
     }
 
     const now = Date.now();
-    const { kit: cleanBaseKit } = buildCleanBaseKitPayload(hydratedKit, now);
-    const rawAssets = Array.isArray(hydratedKit.assets) ? hydratedKit.assets : [];
+    const { kit: cleanBaseKit } = buildCleanBaseKitPayload(sourceKit, now);
+    const rawAssets = Array.isArray(sourceKit.assets) ? sourceKit.assets : [];
 
-    // 3. Comprimir y empaquetar imágenes en partes ZIP binarias (<= 3.0 MB c/u)
+    // 3. Comprimir y empaquetar imágenes en streaming (4 concurrentes) en partes ZIP binarias (<= 3.0 MB c/u)
     let assetPackFileIds: string[] = [];
     let packedTotalBytes = 0;
     let packedAssetCount = 0;
     let partCount = 0;
 
-    if (rawAssets.some((a) => a?.dataUrl)) {
-      onProgress?.(`Optimizando ${rawAssets.length} imágenes para enlace ligero...`);
-      const packed = await packAssetsIntoZipParts(rawAssets, MAX_ASSET_ZIP_PART_BYTES, (done, total) => {
-        onProgress?.(`Comprimiendo imágenes (${done}/${total})...`);
-      });
-
-      cleanBaseKit.assets = packed.manifestAssetMeta;
-      packedTotalBytes = packed.totalBytes;
-      packedAssetCount = packed.packedAssetCount;
-      partCount = packed.parts.length;
-
-      if (packed.parts.length > 0) {
-        assetPackFileIds = new Array(packed.parts.length);
-        let nextIdx = 0;
-        let uploadedParts = 0;
-        const UPLOAD_CONCURRENCY = 3;
-
-        const uploadWorker = async () => {
-          while (nextIdx < packed.parts.length) {
-            const idx = nextIdx++;
-            const partBytes = packed.parts[idx];
-            const partName = `contrareloj_shared_assets_${kit.id}_p${idx + 1}.zip`;
-            const partFileId = await this.uploadOrUpdateBinary(token, sharedFolderId, partName, partBytes, 'application/zip');
-            await this.setFilePublicReadable(token, partFileId);
-            assetPackFileIds[idx] = partFileId;
-            uploadedParts++;
-            onProgress?.(`Subiendo paquete de imágenes (${uploadedParts}/${packed.parts.length})...`);
-          }
+    try {
+      if (rawAssets.length > 0) {
+        onProgress?.(`Optimizando ${rawAssets.length} imágenes para enlace ligero...`);
+        const resolveAssetDataUrl = async (assetId: string): Promise<string | undefined> => {
+          const local = await getAssetById(assetId, { skipCache: true });
+          if (local?.dataUrl) return local.dataUrl;
+          const driveMap = await this.prioritizeAssetsDownload([assetId]);
+          return driveMap.get(assetId)?.dataUrl;
         };
-
-        await Promise.all(
-          Array.from({ length: Math.min(UPLOAD_CONCURRENCY, packed.parts.length) }, () => uploadWorker())
+        const packed = await packAssetsIntoZipParts(
+          rawAssets,
+          MAX_ASSET_ZIP_PART_BYTES,
+          (done, total) => {
+            onProgress?.(`Comprimiendo imágenes (${done}/${total})...`);
+          },
+          resolveAssetDataUrl
         );
+
+        cleanBaseKit.assets = packed.manifestAssetMeta;
+        packedTotalBytes = packed.totalBytes;
+        packedAssetCount = packed.packedAssetCount;
+        partCount = packed.parts.length;
+
+        if (packed.parts.length > 0) {
+          assetPackFileIds = new Array(packed.parts.length);
+          let nextIdx = 0;
+          let uploadedParts = 0;
+          const UPLOAD_CONCURRENCY = 3;
+
+          const uploadWorker = async () => {
+            while (nextIdx < packed.parts.length) {
+              const idx = nextIdx++;
+              const partBytes = packed.parts[idx];
+              const partName = `contrareloj_shared_assets_${kit.id}_p${idx + 1}.zip`;
+              const partFileId = await this.uploadOrUpdateBinary(token, sharedFolderId, partName, partBytes, 'application/zip');
+              await this.setFilePublicReadable(token, partFileId);
+              assetPackFileIds[idx] = partFileId;
+              uploadedParts++;
+              onProgress?.(`Subiendo paquete de imágenes (${uploadedParts}/${packed.parts.length})...`);
+            }
+          };
+
+          await Promise.all(
+            Array.from({ length: Math.min(UPLOAD_CONCURRENCY, packed.parts.length) }, () => uploadWorker())
+          );
+        }
       }
+    } finally {
+      purgeAssetMemoryCache();
     }
 
     // 4. Construir manifiesto JSON ligero v3 (sin base64 de imágenes)
@@ -4169,14 +4319,16 @@ export const googleDriveService = {
       }
     }
 
-    // 4. Guardar localmente sin dataUrl pesados (las imágenes ya residen en IndexedDB)
-    const strippedForStorage = stripAssetDataUrlsFromKit(importedKit, false);
+    // 4. Guardar localmente sin dataUrl pesados (las imágenes ya residen en IndexedDB) y liberar buffers en RAM
+    const strippedForStorage = stripAssetDataUrlsFromKit(importedKit, true);
+    unpackedAssets.length = 0;
+    purgeAssetMemoryCache();
     const existingKits = authService.getUserKits(normalizedUserId);
     const nextKits = [strippedForStorage, ...existingKits.filter((k) => k.id !== importedKit.id)];
     authService.saveUserKits(normalizedUserId, nextKits);
     await authService.saveUserKitsAsync(normalizedUserId, nextKits);
 
-    return importedKit;
+    return strippedForStorage;
   },
 
   /**

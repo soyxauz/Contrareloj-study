@@ -230,9 +230,28 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     setHydratedFiguresMap(new Map());
   }, [kit.id]);
 
-  // Hidratar bajo demanda exclusivamente las 6 figuras visibles desde IndexedDB
+  // Hidratar bajo demanda exclusivamente las 6 figuras visibles desde IndexedDB y podar las fuera de página
   useEffect(() => {
     let isCancelled = false;
+    const allowedIds = new Set(currentFigureSlice.map(a => a.id).filter(Boolean));
+    if (selectedAsset?.id) allowedIds.add(selectedAsset.id);
+
+    setHydratedFiguresMap((prev) => {
+      let needsPrune = false;
+      for (const k of prev.keys()) {
+        if (!allowedIds.has(k)) {
+          needsPrune = true;
+          break;
+        }
+      }
+      if (!needsPrune) return prev;
+      const pruned = new Map<string, string>();
+      for (const [k, v] of prev.entries()) {
+        if (allowedIds.has(k)) pruned.set(k, v);
+      }
+      return pruned;
+    });
+
     const missing = currentFigureSlice.filter(a => a.id && !a.dataUrl && !hydratedFiguresMap.has(a.id));
     if (missing.length === 0) return;
 
@@ -248,9 +267,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     ).then((results) => {
       if (isCancelled) return;
       setHydratedFiguresMap((prev) => {
-        const next = new Map(prev);
+        const next = new Map<string, string>();
+        for (const [k, v] of prev.entries()) {
+          if (allowedIds.has(k)) next.set(k, v);
+        }
         results.forEach((r) => {
-          if (r) next.set(r.id, r.dataUrl);
+          if (r && allowedIds.has(r.id)) next.set(r.id, r.dataUrl);
         });
         return next;
       });
@@ -259,7 +281,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     return () => {
       isCancelled = true;
     };
-  }, [currentFigureSlice]);
+  }, [currentFigureSlice, selectedAsset?.id]);
 
   const handleOpenAssetZoom = async (asset: DocumentAsset) => {
     if (asset.dataUrl) {

@@ -163,25 +163,41 @@ export async function getAllSessionItems(): Promise<{ key: string; value: any }[
 
 /**
  * Recupera todos los registros de sesión cuyo identificador comienza por un prefijo dado,
- * indexados por el sufijo posterior al prefijo.
+ * usando IDBKeyRange y cursor directo para evitar clonar toda la base (ej. kits completos de megabytes).
  */
 export async function getSessionItemsByPrefix<T = any>(prefix: string): Promise<Record<string, T>> {
   const result: Record<string, T> = {};
   if (!prefix) return result;
-  try {
-    const items = await getAllSessionItems();
-    for (const item of items) {
-      if (item && typeof item.key === 'string' && item.key.startsWith(prefix) && item.value !== undefined) {
-        const suffix = item.key.substring(prefix.length);
-        if (suffix) {
-          result[suffix] = item.value as T;
+  const db = await getDatabase();
+  if (!db) return result;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(SESSION_STORE, 'readonly');
+      const store = tx.objectStore(SESSION_STORE);
+      const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+      const req = store.openCursor(range);
+      req.onsuccess = (event) => {
+        const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
+        if (cursor) {
+          const item = cursor.value as { key: string; value: any } | undefined;
+          if (item && typeof item.key === 'string' && item.key.startsWith(prefix) && item.value !== undefined) {
+            const suffix = item.key.substring(prefix.length);
+            if (suffix) {
+              result[suffix] = item.value as T;
+            }
+          }
+          cursor.continue();
+        } else {
+          resolve(result);
         }
-      }
+      };
+      req.onerror = () => resolve(result);
+    } catch (e) {
+      console.warn('[StorageService] Error al consultar sesiones por prefijo en IndexedDB:', e);
+      resolve(result);
     }
-  } catch (e) {
-    console.warn('[StorageService] Error al consultar sesiones por prefijo en IndexedDB:', e);
-  }
-  return result;
+  });
 }
 
 /**
@@ -341,13 +357,16 @@ export async function getAllStoredAssetKeys(): Promise<string[]> {
 }
 
 /**
- * Recupera un activo por su identificador único utilizando un LRU cache ultraligero (máx 10 elementos).
+ * Recupera un activo por su identificador único utilizando un LRU cache ultraligero.
+ * Pasar `{ skipCache: true }` evita contaminar o desalojar la caché LRU en procesos de fondo (clasificación/empaquetado).
  */
-export async function getAssetById(id: string): Promise<DocumentAsset | null> {
+export async function getAssetById(id: string, options?: { skipCache?: boolean }): Promise<DocumentAsset | null> {
   if (assetMemoryCache.has(id)) {
     const item = assetMemoryCache.get(id)!;
-    assetMemoryCache.delete(id);
-    assetMemoryCache.set(id, item);
+    if (!options?.skipCache) {
+      assetMemoryCache.delete(id);
+      assetMemoryCache.set(id, item);
+    }
     return item;
   }
 
@@ -362,7 +381,7 @@ export async function getAssetById(id: string): Promise<DocumentAsset | null> {
 
       req.onsuccess = () => {
         const result = (req.result as DocumentAsset) || null;
-        if (result && result.id) {
+        if (result && result.id && !options?.skipCache) {
           putInAssetMemoryCache(result.id, result);
         }
         resolve(result);
@@ -587,29 +606,31 @@ export function stripHeavyAssetsForLocalStorage(kits: StudyKit[]): StudyKit[] {
  * pesados de las imágenes (que se almacenan y descargan desde la carpeta de Drive thea_assets).
  */
 export function prepareKitsForDriveUpload(kits: StudyKit[]): StudyKit[] {
-  return kits.map(kit => ({
-    ...kit,
-    // Conservar chunks y sourceText para que RAG funcione fielmente en todos los dispositivos
-    chunks: kit.chunks,
-    sourceText: kit.sourceText,
-    sourceMaterials: kit.sourceMaterials?.map(m => ({
-      ...m,
-      rawText: m.rawText,
-    })),
-    assets: kit.assets?.map(a => stripLargeAssetDataUrl(a)),
-    questions: kit.questions?.map(q => (
-      q.sourceAsset ? { ...q, sourceAsset: stripLargeAssetDataUrl(q.sourceAsset) } : q
-    )),
-    flashcards: kit.flashcards?.map(f => (
-      f.sourceAsset ? { ...f, sourceAsset: stripLargeAssetDataUrl(f.sourceAsset) } : f
-    )),
-  }));
+  return kits.map(kit => {
+    const clean = stripInternalRamMeta(kit);
+    return {
+      ...clean,
+      // Conservar chunks y sourceText para que RAG funcione fielmente en todos los dispositivos
+      chunks: clean.chunks,
+      sourceText: clean.sourceText,
+      sourceMaterials: clean.sourceMaterials?.map(m => ({
+        ...m,
+        rawText: m.rawText,
+      })),
+      assets: clean.assets?.map(a => stripLargeAssetDataUrl(a)),
+      questions: clean.questions?.map(q => (
+        q.sourceAsset ? { ...q, sourceAsset: stripLargeAssetDataUrl(q.sourceAsset) } : q
+      )),
+      flashcards: clean.flashcards?.map(f => (
+        f.sourceAsset ? { ...f, sourceAsset: stripLargeAssetDataUrl(f.sourceAsset) } : f
+      )),
+    };
+  });
 }
 
 /**
  * Construye el respaldo de kits para LocalStorage dentro del presupuesto de cuota (~350KB)
- * preservando completo el podcast del kit activo y los kits más recientes, y delegando
- * únicamente los kits más antiguos a IndexedDB cuando la biblioteca supera el umbral.
+ * serializando cada kit una sola vez para evitar picos de CPU/RAM en bibliotecas grandes.
  */
 export function buildLocalStorageKitsSnapshot(
   kits: StudyKit[],
@@ -617,9 +638,14 @@ export function buildLocalStorageKitsSnapshot(
   maxBytes = 350000
 ): { serialized: string } | null {
   const working = stripHeavyAssetsForLocalStorage(kits);
-  const fullSerialized = JSON.stringify(working);
-  if (fullSerialized.length < maxBytes) {
-    return { serialized: fullSerialized };
+  const serializedItems = working.map((k) => JSON.stringify(k));
+  // 2 bytes para '[' y ']' + (n - 1) comas
+  let estimatedTotal = 2 + Math.max(0, serializedItems.length - 1);
+  for (let i = 0; i < serializedItems.length; i++) {
+    estimatedTotal += serializedItems[i].length;
+  }
+  if (estimatedTotal < maxBytes) {
+    return { serialized: `[${serializedItems.join(',')}]` };
   }
 
   // Ordenar índices no activos del más antiguo al más reciente para compactar primero los menos usados
@@ -629,17 +655,14 @@ export function buildLocalStorageKitsSnapshot(
     .sort((a, b) => a.updatedAt - b.updatedAt)
     .map((item) => item.idx);
 
-  const itemSizes = working.map((k) => JSON.stringify(k).length + 1);
-  let estimatedTotal = fullSerialized.length;
-
   const replaceWithCompacted = (
     idx: number,
     options: { omitPodcast?: boolean; omitStudyGuide?: boolean; omitQuestions?: boolean }
   ) => {
     const compacted = stripHeavyAssetsFromKit(working[idx], options);
-    const nextSize = JSON.stringify(compacted).length + 1;
-    estimatedTotal -= Math.max(0, itemSizes[idx] - nextSize);
-    itemSizes[idx] = nextSize;
+    const nextStr = JSON.stringify(compacted);
+    estimatedTotal += nextStr.length - serializedItems[idx].length;
+    serializedItems[idx] = nextStr;
     working[idx] = compacted;
   };
 
@@ -655,65 +678,144 @@ export function buildLocalStorageKitsSnapshot(
     replaceWithCompacted(idx, { omitPodcast: true, omitStudyGuide: true, omitQuestions: true });
   }
 
-  const finalSerialized = JSON.stringify(working);
-  if (finalSerialized.length < maxBytes) {
-    return { serialized: finalSerialized };
+  if (estimatedTotal < maxBytes) {
+    return { serialized: `[${serializedItems.join(',')}]` };
   }
 
   return null;
 }
 
+function countWordsFastStorage(text: string): number {
+  if (!text) return 0;
+  let count = 0;
+  let inWord = false;
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 32) {
+      if (inWord) {
+        count++;
+        inWord = false;
+      }
+    } else {
+      inWord = true;
+    }
+  }
+  if (inWord) count++;
+  return count;
+}
+
 /**
- * Aligera un kit individual removiendo las cadenas binarias base64 y el texto fuente masivo
- * de la memoria de React una vez que no se encuentra en visualización activa.
- * Los datos permanecen a salvo de forma permanente en IndexedDB.
+ * Elimina las banderas internas de aligeramiento en RAM antes de persistir en IndexedDB o subir/exportar.
+ */
+export function stripInternalRamMeta(kit: StudyKit): StudyKit {
+  if (!kit) return kit;
+  const {
+    _isRamSlimmed: _s,
+    _chunksCount: _cc,
+    _wordCount: _wc,
+    _studyGuideLength: _gl,
+    _podcastDialogueCount: _pc,
+    _chunkHeadings: _ch,
+    _isIndexPlaceholder: _ip,
+    ...clean
+  } = kit;
+  return clean as StudyKit;
+}
+
+/**
+ * Aligera un kit removiendo binarios base64 siempre y, si NO es el kit activo,
+ * descargando también sourceText, chunks, sourceMaterials[].rawText, studyGuideMarkdown y podcast.dialogue
+ * de la RAM de React (preservando contadores/headings ligeros y manteniendo el 100% íntegro en IndexedDB/Drive).
  */
 export function stripAssetDataUrlsFromKit(kit: StudyKit, isActiveKit?: boolean | unknown): StudyKit {
   if (!kit) return kit;
   const isTargetActive = typeof isActiveKit === 'boolean' ? isActiveKit : false;
-  const MAX_INACTIVE_TEXT = 600000;
+
+  const strippedAssets = kit.assets?.map((a) => {
+    if (a.dataUrl) {
+      const { dataUrl: _, ...rest } = a;
+      return rest;
+    }
+    return a;
+  });
+
+  const strippedQuestions = kit.questions?.map((q) => {
+    if (q.sourceAsset && q.sourceAsset.dataUrl) {
+      const { dataUrl: _, ...restAsset } = q.sourceAsset;
+      return {
+        ...q,
+        sourceAsset: restAsset,
+      };
+    }
+    return q;
+  });
+
+  const strippedFlashcards = kit.flashcards?.map((f) => {
+    if (f.sourceAsset && f.sourceAsset.dataUrl) {
+      const { dataUrl: _, ...restAsset } = f.sourceAsset;
+      return {
+        ...f,
+        sourceAsset: restAsset,
+      };
+    }
+    return f;
+  });
+
+  if (isTargetActive) {
+    const hasMainTextOrChunks = Boolean(
+      (kit.sourceText && kit.sourceText.length > 0) ||
+      (Array.isArray(kit.chunks) && kit.chunks.length > 0)
+    );
+    return {
+      ...kit,
+      _isRamSlimmed: false,
+      sourceMaterials: hasMainTextOrChunks && Array.isArray(kit.sourceMaterials)
+        ? kit.sourceMaterials.map((m) => (m && m.rawText ? { ...m, rawText: undefined } : m))
+        : kit.sourceMaterials,
+      assets: strippedAssets,
+      questions: strippedQuestions,
+      flashcards: strippedFlashcards,
+    };
+  }
+
+  // Kit inactivo: conservar solo metadatos compactos en RAM
+  const chunksCount = Array.isArray(kit.chunks) ? kit.chunks.length : (kit._chunksCount ?? 0);
+  const wordCount = kit.sourceText && kit.sourceText.length > 0
+    ? countWordsFastStorage(kit.sourceText)
+    : (Array.isArray(kit.chunks) && kit.chunks.length > 0
+        ? kit.chunks.reduce((acc, c) => acc + (c.tokenCount || countWordsFastStorage(c.text)), 0)
+        : (typeof kit._wordCount === 'number'
+            ? kit._wordCount
+            : countWordsFastStorage(kit.description || '')));
+  const studyGuideLength = (kit.studyGuideMarkdown && kit.studyGuideMarkdown.length > 0)
+    ? kit.studyGuideMarkdown.length
+    : (kit._studyGuideLength ?? 0);
+  const podcastDialogueCount = (kit.podcast?.dialogue && kit.podcast.dialogue.length > 0)
+    ? kit.podcast.dialogue.length
+    : (kit._podcastDialogueCount ?? 0);
+  const chunkHeadings = Array.isArray(kit.chunks)
+    ? Array.from(new Set(kit.chunks.map((c) => c.heading?.trim()).filter((h): h is string => Boolean(h))))
+    : (kit._chunkHeadings ?? []);
+
   return {
     ...kit,
-    // Conservar sourceText y sourceMaterials completos en RAM salvo textos gigantes (>600KB) en kits inactivos,
-    // evitando que abrir un kit o cambiar entre kits trunque las páginas reales necesarias para RAG.
-    sourceText: isTargetActive
-      ? kit.sourceText
-      : (kit.sourceText && kit.sourceText.length > MAX_INACTIVE_TEXT ? kit.sourceText.slice(0, MAX_INACTIVE_TEXT) : kit.sourceText),
+    _isRamSlimmed: true,
+    _chunksCount: chunksCount,
+    _wordCount: wordCount,
+    _studyGuideLength: studyGuideLength,
+    _podcastDialogueCount: podcastDialogueCount,
+    _chunkHeadings: chunkHeadings,
+    sourceText: undefined,
+    chunks: undefined,
     sourceMaterials: Array.isArray(kit.sourceMaterials)
-      ? kit.sourceMaterials.map(m => {
-          if (m && m.rawText && !isTargetActive && m.rawText.length > MAX_INACTIVE_TEXT) {
-            return { ...m, rawText: m.rawText.slice(0, MAX_INACTIVE_TEXT) };
-          }
-          return m;
-        })
+      ? kit.sourceMaterials.map(({ rawText: _r, ...m }) => m)
       : kit.sourceMaterials,
-    assets: kit.assets?.map((a) => {
-      if (a.dataUrl) {
-        const { dataUrl: _, ...rest } = a;
-        return rest;
-      }
-      return a;
-    }),
-    questions: kit.questions?.map((q) => {
-      if (q.sourceAsset && q.sourceAsset.dataUrl) {
-        const { dataUrl: _, ...restAsset } = q.sourceAsset;
-        return {
-          ...q,
-          sourceAsset: restAsset,
-        };
-      }
-      return q;
-    }),
-    flashcards: kit.flashcards?.map((f) => {
-      if (f.sourceAsset && f.sourceAsset.dataUrl) {
-        const { dataUrl: _, ...restAsset } = f.sourceAsset;
-        return {
-          ...f,
-          sourceAsset: restAsset,
-        };
-      }
-      return f;
-    }),
+    studyGuideMarkdown: '',
+    podcast: kit.podcast ? { ...kit.podcast, dialogue: [] } : null,
+    assets: strippedAssets,
+    questions: strippedQuestions,
+    flashcards: strippedFlashcards,
   };
 }
 
@@ -934,9 +1036,174 @@ export function unrecordDeletedKitId(id: string): void {
 }
 
 
+const KIT_RECORD_SEPARATOR = '::kit::';
+const persistedKitSignatureMap = new Map<string, string>();
+
+function computeKitPersistenceSignature(kit: StudyKit): string {
+  const fcMastery = Array.isArray(kit.flashcards)
+    ? kit.flashcards.map((f) => `${f.id || f.term}:${f.mastery || 'to-learn'}`).join(',')
+    : '';
+  return [
+    kit.updatedAt || 0,
+    kit.title || '',
+    kit.category || '',
+    kit.icon || '',
+    kit.color || '',
+    kit.questions?.length || 0,
+    kit.flashcards?.length || 0,
+    fcMastery,
+    kit.archivedFlashcards?.length || 0,
+    kit.studyGuideMarkdown?.length || kit._studyGuideLength || 0,
+    kit.podcast?.id || '',
+    kit.podcast?.updatedAt || 0,
+    kit.podcast?.dialogue?.length || kit._podcastDialogueCount || 0,
+    kit.assets?.length || 0,
+  ].join('|');
+}
+
+function getPerKitPrefix(key: string): string {
+  return `${key}${KIT_RECORD_SEPARATOR}`;
+}
+
+async function getExistingPerKitKeys(db: IDBDatabase, key: string): Promise<string[]> {
+  const prefix = getPerKitPrefix(key);
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(SESSION_STORE, 'readonly');
+      const store = tx.objectStore(SESSION_STORE);
+      const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+      const req = store.getAllKeys(range);
+      req.onsuccess = () => resolve(((req.result || []) as (string | number)[]).map(String));
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+async function deleteSessionKeys(db: IDBDatabase, keysToDelete: string[]): Promise<void> {
+  if (!keysToDelete || keysToDelete.length === 0) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(SESSION_STORE, 'readwrite');
+      const store = tx.objectStore(SESSION_STORE);
+      for (const k of keysToDelete) {
+        store.delete(k);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 /**
- * Guarda kits completos en IndexedDB esperando a que la transacción culmine (cero demoras / sin pérdidas).
- * Protege estrictamente los dataUrls de los activos preservando lo ya almacenado en IndexedDB si la entrada viene aligerada.
+ * Lee un único kit completo desde IndexedDB (por registro individual o fallback al formato monolítico previo).
+ */
+export async function getSingleKitFromIndexedDB(key: string, kitId: string): Promise<StudyKit | null> {
+  if (!key || !kitId) return null;
+  const perKitKey = `${getPerKitPrefix(key)}${kitId}`;
+  const individual = await getSessionItem<StudyKit>(perKitKey);
+  if (individual && !isCorruptedKit(individual)) {
+    return individual;
+  }
+
+  // Fallback previo a migración desde registro monolítico
+  const legacyList = await getSessionItem<StudyKit[]>(key);
+  if (Array.isArray(legacyList)) {
+    const match = legacyList.find((k) => k && k.id === kitId && !isCorruptedKit(k));
+    if (match) return match;
+  }
+
+  const v2List = await getSessionItem<StudyKit[]>('thea_study_kits_v2');
+  if (Array.isArray(v2List)) {
+    const match = v2List.find((k) => k && k.id === kitId && !isCorruptedKit(k));
+    if (match) return match;
+  }
+
+  return null;
+}
+
+/**
+ * Carga todos los kits desde IndexedDB manteniendo en RAM únicamente el kit activo completo
+ * y aligerando los inactivos dentro de cursor.onsuccess (evita que los 25 kits completos coexistan en RAM).
+ * Migra transparentemente el formato monolítico heredado a registros por kit sin subir DB_VERSION.
+ */
+export async function getSlimmedKitsFromIndexedDB(
+  key: string,
+  activeKitId: string | null
+): Promise<{ slimmed: StudyKit[]; migratedLegacy: boolean }> {
+  const db = await getDatabase();
+  if (!db) return { slimmed: [], migratedLegacy: false };
+
+  const prefix = getPerKitPrefix(key);
+  const perKitSlimmed: StudyKit[] = await new Promise((resolve) => {
+    const out: StudyKit[] = [];
+    try {
+      const tx = db.transaction(SESSION_STORE, 'readonly');
+      const store = tx.objectStore(SESSION_STORE);
+      const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+      const req = store.openCursor(range);
+      req.onsuccess = (event) => {
+        const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
+        if (cursor) {
+          const item = cursor.value as { key: string; value: StudyKit } | undefined;
+          const kit = item?.value;
+          if (kit && !isCorruptedKit(kit)) {
+            persistedKitSignatureMap.set(`${key}::${kit.id}`, computeKitPersistenceSignature(kit));
+            out.push(stripAssetDataUrlsFromKit(kit, Boolean(activeKitId && kit.id === activeKitId)));
+          }
+          cursor.continue();
+        } else {
+          resolve(out);
+        }
+      };
+      req.onerror = () => resolve(out);
+    } catch {
+      resolve(out);
+    }
+  });
+
+  // Comprobar si aún existe un registro monolítico heredado que migrar
+  const legacyList = await getSessionItem<StudyKit[]>(key);
+  if (Array.isArray(legacyList) && legacyList.length > 0) {
+    const cleanLegacy = legacyList.filter((k) => k && !isCorruptedKit(k));
+    const tombstones = getDeletedKitTombstones();
+    const delSet = new Set(Object.keys(tombstones));
+
+    for (const legacyKit of cleanLegacy) {
+      if (isKitDeletedByTombstone(legacyKit, delSet, tombstones)) continue;
+      const perKitKey = `${prefix}${legacyKit.id}`;
+      const existingFull = await getSessionItem<StudyKit>(perKitKey);
+      const mergedFull = existingFull && !isCorruptedKit(existingFull)
+        ? mergeKitsByUpdatedAt([existingFull], [legacyKit], delSet, tombstones)[0]
+        : legacyKit;
+      if (mergedFull) {
+        const sanitizedFull = stripInternalRamMeta(mergedFull);
+        await saveSessionItem(perKitKey, sanitizedFull);
+        persistedKitSignatureMap.set(`${key}::${sanitizedFull.id}`, computeKitPersistenceSignature(sanitizedFull));
+        const slimmedItem = stripAssetDataUrlsFromKit(sanitizedFull, Boolean(activeKitId && sanitizedFull.id === activeKitId));
+        const existingIdx = perKitSlimmed.findIndex((k) => k.id === sanitizedFull.id);
+        if (existingIdx >= 0) {
+          perKitSlimmed[existingIdx] = slimmedItem;
+        } else {
+          perKitSlimmed.push(slimmedItem);
+        }
+      }
+    }
+
+    await removeSessionItem(key);
+    return { slimmed: perKitSlimmed, migratedLegacy: true };
+  }
+
+  return { slimmed: perKitSlimmed, migratedLegacy: false };
+}
+
+/**
+ * Guarda kits en IndexedDB como registros individuales (`${key}::kit::${id}`) sin subir DB_VERSION.
+ * Omite lecturas/escrituras para kits inactivos aligerados que no cambiaron desde el último guardado.
  */
 export async function saveKitsToIndexedDB(key: string, kits: StudyKit[]): Promise<void> {
   const db = await getDatabase();
@@ -948,36 +1215,102 @@ export async function saveKitsToIndexedDB(key: string, kits: StudyKit[]): Promis
     ? kits.filter(k => !isCorruptedKit(k) && !isKitDeletedByTombstone(k, delSet, tombstones))
     : [];
 
-  let payload = clean;
-  try {
-    const existingKits = await getKitsFromIndexedDB(key).catch(() => null);
-    if (existingKits && existingKits.length > 0) {
-      payload = mergeKitsByUpdatedAt(existingKits, clean, delSet, tombstones);
-    }
-  } catch {}
+  const prefix = getPerKitPrefix(key);
+  const existingKeys = await getExistingPerKitKeys(db, key);
+  const existingKeysSet = new Set(existingKeys);
 
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(SESSION_STORE, 'readwrite');
-      const store = tx.objectStore(SESSION_STORE);
-      store.put({ key, value: payload, updatedAt: Date.now() });
-      tx.oncomplete = () => resolve();
-      tx.onerror = (e) => {
-        console.warn('[StorageService] Error en transacción al guardar kits en IndexedDB:', e);
-        resolve();
-      };
-      tx.onabort = () => resolve();
-    } catch (err) {
-      console.warn('[StorageService] Excepción al guardar kits en IndexedDB:', err);
-      resolve();
+  // Si aún había datos monolíticos heredados sin registros por kit, leerlos antes de borrar
+  let legacyMap: Map<string, StudyKit> | null = null;
+  if (existingKeys.length === 0) {
+    const legacyList = await getSessionItem<StudyKit[]>(key);
+    if (Array.isArray(legacyList) && legacyList.length > 0) {
+      legacyMap = new Map();
+      for (const lk of legacyList) {
+        if (lk && !isCorruptedKit(lk)) legacyMap.set(lk.id, lk);
+      }
     }
-  });
+  }
+
+  const activeIds = new Set(clean.map((k) => k.id));
+  const keysToDelete: string[] = [];
+  for (const ek of existingKeys) {
+    const kitId = ek.substring(prefix.length);
+    if (!kitId || !activeIds.has(kitId) || isKitDeletedByTombstone({ id: kitId, updatedAt: 0 }, delSet, tombstones)) {
+      keysToDelete.push(ek);
+      persistedKitSignatureMap.delete(`${key}::${kitId}`);
+    }
+  }
+  if (keysToDelete.length > 0) {
+    await deleteSessionKeys(db, keysToDelete);
+  }
+
+  for (const kit of clean) {
+    const perKitKey = `${prefix}${kit.id}`;
+    const sigKey = `${key}::${kit.id}`;
+    const nextSig = computeKitPersistenceSignature(kit);
+
+    // Ahorro total de I/O: si el kit está aligerado en RAM y su firma coincide con IndexedDB, no leer ni reescribir
+    if (kit._isRamSlimmed === true && existingKeysSet.has(perKitKey) && persistedKitSignatureMap.get(sigKey) === nextSig) {
+      continue;
+    }
+
+    const existingFull = existingKeysSet.has(perKitKey)
+      ? await getSessionItem<StudyKit>(perKitKey)
+      : (legacyMap?.get(kit.id) || null);
+
+    let mergedFull: StudyKit = kit;
+    if (existingFull && !isCorruptedKit(existingFull)) {
+      mergedFull = mergeKitsByUpdatedAt([existingFull], [kit], delSet, tombstones)[0] || existingFull;
+    }
+
+    const sanitizedFull = stripInternalRamMeta(mergedFull);
+    await saveSessionItem(perKitKey, sanitizedFull);
+    persistedKitSignatureMap.set(sigKey, nextSig);
+  }
+
+  if (legacyMap) {
+    await removeSessionItem(key);
+  }
 }
 
 /**
- * Recupera kits completos desde IndexedDB para el usuario actual o invitado.
+ * Recupera todos los kits completos desde IndexedDB (usado solo al subir/fusionar con Google Drive).
  */
 export async function getKitsFromIndexedDB(key: string): Promise<StudyKit[] | null> {
+  const db = await getDatabase();
+  if (!db) return null;
+
+  const prefix = getPerKitPrefix(key);
+  const perKitList: StudyKit[] = await new Promise((resolve) => {
+    const out: StudyKit[] = [];
+    try {
+      const tx = db.transaction(SESSION_STORE, 'readonly');
+      const store = tx.objectStore(SESSION_STORE);
+      const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+      const req = store.openCursor(range);
+      req.onsuccess = (event) => {
+        const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
+        if (cursor) {
+          const item = cursor.value as { key: string; value: StudyKit } | undefined;
+          const kit = item?.value;
+          if (kit && !isCorruptedKit(kit)) {
+            out.push(kit);
+          }
+          cursor.continue();
+        } else {
+          resolve(out);
+        }
+      };
+      req.onerror = () => resolve(out);
+    } catch {
+      resolve(out);
+    }
+  });
+
+  if (perKitList.length > 0) {
+    return perKitList;
+  }
+
   const res = await getSessionItem<StudyKit[]>(key);
   if (res && Array.isArray(res) && res.length > 0) {
     const clean = res.filter(k => !isCorruptedKit(k));
@@ -1103,12 +1436,23 @@ export function selectMergedPodcast(
     ? existPod.id === incPod.id
     : (existPod.title || '').trim().toLowerCase() === (incPod.title || '').trim().toLowerCase();
 
-  if (sameEpisode) {
-    const existLen = Array.isArray(existPod.dialogue) ? existPod.dialogue.length : 0;
-    const incLen = Array.isArray(incPod.dialogue) ? incPod.dialogue.length : 0;
-    if (existLen !== incLen) {
-      return existLen > incLen ? existPod : incPod;
-    }
+  const existLen = Array.isArray(existPod.dialogue) ? existPod.dialogue.length : 0;
+  const incLen = Array.isArray(incPod.dialogue) ? incPod.dialogue.length : 0;
+
+  // Blindaje ante kits aligerados en RAM: un placeholder con dialogue: [] jamás borra un diálogo real guardado
+  if (incLen === 0 && existLen > 0) {
+    return getPodcastTimestamp(incPod, incTime) > getPodcastTimestamp(existPod, existTime)
+      ? { ...incPod, dialogue: existPod.dialogue }
+      : existPod;
+  }
+  if (existLen === 0 && incLen > 0) {
+    return getPodcastTimestamp(existPod, existTime) > getPodcastTimestamp(incPod, incTime)
+      ? { ...existPod, dialogue: incPod.dialogue }
+      : incPod;
+  }
+
+  if (sameEpisode && existLen !== incLen) {
+    return existLen > incLen ? existPod : incPod;
   }
 
   return getPodcastTimestamp(incPod, incTime) >= getPodcastTimestamp(existPod, existTime)
@@ -1222,7 +1566,7 @@ export function mergeKitsByUpdatedAt(
     });
 
     const mergedGuide = (kit.studyGuideMarkdown && kit.studyGuideMarkdown.length > 0)
-      ? (incomingTime >= existingTime ? kit.studyGuideMarkdown : (existing.studyGuideMarkdown || kit.studyGuideMarkdown))
+      ? ((incomingTime >= existingTime || !existing.studyGuideMarkdown) ? kit.studyGuideMarkdown : existing.studyGuideMarkdown)
       : (existing.studyGuideMarkdown || '');
 
     const mergedPodcast = selectMergedPodcast(existing.podcast, kit.podcast, existingTime, incomingTime);
@@ -1248,10 +1592,33 @@ export function mergeKitsByUpdatedAt(
         })
       : existing.sourceMaterials;
 
+    const hasFullContent = Boolean(
+      (mergedSourceText && mergedSourceText.length > 0) ||
+      (mergedChunks && mergedChunks.length > 0) ||
+      (mergedGuide && mergedGuide.length > 0) ||
+      (mergedPodcast?.dialogue && mergedPodcast.dialogue.length > 0)
+    );
+    const mergedIsRamSlimmed = (existing._isRamSlimmed === false || kit._isRamSlimmed === false)
+      ? false
+      : (!hasFullContent && Boolean(existing._isRamSlimmed || kit._isRamSlimmed));
+
+    const mergedMeta = {
+      _isRamSlimmed: mergedIsRamSlimmed,
+      _chunksCount: Math.max(mergedChunks?.length || 0, existing._chunksCount || 0, kit._chunksCount || 0) || undefined,
+      _wordCount: Math.max(existing._wordCount || 0, kit._wordCount || 0) || undefined,
+      _studyGuideLength: Math.max(mergedGuide.length, existing._studyGuideLength || 0, kit._studyGuideLength || 0) || undefined,
+      _podcastDialogueCount: Math.max(mergedPodcast?.dialogue?.length || 0, existing._podcastDialogueCount || 0, kit._podcastDialogueCount || 0) || undefined,
+      _chunkHeadings: (existing._chunkHeadings?.length || 0) >= (kit._chunkHeadings?.length || 0)
+        ? existing._chunkHeadings
+        : kit._chunkHeadings,
+      _isIndexPlaceholder: Boolean(existing._isIndexPlaceholder && kit._isIndexPlaceholder),
+    };
+
     if (incomingTime >= existingTime) {
       map.set(kit.id, {
         ...existing,
         ...kit,
+        ...mergedMeta,
         updatedAt: incomingTime,
         sourceText: mergedSourceText,
         chunks: mergedChunks,
@@ -1267,6 +1634,7 @@ export function mergeKitsByUpdatedAt(
       map.set(kit.id, {
         ...kit,
         ...existing,
+        ...mergedMeta,
         updatedAt: existingTime,
         sourceText: mergedSourceText,
         chunks: mergedChunks,
@@ -1421,6 +1789,8 @@ export function safeLocalStorageSetItem(key: string, value: string): boolean {
 export async function cleanOrphanAssetsFromIndexedDB(activeKits: StudyKit[]): Promise<{ deletedCount: number }> {
   const db = await getDatabase();
   if (!db || !Array.isArray(activeKits)) return { deletedCount: 0 };
+  // Jamás ejecutar GC si algún kit aún es solo un placeholder de índice sin activos hidratados
+  if (activeKits.some((k) => k?._isIndexPlaceholder)) return { deletedCount: 0 };
 
   const validAssetIds = new Set<string>();
 

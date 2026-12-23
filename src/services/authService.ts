@@ -5,7 +5,6 @@ import { normalizePodcastSettings } from './podcastSettingsNormalizer';
 import {
   saveSessionItem,
   getSessionItem,
-  getAllSessionItems,
   getSessionItemsByPrefix,
   removeSessionItem,
   requestPersistentStorage,
@@ -625,6 +624,16 @@ export const authService = {
     return kitRepositoryService.restoreUserKitsAsync(userId);
   },
 
+  /** Hidrata un único kit completo desde IndexedDB (para abrir o compartir un kit inactivo aligerado en RAM). */
+  async getFullKitAsync(userId: string | null, kitId: string): Promise<StudyKit | null> {
+    return kitRepositoryService.getFullKitAsync(userId, kitId);
+  },
+
+  /** Carga todos los kits completos para sincronización con Google Drive sin truncar campos aligerados en RAM. */
+  async getFullKitsForSyncAsync(userId: string | null, inMemoryKits?: StudyKit[]): Promise<StudyKit[]> {
+    return kitRepositoryService.getFullKitsForSyncAsync(userId, inMemoryKits);
+  },
+
   /** Escribe el indice ligero en LocalStorage para garantizar disponibilidad inmediata tras reinicio. */
   writeIndexToLocalStorage(userId: string | null, kits: StudyKit[], pendingDriveSync = true): void {
     kitRepositoryService.writeIndexToLocalStorage(userId, kits, pendingDriveSync);
@@ -755,12 +764,22 @@ export const authService = {
 
   /**
    * Restaura todas las sesiones de Smart Study y progresos de Flashcards desde IndexedDB
-   * hacia la memoria y LocalStorage para garantizar que las metricas nunca bajen a 0 al recargar.
+   * consultando únicamente los prefijos de sesión con IDBKeyRange (sin clonar los registros pesados de kits).
    */
   async restoreAllSessionsFromIndexedDB(): Promise<number> {
     try {
-      const items = await getAllSessionItems();
-      if (!Array.isArray(items) || items.length === 0) return 0;
+      const [ssMap, fcMap] = await Promise.all([
+        getSessionItemsByPrefix<any>('thea_ss_mem_'),
+        getSessionItemsByPrefix<any>('thea_fc_mem_'),
+      ]);
+      const items: { key: string; value: any }[] = [];
+      for (const [suffix, value] of Object.entries(ssMap)) {
+        items.push({ key: `thea_ss_mem_${suffix}`, value });
+      }
+      for (const [suffix, value] of Object.entries(fcMap)) {
+        items.push({ key: `thea_fc_mem_${suffix}`, value });
+      }
+      if (items.length === 0) return 0;
 
       let restoredCount = 0;
       for (const item of items) {

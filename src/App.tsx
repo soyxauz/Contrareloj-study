@@ -205,6 +205,8 @@ export const App: React.FC = () => {
   const isLoggingOutRef = useRef(false);
   const isHydratedRef = useRef(false);
   const isStartupHydrationRef = useRef(true);
+  const skipNextKitsEffectSaveRef = useRef(false);
+  const latestSelectedKitIdRef = useRef<string | null>(null);
   const modeCleanupTimerRef = useRef<any>(null);
   const activeImportKeyRef = useRef<string | null>(null);
   const [hydratingKitIds] = useState<Set<string>>(() => new Set());
@@ -263,6 +265,7 @@ export const App: React.FC = () => {
     const syncList = [strippedImported, ...storedKits.filter(k => k.id !== imported.id)];
 
     try {
+      skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(effectiveUserId, syncList);
       authService.saveUserKitsAsync(effectiveUserId, syncList).catch(() => {});
     } catch (e) {
@@ -321,7 +324,7 @@ export const App: React.FC = () => {
       const imported = await googleDriveService.importKitFromCrkitFile(file, effectiveUserId, (status) => {
         setImportProgressText(status);
       });
-      const assetCount = Array.isArray(imported.assets) ? imported.assets.filter(a => Boolean(a?.dataUrl)).length : 0;
+      const assetCount = Array.isArray(imported.assets) ? imported.assets.length : 0;
       completeKitImport(imported, effectiveUserId, assetCount);
     } catch (err: any) {
       console.error('[App] Error al importar archivo .crkit:', err);
@@ -374,7 +377,7 @@ export const App: React.FC = () => {
           (status) => setImportProgressText(status)
         );
         clearTimeout(safetyTimer);
-        const assetCount = Array.isArray(imported.assets) ? imported.assets.filter(a => Boolean(a?.dataUrl)).length : 0;
+        const assetCount = Array.isArray(imported.assets) ? imported.assets.length : 0;
         completeKitImport(imported, effectiveUserId, assetCount);
       } catch (err: any) {
         clearTimeout(safetyTimer);
@@ -847,15 +850,25 @@ export const App: React.FC = () => {
       setShowAuthModal(state.modal === 'auth');
       setShowGoogleDriveModal(state.modal === 'drive');
 
-      // Sincronizar kit seleccionado
+      // Sincronizar kit seleccionado y re-aligerar el kit anterior en RAM
       if (state.kitId) {
+        const targetId = state.kitId;
+        latestSelectedKitIdRef.current = targetId;
         setKits(prevKits => {
-          const match = prevKits.find(k => k.id === state.kitId);
-          if (match) {
-            setCurrentKit(match);
-            safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, match.id);
+          const match = prevKits.find(k => k.id === targetId);
+          if (!match) return prevKits;
+          const activeSlim = stripAssetDataUrlsFromKit(match, true);
+          setCurrentKit(activeSlim);
+          safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, targetId);
+          if (activeSlim._isRamSlimmed || (!activeSlim.chunks?.length && (activeSlim.sourceText?.length || 0) <= 350)) {
+            const activeUserId = authService.getCurrentUser()?.id || null;
+            authService.getFullKitAsync(activeUserId, targetId).then(fullMatch => {
+              if (!fullMatch || latestSelectedKitIdRef.current !== targetId) return;
+              setCurrentKit(prev => (prev && prev.id === targetId ? mergeKitsByUpdatedAt([prev], [fullMatch])[0] || fullMatch : prev));
+              setKits(prev => prev.map(k => (k.id === targetId ? (mergeKitsByUpdatedAt([k], [fullMatch])[0] || fullMatch) : k)));
+            }).catch(() => {});
           }
-          return prevKits;
+          return prevKits.map(k => (k.id === targetId ? activeSlim : stripAssetDataUrlsFromKit(k, false)));
         });
       }
 
@@ -893,11 +906,15 @@ export const App: React.FC = () => {
     safeLocalStorageSetItem('thea_developersettings', JSON.stringify(permanentSettings));
   }, []);
 
-  // Sync Study Kits con debounce ligero para evitar escrituras sincrónicas repetidas durante hidratación
+  // Sync Study Kits con debounce ligero para evitar escrituras sincrónicas repetidas durante hidratación o tras guardados explícitos
   const saveKitsDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (isLoggingOutRef.current) return;
     if (!isHydratedRef.current || isStartupHydrationRef.current) return;
+    if (skipNextKitsEffectSaveRef.current) {
+      skipNextKitsEffectSaveRef.current = false;
+      return;
+    }
     if (saveKitsDebounceRef.current) {
       clearTimeout(saveKitsDebounceRef.current);
     }
@@ -1256,28 +1273,31 @@ export const App: React.FC = () => {
     const fullKit = kits.find(k => k.id === kit.id);
     const bestKit = (fullKit && (fullKit.questions?.length || 0) > (kit.questions?.length || 0)) ? fullKit : kit;
     const strippedBest = stripAssetDataUrlsFromKit(bestKit, true);
+    latestSelectedKitIdRef.current = bestKit.id;
     setCurrentKit(strippedBest);
     safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, bestKit.id);
 
-    // Si el kit en RAM tenía sourceText recortado (>300 chars original), re-hidratar texto completo desde IndexedDB
-    if ((strippedBest.sourceText?.length || 0) <= 350) {
-      authService.restoreUserKitsAsync(currentUser ? currentUser.id : null).then((recovered) => {
-        const fullMatch = recovered.find(k => k.id === bestKit.id);
-        if (!fullMatch) return;
-        const hydratedActive = stripAssetDataUrlsFromKit(fullMatch, true);
-        setCurrentKit(prev => (prev && prev.id === bestKit.id ? mergeKitsByUpdatedAt([prev], [hydratedActive])[0] || prev : prev));
-        setKits(prev => mergeKitsByUpdatedAt(prev, [hydratedActive]));
+    // Re-aligerar el kit anteriormente activo en RAM y mover el nuevo kit activo al índice 0
+    setKits(prev => {
+      const updated = prev.map(k => (k.id === bestKit.id ? strippedBest : stripAssetDataUrlsFromKit(k, false)));
+      const activeIdx = updated.findIndex(k => k.id === bestKit.id);
+      if (activeIdx <= 0) return updated;
+      const target = updated[activeIdx];
+      return [target, ...updated.filter((_, i) => i !== activeIdx)];
+    });
+
+    // Hidratar bajo demanda únicamente este kit desde IndexedDB si estaba aligerado en RAM
+    const needsFullHydration =
+      Boolean(strippedBest._isRamSlimmed) ||
+      (!strippedBest.chunks?.length && (strippedBest.sourceText?.length || 0) <= 350);
+    if (needsFullHydration) {
+      const targetId = bestKit.id;
+      authService.getFullKitAsync(currentUser ? currentUser.id : null, targetId).then((fullMatch) => {
+        if (!fullMatch || latestSelectedKitIdRef.current !== targetId) return;
+        setCurrentKit(prev => (prev && prev.id === targetId ? mergeKitsByUpdatedAt([prev], [fullMatch])[0] || fullMatch : prev));
+        setKits(prev => prev.map(k => (k.id === targetId ? (mergeKitsByUpdatedAt([k], [fullMatch])[0] || fullMatch) : k)));
       }).catch(() => {});
     }
-
-    // Mover siempre el kit seleccionado al principio de la lista
-    setKits(prev => {
-      const activeIdx = prev.findIndex(k => k.id === bestKit.id);
-      if (activeIdx <= 0) return prev;
-      const target = prev[activeIdx];
-      const reordered = [target, ...prev.filter((_, i) => i !== activeIdx)];
-      return reordered;
-    });
 
     if (pushToHistory && currentKit?.id !== bestKit.id) {
       window.history.pushState({
@@ -1299,6 +1319,7 @@ export const App: React.FC = () => {
     setCurrentKit(strippedKit);
     safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, kitWithTime.id);
     try {
+      skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(currentUser ? currentUser.id : null, updated);
       authService.saveUserKitsAsync(currentUser ? currentUser.id : null, updated).catch(() => {});
     } catch (e) {
@@ -1339,6 +1360,7 @@ export const App: React.FC = () => {
       updated = [strippedKit, ...rest];
     }
     kitsRef.current = updated;
+    skipNextKitsEffectSaveRef.current = true;
     setKits(updated);
 
     const userId = currentUser ? currentUser.id : null;
@@ -1371,6 +1393,7 @@ export const App: React.FC = () => {
     const updated = kits.filter(k => k.id !== kitId);
     setKits(updated);
     try {
+      skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(currentUser ? currentUser.id : null, updated);
       authService.saveUserKitsAsync(currentUser ? currentUser.id : null, updated).catch(() => {});
     } catch (e) {
@@ -1397,6 +1420,7 @@ export const App: React.FC = () => {
     const updated = kits.filter(k => !idSet.has(k.id));
     setKits(updated);
     try {
+      skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(currentUser ? currentUser.id : null, updated);
       authService.saveUserKitsAsync(currentUser ? currentUser.id : null, updated).catch(() => {});
     } catch (e) {
@@ -1430,6 +1454,7 @@ export const App: React.FC = () => {
       setCurrentKit(prev => (prev ? { ...prev, category: newCategory, updatedAt: now } : prev));
     }
     try {
+      skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(currentUser ? currentUser.id : null, updated);
       authService.saveUserKitsAsync(currentUser ? currentUser.id : null, updated).catch(() => {});
     } catch (e) {
@@ -1452,10 +1477,14 @@ export const App: React.FC = () => {
     if (pulledKits && pulledKits.length > 0) {
       const clean = pulledKits.filter(k => !isCorruptedKit(k));
       if (clean.length > 0) {
-        setKits(clean);
+        const targetActiveId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
+        const slimmed = clean.map((k, idx) =>
+          stripAssetDataUrlsFromKit(k, targetActiveId ? k.id === targetActiveId : idx === 0)
+        );
+        setKits(slimmed);
         // Solo sobreescribir kit activo si NO hay un kit compartido pendiente por importar
         if (!sharedFileId && !sharedPayload) {
-          const first = clean[0] || null;
+          const first = slimmed.find(k => !k._isRamSlimmed) || slimmed[0] || null;
           setCurrentKit(first);
           if (first) safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, first.id);
         }

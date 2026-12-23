@@ -225,6 +225,14 @@ export interface StudyKit {
   sectionTitles?: Record<number, string>;
   updatedAt?: number;
   isImported?: boolean;
+  // Metadatos internos de aligeramiento en RAM (se eliminan automáticamente al persistir/subir/compartir)
+  _isRamSlimmed?: boolean;
+  _chunksCount?: number;
+  _wordCount?: number;
+  _studyGuideLength?: number;
+  _podcastDialogueCount?: number;
+  _chunkHeadings?: string[];
+  _isIndexPlaceholder?: boolean;
 }
 
 

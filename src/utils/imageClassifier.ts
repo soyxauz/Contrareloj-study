@@ -1,5 +1,5 @@
 import type { DocumentAsset } from '../types';
-import { getAssetById } from '../services/storageService';
+import { getAssetById, safeLocalStorageSetItem } from '../services/storageService';
 
 export interface ImageClassificationResult {
   isDecorative: boolean;
@@ -8,6 +8,66 @@ export interface ImageClassificationResult {
   height?: number;
   aspectRatio?: number;
   pending?: boolean;
+}
+
+const CLS_CACHE_KEY = 'thea_asset_cls_cache_v1';
+const MAX_CLS_CACHE_ENTRIES = 1500;
+interface CompactClsEntry {
+  d: 0 | 1;
+  r?: string;
+  w?: number;
+  h?: number;
+}
+const classificationCache = new Map<string, CompactClsEntry>();
+let clsCacheLoaded = false;
+let clsPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function ensureClassificationCacheLoaded(): void {
+  if (clsCacheLoaded || typeof localStorage === 'undefined') return;
+  clsCacheLoaded = true;
+  try {
+    const raw = localStorage.getItem(CLS_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      for (const [id, entry] of Object.entries(parsed)) {
+        const e = entry as CompactClsEntry;
+        if (id && e && (e.d === 0 || e.d === 1)) {
+          classificationCache.set(id, e);
+        }
+      }
+    }
+  } catch {}
+}
+
+function saveClassificationEntry(id: string, res: ImageClassificationResult): void {
+  if (!id || res.pending) return;
+  ensureClassificationCacheLoaded();
+  if (classificationCache.has(id)) {
+    classificationCache.delete(id);
+  } else if (classificationCache.size >= MAX_CLS_CACHE_ENTRIES) {
+    const oldest = classificationCache.keys().next().value;
+    if (oldest !== undefined) classificationCache.delete(oldest);
+  }
+  classificationCache.set(id, {
+    d: res.isDecorative ? 1 : 0,
+    ...(res.reason ? { r: res.reason.slice(0, 120) } : {}),
+    ...(res.width ? { w: res.width } : {}),
+    ...(res.height ? { h: res.height } : {}),
+  });
+
+  if (typeof localStorage !== 'undefined' && !clsPersistTimer) {
+    clsPersistTimer = setTimeout(() => {
+      clsPersistTimer = null;
+      try {
+        const obj: Record<string, CompactClsEntry> = {};
+        for (const [k, v] of classificationCache.entries()) {
+          obj[k] = v;
+        }
+        safeLocalStorageSetItem(CLS_CACHE_KEY, JSON.stringify(obj));
+      } catch {}
+    }, 600);
+  }
 }
 
 /**
@@ -159,12 +219,28 @@ export async function classifyDocumentAsset(
     };
   }
 
+  // Consultar caché persistente (0ms, 0 IDB, 0 canvas)
+  if (asset.id) {
+    ensureClassificationCacheLoaded();
+    const cached = classificationCache.get(asset.id);
+    if (cached) {
+      return {
+        isDecorative: cached.d === 1,
+        reason: cached.r,
+        width: cached.w,
+        height: cached.h,
+        aspectRatio: cached.w && cached.h && cached.h > 0 ? cached.w / cached.h : undefined,
+        pending: false,
+      };
+    }
+  }
+
   let dataUrl = asset.dataUrl;
 
-  // Si no está en memoria, consultar almacenamiento IndexedDB
+  // Si no está en memoria, consultar IndexedDB sin contaminar la caché LRU de activos
   if ((!dataUrl || !dataUrl.startsWith('data:image')) && asset.id) {
     try {
-      const stored = await getAssetById(asset.id);
+      const stored = await getAssetById(asset.id, { skipCache: true });
       if (stored?.dataUrl && stored.dataUrl.startsWith('data:image')) {
         dataUrl = stored.dataUrl;
       }
@@ -188,7 +264,12 @@ export async function classifyDocumentAsset(
       canvas.height = Math.min(h, 600);
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        resolve({ isDecorative: false, width: w, height: h, aspectRatio });
+        img.onload = null;
+        img.onerror = null;
+        img.src = '';
+        canvas.width = 0;
+        canvas.height = 0;
+        resolve({ isDecorative: false, width: w, height: h, aspectRatio, pending: false });
         return;
       }
 
@@ -197,18 +278,28 @@ export async function classifyDocumentAsset(
 
       canvas.width = 0;
       canvas.height = 0;
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
 
-      resolve({
+      const result: ImageClassificationResult = {
         isDecorative: analysis.isDecorative,
         reason: analysis.reason,
         width: w,
         height: h,
         aspectRatio,
         pending: false,
-      });
+      };
+      if (asset.id) {
+        saveClassificationEntry(asset.id, result);
+      }
+      resolve(result);
     };
 
     img.onerror = () => {
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
       resolve({ isDecorative: false, pending: false });
     };
 

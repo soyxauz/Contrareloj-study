@@ -243,15 +243,17 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
     flashcardsToLearn = values.filter(v => v === 'to-learn').length;
   }
 
-  const chunksCount = kit.chunks ? kit.chunks.length : 0;
+  const chunksCount = kit.chunks ? kit.chunks.length : (kit._chunksCount || 0);
   const assetsCount = kit.assets ? kit.assets.length : 0;
 
-  // Conteo real de palabras con algoritmo zero-allocation
+  // Conteo real de palabras con algoritmo zero-allocation (respaldo en _wordCount si el kit está aligerado en RAM)
   let wordCount = 0;
   if (kit.sourceText && kit.sourceText.length > 0) {
     wordCount = countWordsFast(kit.sourceText);
   } else if (kit.chunks && kit.chunks.length > 0) {
     wordCount = kit.chunks.reduce((acc, c) => acc + (c.tokenCount || countWordsFast(c.text)), 0);
+  } else if (typeof kit._wordCount === 'number' && kit._wordCount > 0) {
+    wordCount = kit._wordCount;
   } else if (kit.description) {
     wordCount = countWordsFast(kit.description);
   }
@@ -269,7 +271,7 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
     }
   }
 
-  // 2. Extraer temas de los headings de los chunks si no estuviesen en preguntas
+  // 2. Extraer temas de los headings de los chunks (o _chunkHeadings si el kit inactivo está aligerado en RAM)
   if (kit.chunks) {
     for (const c of kit.chunks) {
       if (c.heading && c.heading.trim().length > 0) {
@@ -277,6 +279,13 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
         if (!topicStatsMap.has(hName)) {
           topicStatsMap.set(hName, { total: 0, attempts: 0, correct: 0 });
         }
+      }
+    }
+  } else if (Array.isArray(kit._chunkHeadings) && kit._chunkHeadings.length > 0) {
+    for (const h of kit._chunkHeadings) {
+      const hName = (h || '').trim();
+      if (hName && !topicStatsMap.has(hName)) {
+        topicStatsMap.set(hName, { total: 0, attempts: 0, correct: 0 });
       }
     }
   }

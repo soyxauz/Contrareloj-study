@@ -57,6 +57,9 @@ export async function cleanImageBlackBackground(dataUrl: string): Promise<string
         const h = img.naturalHeight || img.height;
 
         if (w <= 0 || h <= 0) {
+          img.onload = null;
+          img.onerror = null;
+          img.src = '';
           putInCleanCache(dataUrl, dataUrl);
           return resolve(dataUrl);
         }
@@ -67,6 +70,11 @@ export async function cleanImageBlackBackground(dataUrl: string): Promise<string
         const ctx = canvas.getContext('2d');
 
         if (!ctx) {
+          img.onload = null;
+          img.onerror = null;
+          img.src = '';
+          canvas.width = 0;
+          canvas.height = 0;
           putInCleanCache(dataUrl, dataUrl);
           return resolve(dataUrl);
         }
@@ -180,21 +188,33 @@ export async function cleanImageBlackBackground(dataUrl: string): Promise<string
           putInCleanCache(dataUrl, cleanedUrl);
           canvas.width = 0;
           canvas.height = 0;
+          img.onload = null;
+          img.onerror = null;
+          img.src = '';
           return resolve(cleanedUrl);
         }
 
         putInCleanCache(dataUrl, dataUrl);
         canvas.width = 0;
         canvas.height = 0;
+        img.onload = null;
+        img.onerror = null;
+        img.src = '';
         resolve(dataUrl);
       } catch (err) {
         console.warn('[imageCleaner] Fallback sin alteración:', err);
+        img.onload = null;
+        img.onerror = null;
+        img.src = '';
         putInCleanCache(dataUrl, dataUrl);
         resolve(dataUrl);
       }
     };
 
     img.onerror = () => {
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
       putInCleanCache(dataUrl, dataUrl);
       resolve(dataUrl);
     };

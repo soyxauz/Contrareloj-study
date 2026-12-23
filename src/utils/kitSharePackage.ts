@@ -237,6 +237,14 @@ export async function compressAssetToBinaryBlob(
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, targetW, targetH);
 
+        const releaseBitmap = () => {
+          img.onload = null;
+          img.onerror = null;
+          img.src = '';
+          canvas.width = 0;
+          canvas.height = 0;
+        };
+
         const toBinary = (mime: string, q: number): Promise<CompressedBinaryAsset | null> =>
           new Promise((res) => {
             if (typeof canvas.toBlob === 'function') {
@@ -270,25 +278,37 @@ export async function compressAssetToBinaryBlob(
           });
 
         (async () => {
-          let best: CompressedBinaryAsset = { ...original, width: origW, height: origH };
-          const webp = await toBinary('image/webp', quality);
-          if (webp && webp.mime === 'image/webp' && webp.bytes.length < best.bytes.length) {
-            best = webp;
-          }
-          if (best.bytes.length >= original.bytes.length * 0.96 || best.mime === 'image/png') {
-            const jpeg = await toBinary('image/jpeg', quality);
-            if (jpeg && jpeg.mime === 'image/jpeg' && jpeg.bytes.length < best.bytes.length) {
-              best = jpeg;
+          try {
+            let best: CompressedBinaryAsset = { ...original, width: origW, height: origH };
+            const webp = await toBinary('image/webp', quality);
+            if (webp && webp.mime === 'image/webp' && webp.bytes.length < best.bytes.length) {
+              best = webp;
             }
+            if (best.bytes.length >= original.bytes.length * 0.96 || best.mime === 'image/png') {
+              const jpeg = await toBinary('image/jpeg', quality);
+              if (jpeg && jpeg.mime === 'image/jpeg' && jpeg.bytes.length < best.bytes.length) {
+                best = jpeg;
+              }
+            }
+            resolve(best);
+          } finally {
+            releaseBitmap();
           }
-          resolve(best);
         })();
       } catch {
+        img.onload = null;
+        img.onerror = null;
+        img.src = '';
         resolve({ ...original, width: asset.width, height: asset.height });
       }
     };
 
-    img.onerror = () => resolve({ ...original, width: asset.width, height: asset.height });
+    img.onerror = () => {
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
+      resolve({ ...original, width: asset.width, height: asset.height });
+    };
     img.src = safeUrl;
   });
 }
@@ -390,17 +410,21 @@ export function buildCleanBaseKitPayload(
 /**
  * Empaqueta activos en una o varias partes ZIP binarias (STORE, sin recompresión redundante)
  * garantizando que cada parte sea <= maxPartBytes (3.0 MB por defecto).
+ * Soporta carga bajo demanda (`resolveAssetDataUrl`) para evitar retener cientos de base64 simultáneamente en RAM.
  */
 export async function packAssetsIntoZipParts(
   assets: DocumentAsset[],
   maxPartBytes: number = MAX_ASSET_ZIP_PART_BYTES,
-  onProgress?: (completed: number, total: number) => void
+  onProgress?: (completed: number, total: number) => void,
+  resolveAssetDataUrl?: (assetId: string) => Promise<string | undefined>
 ): Promise<PackedAssetsResult> {
   const usable = (Array.isArray(assets) ? assets : []).filter((a) => a && typeof a.id === 'string' && a.id.trim());
   const manifestAssetMeta = usable.map(stripAssetMetadataOnly);
 
-  const withData = usable.filter((a) => typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:image/'));
-  if (withData.length === 0) {
+  const packCandidates = usable.filter(
+    (a) => (typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:image/')) || Boolean(resolveAssetDataUrl)
+  );
+  if (packCandidates.length === 0) {
     return {
       parts: [],
       totalBytes: 0,
@@ -409,8 +433,8 @@ export async function packAssetsIntoZipParts(
     };
   }
 
-  const { maxDimension, quality } = getAdaptiveCompressionParams(withData.length);
-  const compressedList: Array<{ asset: DocumentAsset; bin: CompressedBinaryAsset } | null> = new Array(withData.length).fill(null);
+  const { maxDimension, quality } = getAdaptiveCompressionParams(packCandidates.length);
+  const compressedList: Array<{ asset: DocumentAsset; bin: CompressedBinaryAsset } | null> = new Array(packCandidates.length).fill(null);
 
   const CONCURRENCY = 4;
   let nextIdx = 0;
@@ -418,34 +442,46 @@ export async function packAssetsIntoZipParts(
   const hardSingleCap = Math.max(64_000, maxPartBytes - 16_384);
 
   const worker = async () => {
-    while (nextIdx < withData.length) {
+    while (nextIdx < packCandidates.length) {
       const i = nextIdx++;
-      const asset = withData[i];
+      const asset = packCandidates[i];
       try {
-        let bin = await compressAssetToBinaryBlob(asset, maxDimension, quality);
-        if (bin && bin.bytes.length > hardSingleCap && bin.mime !== 'image/svg+xml') {
-          const smaller = await compressAssetToBinaryBlob(asset, 640, 0.5);
-          if (smaller && smaller.bytes.length < bin.bytes.length) {
-            bin = smaller;
+        let dataUrl = typeof asset.dataUrl === 'string' && asset.dataUrl.startsWith('data:image/')
+          ? asset.dataUrl
+          : undefined;
+        if (!dataUrl && resolveAssetDataUrl) {
+          const loaded = await resolveAssetDataUrl(asset.id);
+          if (loaded && loaded.startsWith('data:image/')) {
+            dataUrl = loaded;
           }
         }
-        if (bin && bin.bytes.length > 0 && bin.bytes.length <= hardSingleCap) {
-          compressedList[i] = { asset, bin };
-          const metaIdx = manifestAssetMeta.findIndex((m) => m.id === asset.id);
-          if (metaIdx >= 0) {
-            if (bin.width) manifestAssetMeta[metaIdx].width = bin.width;
-            if (bin.height) manifestAssetMeta[metaIdx].height = bin.height;
+        if (dataUrl) {
+          const tempAsset: DocumentAsset = dataUrl === asset.dataUrl ? asset : { ...asset, dataUrl };
+          let bin = await compressAssetToBinaryBlob(tempAsset, maxDimension, quality);
+          if (bin && bin.bytes.length > hardSingleCap && bin.mime !== 'image/svg+xml') {
+            const smaller = await compressAssetToBinaryBlob(tempAsset, 640, 0.5);
+            if (smaller && smaller.bytes.length < bin.bytes.length) {
+              bin = smaller;
+            }
+          }
+          if (bin && bin.bytes.length > 0 && bin.bytes.length <= hardSingleCap) {
+            compressedList[i] = { asset: stripAssetMetadataOnly(asset), bin };
+            const metaIdx = manifestAssetMeta.findIndex((m) => m.id === asset.id);
+            if (metaIdx >= 0) {
+              if (bin.width) manifestAssetMeta[metaIdx].width = bin.width;
+              if (bin.height) manifestAssetMeta[metaIdx].height = bin.height;
+            }
           }
         }
       } catch {
         // omitir activo corrupto sin abortar el paquete completo
       }
       completed++;
-      onProgress?.(completed, withData.length);
+      onProgress?.(completed, packCandidates.length);
     }
   };
 
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, withData.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, packCandidates.length) }, () => worker()));
 
   const validItems = compressedList.filter((item): item is { asset: DocumentAsset; bin: CompressedBinaryAsset } => Boolean(item));
   if (validItems.length === 0) {
@@ -589,11 +625,13 @@ export async function unpackAssetZipParts(
 
 /**
  * Construye un paquete offline portátil `.crkit` (manifest.json + parts/assets_p*.zip) listo para descargar o importar sin Drive.
+ * Soporta `resolveAssetDataUrl` para comprimir imágenes en streaming de 4 en 4 sin cargar todo en RAM.
  */
 export async function buildOfflineCrkitBlob(
   kit: StudyKit,
   ownerName: string = 'Usuario de ContraReloj+',
-  onProgress?: (statusText: string) => void
+  onProgress?: (statusText: string) => void,
+  resolveAssetDataUrl?: (assetId: string) => Promise<string | undefined>
 ): Promise<{ blob: Blob; fileName: string; stats: SharePackageStats }> {
   const now = Date.now();
   onProgress?.('Limpiando base de estudio...');
@@ -607,11 +645,16 @@ export async function buildOfflineCrkitBlob(
     manifestAssetMeta: cleanBaseKit.assets || [],
   };
 
-  if (rawAssets.some((a) => a?.dataUrl)) {
+  if (rawAssets.length > 0 && (rawAssets.some((a) => a?.dataUrl) || Boolean(resolveAssetDataUrl))) {
     onProgress?.(`Comprimiendo ${rawAssets.length} imágenes para paquete offline...`);
-    packed = await packAssetsIntoZipParts(rawAssets, MAX_ASSET_ZIP_PART_BYTES, (done, total) => {
-      onProgress?.(`Empaquetando imágenes (${done}/${total})...`);
-    });
+    packed = await packAssetsIntoZipParts(
+      rawAssets,
+      MAX_ASSET_ZIP_PART_BYTES,
+      (done, total) => {
+        onProgress?.(`Empaquetando imágenes (${done}/${total})...`);
+      },
+      resolveAssetDataUrl
+    );
   }
 
   cleanBaseKit.assets = packed.manifestAssetMeta;

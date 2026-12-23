@@ -29,7 +29,12 @@ type FilterMode = 'pedagogical' | 'all' | 'high_res';
 
 export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpdateKit }) => {
   const { theme } = useTheme();
-  const [assets, setAssets] = useState<DocumentAsset[]>(() => kit.assets || []);
+  // Metadatos ligeros sin dataUrl para los activos del kit
+  const [assets, setAssets] = useState<DocumentAsset[]>(() =>
+    (kit.assets || []).map(({ dataUrl: _d, ...meta }) => meta)
+  );
+  // Ventana estricta en RAM: solo los dataUrl de la página visible (máx 12) + modal de zoom si está abierto
+  const [pageDataUrls, setPageDataUrls] = useState<Map<string, string>>(new Map());
   const [selectedAsset, setSelectedAsset] = useState<DocumentAsset | null>(null);
   const [loadingAssetIds, setLoadingAssetIds] = useState<Set<string>>(new Set());
   const [isHydrating, setIsHydrating] = useState(false);
@@ -40,72 +45,29 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
   const [classificationMap, setClassificationMap] = useState<Map<string, ImageClassificationResult>>(new Map());
   const [notification, setNotification] = useState<string | null>(null);
 
-  // Paginación eficiente para mantener el uso de memoria bajo control (máximo 12 imágenes en DOM a la vez)
+  // Paginación eficiente para mantener el uso de memoria bajo control (máximo 12 imágenes en DOM/RAM a la vez)
   const PAGE_SIZE = 12;
   const [currentPage, setCurrentPage] = useState(1);
   const prevKitIdRef = useRef(kit.id);
 
-  // Mantener activos sincronizados preservando estrictamente las dataUrl ya cargadas en memoria
+  // Mantener metadatos de activos sincronizados sin retener dataUrls fuera de la ventana visible
   useEffect(() => {
     const isNewKit = kit.id !== prevKitIdRef.current;
     prevKitIdRef.current = kit.id;
 
+    const metaList = (kit.assets || []).map(({ dataUrl: _d, ...meta }) => meta);
+    setAssets(metaList);
+
     if (isNewKit) {
-      setAssets(kit.assets || []);
+      setPageDataUrls(new Map());
       setCurrentPage(1);
     } else {
-      // Mismo kit: actualización (ej. tras depurar elementos de diseño o eliminar).
-      // PRESERVAR rigurosamente las dataUrl hidratadas en RAM para evitar que vuelvan a 'Sin previsualización'
-      setAssets(prev => {
-        const incoming = kit.assets || [];
-        const prevMap = new Map(prev.map(a => [a.id, a]));
-        return incoming.map(inc => {
-          const existing = prevMap.get(inc.id);
-          if (existing?.dataUrl && !inc.dataUrl) {
-            return { ...inc, dataUrl: existing.dataUrl };
-          }
-          return inc;
-        });
-      });
-      // Asegurarse de que la página actual no desborde si el número total se redujo
       setCurrentPage(prevPage => {
-        const total = Math.max(1, Math.ceil((kit.assets?.length || 0) / PAGE_SIZE));
+        const total = Math.max(1, Math.ceil(metaList.length / PAGE_SIZE));
         return prevPage > total ? total : prevPage;
       });
     }
   }, [kit.id, kit.assets]);
-
-  // Clasificación continua y asíncrona de activos documentales (detectar fondos planos, banners y logos de licencia)
-  useEffect(() => {
-    let isMounted = true;
-
-    const runClassification = async () => {
-      let hasUpdates = false;
-      const nextMap = new Map(classificationMap);
-
-      for (const asset of assets) {
-        const existing = nextMap.get(asset.id);
-        if (!existing || existing.pending) {
-          const res = await classifyDocumentAsset(asset);
-          if (!isMounted) return;
-          if (!res.pending || !existing) {
-            nextMap.set(asset.id, res);
-            hasUpdates = true;
-          }
-        }
-      }
-
-      if (isMounted && hasUpdates) {
-        setClassificationMap(nextMap);
-      }
-    };
-
-    runClassification();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [assets]);
 
   // Cantidad de elementos de diseño/plantilla clasificados
   const decorativeCount = useMemo(() => {
@@ -138,29 +100,108 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
   }, [assets, classificationMap, filterMode]);
 
   const totalPages = Math.max(1, Math.ceil(filteredAssets.length / PAGE_SIZE));
-  const visibleAssets = filteredAssets.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  const visibleSlice = useMemo(
+    () => filteredAssets.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
+    [filteredAssets, currentPage]
+  );
+  const visibleAssets = useMemo(
+    () => visibleSlice.map(a => {
+      const dataUrl = pageDataUrls.get(a.id);
+      return dataUrl ? { ...a, dataUrl } : a;
+    }),
+    [visibleSlice, pageDataUrls]
+  );
+  const visibleIdsKey = useMemo(() => visibleSlice.map(a => a.id).join(','), [visibleSlice]);
 
-  // Garantizar fondo blanco puro (#ffffff) eliminando fondos negros de transparencia JPEG solo en la página visible
+  // Clasificación priorizada y paginada: primero los 12 visibles, luego lotes de 4 cediendo el hilo
   useEffect(() => {
     let isMounted = true;
-    const sanitize = async () => {
-      let changed = false;
-      const sanitizedVisible = await Promise.all(
-        visibleAssets.map(async (a) => {
-          if (a.dataUrl && a.dataUrl.startsWith('data:image')) {
-            const cleaned = await cleanImageBlackBackground(a.dataUrl);
-            if (cleaned !== a.dataUrl) {
-              changed = true;
-              return { ...a, dataUrl: cleaned };
+
+    const runClassification = async () => {
+      const visibleIds = new Set(visibleSlice.map(a => a.id));
+      const prioritized = [
+        ...visibleSlice,
+        ...assets.filter(a => !visibleIds.has(a.id)),
+      ];
+
+      const pendingList = prioritized.filter(a => {
+        const existing = classificationMap.get(a.id);
+        return !existing || existing.pending;
+      });
+      if (pendingList.length === 0) return;
+
+      const BATCH_SIZE = 4;
+      for (let i = 0; i < pendingList.length; i += BATCH_SIZE) {
+        if (!isMounted) return;
+        const batch = pendingList.slice(i, i + BATCH_SIZE);
+        const batchResults = await Promise.all(
+          batch.map(async (asset) => ({ id: asset.id, res: await classifyDocumentAsset(asset) }))
+        );
+        if (!isMounted) return;
+
+        setClassificationMap(prev => {
+          let changed = false;
+          const next = new Map(prev);
+          for (const { id, res } of batchResults) {
+            const existing = prev.get(id);
+            if (!res.pending || !existing) {
+              if (
+                !existing ||
+                existing.isDecorative !== res.isDecorative ||
+                existing.pending !== res.pending ||
+                existing.width !== res.width
+              ) {
+                next.set(id, res);
+                changed = true;
+              }
             }
           }
-          return a;
-        })
-      );
-      if (isMounted && changed) {
-        setAssets(prev => {
-          const map = new Map(sanitizedVisible.map(a => [a.id, a]));
-          return prev.map(a => map.get(a.id) || a);
+          return changed ? next : prev;
+        });
+
+        if (i + BATCH_SIZE < pendingList.length) {
+          await new Promise(r => setTimeout(r, 0));
+        }
+      }
+    };
+
+    runClassification();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [assets, visibleIdsKey]);
+
+  // Garantizar fondo blanco puro (#ffffff) eliminando fondos negros de transparencia JPEG solo en la página visible
+  const cleanedIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    cleanedIdsRef.current = new Set();
+  }, [kit.id, currentPage, filterMode]);
+
+  useEffect(() => {
+    let isMounted = true;
+    const toClean = visibleAssets.filter(
+      a => a.dataUrl && a.dataUrl.startsWith('data:image') && !cleanedIdsRef.current.has(a.id)
+    );
+    if (toClean.length === 0) return;
+
+    const sanitize = async () => {
+      const updates: Array<{ id: string; url: string }> = [];
+      for (const a of toClean) {
+        if (!isMounted) return;
+        cleanedIdsRef.current.add(a.id);
+        const cleaned = await cleanImageBlackBackground(a.dataUrl!);
+        if (cleaned !== a.dataUrl) {
+          updates.push({ id: a.id, url: cleaned });
+        }
+      }
+      if (isMounted && updates.length > 0) {
+        setPageDataUrls(prev => {
+          const next = new Map(prev);
+          for (const u of updates) {
+            if (next.has(u.id)) next.set(u.id, u.url);
+          }
+          return next;
         });
       }
     };
@@ -168,7 +209,29 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     return () => {
       isMounted = false;
     };
-  }, [currentPage, visibleAssets.length]);
+  }, [visibleAssets]);
+
+  // Podar estrictamente pageDataUrls al cambiar página, filtro o kit (máx 12 visibles + zoom abierto)
+  useEffect(() => {
+    const allowed = new Set(visibleSlice.map(a => a.id).filter(Boolean));
+    if (selectedAsset?.id) allowed.add(selectedAsset.id);
+
+    setPageDataUrls(prev => {
+      let needsPrune = false;
+      for (const k of prev.keys()) {
+        if (!allowed.has(k)) {
+          needsPrune = true;
+          break;
+        }
+      }
+      if (!needsPrune) return prev;
+      const pruned = new Map<string, string>();
+      for (const [k, v] of prev.entries()) {
+        if (allowed.has(k)) pruned.set(k, v);
+      }
+      return pruned;
+    });
+  }, [visibleIdsKey, selectedAsset?.id]);
 
   // Carga individual e inmediata para una imagen específica al pulsar sobre ella
   const loadSingleAsset = async (assetId: string) => {
@@ -180,7 +243,11 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
       // 1. Consultar IndexedDB local
       const local = await getAssetById(assetId);
       if (local?.dataUrl) {
-        setAssets(prev => prev.map(a => (a.id === assetId ? { ...a, dataUrl: local.dataUrl } : a)));
+        setPageDataUrls(prev => {
+          const next = new Map(prev);
+          next.set(assetId, local.dataUrl!);
+          return next;
+        });
         return;
       }
 
@@ -191,7 +258,13 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
         try {
           await saveAssetsToIndexedDB([downloaded]);
         } catch {}
-        setAssets(prev => prev.map(a => (a.id === assetId ? { ...a, dataUrl: downloaded.dataUrl } : a)));
+        if (downloaded.dataUrl) {
+          setPageDataUrls(prev => {
+            const next = new Map(prev);
+            next.set(assetId, downloaded.dataUrl!);
+            return next;
+          });
+        }
         return;
       }
     } catch (err) {
@@ -206,8 +279,9 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
   };
 
   // Carga e hidratación bajo demanda exclusivamente para las imágenes de la página visible
-  const loadMissingAssetsForCurrentPage = async (pageItems: DocumentAsset[] = visibleAssets) => {
-    const missing = pageItems.filter(a => !a.dataUrl && a.id);
+  const loadMissingAssetsForCurrentPage = async (pageItems: DocumentAsset[] = visibleSlice) => {
+    const allowedIds = new Set(pageItems.map(a => a.id).filter(Boolean));
+    const missing = pageItems.filter(a => a.id && !pageDataUrls.has(a.id));
     if (missing.length === 0) return;
 
     const missingIds = missing.map(a => a.id);
@@ -218,17 +292,18 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
       // 1. Consultar IndexedDB local primero
       const localMap = await getAssetsMap(missingIds);
       if (localMap.size > 0) {
-        setAssets(prev =>
-          prev.map(a => {
-            if (!a.dataUrl && localMap.has(a.id) && localMap.get(a.id)?.dataUrl) {
-              return { ...a, dataUrl: localMap.get(a.id)!.dataUrl };
+        setPageDataUrls(prev => {
+          const next = new Map(prev);
+          localMap.forEach((asset, id) => {
+            if (allowedIds.has(id) && asset?.dataUrl) {
+              next.set(id, asset.dataUrl);
             }
-            return a;
-          })
-        );
+          });
+          return next;
+        });
       }
 
-      // 2. Detectar cuáles realmente siguen sin dataUrl (no solo por estar en localMap, sino porque tengan datos binarios válidos)
+      // 2. Detectar cuáles realmente siguen sin dataUrl
       const stillMissingIds = missingIds.filter(id => !localMap.has(id) || !localMap.get(id)?.dataUrl);
 
       // 3. Descargar inmediatamente de Google Drive las que falten y persistir en IndexedDB
@@ -243,14 +318,15 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
           try {
             await saveAssetsToIndexedDB(downloaded);
           } catch {}
-          setAssets(prev =>
-            prev.map(a => {
-              if (!a.dataUrl && driveMap.has(a.id)) {
-                return { ...a, dataUrl: driveMap.get(a.id)!.dataUrl };
+          setPageDataUrls(prev => {
+            const next = new Map(prev);
+            driveMap.forEach((asset, id) => {
+              if (allowedIds.has(id) && asset?.dataUrl) {
+                next.set(id, asset.dataUrl);
               }
-              return a;
-            })
-          );
+            });
+            return next;
+          });
         }
       }
     } catch (err) {
@@ -266,29 +342,25 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     }
   };
 
-  // Clave representativa de las imágenes visibles en pantalla para re-hidratación inmediata
-  const visibleIdsKey = useMemo(() => visibleAssets.map(a => a.id).join(','), [visibleAssets]);
-
   // Ejecutar carga de imágenes al montar, cambiar kit, filtro, página o cambiar las figuras visibles
   useEffect(() => {
-    loadMissingAssetsForCurrentPage(visibleAssets);
+    loadMissingAssetsForCurrentPage(visibleSlice);
   }, [kit.id, currentPage, filterMode, visibleIdsKey]);
 
-  // Reaccionar inmediatamente cuando la sincronización en segundo plano guarda nuevas imágenes
+  // Reaccionar cuando la sincronización en segundo plano guarda nuevas imágenes (solo para las 12 visibles)
   useEffect(() => {
     const handleAssetsSynced = async () => {
-      const missing = assets.filter(a => !a.dataUrl && a.id);
+      const missing = visibleSlice.filter(a => a.id && !pageDataUrls.has(a.id));
       if (missing.length === 0) return;
       const localMap = await getAssetsMap(missing.map(a => a.id));
       if (localMap.size > 0) {
-        setAssets(prev =>
-          prev.map(a => {
-            if (!a.dataUrl && localMap.has(a.id)) {
-              return { ...a, dataUrl: localMap.get(a.id)!.dataUrl };
-            }
-            return a;
-          })
-        );
+        setPageDataUrls(prev => {
+          const next = new Map(prev);
+          localMap.forEach((asset, id) => {
+            if (asset?.dataUrl) next.set(id, asset.dataUrl);
+          });
+          return next;
+        });
       }
     };
 
@@ -296,13 +368,19 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     return () => {
       window.removeEventListener('thea_assets_synced', handleAssetsSynced);
     };
-  }, [assets]);
+  }, [visibleSlice, pageDataUrls]);
 
   // Eliminación individual de un activo del Study Kit
   const handleDeleteAsset = (assetId: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     const updated = assets.filter(a => a.id !== assetId);
     setAssets(updated);
+    setPageDataUrls(prev => {
+      if (!prev.has(assetId)) return prev;
+      const next = new Map(prev);
+      next.delete(assetId);
+      return next;
+    });
     if (onUpdateKit) {
       onUpdateKit({
         ...kit,
@@ -328,7 +406,6 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     }
     showNotification(`Se purgaron ${purgedCount} imágenes de diseño del kit`);
 
-    // Inmediatamente rehidratar los nuevos elementos que ahora ocupan la página visible
     setTimeout(() => {
       const newVisible = cleanAssets.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
       loadMissingAssetsForCurrentPage(newVisible);
@@ -343,21 +420,33 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
   };
 
   const currentIndex = selectedAsset
-    ? filteredAssets.findIndex((a) => a.id === selectedAsset.id || a.dataUrl === selectedAsset.dataUrl)
+    ? filteredAssets.findIndex((a) => a.id === selectedAsset.id)
     : -1;
 
   const hasPrev = currentIndex > 0;
   const hasNext = currentIndex >= 0 && currentIndex < filteredAssets.length - 1;
 
+  const openAssetInZoom = async (target: DocumentAsset) => {
+    const cachedUrl = pageDataUrls.get(target.id);
+    if (cachedUrl) {
+      setSelectedAsset({ ...target, dataUrl: cachedUrl });
+      return;
+    }
+    const local = await getAssetById(target.id);
+    if (local?.dataUrl) {
+      setSelectedAsset({ ...target, dataUrl: local.dataUrl });
+    }
+  };
+
   const handlePrev = () => {
     if (hasPrev) {
-      setSelectedAsset(filteredAssets[currentIndex - 1]);
+      openAssetInZoom(filteredAssets[currentIndex - 1]);
     }
   };
 
   const handleNext = () => {
     if (hasNext) {
-      setSelectedAsset(filteredAssets[currentIndex + 1]);
+      openAssetInZoom(filteredAssets[currentIndex + 1]);
     }
   };
 

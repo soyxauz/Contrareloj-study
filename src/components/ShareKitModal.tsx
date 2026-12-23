@@ -14,7 +14,8 @@ import {
   Download,
 } from 'lucide-react';
 import { googleDriveService } from '../services/googleDriveService';
-import { hydrateKitAssets } from '../services/storageService';
+import { authService } from '../services/authService';
+import { getAssetById, purgeAssetMemoryCache } from '../services/storageService';
 import { useTheme } from '../services/themeService';
 import {
   buildOfflineCrkitBlob,
@@ -105,18 +106,28 @@ export const ShareKitModal: React.FC<ShareKitModalProps> = ({
     setIsDownloadingCrkit(true);
     setErrorMessage(null);
     setCrkitNotice(null);
-    setProgressStatus('Hidratando imágenes del kit...');
+    setProgressStatus('Preparando base del kit...');
     try {
-      let hydratedKit = kit;
-      try {
-        hydratedKit = await hydrateKitAssets(kit);
-      } catch (e) {
-        console.warn('[ShareKitModal] Aviso hidratando activos para .crkit:', e);
+      let sourceKit = kit;
+      if (kit._isRamSlimmed || (!kit.chunks?.length && !kit.sourceText)) {
+        const full = await authService.getFullKitAsync(authService.getCurrentUser()?.id || null, kit.id);
+        if (full) sourceKit = full;
       }
       const ownerName = googleDriveService.getState().userName || 'Usuario de ContraReloj+';
-      const { blob, fileName, stats } = await buildOfflineCrkitBlob(hydratedKit, ownerName, (status) => {
-        setProgressStatus(status);
-      });
+      const resolveAssetDataUrl = async (assetId: string): Promise<string | undefined> => {
+        const stored = await getAssetById(assetId, { skipCache: true });
+        if (stored?.dataUrl) return stored.dataUrl;
+        const driveMap = await googleDriveService.prioritizeAssetsDownload([assetId]);
+        return driveMap.get(assetId)?.dataUrl;
+      };
+      const { blob, fileName, stats } = await buildOfflineCrkitBlob(
+        sourceKit,
+        ownerName,
+        (status) => {
+          setProgressStatus(status);
+        },
+        resolveAssetDataUrl
+      );
       downloadBlobAsFile(blob, fileName);
       setPackageStats(stats);
       setCrkitNotice(`Paquete descargado: ${fileName} (${formatBytesCompact(stats.totalBytes)})`);
@@ -124,6 +135,7 @@ export const ShareKitModal: React.FC<ShareKitModalProps> = ({
       console.warn('[ShareKitModal] Error generando .crkit:', err);
       setErrorMessage(err?.message || 'No se pudo generar el paquete offline (.crkit).');
     } finally {
+      purgeAssetMemoryCache();
       setIsDownloadingCrkit(false);
       setProgressStatus('');
     }
@@ -138,7 +150,7 @@ export const ShareKitModal: React.FC<ShareKitModalProps> = ({
     } catch {}
   };
 
-  const chunkCount = kit.chunks?.length || (kit.sourceText ? 1 : 0);
+  const chunkCount = kit.chunks?.length || kit._chunksCount || (kit.sourceText ? 1 : 0);
   const flashcardCount = kit.flashcards?.length || 0;
   const assetCount = kit.assets?.length || 0;
 
