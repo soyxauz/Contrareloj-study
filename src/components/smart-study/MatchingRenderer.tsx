@@ -95,18 +95,18 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                   : 'border-2 border-rose-400 bg-rose-50 text-rose-950 shadow-xs animate-cardError';
               }
             } else if (theme === 'light') {
-              borderStyles = 'border-[#eae3df] bg-white hover:border-[#d5c8c2] hover:bg-[#fdfaf9] text-[#181215] shadow-xs';
-              if (isActive) borderStyles = 'border-[#181215] bg-[#fdfaf9] ring-1 ring-[#181215]/25 shadow-sm text-[#181215]';
-              if (isPaired && !matchingChecked) borderStyles = 'border-[#be123c]/40 bg-rose-50/40 text-[#181215] shadow-xs';
+              borderStyles = 'border-[#ddd0ca] bg-white hover:border-[#be123c]/50 hover:bg-[#fff8f8] text-[#181215] shadow-[inset_0_1px_0_#ffffff,0_2px_0_rgba(24,18,21,0.05)]';
+              if (isActive) borderStyles = 'border-[#be123c] bg-rose-50/60 ring-1 ring-[#be123c]/30 shadow-sm text-[#181215]';
+              if (isPaired && !matchingChecked) borderStyles = 'border-[#be123c]/45 bg-rose-50/45 text-[#181215] shadow-xs';
               if (matchingChecked) {
                 borderStyles = isMatchCorrect
                   ? 'border-2 border-emerald-400 bg-emerald-50 text-emerald-950 shadow-xs animate-cardCorrect'
                   : 'border-2 border-rose-400 bg-rose-50 text-rose-950 shadow-xs animate-cardError';
               }
             } else {
-              borderStyles = 'border-[rgba(255,228,234,0.09)] bg-[rgba(31,22,29,0.74)] hover:border-[rgba(255,228,234,0.20)] hover:bg-[rgba(42,30,39,0.88)] text-[#f6f2f4]';
-              if (isActive) borderStyles = 'border-[#f6f2f4]/50 bg-[#2b1f29] ring-1 ring-white/15 shadow-md text-[#f6f2f4]';
-              if (isPaired && !matchingChecked) borderStyles = 'border-[#e11d48]/40 bg-[#261922] text-[#f6f2f4]';
+              borderStyles = 'border-[rgba(255,228,234,0.16)] bg-[#1f171e] hover:border-[#fb7185]/55 hover:bg-[#2a1e28] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.11),0_2px_0_rgba(0,0,0,0.45)]';
+              if (isActive) borderStyles = 'border-[#fb7185]/70 bg-[#2d1c26] ring-1 ring-[#e11d48]/35 shadow-md text-[#f6f2f4]';
+              if (isPaired && !matchingChecked) borderStyles = 'border-[#e11d48]/45 bg-[#271822] text-[#f6f2f4]';
               if (matchingChecked) {
                 borderStyles = isMatchCorrect
                   ? 'border-emerald-500 bg-emerald-950/30 text-emerald-200 animate-cardCorrect'
@@ -123,12 +123,12 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                 className={`w-full text-left p-3.5 rounded-2xl border transition-[transform,colors,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] flex items-center justify-between gap-3 cursor-pointer ${borderStyles}`}
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <span className={`w-6 h-6 rounded-full font-semibold text-[11px] tabular-nums flex items-center justify-center shrink-0 border ${
+                  <span className={`w-7 h-7 rounded-full font-bold text-xs tabular-nums flex items-center justify-center shrink-0 border ${
                     theme === 'kitty'
-                      ? 'bg-pink-50 text-pink-700 border-pink-200'
+                      ? 'bg-pink-100/80 text-pink-700 border-pink-200'
                       : theme === 'light'
-                      ? 'bg-[#f3ece8] text-[#64595e] border-[#eae3df]'
-                      : 'bg-white/[0.07] border-white/[0.10] text-[#a89ca4]'
+                      ? 'bg-rose-50 text-[#be123c] border-rose-200/90'
+                      : 'bg-[#e11d48]/18 border-[#fb7185]/35 text-[#fda4af]'
                   }`}>
                     {leftNum}
                   </span>
@@ -220,16 +220,16 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                   : 'border-2 border-rose-400 bg-rose-50 text-rose-950 shadow-xs animate-cardError';
               }
             } else if (theme === 'light') {
-              borderStyles = 'border-[#eae3df] bg-white hover:border-[#d5c8c2] hover:bg-[#fdfaf9] text-[#181215] shadow-xs';
-              if (pairedTerm && !matchingChecked) borderStyles = 'border-[#be123c]/40 bg-rose-50/40 text-[#181215] shadow-xs';
+              borderStyles = 'border-[#ddd0ca] bg-white hover:border-[#be123c]/50 hover:bg-[#fff8f8] text-[#181215] shadow-[inset_0_1px_0_#ffffff,0_2px_0_rgba(24,18,21,0.05)]';
+              if (pairedTerm && !matchingChecked) borderStyles = 'border-[#be123c]/45 bg-rose-50/45 text-[#181215] shadow-xs';
               if (matchingChecked) {
                 borderStyles = isMatchCorrect
                   ? 'border-2 border-emerald-400 bg-emerald-50 text-emerald-950 shadow-xs animate-cardCorrect'
                   : 'border-2 border-rose-400 bg-rose-50 text-rose-950 shadow-xs animate-cardError';
               }
             } else {
-              borderStyles = 'border-[rgba(255,228,234,0.09)] bg-[rgba(31,22,29,0.74)] hover:border-[rgba(255,228,234,0.20)] hover:bg-[rgba(42,30,39,0.88)] text-[#f6f2f4]';
-              if (pairedTerm && !matchingChecked) borderStyles = 'border-[#e11d48]/40 bg-[#261922] text-[#f6f2f4]';
+              borderStyles = 'border-[rgba(255,228,234,0.16)] bg-[#1f171e] hover:border-[#fb7185]/55 hover:bg-[#2a1e28] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.11),0_2px_0_rgba(0,0,0,0.45)]';
+              if (pairedTerm && !matchingChecked) borderStyles = 'border-[#e11d48]/45 bg-[#271822] text-[#f6f2f4]';
               if (matchingChecked) {
                 borderStyles = isMatchCorrect
                   ? 'border-emerald-500 bg-emerald-950/30 text-emerald-200 animate-cardCorrect'
@@ -246,12 +246,12 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                 className={`w-full text-left p-3.5 rounded-2xl border transition-[transform,colors,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] flex items-start justify-between gap-3 cursor-pointer ${borderStyles}`}
               >
                 <div className="flex items-start gap-3 min-w-0">
-                  <span className={`w-6 h-6 rounded-full font-semibold text-[11px] tabular-nums flex items-center justify-center shrink-0 mt-0.5 border ${
+                  <span className={`w-7 h-7 rounded-full font-bold text-xs tabular-nums flex items-center justify-center shrink-0 mt-0.5 border ${
                     theme === 'kitty'
-                      ? 'bg-pink-50 text-pink-700 border-pink-200'
+                      ? 'bg-pink-100/80 text-pink-700 border-pink-200'
                       : theme === 'light'
-                      ? 'bg-[#f3ece8] text-[#64595e] border-[#eae3df]'
-                      : 'bg-white/[0.07] border-white/[0.10] text-[#a89ca4]'
+                      ? 'bg-rose-50 text-[#be123c] border-rose-200/90'
+                      : 'bg-[#e11d48]/18 border-[#fb7185]/35 text-[#fda4af]'
                   }`}>
                     {rightNum}
                   </span>

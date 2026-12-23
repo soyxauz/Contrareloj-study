@@ -27,16 +27,16 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
         const isCorrect = idx === safeCorrectIndex;
 
         let cardClasses = theme === 'light'
-          ? 'bg-white hover:bg-[#fdfaf9] border border-[#eae3df] hover:border-[#d5c8c2] text-[#181215] shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_6px_rgba(24,18,21,0.04)] hover:-translate-y-0.5'
+          ? 'bg-white hover:bg-[#fff8f8] border border-[#ddd0ca] hover:border-[#be123c]/50 text-[#181215] shadow-[inset_0_1px_0_#ffffff,0_2px_0_rgba(24,18,21,0.05),0_6px_14px_-6px_rgba(24,18,21,0.10)] hover:-translate-y-0.5'
           : theme === 'kitty'
-          ? 'bg-white hover:bg-pink-50/60 border border-pink-200 hover:border-pink-300 text-pink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_8px_rgba(236,72,153,0.08)] hover:-translate-y-0.5'
-          : 'bg-[rgba(31,22,29,0.74)] hover:bg-[rgba(42,30,39,0.88)] border border-[rgba(255,228,234,0.09)] hover:border-[rgba(255,228,234,0.20)] text-[#f6f2f4] hover:-translate-y-0.5';
+          ? 'bg-white hover:bg-pink-50/70 border border-pink-200 hover:border-pink-400 text-pink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_0_rgba(236,72,153,0.08),0_6px_14px_-6px_rgba(236,72,153,0.12)] hover:-translate-y-0.5'
+          : 'bg-[#1f171e] hover:bg-[#2a1e28] border border-[rgba(255,228,234,0.16)] hover:border-[#fb7185]/55 text-[#f6f2f4] hover:-translate-y-0.5';
 
         let badgeClasses = theme === 'light'
-          ? 'bg-[#f3ece8] text-[#64595e] border border-[#eae3df] group-hover:bg-[#ebe1dc] group-hover:text-[#181215]'
+          ? 'bg-rose-50 text-[#be123c] border border-rose-200/90 group-hover:bg-[#be123c] group-hover:text-white group-hover:border-[#be123c]'
           : theme === 'kitty'
-          ? 'bg-pink-50 text-pink-700 border border-pink-200 group-hover:bg-pink-100'
-          : 'bg-white/[0.07] text-[#a89ca4] border border-white/[0.10] group-hover:bg-white/[0.12] group-hover:text-[#f6f2f4]';
+          ? 'bg-pink-100/80 text-pink-700 border border-pink-200 group-hover:bg-pink-500 group-hover:text-white group-hover:border-pink-500'
+          : 'bg-[#e11d48]/18 text-[#fda4af] border border-[#fb7185]/35 group-hover:bg-[#e11d48] group-hover:text-white group-hover:border-[#e11d48]';
 
         let textClasses = theme === 'dark' ? 'text-[#f6f2f4]' : theme === 'kitty' ? 'text-pink-950' : 'text-[#181215]';
 
@@ -72,7 +72,7 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
             style={{
               animationDelay: `${idx * 30}ms`,
               boxShadow: theme === 'dark' && !isAnswered
-                ? 'inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 4px 16px -4px rgba(0, 0, 0, 0.38)'
+                ? 'inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 2px 0 rgba(0, 0, 0, 0.45), 0 8px 20px -6px rgba(0, 0, 0, 0.55)'
                 : undefined
             }}
             onClick={(e) => {
@@ -82,7 +82,7 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
             }}
             className={`animate-stagger-item active-press w-full text-left p-3.5 sm:p-4 rounded-2xl min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex items-center gap-3 group cursor-pointer ${cardClasses}`}
           >
-            <div className={`w-6 h-6 rounded-full flex items-center justify-center font-semibold text-[11px] shrink-0 tabular-nums transition-[transform,background-color,border-color,color] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${badgeClasses}`}>
+            <div className={`w-7 h-7 rounded-full flex items-center justify-center font-bold text-xs shrink-0 tabular-nums transition-[transform,background-color,border-color,color] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${badgeClasses}`}>
               {isAnswered && isCorrect ? (
                 <Check className="w-3.5 h-3.5 stroke-[2.5]" />
               ) : isAnswered && isSelected ? (

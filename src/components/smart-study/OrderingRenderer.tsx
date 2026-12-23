@@ -92,10 +92,10 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
 
           let cardClass =
             theme === 'kitty'
-              ? 'bg-white/95 border-pink-200/90 text-pink-950 hover:border-pink-400 shadow-xs'
+              ? 'bg-white/95 border-pink-200/90 text-pink-950 hover:border-pink-400 shadow-[inset_0_1px_0_#ffffff,0_2px_0_rgba(236,72,153,0.08)]'
               : theme === 'light'
-              ? 'bg-white border-[#eae3df] text-[#181215] hover:border-[#d5c8c2] shadow-xs'
-              : 'bg-[rgba(31,22,29,0.74)] border-[rgba(255,228,234,0.09)] text-[#f6f2f4] hover:border-[rgba(255,228,234,0.20)]';
+              ? 'bg-white border-[#ddd0ca] text-[#181215] hover:border-[#be123c]/50 shadow-[inset_0_1px_0_#ffffff,0_2px_0_rgba(24,18,21,0.05)]'
+              : 'bg-[#1f171e] border-[rgba(255,228,234,0.16)] text-[#f6f2f4] hover:border-[#fb7185]/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.11),0_2px_0_rgba(0,0,0,0.45)]';
 
           if (isAnswered) {
             if (isPositionCorrect) {
@@ -182,10 +182,10 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
                       ? 'bg-rose-500/20 border-rose-400/50 text-rose-300'
                       : 'bg-rose-100 border-rose-300 text-rose-800'
                     : theme === 'kitty'
-                    ? 'bg-pink-50 border-pink-200 text-pink-700'
+                    ? 'bg-pink-100/80 border-pink-200 text-pink-700'
                     : theme === 'light'
-                    ? 'bg-[#f3ece8] border-[#eae3df] text-[#64595e]'
-                    : 'bg-white/[0.07] border-white/[0.10] text-[#a89ca4]'
+                    ? 'bg-rose-50 border-rose-200/90 text-[#be123c]'
+                    : 'bg-[#e11d48]/18 border-[#fb7185]/35 text-[#fda4af]'
                 }`}
               >
                 {pos + 1}

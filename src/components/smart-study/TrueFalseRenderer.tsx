@@ -25,18 +25,18 @@ export const TrueFalseRenderer: React.FC<TrueFalseRendererProps> = ({
         const isVerdadero = idx === 0;
 
         let cardClasses = theme === 'light'
-          ? 'bg-white hover:bg-[#fdfaf9] border border-[#eae3df] hover:border-[#d5c8c2] text-[#181215] shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_6px_rgba(24,18,21,0.04)] hover:-translate-y-0.5'
+          ? 'bg-white hover:bg-[#fff8f8] border border-[#ddd0ca] hover:border-[#be123c]/50 text-[#181215] shadow-[inset_0_1px_0_#ffffff,0_2px_0_rgba(24,18,21,0.05),0_6px_14px_-6px_rgba(24,18,21,0.10)] hover:-translate-y-0.5'
           : theme === 'kitty'
-          ? 'bg-white hover:bg-pink-50/60 border border-pink-200 hover:border-pink-300 text-pink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_8px_rgba(236,72,153,0.08)] hover:-translate-y-0.5'
-          : 'bg-[rgba(31,22,29,0.74)] hover:bg-[rgba(42,30,39,0.88)] border border-[rgba(255,228,234,0.09)] hover:border-[rgba(255,228,234,0.20)] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_16px_-4px_rgba(0,0,0,0.38)] hover:-translate-y-0.5';
+          ? 'bg-white hover:bg-pink-50/70 border border-pink-200 hover:border-pink-400 text-pink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_0_rgba(236,72,153,0.08),0_6px_14px_-6px_rgba(236,72,153,0.12)] hover:-translate-y-0.5'
+          : 'bg-[#1f171e] hover:bg-[#2a1e28] border border-[rgba(255,228,234,0.16)] hover:border-[#fb7185]/55 text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.11),0_2px_0_rgba(0,0,0,0.45),0_8px_20px_-6px_rgba(0,0,0,0.55)] hover:-translate-y-0.5';
 
         let iconClasses = isVerdadero
           ? (theme === 'dark' ? 'text-emerald-400' : 'text-emerald-600')
-          : (theme === 'dark' ? 'text-rose-400' : theme === 'kitty' ? 'text-pink-600' : 'text-rose-600');
+          : (theme === 'dark' ? 'text-[#fda4af]' : theme === 'kitty' ? 'text-pink-600' : 'text-[#be123c]');
 
         let iconBgClasses = isVerdadero
-          ? (theme === 'dark' ? 'bg-emerald-500/10 border-emerald-500/20' : 'bg-emerald-50 border-emerald-200')
-          : (theme === 'dark' ? 'bg-white/[0.06] border-white/[0.10]' : theme === 'kitty' ? 'bg-pink-100/70 border-pink-200' : 'bg-rose-50 border-rose-200');
+          ? (theme === 'dark' ? 'bg-emerald-500/15 border-emerald-500/35' : 'bg-emerald-50 border-emerald-200')
+          : (theme === 'dark' ? 'bg-[#e11d48]/18 border-[#fb7185]/35' : theme === 'kitty' ? 'bg-pink-100/80 border-pink-200' : 'bg-rose-50 border-rose-200');
 
         if (isAnswered) {
           if (isCorrect) {

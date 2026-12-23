@@ -136,8 +136,8 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
                     : theme === 'kitty'
                     ? 'border-pink-200 bg-white hover:border-pink-400 hover:bg-pink-50 text-pink-950 shadow-xs'
                     : theme === 'light'
-                    ? 'border-[#eae3df] bg-white hover:border-[#d5c8c2] hover:bg-[#fdfaf9] text-[#181215] shadow-xs'
-                    : 'border-[rgba(255,228,234,0.10)] bg-[rgba(31,22,29,0.78)] text-[#f6f2f4] hover:border-[rgba(255,228,234,0.22)] hover:bg-[rgba(42,30,39,0.90)]'
+                    ? 'border-[#ddd0ca] bg-white hover:border-[#be123c]/50 hover:bg-[#fff8f8] text-[#181215] shadow-[inset_0_1px_0_#ffffff,0_2px_0_rgba(24,18,21,0.05)]'
+                    : 'border-[rgba(255,228,234,0.16)] bg-[#1f171e] text-[#f6f2f4] hover:border-[#fb7185]/55 hover:bg-[#2a1e28] shadow-[inset_0_1px_0_rgba(255,255,255,0.11),0_2px_0_rgba(0,0,0,0.45)]'
                 }`}
               >
                 {chip}

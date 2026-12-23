@@ -33,17 +33,17 @@ export const MultiSelectRenderer: React.FC<MultiSelectRendererProps> = ({
           const isCorrect = safeCorrectIndices.includes(idx);
 
           let optionStyles = theme === 'light'
-            ? 'bg-white hover:bg-[#fdfaf9] border-[#eae3df] hover:border-[#d5c8c2] text-[#181215] shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_6px_rgba(24,18,21,0.04)] hover:-translate-y-0.5'
+            ? 'bg-white hover:bg-[#fff8f8] border-[#ddd0ca] hover:border-[#be123c]/50 text-[#181215] shadow-[inset_0_1px_0_#ffffff,0_2px_0_rgba(24,18,21,0.05),0_6px_14px_-6px_rgba(24,18,21,0.10)] hover:-translate-y-0.5'
             : theme === 'kitty'
-            ? 'bg-white hover:bg-pink-50/60 border-pink-200 hover:border-pink-300 text-pink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_8px_rgba(236,72,153,0.08)] hover:-translate-y-0.5'
-            : 'border-[rgba(255,228,234,0.09)] bg-[rgba(31,22,29,0.74)] hover:bg-[rgba(42,30,39,0.88)] hover:border-[rgba(255,228,234,0.20)] text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_16px_-4px_rgba(0,0,0,0.38)] hover:-translate-y-0.5';
+            ? 'bg-white hover:bg-pink-50/70 border-pink-200 hover:border-pink-400 text-pink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_0_rgba(236,72,153,0.08),0_6px_14px_-6px_rgba(236,72,153,0.12)] hover:-translate-y-0.5'
+            : 'border-[rgba(255,228,234,0.16)] bg-[#1f171e] hover:bg-[#2a1e28] hover:border-[#fb7185]/55 text-[#f6f2f4] shadow-[inset_0_1px_0_rgba(255,255,255,0.11),0_2px_0_rgba(0,0,0,0.45),0_8px_20px_-6px_rgba(0,0,0,0.55)] hover:-translate-y-0.5';
 
           if (isSelected && !isAnswered) {
             optionStyles = theme === 'light'
-              ? 'border-[#181215] bg-white text-[#181215] ring-1 ring-[#181215]/25 shadow-sm'
+              ? 'border-[#be123c] bg-rose-50/60 text-[#181215] ring-1 ring-[#be123c]/30 shadow-sm'
               : theme === 'kitty'
               ? 'border-pink-500 bg-pink-50/90 text-pink-950 ring-1 ring-pink-400/50 shadow-sm'
-              : 'border-[#f6f2f4]/50 bg-[#2b1f29] text-[#f6f2f4] ring-1 ring-white/15 shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_6px_18px_-4px_rgba(0,0,0,0.45)]';
+              : 'border-[#fb7185]/70 bg-[#2d1c26] text-[#f6f2f4] ring-1 ring-[#e11d48]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_6px_18px_-4px_rgba(0,0,0,0.5)]';
           }
           if (isAnswered) {
             if (isCorrect && isSelected) {
@@ -79,8 +79,8 @@ export const MultiSelectRenderer: React.FC<MultiSelectRendererProps> = ({
               <div className="flex items-center gap-2.5 sm:gap-3 flex-1 min-w-0">
                 <div className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
                   isSelected
-                    ? (theme === 'dark' ? 'bg-[#f6f2f4] border-[#f6f2f4] text-[#150f15] font-bold shadow-sm' : theme === 'kitty' ? 'bg-pink-500 border-pink-500 text-white font-bold' : 'bg-[#181215] border-[#181215] text-white font-bold')
-                    : (theme === 'dark' ? 'border-white/20 bg-white/[0.04]' : theme === 'kitty' ? 'border-pink-300 bg-pink-50/50' : 'border-[#d5c8c2] bg-[#f3ece8]')
+                    ? (theme === 'dark' ? 'bg-[#e11d48] border-[#e11d48] text-white font-bold shadow-sm' : theme === 'kitty' ? 'bg-pink-500 border-pink-500 text-white font-bold' : 'bg-[#be123c] border-[#be123c] text-white font-bold')
+                    : (theme === 'dark' ? 'border-[#fb7185]/40 bg-[#e11d48]/12' : theme === 'kitty' ? 'border-pink-300 bg-pink-50/50' : 'border-rose-300 bg-rose-50/70')
                 }`}>
                   {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
                 </div>
