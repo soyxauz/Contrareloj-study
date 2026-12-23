@@ -985,7 +985,9 @@ export function attachQuestionRagMetadata(
     const primary = evidences[0];
     q.ragEvidences = evidences;
 
-    const assignedChunk = q.sourceChunkId && primary.matchQuality === 'low'
+    // Preservar siempre el chunk asignado por el planificador si existe en `chunks`
+    // (evita que un chunk de resumen/conclusión absorba todas las preguntas y active el tope por chunk)
+    const assignedChunk = q.sourceChunkId
       ? chunks.find(c => c.id === q.sourceChunkId)
       : undefined;
 
@@ -993,6 +995,9 @@ export function attachQuestionRagMetadata(
       q.sourceChunkId = assignedChunk.id;
       q.sourceChunkText = q.sourceChunkText || assignedChunk.text;
       q.sourcePageOrSlide = q.sourcePageOrSlide || assignedChunk.pageOrSlide;
+      if (!q.sourceExcerpt && primary.excerpt) {
+        q.sourceExcerpt = primary.excerpt;
+      }
     } else {
       q.sourceChunkId = primary.chunkId;
       q.sourceChunkText = primary.text;

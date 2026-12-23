@@ -29,13 +29,30 @@ export interface MathEquivalenceResult {
 
 // ── 1. Reparación de escapes LaTeX corrompidos por JSON.parse ─────────────────
 
+const DOUBLE_ESCAPED_LATEX_CMD_REGEX =
+  /\\\\(?=(?:d|t|c)?frac\b|partial\b|sqrt\b|sum\b|prod\b|i*nt\b|oint\b|lim\b|infty\b|alpha\b|beta\b|gamma\b|delta\b|epsilon\b|varepsilon\b|zeta\b|eta\b|theta\b|vartheta\b|iota\b|kappa\b|lambda\b|mu\b|nu\b|xi\b|pi\b|rho\b|sigma\b|tau\b|upsilon\b|phi\b|varphi\b|chi\b|psi\b|omega\b|Gamma\b|Delta\b|Theta\b|Lambda\b|Xi\b|Pi\b|Sigma\b|Phi\b|Psi\b|Omega\b|times\b|cdot\b|div\b|pm\b|mp\b|leq?\b|geq?\b|neq?\b|approx\b|equiv\b|sim\b|propto\b|rightarrow\b|leftarrow\b|leftrightarrow\b|Rightarrow\b|Leftarrow\b|Leftrightarrow\b|xrightarrow\b|to\b|implies\b|iff\b|circ\b|notin\b|in\b|subset\b|subseteq\b|cup\b|cap\b|emptyset\b|forall\b|exists\b|nabla\b|sin\b|cos\b|tan\b|cot\b|sec\b|csc\b|arcsin\b|arccos\b|arctan\b|sinh\b|cosh\b|tanh\b|ln\b|log\b|exp\b|det\b|deg\b|mod\b|bmod\b|pmod\b|binom\b|vec\b|hat\b|bar\b|tilde\b|dot\b|ddot\b|overline\b|underline\b|text(?:bf|it|rm|sf|tt)?\b|mathrm\b|mathbf\b|mathit\b|mathbb\b|mathcal\b|left\b|right\b|begin\b|end\b|[,;:!])/g;
+
 /**
  * Repara secuencias de control producidas cuando una IA emite un solo backslash
- * en JSON (p. ej. `\frac` -> `\f` + `rac`, `\theta` -> `\t` + `heta`, `\beta` -> `\b` + `eta`).
+ * en JSON (p. ej. `\frac` -> `\f` + `rac`, `\theta` -> `\t` + `heta`, `\beta` -> `\b` + `eta`),
+ * colapsa dobles barras sobrantes (`\\frac` -> `\frac`, `\\,` -> `\,`) que KaTeX interpreta
+ * como saltos de línea, y elimina saltos de línea espurios tras `$` antes de `\comando`.
  */
 export function repairJsonMangledLatex(input: string): string {
   if (!input || typeof input !== 'string') return '';
   let out = input;
+
+  // 1. Colapsar doble backslash pegado directamente a un comando LaTeX o espacio fino (\,, \;, \:, \!)
+  //    (No afecta saltos de fila reales de matrices/aligned seguidos de espacio o salto de línea)
+  if (out.includes('\\\\')) {
+    out = out.replace(DOUBLE_ESCAPED_LATEX_CMD_REGEX, '\\');
+  }
+
+  // 2. Eliminar salto de línea espurio inmediatamente tras '$' simple de apertura antes de comando LaTeX
+  //    (p. ej. "$\n\delta(g\circ F)$" -> "$\delta(g\circ F)$"), preservando display math "$$"
+  if (out.includes('$') && out.includes('\n')) {
+    out = out.replace(/(?<!\\|\$)\$(?!\$)[ \t]*\r?\n[ \t]*(?=\\[a-zA-Z])/g, '$');
+  }
 
   // Form feed (\x0c): \frac, \forall, \flat, \frown, ...
   out = out.replace(/\x0c(?=[a-zA-Z])/g, '\\f');
@@ -479,6 +496,7 @@ const PURE_MATH_PATTERNS: Array<{ label: string; regex: RegExp; weight: number }
   { label: 'Cálculo', regex: /\b(?:c[aá]lculo(?:\s+(?:diferencial|integral|vectorial|multivariable))?|derivadas?|antiderivadas?|integrales?(?:\s+(?:definid|indefinid|impropi|doble|triple))?|l[ií]mites?\s+(?:al\s+infinito|laterales?|de\s+una\s+funci[oó]n|indeterminad)|regla\s+de\s+la\s+cadena|l['’]h[oô]pital|taylor|maclaurin|gradiente|jacobian[oa]|divergencia|rotacional|laplacian[oa]|serie\s+de\s+fourier)\b/gi, weight: 2 },
   { label: 'Álgebra Lineal', regex: /\b(?:[aá]lgebra\s+lineal|matrices?|matriz|determinantes?|autovalores?|eigenvalores?|autovectores?|eigenvectores?|producto\s+(?:punto|escalar|cruz|vectorial)|espacio\s+vectorial|transformaci[oó]n\s+lineal|rango\s+de\s+una\s+matriz|inversa\s+de\s+una\s+matriz)\b/gi, weight: 2 },
   { label: 'Geometría y Trigonometría', regex: /\b(?:geometr[ií]a|trigonometr[ií]a|pit[aá]goras|seno|coseno|tangente|hipotenusa|catetos?|radianes?|circunferencia|par[aá]bola|elipse|hip[eé]rbola|[aá]rea\s+(?:del?|de\s+la)|volumen\s+(?:del?|de\s+la)|per[ií]metro|pol[ií]gonos?|pendiente\s+de\s+la\s+recta)\b/gi, weight: 2 },
+  { label: 'Geometría Diferencial y Topología', regex: /\b(?:geometr[ií]a\s+diferencial|variedad(?:es)?\s+(?:diferenciables?|suaves?|riemannianas?)|espacio\s+tangente|espacio\s+cotangente|push[\s-]?forward|pull[\s-]?back|difeomorfismo|1[\s-]forma|k[\s-]forma|formas?\s+diferenciales?|campo\s+vectorial|tensor(?:es)?|curvatura|geod[eé]sica|fibrado\s+tangente|diferencial\s+total|derivaci[oó]n)\b/gi, weight: 2 },
   { label: 'Probabilidad y Estadística Matemática', regex: /\b(?:probabilidad(?:es)?|combinatoria|permutaci[oó]n(?:es)?|variaci[oó]n(?:es)?|teorema\s+de\s+bayes|distribuci[oó]n\s+(?:normal|binomial|poisson|gaussiana|t[\s-]student|chi[\s-]cuadrado)|varianza|desviaci[oó]n\s+est[aá]ndar|esperanza\s+matem[aá]tica|variable\s+aleatoria|regresi[oó]n\s+lineal|correlaci[oó]n\s+de\s+pearson|anova)\b/gi, weight: 2 },
   { label: 'Matemática Discreta y Números', regex: /\b(?:matem[aá]ticas?(?:\s+discreta|\s+aplicada|\s+b[aá]sica|\s+avanzada)?|aritm[eé]tica|n[uú]meros?\s+complejos?|sucesi[oó]n(?:es)?|series?\s+(?:geom[eé]trica|aritm[eé]tica|convergente|divergente)|progresi[oó]n(?:es)?|teor[ií]a\s+de\s+n[uú]meros|congruencia\s+m[oó]dulo|mcd|mcm)\b/gi, weight: 2 },
   { label: 'Cálculo Simbólico', regex: /\b(?:f\(x\)|g\(x\)|dy\/dx|d\/dx|f'\(x\)|f''\(x\)|dx\b|dt\b|teorema\s+fundamental\s+del\s+c[aá]lculo|m[aá]ximos?\s+y\s+m[ií]nimos?|puntos?\s+cr[ií]ticos?|concavidad|dominio\s+y\s+rango)\b/gi, weight: 2 },
@@ -663,11 +681,12 @@ DIRECTIVA DE EJERCICIOS MATEMÁTICOS Y FORMATO LaTeX/KaTeX (${profile.intensity 
   * Antes de escribir las opciones, resuelve el problema paso a paso y regístralo brevemente en el campo \`"verificacion_calculo"\` del JSON. Comprueba signos, exponentes, unidades y sustituciones.
 - FORMATO LaTeX/KaTeX OBLIGATORIO EN TODO CAMPO:
   * Envuelve toda fórmula, ecuación, fracción, raíz, potencia, integral, matriz, vector, letra griega o unidad compuesta en \`$...$\` (inline) o \`$$...$$\` (ecuación destacada).
-  * Dentro de JSON escapa SIEMPRE las barras invertidas (\`\\\\frac{1}{2}\`, \`\\\\sqrt{16}\`, \`\\\\int_{0}^{2}\`, \`\\\\sum_{i=1}^{n}\`, \`\\\\cdot\`, \`\\\\times\`, \`\\\\pm\`, \`\\\\le\`, \`\\\\ge\`, \`\\\\neq\`, \`\\\\approx\`, \`\\\\theta\`, \`\\\\pi\`, \`\\\\infty\`, \`\\\\text{m/s}\`).
+  * Escribe LaTeX estándar escapado una sola vez para JSON (\`"\\\\frac{1}{2}"\`, \`"\\\\partial z"\`, \`"\\\\delta(g\\\\circ F)"\`, \`"\\\\sqrt{16}"\`, \`"\\\\int_{0}^{2}"\`, \`"\\\\theta"\`, \`"\\\\pi"\`, \`"\\\\infty"\`); NO dupliques barras a cuádruple escape.
+  * Mantén CADA fórmula inline \`$...$\` en UNA sola línea, SIN saltos de línea ni espacios pegados tras \`$\` de apertura ni antes de \`$\` de cierre (correcto: \`"$\\\\delta(g\\\\circ F)$"\`; prohibido: \`"$\\n\\\\delta(g\\\\circ F)$"\`).
   * Aplica formato KaTeX en: \`pregunta\`, TODAS las \`opciones\`/\`opciones_multiples\`, \`pares_emparejamiento\`, \`elementos_ordenados\`, \`banco_palabras\`, \`huecos_correctos\`, \`respuesta_modelo\` y \`retroalimentacion\`/\`explicacion\`.
   * En \`drag-drop\`, coloca SIEMPRE los huecos \`{0}\`, \`{1}\` **FUERA** de \`$...$\` (CORRECTO: \`"Al derivar $f(x)=x^{3}$, el coeficiente principal es {0}."\`; PROHIBIDO: \`"$f'(x) = {0}$"\`).
 - DISTRACTORES SIN EQUIVALENCIAS DUPLICADAS:
-  * En \`multiple-choice\` y \`multi-select\`, queda TERMINANTEMENTE PROHIBIDO incluir dos opciones matemáticamente equivalentes (ej. \`$0.5$\` y \`$\\\\frac{1}{2}$\`, o \`$2x+4$\` y \`$4+2x$\`).
+  * En \`multiple-choice\` y \`multi-select\`, queda TERMINANTEMENTE PROHIBIDO incluir dos opciones matemáticamente equivalentes (ej. \`$0.5$\` y \`"$\\\\frac{1}{2}$"\`, o \`$2x+4$\` y \`$4+2x$\`).
   * Construye cada distractor a partir de un error típico real (error de signo, olvidar la regla de la cadena, sumar exponentes en lugar de multiplicarlos, olvidar el factor constante o equivocar la conversión de unidades).
 - EXPLICACIONES PASO A PASO (\`tres_vinetas\` / \`explicacion\`):
   * Viñeta 1: Fórmula o teorema aplicable y sustitución de los datos dados (en KaTeX).

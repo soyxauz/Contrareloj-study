@@ -1,5 +1,20 @@
 import type { DocumentAsset } from '../types';
 
+import { stripLatexToPlainText } from '../utils/mathDomainDetector';
+
+const PURE_FORMULA_NOISE_REGEX =
+  /^(?:frac|dfrac|partial|sqrt|mathcal|mathbb|mathrm|circ|delta|alpha|beta|gamma|theta|lambda|sigma|omega|dx|dy|dz|dt)$/i;
+
+function isSearchableWikiConcept(raw: string): boolean {
+  const s = (raw || '').trim();
+  if (s.length < 3) return false;
+  if (/[\$\\{}^_=<>]/.test(s)) return false;
+  const words = s.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return false;
+  if (words.every(w => /^[\d.,+\-*/()%]+$/.test(w) || PURE_FORMULA_NOISE_REGEX.test(w))) return false;
+  return true;
+}
+
 export interface WebImageResult {
   imageUrl: string;
   sourceUrl: string;
@@ -175,22 +190,23 @@ function extractAnchorKeywords(ctx: IllustrationSearchContext): string[] {
 function buildFastSearchTerms(ctx: IllustrationSearchContext): string[] {
   const terms: string[] = [];
 
-  // 1. PRIORIDAD MÁXIMA: La respuesta correcta de la pregunta (si es sustantiva)
+  // 1. PRIORIDAD MÁXIMA: La respuesta correcta de la pregunta (si es sustantiva y no fórmula pura)
   // Requisito expreso del usuario: "que la figura esté relacionada con la respuesta de la pregunta y su pregunta"
   if (ctx.correctAnswer && typeof ctx.correctAnswer === 'string') {
-    const cleanAnswer = ctx.correctAnswer
+    const cleanAnswer = stripLatexToPlainText(ctx.correctAnswer)
       .replace(/^[a-d]\)\s*/i, '')
       .replace(/[¿?¡!.]/g, '')
       .trim();
     const normAns = normalizeText(cleanAnswer);
     if (
       cleanAnswer.length >= 3 &&
+      isSearchableWikiConcept(cleanAnswer) &&
       !/^(verdadero|falso|verdad|falsa|todas|ninguna|[a-d])$/i.test(normAns) &&
       !BROAD_STOPWORDS.has(normAns)
     ) {
-      const words = cleanAnswer.split(/\s+/).filter(w => !BROAD_STOPWORDS.has(normalizeText(w)));
+      const words = cleanAnswer.split(/\s+/).filter(w => !BROAD_STOPWORDS.has(normalizeText(w)) && !PURE_FORMULA_NOISE_REGEX.test(w));
       if (words.length >= 1 && words.length <= 4) {
-        terms.push(cleanAnswer);
+        terms.push(words.join(' '));
       } else if (words.length > 4) {
         const coreWords = words.slice(0, 3).join(' ');
         if (coreWords.length >= 3) {
@@ -202,12 +218,12 @@ function buildFastSearchTerms(ctx: IllustrationSearchContext): string[] {
 
   // 2. imageSearchTerm específico si es conciso (1 a 3 palabras concretas)
   if (ctx.imageSearchTerm && ctx.imageSearchTerm.trim().length > 2) {
-    const cleanImgTerm = ctx.imageSearchTerm
+    const cleanImgTerm = stripLatexToPlainText(ctx.imageSearchTerm)
       .replace(/[¿?¡!.]/g, '')
       .replace(/\b(diagram|diagrama|esquema|figura|search|image|imagen|foto|fotografia|ilustracion)\b/gi, '')
       .trim();
-    const words = cleanImgTerm.split(/\s+/).filter(w => !BROAD_STOPWORDS.has(normalizeText(w)));
-    if (words.length >= 1 && words.length <= 3 && !BROAD_STOPWORDS.has(normalizeText(cleanImgTerm))) {
+    const words = cleanImgTerm.split(/\s+/).filter(w => !BROAD_STOPWORDS.has(normalizeText(w)) && !PURE_FORMULA_NOISE_REGEX.test(w));
+    if (words.length >= 1 && words.length <= 3 && isSearchableWikiConcept(words.join(' ')) && !BROAD_STOPWORDS.has(normalizeText(cleanImgTerm))) {
       const termStr = words.join(' ');
       if (!terms.some(t => normalizeText(t) === normalizeText(termStr))) {
         terms.push(termStr);

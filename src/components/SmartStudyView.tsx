@@ -1943,7 +1943,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             revisitRound: dynamicCap,
             allowedTypes: typeFilters,
             enableSemanticAudit: true,
-            maxTokens: kitMathProfile.isMathSuggested ? 3400 : 2500,
+            maxTokens: kitMathProfile.isMathSuggested ? 2600 : 2200,
           }
         );
 
@@ -1965,10 +1965,18 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             }
           }
 
-          const fresh = deduplicateAndDiversifyQuestions(generated, latestCompliant, {
+          const freshCapped = deduplicateAndDiversifyQuestions(generated, latestCompliant, {
             kitTitle: latestKit.title,
             maxPerChunk: dynamicCap,
           });
+          // Si el cupo por fragmento descartó TODAS las preguntas nuevas (ej. dossier con chunk de resumen),
+          // reintentar deduplicación puramente semántica para no perder preguntas legítimamente distintas.
+          const fresh =
+            freshCapped.length > 0
+              ? freshCapped
+              : deduplicateAndDiversifyQuestions(generated, latestCompliant, {
+                  kitTitle: latestKit.title,
+                });
           if (fresh.length > 0) {
             lastAttemptFailedWith429Ref.current = false;
             setQuotaCooldownUntilMs(0);
@@ -6791,7 +6799,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 }`}
               />
               <span className="truncate sm:whitespace-normal">
-                {currentSubtopic.replace(/[•●▪]/g, '').trim()}
+                <FormattedText text={currentSubtopic.replace(/[•●▪]/g, '').trim()} inlineOnly={true} />
               </span>
             </div>
           )}

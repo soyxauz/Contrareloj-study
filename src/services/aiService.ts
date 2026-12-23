@@ -5302,7 +5302,10 @@ function bindQuestionRagMetadata(q: Question, chunks?: DocumentChunk[]): Questio
   }
 
   const primary = evidences[0];
-  if (repaired.sourceChunkId && primary.matchQuality === 'low') {
+  // Preservar el sourceChunkId asignado por el planificador cuando existe en `chunks`,
+  // guardando las citas reales en `ragEvidences` sin que un chunk de resumen/conclusión
+  // absorba todas las preguntas del lote y active falsos recortes por maxPerChunk.
+  if (repaired.sourceChunkId) {
     const assignedChunk = chunks.find(c => c.id === repaired.sourceChunkId);
     if (assignedChunk) {
       return {
@@ -5311,6 +5314,7 @@ function bindQuestionRagMetadata(q: Question, chunks?: DocumentChunk[]): Questio
         sourceChunkId: assignedChunk.id,
         sourceChunkText: repaired.sourceChunkText || assignedChunk.text,
         sourcePageOrSlide: repaired.sourcePageOrSlide || assignedChunk.pageOrSlide,
+        sourceExcerpt: repaired.sourceExcerpt || primary.excerpt,
       };
     }
   }
@@ -6981,10 +6985,16 @@ Genera el JSON estricto:`;
       : compliantQuestions;
     const poolToReturn = typeFiltered.length > 0 ? typeFiltered : compliantQuestions;
     const maxPerChunkInBatch = computeMaxPerChunkForBatch(effectiveChunks?.length || 0, effectiveCount);
-    return deduplicateAndDiversifyQuestions(poolToReturn, [], {
+    const cappedBatch = deduplicateAndDiversifyQuestions(poolToReturn, [], {
       kitTitle: kitContext?.title,
       maxPerChunk: maxPerChunkInBatch,
     });
+    if (cappedBatch.length < Math.min(3, poolToReturn.length)) {
+      return deduplicateAndDiversifyQuestions(poolToReturn, [], {
+        kitTitle: kitContext?.title,
+      });
+    }
+    return cappedBatch;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[ContraReloj Study AI Engine] Error generando preguntas (${difficulty}):`, msg);
@@ -7299,7 +7309,7 @@ export async function generateInitialFastKitBatch(
     category: kitContext?.category,
     sampleText: (slotPlan?.compactSourceText || rawText).slice(0, 4500),
   });
-  const initialMaxTokens = initialMathProfile.isMathSuggested ? 3600 : 2800;
+  const initialMaxTokens = initialMathProfile.isMathSuggested ? 3000 : 2600;
 
   const generated = await generateAIPedagogicalQuestions(
     slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 5400),
@@ -7315,14 +7325,23 @@ export async function generateInitialFastKitBatch(
   );
 
   const filtered = filterQuestionsByTypeFilters(generated, allowedTypes);
+  const initialPool = filtered.length > 0 ? filtered : generated;
   const safeInitial = deduplicateAndDiversifyQuestions(
-    filtered.length > 0 ? filtered : generated,
+    initialPool,
     [],
     {
       kitTitle: kitContext?.title,
       maxPerChunk: computeMaxPerChunkForBatch(poolChunks.length, initialCount),
     }
   );
+  if (safeInitial.length < Math.min(4, initialPool.length)) {
+    const semanticInitial = deduplicateAndDiversifyQuestions(initialPool, [], {
+      kitTitle: kitContext?.title,
+    });
+    if (semanticInitial.length > safeInitial.length) {
+      safeInitial.splice(0, safeInitial.length, ...semanticInitial);
+    }
+  }
 
   // Garantía de mínimo saludable: máximo 1 pasada de refuerzo cuando quedan < 4 preguntas y hay ruta Groq sana
   for (let topUpPass = 0; topUpPass < 1 && safeInitial.length < 4 && !getGroqQuotaGateStatus(true).allInCooldown; topUpPass++) {
@@ -7363,14 +7382,20 @@ export async function generateInitialFastKitBatch(
         }
       );
       const topUpFiltered = filterQuestionsByTypeFilters(topUpRaw, allowedTypes);
-      const freshTopUp = deduplicateAndDiversifyQuestions(
-        topUpFiltered.length > 0 ? topUpFiltered : topUpRaw,
+      const topUpPool = topUpFiltered.length > 0 ? topUpFiltered : topUpRaw;
+      let freshTopUp = deduplicateAndDiversifyQuestions(
+        topUpPool,
         safeInitial,
         {
           kitTitle: kitContext?.title,
           maxPerChunk: computeMaxPerChunkForBatch(poolChunks.length, Math.max(initialCount, safeInitial.length + missingCount)),
         }
       );
+      if (freshTopUp.length === 0 && topUpPool.length > 0) {
+        freshTopUp = deduplicateAndDiversifyQuestions(topUpPool, safeInitial, {
+          kitTitle: kitContext?.title,
+        });
+      }
       if (freshTopUp.length > 0) {
         safeInitial.push(...freshTopUp);
       }
