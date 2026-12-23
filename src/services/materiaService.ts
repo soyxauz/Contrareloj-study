@@ -760,6 +760,115 @@ export function getAllAvailableMaterias(kits: StudyKit[], userId?: string | null
     }));
 }
 
+export interface LightMateriaTokens {
+  accent: string;
+  deep: string;
+  pillText: string;
+  cardBg: string;
+  heroBg: string;
+  border: string;
+  shadow: string;
+  topBar: string;
+  pillBg: string;
+  pillBorder: string;
+  trackBg: string;
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return [100, 116, 139];
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  let h = 0;
+  let s = 0;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
+    else if (max === gn) h = (bn - rn) / d + 2;
+    else h = (rn - gn) / d + 4;
+    h /= 6;
+  }
+  return [h * 360, s, l];
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  const hn = ((h % 360) + 360) % 360 / 360;
+  if (s === 0) {
+    const v = Math.round(l * 255);
+    return [v, v, v];
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const hue2rgb = (t: number) => {
+    let tn = t;
+    if (tn < 0) tn += 1;
+    if (tn > 1) tn -= 1;
+    if (tn < 1 / 6) return p + (q - p) * 6 * tn;
+    if (tn < 1 / 2) return q;
+    if (tn < 2 / 3) return p + (q - p) * (2 / 3 - tn) * 6;
+    return p;
+  };
+  return [
+    Math.round(hue2rgb(hn + 1 / 3) * 255),
+    Math.round(hue2rgb(hn) * 255),
+    Math.round(hue2rgb(hn - 1 / 3) * 255),
+  ];
+}
+
+function rgbCss(rgb: [number, number, number], alpha?: number): string {
+  return alpha === undefined
+    ? `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`
+    : `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+}
+
+/**
+ * Deriva tokens cromáticos de alto contraste y lavado tonal completo para Modo Claro
+ * (referencia Stitch: ClaroColoresVivos.html), compatibles con todos los navegadores.
+ */
+export function getLightMateriaTokens(hex: string): LightMateriaTokens {
+  const baseRgb = hexToRgb(hex);
+  const [h, s] = rgbToHsl(baseRgb[0], baseRgb[1], baseRgb[2]);
+  const isNeutral = s < 0.22;
+
+  const vividS = isNeutral ? Math.min(s, 0.2) : Math.max(s, 0.68);
+  const deepS = isNeutral ? Math.min(s, 0.22) : Math.max(s, 0.72);
+
+  // Tono medio vibrante para barra de progreso, CTA y lavado superior
+  const accentRgb = hslToRgb(h, vividS, isNeutral ? 0.48 : 0.46);
+  // Tono profundo para borde, línea de luz superior y marca de agua legible
+  const deepRgb = hslToRgb(h, deepS, isNeutral ? 0.36 : 0.37);
+  // Tono oscuro WCAG AA para texto de píldora de categoría y eyebrow
+  const pillTextRgb = hslToRgb(h, deepS, isNeutral ? 0.24 : 0.26);
+  // Pastel suave para la cola inferior del degradado (evita fondo blanco lavado)
+  const softMidRgb = hslToRgb(h, isNeutral ? 0.14 : Math.min(0.85, s + 0.08), 0.90);
+  const softTailRgb = hslToRgb(h, isNeutral ? 0.10 : Math.min(0.75, s), 0.965);
+
+  return {
+    accent: rgbCss(accentRgb),
+    deep: rgbCss(deepRgb),
+    pillText: rgbCss(pillTextRgb),
+    cardBg: `linear-gradient(145deg, ${rgbCss(baseRgb, 0.24)} 0%, ${rgbCss(softMidRgb, 0.68)} 48%, ${rgbCss(softTailRgb, 1)} 100%)`,
+    heroBg: `linear-gradient(135deg, ${rgbCss(baseRgb, 0.25)} 0%, ${rgbCss(softMidRgb, 0.62)} 52%, ${rgbCss(softTailRgb, 1)} 100%)`,
+    border: rgbCss(deepRgb, 0.34),
+    shadow: `inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 2px 6px rgba(24, 18, 21, 0.04), 0 10px 24px -6px ${rgbCss(deepRgb, 0.16)}`,
+    topBar: `linear-gradient(90deg, ${rgbCss(deepRgb)} 0%, ${rgbCss(accentRgb, 0.48)} 65%, transparent 100%)`,
+    pillBg: rgbCss(accentRgb, 0.16),
+    pillBorder: rgbCss(deepRgb, 0.32),
+    trackBg: rgbCss(pillTextRgb, 0.11),
+  };
+}
+
 /**
  * Obtiene el tema visual de una categoría/materia.
  * Depende exclusivamente de la materia, sin importar la posición de ningún kit.
