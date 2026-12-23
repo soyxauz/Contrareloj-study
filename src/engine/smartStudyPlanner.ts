@@ -147,22 +147,42 @@ export interface LevelProgressSummary {
 }
 
 /**
+ * Calcula el máximo de preguntas permitidas por fragmento dentro de un lote:
+ * - Documentos amplios (>= 12 chunks o chunks >= desiredCount): 1 pregunta por chunk.
+ * - Documentos cortos (1-3 chunks): escala proporcionalmente (`ceil(desiredCount / chunkCount)`)
+ *   para no truncar silenciosamente el lote a 2 preguntas.
+ */
+export function computeMaxPerChunkForBatch(
+  chunkCount: number,
+  desiredCount: number
+): number {
+  const safeDesired = Math.max(1, desiredCount);
+  if (chunkCount <= 0) return Math.max(2, safeDesired);
+  if (chunkCount >= 12 || chunkCount >= safeDesired) return 1;
+  return Math.max(2, Math.ceil(safeDesired / chunkCount));
+}
+
+/**
  * Calcula el cupo dinámico de preguntas por fragmento:
- * - En creación inicial (`isInitialCreation = true`): 1 por chunk (o 2 en documentos muy cortos con < 12 chunks).
+ * - En creación inicial (`isInitialCreation = true`): escala para cubrir el bloque inicial completo sin recortar docs cortos.
  * - En estudio continuo (prefetch): garantiza que ningún chunk avance de ronda mientras falte
- *   algún fragmento elegible sin cubrir (`minCount + 1`), permitiendo revisitar fragmentos en rondas
- *   sucesivas con nuevos ángulos al completar cada vuelta completa del documento.
+ *   algún fragmento elegible sin cubrir (`minCount + ceil(desiredBatchSize / chunks)`), permitiendo
+ *   que documentos cortos acepten todo el bloque generado sin quedar limitados a 1 pregunta por llamada.
  */
 export function computeDynamicChunkCap(
   questions: Question[],
   eligibleChunkIds: string[],
-  isInitialCreation: boolean = false
+  isInitialCreation: boolean = false,
+  desiredBatchSize: number = 1
 ): number {
   const uniqueEligible = Array.from(new Set(eligibleChunkIds.filter(Boolean)));
   if (isInitialCreation) {
-    return uniqueEligible.length >= 12 ? 1 : 2;
+    return computeMaxPerChunkForBatch(
+      uniqueEligible.length,
+      Math.max(desiredBatchSize, uniqueEligible.length >= 12 ? 1 : 6)
+    );
   }
-  if (uniqueEligible.length === 0) return 2;
+  if (uniqueEligible.length === 0) return Math.max(2, desiredBatchSize);
 
   const counts = new Map<string, number>();
   for (const id of uniqueEligible) {
@@ -178,8 +198,9 @@ export function computeDynamicChunkCap(
   for (const cnt of counts.values()) {
     if (cnt < minCount) minCount = cnt;
   }
-  if (!Number.isFinite(minCount)) return 2;
-  return Math.max(1, minCount + 1);
+  if (!Number.isFinite(minCount)) return Math.max(2, desiredBatchSize);
+  const batchIncrement = Math.max(1, Math.ceil(Math.max(1, desiredBatchSize) / uniqueEligible.length));
+  return Math.max(1, minCount + batchIncrement);
 }
 
 /**

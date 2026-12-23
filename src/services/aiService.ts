@@ -25,6 +25,7 @@ import { resolveQuestionRagEvidences } from '../engine/ragExcerptExtractor';
 import {
   DEFAULT_SMART_STUDY_TYPE_FILTERS,
   cleanSectionTitleLabel,
+  computeMaxPerChunkForBatch,
   filterQuestionsByTypeFilters,
   isNoisyOrGenericSectionTitle,
 } from '../engine/smartStudyPlanner';
@@ -4606,8 +4607,10 @@ export function buildPerQuestionChunkPlan(
     return picked;
   };
 
-  // Garantizar máximo 1 pregunta por chunk cuando hay suficientes; en docs muy cortos máx 2 por chunk
-  const maxAllowedSlots = Math.min(desiredCount, pool.length * 2);
+  // Garantizar máximo 1 pregunta por chunk cuando hay suficientes; en documentos cortos
+  // escalar proporcionalmente (ceil(desiredCount / pool.length)) para no limitar a 2 preguntas.
+  const maxSlotsPerChunk = Math.max(2, Math.ceil(desiredCount / pool.length));
+  const maxAllowedSlots = desiredCount;
   let assignedChunks: DocumentChunk[] = [];
 
   if (uncovered.length >= desiredCount) {
@@ -4618,18 +4621,23 @@ export function buildPerQuestionChunkPlan(
       const needed = maxAllowedSlots - assignedChunks.length;
       assignedChunks.push(...sampleUniform(alreadyCovered, needed));
     }
-    // Solo reciclar chunks (máx 2 veces en total) si el documento/sección tiene menos chunks que maxAllowedSlots
+    // Repartir equitativamente los slots restantes entre los fragmentos disponibles (round-robin)
     if (assignedChunks.length < maxAllowedSlots) {
       const counts = new Map<string, number>();
       for (const c of assignedChunks) {
         counts.set(c.id, (counts.get(c.id) || 0) + 1);
       }
-      for (const c of pool) {
-        if (assignedChunks.length >= maxAllowedSlots) break;
-        const used = counts.get(c.id) || 0;
-        if (used < 2) {
-          assignedChunks.push(c);
-          counts.set(c.id, used + 1);
+      let madeProgress = true;
+      while (assignedChunks.length < maxAllowedSlots && madeProgress) {
+        madeProgress = false;
+        for (const c of pool) {
+          if (assignedChunks.length >= maxAllowedSlots) break;
+          const used = counts.get(c.id) || 0;
+          if (used < maxSlotsPerChunk) {
+            assignedChunks.push(c);
+            counts.set(c.id, used + 1);
+            madeProgress = true;
+          }
         }
       }
     }
@@ -6972,7 +6980,7 @@ Genera el JSON estricto:`;
       ? filterQuestionsByTypeFilters(compliantQuestions, customOptions.allowedTypes)
       : compliantQuestions;
     const poolToReturn = typeFiltered.length > 0 ? typeFiltered : compliantQuestions;
-    const maxPerChunkInBatch = (effectiveChunks?.length || 0) >= effectiveCount ? 1 : 2;
+    const maxPerChunkInBatch = computeMaxPerChunkForBatch(effectiveChunks?.length || 0, effectiveCount);
     return deduplicateAndDiversifyQuestions(poolToReturn, [], {
       kitTitle: kitContext?.title,
       maxPerChunk: maxPerChunkInBatch,
@@ -7027,7 +7035,7 @@ export async function generateCompleteAIPedagogicalBatch(
   }
   const allAcademicChunks = Array.from(academicChunkMap.values());
   const totalAcademicChunks = allAcademicChunks.length;
-  const maxPerChunkPolicy = totalAcademicChunks >= 12 ? 1 : 2;
+  const maxPerChunkPolicy = computeMaxPerChunkForBatch(totalAcademicChunks, 6);
   const targetTotal = totalAcademicChunks > 0
     ? Math.min(28, Math.max(4, totalAcademicChunks * 2))
     : 24;
@@ -7312,7 +7320,7 @@ export async function generateInitialFastKitBatch(
     [],
     {
       kitTitle: kitContext?.title,
-      maxPerChunk: poolChunks.length >= 12 ? 1 : 2,
+      maxPerChunk: computeMaxPerChunkForBatch(poolChunks.length, initialCount),
     }
   );
 
@@ -7360,7 +7368,7 @@ export async function generateInitialFastKitBatch(
         safeInitial,
         {
           kitTitle: kitContext?.title,
-          maxPerChunk: poolChunks.length >= 12 ? 1 : 2,
+          maxPerChunk: computeMaxPerChunkForBatch(poolChunks.length, Math.max(initialCount, safeInitial.length + missingCount)),
         }
       );
       if (freshTopUp.length > 0) {
@@ -7455,7 +7463,7 @@ export async function hydrateRemainingKitSections(params: {
   const sections = mergeSectionsForInitialBatch(fullSections, 6);
   const executionOrder = computeSpreadSectionOrder(sections.length);
   const totalAcademicChunks = (chunks || []).filter(c => !isNonAcademicBoilerplateChunk(c)).length || (chunks?.length || 0);
-  const maxPerChunkPolicy = totalAcademicChunks >= 12 ? 1 : 2;
+  const maxPerChunkPolicy = computeMaxPerChunkForBatch(totalAcademicChunks, 6);
 
   const collected: Question[] = [...(existingQuestions || [])];
   const addedAll: Question[] = [];
@@ -10096,7 +10104,7 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
     shortAnswer: options?.allowShortAnswer === true,
   });
   const poolToReturn = finalTyped.length > 0 ? finalTyped : finalValid;
-  const maxPerChunk = (effectiveChunks?.length || 0) >= effectiveCount ? 1 : 2;
+  const maxPerChunk = computeMaxPerChunkForBatch(effectiveChunks?.length || 0, effectiveCount);
   const deduped = deduplicateAndDiversifyQuestions(poolToReturn, [], {
     kitTitle: options?.kitTitle,
     maxPerChunk,
