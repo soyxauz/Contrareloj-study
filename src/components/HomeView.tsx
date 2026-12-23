@@ -557,8 +557,10 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               <div
                 className={`h-full w-full rounded-full origin-left transition-transform duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] ${
                   theme === 'kitty'
-                    ? 'bg-gradient-to-r from-pink-500 to-rose-400'
-                    : 'bg-gradient-to-r from-[#e11d48] to-amber-400'
+                    ? 'bg-pink-500'
+                    : theme === 'light'
+                    ? 'bg-[#be123c]'
+                    : 'bg-[#e11d48]'
                 }`}
                 style={{ transform: `scaleX(${Math.max(0.02, globalAccuracyPct / 100)})` }}
               />
