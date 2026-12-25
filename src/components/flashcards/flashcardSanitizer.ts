@@ -1,15 +1,16 @@
 /**
  * Sanitizador de conceptos y definiciones de Flashcards
  * Garantiza que las definiciones sean SOLO EL CONCEPTO PURO, sin viñetas (•, -, *),
- * sin listas enumeradas ni fragmentos truncados, y traduce símbolos y fórmulas LaTeX
- * a caracteres Unicode legibles y limpios para evitar errores de transcripción visual.
+ * sin listas enumeradas ni fragmentos truncados, preservando íntegras las fórmulas
+ * matemáticas y comandos LaTeX delimitados por $...$ / $$...$$ para KaTeX.
  */
+import { repairJsonMangledLatex, splitTextAndMathSegments } from '../../utils/mathDomainDetector';
 
-export function cleanLatexSymbols(str: string): string {
+function cleanPlainTextSymbols(str: string): string {
   if (!str) return '';
   let res = str;
 
-  // 1. Quitar comandos de texto LaTeX envolventes (soporta barras simples o dobles)
+  // 1. Quitar comandos de texto LaTeX envolventes fuera de bloques matemáticos
   res = res.replace(/\\+(text|mathrm|mathbf|mathit)\{([^}]+)\}/g, '$2');
 
   // 2. Iones y fórmulas químicas/fisiológicas frecuentes
@@ -75,13 +76,20 @@ export function cleanLatexSymbols(str: string): string {
            .replace(/_3\b/g, '₃')
            .replace(/_4\b/g, '₄');
 
-  // 6. Eliminar delimitadores $ de fórmulas LaTeX para que no aparezcan como $β$ o $K⁺$
-  res = res.replace(/\$+/g, '');
+  return res;
+}
 
-  // 7. Limpiar barras invertidas residuales antes de letras si quedaron
-  res = res.replace(/\\+([a-zA-Z]+)/g, '$1');
-
-  return res.trim();
+export function cleanLatexSymbols(str: string): string {
+  if (!str) return '';
+  const repaired = repairJsonMangledLatex(str);
+  const segments = splitTextAndMathSegments(repaired);
+  if (segments.some(seg => seg.type === 'math')) {
+    return segments
+      .map(seg => (seg.type === 'math' ? seg.raw : cleanPlainTextSymbols(seg.value)))
+      .join('')
+      .trim();
+  }
+  return cleanPlainTextSymbols(repaired).trim();
 }
 
 export function cleanConceptTerm(raw: string, preserveQuestionMarks: boolean = false): string {
@@ -103,27 +111,42 @@ export function cleanConceptDefinition(raw: string): string {
   if (!raw) return '';
   let clean = raw.trim();
 
-  // 1. Convertir LaTeX a símbolos limpios
+  // 1. Convertir LaTeX no delimitado preservando bloques KaTeX ($...$ / $$...$$)
   clean = cleanLatexSymbols(clean);
 
   // 2. Quitar viñetas iniciales (•, ●, ▪, -, *, etc.)
   clean = clean.replace(/^[•●▪▫◦\s*-]+/, '').trim();
 
-  // 3. Si contiene viñetas en medio (ej. "Concepto nuclear. • Segunda viñeta..."),
-  // cortar en la primera viñeta para quedarnos ESTRICTAMENTE con el concepto nuclear.
-  if (/[•●▪▫◦]/.test(clean)) {
-    const parts = clean.split(/[•●▪▫◦]/);
-    if (parts[0] && parts[0].trim().length >= 15) {
-      clean = parts[0].trim();
+  // 3. Si contiene viñetas fuera de bloques matemáticos, cortar en la primera viñeta
+  const mathCheckSegs = splitTextAndMathSegments(clean);
+  const hasBulletOutsideMath = mathCheckSegs.some(
+    seg => seg.type === 'text' && /[•●▪▫◦]/.test(seg.value)
+  );
+  if (hasBulletOutsideMath) {
+    let beforeFirstBullet = '';
+    for (const seg of mathCheckSegs) {
+      if (seg.type === 'text') {
+        const bIdx = seg.value.search(/[•●▪▫◦]/);
+        if (bIdx !== -1) {
+          beforeFirstBullet += seg.value.slice(0, bIdx);
+          break;
+        }
+        beforeFirstBullet += seg.value;
+      } else {
+        beforeFirstBullet += seg.raw;
+      }
+    }
+    if (beforeFirstBullet.trim().length >= 15) {
+      clean = beforeFirstBullet.trim();
     } else {
       clean = clean.replace(/[•●▪▫◦]/g, ' ').replace(/\s+/g, ' ').trim();
     }
   }
 
-  // 4. Eliminar viñetas de nueva línea tipo markdown (\n- o \n*)
+  // 4. Eliminar viñetas de nueva línea tipo markdown (\n- o \n*) fuera de bloques matemáticos
   if (/\n\s*[-*•]/.test(clean)) {
     const lines = clean.split(/\n\s*[-*•]/);
-    if (lines[0] && lines[0].trim().length >= 15) {
+    if (lines[0] && lines[0].trim().length >= 15 && !lines[0].includes('$$') && (lines[0].match(/\$/g)?.length || 0) % 2 === 0) {
       clean = lines[0].trim();
     } else {
       clean = clean.replace(/\n\s*[-*•]\s+/g, '. ').replace(/\s+/g, ' ').trim();
@@ -137,9 +160,11 @@ export function cleanConceptDefinition(raw: string): string {
   clean = clean.replace(/(\s*[.]{2,}|…)+$/, '').trim();
 
   // 7. Si termina en una preposición/conjunción cortada (ej: "secreción de"), quitar la palabra cortada
-  clean = clean.replace(/\b(de|y|o|en|a|con|por|para|del|que|al)\s*$/i, '').trim();
+  if (!clean.endsWith('$')) {
+    clean = clean.replace(/\b(de|y|o|en|a|con|por|para|del|que|al)\s*$/i, '').trim();
+  }
 
-  // 8. Asegurar punto final limpio si termina en carácter alfanumérico
+  // 8. Asegurar punto final limpio si termina en carácter alfanumérico o cierre matemático
   if (clean && !/[.!?]$/.test(clean)) {
     clean += '.';
   }

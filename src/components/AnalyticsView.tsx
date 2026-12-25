@@ -651,7 +651,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         <div>
                           <div className="flex items-center gap-2 mb-1 flex-wrap">
                             <span className="text-[11px] font-bold text-violet-400 px-2 py-0.5 rounded bg-violet-950/40 border border-violet-500/20">
-                              {item.topic || 'General'}
+                              <FormattedText text={item.topic || 'General'} inlineOnly={true} />
                             </span>
                             <span className="text-[10px] text-slate-500 font-mono">
                               Nivel {item.level || 1} • {item.difficulty || 'media'}
@@ -687,11 +687,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       {/* Explicación y respuesta del usuario */}
                       <div className="p-3 rounded-xl bg-thea-bg/60 border border-thea-border/60 text-xs space-y-1">
                         <div className="text-slate-400">
-                          <strong className="text-slate-300">Tu respuesta:</strong> {item.userAnswer || 'No especificada'}
+                          <strong className="text-slate-300">Tu respuesta:</strong>{' '}
+                          <FormattedText text={item.userAnswer || 'No especificada'} inlineOnly={true} />
                         </div>
                         {!item.isCorrect && item.correctAnswer && (
                           <div className="text-emerald-400">
-                            <strong className="text-emerald-300">Respuesta correcta:</strong> {item.correctAnswer}
+                            <strong className="text-emerald-300">Respuesta correcta:</strong>{' '}
+                            <FormattedText text={item.correctAnswer} inlineOnly={true} />
                           </div>
                         )}
                         {item.explanation && (
@@ -813,7 +815,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         <div className="flex items-start justify-between gap-4 mb-2">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-[10px] font-bold text-violet-300 px-2.5 py-0.5 rounded-md bg-violet-950/60 border border-violet-500/30">
-                              {q.topic || 'General'}
+                              <FormattedText text={q.topic || 'General'} inlineOnly={true} />
                             </span>
                             <span className="text-[10px] text-slate-400 font-medium">
                               Dificultad: {q.difficulty === 'easy' ? 'Fácil' : q.difficulty === 'medium' ? 'Intermedio' : 'Difícil'}
@@ -901,13 +903,24 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                               <div>
                                 <span className="mr-1">Respuesta Correcta:</span>
                                 <span className="text-slate-100 font-normal">
-                                  {q.type === 'true-false'
-                                    ? (q.correctIndex === 0 ? 'Verdadero' : 'Falso')
-                                    : q.type === 'matching' && q.matchingPairs
-                                    ? q.matchingPairs.map(p => `${p.term} → ${p.definition}`).join(' | ')
-                                    : q.type === 'drag-drop' && q.blanksCorrect
-                                    ? q.blanksCorrect.join(', ')
-                                    : (q.options?.[q.correctIndex || 0] || 'Opción correcta')}
+                                  <FormattedText
+                                    text={
+                                      q.type === 'true-false'
+                                        ? (q.correctIndex === 0 ? 'Verdadero' : 'Falso')
+                                        : q.type === 'matching' && q.matchingPairs
+                                        ? q.matchingPairs.map(p => `${p.term} → ${p.definition}`).join(' | ')
+                                        : q.type === 'ordering' && q.orderingItems
+                                        ? q.orderingItems.join(' → ')
+                                        : q.type === 'multi-select' && q.correctIndices && q.options
+                                        ? q.correctIndices.map(i => q.options?.[i]).filter(Boolean).join(' | ')
+                                        : q.type === 'short-answer'
+                                        ? (q.idealAnswer || q.explanation || 'Respuesta modelo')
+                                        : q.type === 'drag-drop' && q.blanksCorrect
+                                        ? q.blanksCorrect.join(', ')
+                                        : (q.options?.[q.correctIndex || 0] || 'Opción correcta')
+                                    }
+                                    inlineOnly={true}
+                                  />
                                 </span>
                               </div>
                             </div>

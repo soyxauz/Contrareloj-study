@@ -16,9 +16,12 @@ import { gameAudio } from './gameAudio';
 import { cleanConceptDefinition, cleanConceptTerm, maskTermInDefinition } from '../flashcardSanitizer';
 import { FormattedText } from '../../FormattedText';
 import { useTheme } from '../../../services/themeService';
+import { answerGuessTheTermQuestionWithAI } from '../../../services/aiService';
 
 interface GuessTheTermGameProps {
   flashcards: Flashcard[];
+  category?: string;
+  kitTitle?: string;
   onBack: () => void;
   onGameComplete?: (score: number, termsMastered: string[]) => void;
 }
@@ -36,6 +39,8 @@ const getCardDef = (c: Flashcard): string => cleanConceptDefinition(c.definition
 
 export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
   flashcards,
+  category,
+  kitTitle,
   onBack,
   onGameComplete,
 }) => {
@@ -111,45 +116,41 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
     });
   };
 
-  // Evaluate user question with smart semantic heuristic
+  // Evaluate user question with real AI (discipline-neutral local fallback if offline/paused)
   const evaluateQuestion = async (question: string, target: Flashcard, currentQCount: number): Promise<string> => {
     const term = getCardTerm(target);
     const def = getCardDef(target);
 
-    // High performance local semantic heuristic
-    const qLower = question.toLowerCase();
-    const targetText = `${term} ${def}`.toLowerCase();
-
-    // Check keywords
-    const isAnti = /anti|inmune|anticuerpo|globulina|linfocito|leucocito|célula|celula/i.test(targetText);
-    const isPregnancy = /embarazo|gesta|fetal|placenta|trofoblasto|aborto|maternal/i.test(targetText);
-    const isVascular = /trombo|coagul|sangre|vascular|plaqueta|vaso|arteria|venoso/i.test(targetText);
-
-    if (qLower.includes('embarazo') || qLower.includes('fetal') || qLower.includes('placenta') || qLower.includes('madre')) {
-      return isPregnancy ? 'Sí, tiene una relación directa con el embarazo y la gestación.' : 'No, no está relacionado primordialmente con el embarazo.';
+    try {
+      const aiAnswer = await answerGuessTheTermQuestionWithAI({
+        question,
+        targetTerm: term,
+        targetDefinition: def,
+        category,
+        kitTitle,
+      });
+      if (aiAnswer && aiAnswer.trim().length > 0) {
+        return aiAnswer.trim();
+      }
+    } catch {
+      // Fallback local neutral si no hay cuota/conexión
     }
 
-    if (qLower.includes('anticuerpo') || qLower.includes('inmune') || qLower.includes('defensa')) {
-      return isAnti ? 'Sí, forma parte del sistema inmunitario o de la respuesta de anticuerpos.' : 'No, no es un anticuerpo.';
-    }
-
-    if (qLower.includes('coagul') || qLower.includes('trombo') || qLower.includes('sangre')) {
-      return isVascular ? 'Sí, incide en los mecanismos vasculares o de coagulación.' : 'No, no incide en la coagulación.';
-    }
-
-    // Direct word overlap
-    const qTokens = qLower.replace(/[¿?¡!,.]/g, '').split(/\s+/).filter(w => w.length > 4);
+    const normalize = (s: string) =>
+      s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[¿?¡!,.;:()]/g, ' ');
+    const qTokens = normalize(question).split(/\s+/).filter(w => w.length >= 4);
+    const targetText = normalize(`${term} ${def}`);
     const hasOverlap = qTokens.some(tok => targetText.includes(tok));
 
     if (hasOverlap) {
       return currentQCount >= 4
-        ? 'Sí. Además, juega un rol determinante en los criterios clínicos evaluados.'
-        : 'Sí, está estrechamente relacionado con ese aspecto.';
+        ? 'Sí, guarda una relación directa con ese rasgo central del concepto.'
+        : 'Sí, está relacionado con ese aspecto.';
     }
 
     return currentQCount >= 4
-      ? 'No. Concéntrate en el mecanismo biológico o celular principal.'
-      : 'No, no corresponde con esa característica.';
+      ? 'No. Enfoca tus preguntas en la definición, propiedades o función principal del concepto.'
+      : 'No, no corresponde directamente con esa característica.';
   };
 
   // Handle submit question

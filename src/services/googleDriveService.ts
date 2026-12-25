@@ -364,6 +364,16 @@ if (typeof window !== 'undefined') {
 let isPushToDriveInFlight = false;
 let pendingPushToDriveKits: StudyKit[] | null = null;
 let pendingPushToDriveUserId: string | null = null;
+let activeDriveUploadChain: Promise<void> = Promise.resolve();
+
+function enqueueDriveKitsUpload<T>(task: () => Promise<T>): Promise<T> {
+  const run = activeDriveUploadChain.then(task, task);
+  activeDriveUploadChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
 
 let isPushProgressInFlight = false;
 let pendingProgressPushUserId: string | null = null;
@@ -3070,6 +3080,8 @@ export const googleDriveService = {
     isPushToDriveInFlight = true;
     updateState({ status: 'syncing', errorMessage: null });
 
+    let shouldRetryPush401 = false;
+    await enqueueDriveKitsUpload(async () => {
     try {
       await yieldIfScrolling();
       const rootFolderId = await this.getOrCreateFolder(token, DRIVE_ROOT_FOLDER);
@@ -3365,7 +3377,8 @@ export const googleDriveService = {
           const refreshedToken = await this.attemptSilentTokenRefresh();
           if (refreshedToken) {
             isPushToDriveInFlight = false;
-            return this.pushToDrive(userId, kits, { ...options, retryOn401: false });
+            shouldRetryPush401 = true;
+            return;
           }
         }
         markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
@@ -3377,9 +3390,9 @@ export const googleDriveService = {
             : (err?.message || 'Error al sincronizar con Google Drive.'),
         });
       }
-    } finally {
+      } finally {
       isPushToDriveInFlight = false;
-      if (pendingPushToDriveUserId && pendingPushToDriveKits) {
+      if (!shouldRetryPush401 && pendingPushToDriveUserId && pendingPushToDriveKits) {
         const nextKits = pendingPushToDriveKits;
         const nextUser = pendingPushToDriveUserId;
         pendingPushToDriveKits = null;
@@ -3388,6 +3401,10 @@ export const googleDriveService = {
           this.pushToDrive(nextUser, nextKits).catch(() => {});
         }, 250);
       }
+    }
+    });
+    if (shouldRetryPush401) {
+      return this.pushToDrive(userId, kits, { ...options, retryOn401: false });
     }
   },
 
@@ -3412,6 +3429,8 @@ export const googleDriveService = {
     }
     if (!token) return;
 
+    let shouldRetryImmediate401 = false;
+    await enqueueDriveKitsUpload(async () => {
     try {
       updateState({ status: 'syncing', errorMessage: null });
 
@@ -3426,9 +3445,16 @@ export const googleDriveService = {
       const existingDriveKitsFile = rootFiles.find(f => f.name === userKitsFileName);
       const progressFiles = sortProgressFilesChronologically(rootFiles, userId);
 
+      let remoteKitsReadFailed = false;
       const [remoteDeletedPayload, remoteKits, remoteProgressList] = await Promise.all([
         deletedFile ? this.readJsonFromDrive<any>(token, deletedFile.id).catch(() => null) : null,
-        existingDriveKitsFile ? this.readJsonFromDrive<StudyKit[]>(token, existingDriveKitsFile.id).catch(() => null) : null,
+        existingDriveKitsFile
+          ? this.readJsonFromDrive<StudyKit[]>(token, existingDriveKitsFile.id).catch((err) => {
+              remoteKitsReadFailed = true;
+              console.warn('[GoogleDriveService] Error leyendo kits remotos en pushKitImmediately:', err);
+              return null;
+            })
+          : null,
         Promise.all(progressFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))),
       ]);
 
@@ -3446,9 +3472,22 @@ export const googleDriveService = {
         applyRemoteProgressPayloads(userId, validRemoteProg);
       }
 
-      const cleanKits: StudyKit[] = allKits
+      // Nunca sobrescribir el archivo remoto si existía pero no se pudo leer (evita pérdida de datos por red)
+      if (existingDriveKitsFile && (remoteKitsReadFailed || !Array.isArray(remoteKits))) {
+        throw new Error('No se pudo leer el archivo remoto existente de kits; subida pospuesta para proteger tus datos.');
+      }
+
+      const rawCleanKits: StudyKit[] = allKits
         .filter(k => !isCorruptedKit(k) && !isKitDeletedByTombstone(k, deletedIds, mergedTombstones))
-        .map(k => ({ ...k, updatedAt: k.updatedAt || Date.now() }));
+        .map(k => ({
+          ...k,
+          updatedAt: k.id === newKit.id ? (k.updatedAt || Date.now()) : (k.updatedAt || 1),
+        }));
+
+      // Rehidratar kits _isRamSlimmed desde IndexedDB antes de fusionar/subir a Drive
+      const fullLocalKits = await authService.getFullKitsForSyncAsync(userId, rawCleanKits);
+      const cleanKits = fullLocalKits
+        .filter(k => !isCorruptedKit(k) && !isKitDeletedByTombstone(k, deletedIds, mergedTombstones));
 
       let driveMergedKits: StudyKit[] = cleanKits;
       if (Array.isArray(remoteKits) && remoteKits.length > 0) {
@@ -3587,7 +3626,8 @@ export const googleDriveService = {
         if (retryOn401) {
           const refreshedToken = await this.attemptSilentTokenRefresh();
           if (refreshedToken) {
-            return this.pushKitImmediately(userId, newKit, allKits, false);
+            shouldRetryImmediate401 = true;
+            return;
           }
         }
         markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
@@ -3599,6 +3639,10 @@ export const googleDriveService = {
             : (err.message || 'Error al respaldar kit en Google Drive'),
         });
       }
+    }
+    });
+    if (shouldRetryImmediate401) {
+      return this.pushKitImmediately(userId, newKit, allKits, false);
     }
   },
 

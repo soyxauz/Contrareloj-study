@@ -4,6 +4,7 @@ import { ArrowLeft, CheckSquare, RotateCcw, Trophy } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { gameAudio } from './gameAudio';
 import { cleanConceptDefinition, cleanConceptTerm, maskTermInDefinition } from '../flashcardSanitizer';
+import { splitTextAndMathSegments } from '../../../utils/mathDomainDetector';
 import { FormattedText } from '../../FormattedText';
 import { useTheme } from '../../../services/themeService';
 
@@ -141,10 +142,33 @@ const CONFUSION_PAIRS: Record<string, string[]> = {
   almacenamiento: ['liberación', 'consumo', 'utilización'],
 };
 
-const cleanWord = (w: string) => w.replace(/[.,;:()¿?¡!]/g, '').trim();
+const isMathToken = (w: string): boolean => /^\$\$?[\s\S]+\$\$?$/.test(w.trim());
+const cleanWord = (w: string) => isMathToken(w) ? w.trim() : w.replace(/[.,;:()¿?¡!]/g, '').trim();
 
-// Puntuación de idoneidad para convertir una palabra en hueco clave y confuso
+/** Tokeniza una definición tratando cada expresión $...$ / $$...$$ como unidad atómica indivisible */
+export function tokenizeDefinitionPreservingMath(definition: string): string[] {
+  if (!definition) return [];
+  const segments = splitTextAndMathSegments(definition);
+  const tokens: string[] = [];
+  for (const seg of segments) {
+    if (seg.type === 'math') {
+      tokens.push(seg.raw);
+    } else {
+      const words = seg.value.split(/\s+/).filter(Boolean);
+      for (const w of words) {
+        if (/^[.,;:!?]+$/.test(w) && tokens.length > 0 && isMathToken(tokens[tokens.length - 1])) {
+          continue;
+        }
+        tokens.push(w);
+      }
+    }
+  }
+  return tokens;
+}
+
+// Puntuación de idoneidad para convertir una palabra o fórmula en hueco clave y confuso
 const scoreCandidateWord = (word: string): number => {
+  if (isMathToken(word)) return 12;
   const cw = cleanWord(word).toLowerCase();
   if (STOP_WORDS.has(cw) || cw.length < 4 || /^\d+$/.test(cw)) return -1;
 
@@ -275,7 +299,7 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
     setCurrentCard(target);
     const rawDef = getCardDef(target);
     const def = maskTermInDefinition(getCardTerm(target), rawDef);
-    const rawWords = def.split(/\s+/).filter(Boolean);
+    const rawWords = tokenizeDefinitionPreservingMath(def);
     const totalWords = rawWords.length;
 
     // Determine target blank count: maximum 20-25% of words, never leaving the sentence without context
@@ -288,11 +312,11 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
       targetBlankCount = 1;
     }
 
-    // Kit vocabulary for contextual distractor matching
+    // Kit vocabulary for contextual distractor matching (preserves atomic math expressions)
     const kitVocabulary = validCards
-      .flatMap(c => getCardDef(c).split(/\s+/))
+      .flatMap(c => tokenizeDefinitionPreservingMath(getCardDef(c)))
       .map(cleanWord)
-      .filter(w => w.length >= 4 && !STOP_WORDS.has(w.toLowerCase()) && !/^\d+$/.test(w));
+      .filter(w => isMathToken(w) || (w.length >= 4 && !STOP_WORDS.has(w.toLowerCase()) && !/^\d+$/.test(w)));
 
     // Score and rank all candidate words by clinical/conceptual relevance and confusion potential
     const scoredCandidates = rawWords
@@ -618,7 +642,7 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
             if (!token.isBlank) {
               return (
                 <span key={idx} className={theme === 'kitty' ? 'text-pink-950 font-medium' : theme === 'light' ? 'text-slate-800' : 'text-slate-200 font-normal'}>
-                  {token.word}
+                  <FormattedText text={token.word} inlineOnly />
                 </span>
               );
             }
@@ -655,7 +679,7 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
                     : 'bg-[#201338] border-dashed border-purple-500/40 text-purple-400/60 hover:border-purple-400'
                 }`}
               >
-                {isFilled ? token.userWord : '____'}
+                {isFilled ? <FormattedText text={token.userWord || ''} inlineOnly /> : '____'}
               </button>
             );
           })}
@@ -679,7 +703,7 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
                   : 'bg-[#1e153b] hover:bg-[#2b1e54] border-white/[0.12] text-slate-200 hover:text-white hover:border-purple-400/50 shadow-sm'
               }`}
             >
-              {chip.word}
+              <FormattedText text={chip.word} inlineOnly />
             </button>
           ))}
         </div>

@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useTheme } from '../services/themeService';
 import type { StudyKit, DocumentAsset } from '../types';
 import {
@@ -163,7 +163,14 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
     [uploadedMaterials]
   );
   const extractionAbortRef = useRef<AbortController | null>(null);
+  const createAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      createAbortRef.current?.abort();
+    };
+  }, []);
 
   // Results
   const [result, setResult] = useState<ProcessedContent | null>(null);
@@ -196,6 +203,9 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       return;
     }
 
+    createAbortRef.current?.abort();
+    const controller = new AbortController();
+    createAbortRef.current = controller;
     setPhase('processing');
     setErrorMessage('');
 
@@ -208,7 +218,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       if (activeTab === 'topic') {
         if (!topicQuery.trim()) throw new Error('Ingresa el tema que deseas investigar para generar el Study Kit.');
         setProcessStep('Buscando literatura y evidencia científica abierta...');
-        const researched = await researchTopicAndGenerateKit(topicQuery, topicFocus);
+        const researched = await researchTopicAndGenerateKit(topicQuery, topicFocus, controller.signal);
         rawText = researched.text;
         if (!autoTitle) autoTitle = researched.title;
         if (!description) {
@@ -281,7 +291,14 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         description || undefined,
         assetsToUse,
         (step) => setProcessStep(step),
-        isTitleManuallyEdited
+        isTitleManuallyEdited,
+        {
+          signal: controller.signal,
+          preclassified:
+            activeTab === 'topic' && autoTitle
+              ? { title: autoTitle, category: topicFocus || 'General' }
+              : undefined,
+        }
       );
 
       if (uploadedMaterials.length > 0) {
@@ -310,9 +327,18 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       // Navegación directa e inmediata a Smart Study sin mostrar pantalla intermedia de éxito
       onKitCreated(processed.kit);
     } catch (err: unknown) {
+      if ((err as any)?.name === 'AbortError' || createAbortRef.current?.signal.aborted) {
+        setPhase('input');
+        setProcessStep('');
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Ocurrió un error inesperado al procesar el contenido.';
       setErrorMessage(msg);
       setPhase('error');
+    } finally {
+      if (createAbortRef.current === controller) {
+        createAbortRef.current = null;
+      }
     }
   };
 
@@ -489,7 +515,19 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
           </div>
         </div>
 
-        <p className="text-slate-500 text-xs mt-8">
+        <button
+          type="button"
+          onClick={() => {
+            createAbortRef.current?.abort();
+            setPhase('input');
+            setProcessStep('');
+          }}
+          className="active-press mt-2 px-4 py-2 rounded-xl border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
+        >
+          Cancelar
+        </button>
+
+        <p className="text-slate-500 text-xs mt-4">
           Contrareloj Study analiza fuentes científicas y genera evaluaciones con sentido lógico y pedagógico
         </p>
       </div>

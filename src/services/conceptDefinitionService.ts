@@ -131,12 +131,42 @@ function getMemoryCache(): Record<string, string> {
   return Object.fromEntries(ensureMemoryCacheLoaded().entries());
 }
 
+const MAX_DEFINITION_CACHE_ENTRIES = 400;
+
+function isLikelyBiomedicalOrSportCategory(scopeCategory?: string): boolean {
+  if (!scopeCategory || !scopeCategory.trim()) return true;
+  const norm = normalizeConceptKey(scopeCategory);
+  if (norm === 'general') return true;
+  if (/(?:matemat|calculo|algebra|geometr|topolog|fisic|estadist|derech|jurid|econom|financ|histor|filosof|literat|programac|informatic|computac|ingenier|arquitect|psicolog|sociolog|quimic)/.test(norm)) {
+    return false;
+  }
+  return true;
+}
+
+function buildScopedConceptKey(term: string, scopeCategory?: string): string {
+  const normTerm = normalizeConceptKey(term);
+  const normScope = scopeCategory ? normalizeConceptKey(scopeCategory) : '';
+  if (normScope && normScope !== 'general') {
+    return `${normScope}::${normTerm}`;
+  }
+  return normTerm;
+}
+
 /**
- * Guarda una definición certera en memoria y en la caché de LocalStorage.
+ * Guarda una definición certera en memoria (con límite LRU de 400 entradas) y en LocalStorage.
  */
-function saveMemoryCache(term: string, definition: string): void {
+function saveMemoryCache(term: string, definition: string, scopeCategory?: string): void {
   const map = ensureMemoryCacheLoaded();
-  map.set(normalizeConceptKey(term), definition);
+  const key = buildScopedConceptKey(term, scopeCategory);
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, definition);
+  while (map.size > MAX_DEFINITION_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
   if (typeof localStorage === 'undefined') return;
   try {
     localStorage.setItem(STORAGE_CACHE_KEY, JSON.stringify(Object.fromEntries(map.entries())));
@@ -146,24 +176,35 @@ function saveMemoryCache(term: string, definition: string): void {
 }
 
 /**
- * Devuelve EXCLUSIVAMENTE una definición verificada en diccionario curado o caché persistente.
+ * Devuelve EXCLUSIVAMENTE una definición verificada en diccionario curado (si aplica al ámbito) o caché persistente.
  * Retorna `null` si aún no existe (para mostrar shimmer en lugar de texto literal residual del documento).
  */
-export function getCachedAccurateDefinitionSync(term: string): string | null {
+export function getCachedAccurateDefinitionSync(term: string, scopeCategory?: string): string | null {
   const norm = normalizeConceptKey(term);
-  if (NORMALIZED_CURATED.has(norm)) {
+  if (isLikelyBiomedicalOrSportCategory(scopeCategory) && NORMALIZED_CURATED.has(norm)) {
     return NORMALIZED_CURATED.get(norm)!;
   }
   const map = ensureMemoryCacheLoaded();
-  return map.get(norm) ?? null;
+  const scopedKey = buildScopedConceptKey(term, scopeCategory);
+  if (map.has(scopedKey)) {
+    return map.get(scopedKey)!;
+  }
+  if (!scopeCategory || normalizeConceptKey(scopeCategory) === 'general') {
+    return map.get(norm) ?? null;
+  }
+  return null;
 }
 
 /**
  * Obtiene la definición certera (estilo Google / Enciclopedia) para un concepto.
- * Si existe en el diccionario curado o en caché, la devuelve de inmediato de forma síncrona.
+ * Si existe en el diccionario curado o en caché del mismo ámbito, la devuelve de inmediato de forma síncrona.
  */
-export function getAccurateDefinitionSync(term: string, fallbackDefinition?: string): string {
-  const verified = getCachedAccurateDefinitionSync(term);
+export function getAccurateDefinitionSync(
+  term: string,
+  fallbackDefinition?: string,
+  scopeCategory?: string
+): string {
+  const verified = getCachedAccurateDefinitionSync(term, scopeCategory);
   if (verified) return verified;
 
   // 3. Si la definición que venía en la guía ya es una definición formal (sin mnemotecnia informal)
@@ -181,20 +222,25 @@ export function getAccurateDefinitionSync(term: string, fallbackDefinition?: str
 
 /**
  * Consulta a la IA para obtener la definición certera que aparece en Google / Enciclopedia
- * si el término no está en el diccionario precompilado.
+ * si el término no está en el diccionario precompilado del ámbito correspondiente.
  */
 export async function fetchGoogleAccurateDefinition(
   term: string,
-  contextSnippet?: string
+  contextSnippet?: string,
+  scopeCategory?: string
 ): Promise<string> {
   const norm = normalizeConceptKey(term);
+  const scopedKey = buildScopedConceptKey(term, scopeCategory);
 
-  // Verificar caché síncrona primero
-  if (NORMALIZED_CURATED.has(norm)) {
+  // Verificar caché síncrona primero (respetando ámbito de materia)
+  if (isLikelyBiomedicalOrSportCategory(scopeCategory) && NORMALIZED_CURATED.has(norm)) {
     return NORMALIZED_CURATED.get(norm)!;
   }
   const cache = getMemoryCache();
-  if (cache[norm]) {
+  if (cache[scopedKey]) {
+    return cache[scopedKey];
+  }
+  if ((!scopeCategory || normalizeConceptKey(scopeCategory) === 'general') && cache[norm]) {
     return cache[norm];
   }
 
@@ -202,14 +248,15 @@ export async function fetchGoogleAccurateDefinition(
   try {
     const { queryAICompletion } = await import('./aiService');
 
-    const prompt = `Proporciona la definición formal, exacta y certera del siguiente concepto científico/médico/académico, exactamente como aparece al buscar su definición en Google o en una enciclopedia de referencia (Wikipedia / Diccionario Médico):
+    const prompt = `Proporciona la definición formal, exacta y certera del siguiente concepto científico/médico/académico, exactamente como aparece al buscar su definición en Google o en una enciclopedia de referencia (Wikipedia / Diccionario Especializado):
 
 Concepto: "${term}"
+${scopeCategory ? `Materia / Disciplina: "${scopeCategory}"` : ''}
 ${contextSnippet ? `Contexto del tema: "${contextSnippet.slice(0, 150)}"` : ''}
 
 REGLAS ESTRICTAS:
 1. Longitud máxima: 1 o 2 oraciones breves (de 25 a 45 palabras).
-2. Tono formal, riguroso, objetivo y enciclopédico.
+2. Tono formal, riguroso, objetivo y enciclopédico acorde a la materia indicada.
 3. Prohibido incluir trucos de memoria o mnemotecnias ("Piensa en...", "Recuerda que...").
 4. Prohibido usar introducciones como "La definición es...". Comienza directamente con la descripción del término.
 5. Si incluye fórmulas relevantes (como la Ley de Laplace), usa KaTeX ($...$).`;
@@ -236,12 +283,12 @@ REGLAS ESTRICTAS:
       .trim();
 
     if (cleaned && cleaned.length >= 20) {
-      saveMemoryCache(term, cleaned);
+      saveMemoryCache(term, cleaned, scopeCategory);
       return cleaned;
     }
   } catch (err) {
     console.warn('[conceptDefinitionService] No se pudo conectar a la IA, usando fallback:', err);
   }
 
-  return getAccurateDefinitionSync(term, contextSnippet);
+  return getAccurateDefinitionSync(term, contextSnippet, scopeCategory);
 }

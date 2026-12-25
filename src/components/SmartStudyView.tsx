@@ -96,6 +96,7 @@ import {
   hasBlankPlaceholderOutsideMath,
   evaluateMathEquivalence,
   splitTemplateByBlanksOutsideMath,
+  fillTemplateBlanksOutsideMath,
 } from '../utils/mathDomainDetector';
 import {
   MultipleChoiceRenderer,
@@ -127,7 +128,8 @@ import {
   shouldTriggerSmartStudyPrefetch,
   type AnswerGradeStatus,
 } from '../engine/smartStudyPlanner';
-import { synthesizeAzureEdgeSpeech } from '../services/azureEdgeTtsService';
+import { synthesizeAzureEdgeSpeech, setActiveAzureAudioUrl } from '../services/azureEdgeTtsService';
+import { sanitizeMathForSpeech } from '../utils/podcastTextSanitizer';
 import {
   explainQuestionNonCompliance,
   explainStrictGeneratedQuestionLogicalDefect,
@@ -1656,8 +1658,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     ) => Promise<void>
   >(async () => {});
 
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const readAloudReqIdRef = useRef<number>(0);
+
   // Reiniciar contadores de sesión al cambiar de kit (sincronizando enfriamiento global de Groq si aplica)
   useEffect(() => {
+    prefetchAbortRef.current?.abort();
+    prefetchAbortRef.current = null;
     autoBlocksGeneratedThisSessionRef.current = 0;
     lastPrefetchAttemptAtRef.current = 0;
     lastAttemptFailedWith429Ref.current = false;
@@ -1674,6 +1681,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       setQuotaCooldownUntilMs(0);
       setIsDailyQuotaExhausted(false);
     }
+    return () => {
+      prefetchAbortRef.current?.abort();
+      prefetchAbortRef.current = null;
+    };
   }, [kit.id]);
 
   // AbortController para cancelar audio/micro-tareas obsoletas al cambiar pregunta o dificultad
@@ -1720,24 +1731,38 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const now = Date.now();
     const record = sectionTitleAttemptsRef.current.get(kit.id) || { lastAt: 0, count: 0 };
     if (record.count >= 2 || now - record.lastAt < 25000) return;
-    sectionTitleAttemptsRef.current.set(kit.id, { lastAt: now, count: record.count + 1 });
     let cancelled = false;
-    void generateSectionTitlesWithAI(rawDocumentSections, kit.title)
-      .then(titles => {
-        if (cancelled || !titles || Object.keys(titles).length === 0) return;
-        onUpdateKit({
-          ...kit,
-          sectionTitles: {
-            ...(kit.sectionTitles || {}),
-            ...titles,
-          },
-        });
-      })
-      .catch(() => {});
+    const runTitles = () => {
+      if (cancelled) return;
+      if (getGroqQuotaGateStatus(false).allInCooldown) return;
+      sectionTitleAttemptsRef.current.set(kit.id, { lastAt: Date.now(), count: record.count + 1 });
+      void generateSectionTitlesWithAI(rawDocumentSections, kit.title)
+        .then(titles => {
+          if (cancelled || !titles || Object.keys(titles).length === 0) return;
+          onUpdateKit({
+            ...kit,
+            sectionTitles: {
+              ...(kit.sectionTitles || {}),
+              ...titles,
+            },
+          });
+        })
+        .catch(() => {});
+    };
+    const kitAgeMs = kit.createdAt ? Math.max(0, now - kit.createdAt) : Infinity;
+    if (kitAgeMs < 12000) {
+      const delayMs = 12000 - kitAgeMs;
+      const timer = setTimeout(runTitles, delayMs);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    }
+    runTitles();
     return () => {
       cancelled = true;
     };
-  }, [kit?.id, kit?.title, kit?.sectionTitles, rawDocumentSections, onUpdateKit]);
+  }, [kit?.id, kit?.title, kit?.sectionTitles, kit?.createdAt, rawDocumentSections, onUpdateKit]);
 
   const getQuestionSectionIndex = useCallback((q: Question): number => {
     for (const s of documentSections) {
@@ -1838,6 +1863,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     const requestKitId = kit.id;
     const requestGen = prefetchRequestGenRef.current;
+    prefetchAbortRef.current?.abort();
+    const prefetchController = new AbortController();
+    prefetchAbortRef.current = prefetchController;
     isAutoGeneratingRef.current = true;
     lastPrefetchAttemptAtRef.current = now;
     setIsPrefetching(true);
@@ -1944,6 +1972,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             allowedTypes: typeFilters,
             enableSemanticAudit: true,
             maxTokens: kitMathProfile.isMathSuggested ? 3200 : 2700,
+            signal: prefetchController.signal,
           }
         );
 
@@ -2021,7 +2050,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           }
         }
       } catch (err) {
-        if (kitRef.current.id !== requestKitId || prefetchRequestGenRef.current !== requestGen) return;
+        if (
+          (err as { name?: string })?.name === 'AbortError' ||
+          prefetchController.signal.aborted ||
+          kitRef.current.id !== requestKitId ||
+          prefetchRequestGenRef.current !== requestGen
+        ) {
+          return;
+        }
         console.warn('[SmartStudy Continuous Stream] Error en generación en segundo plano:', err);
         const msg = err instanceof Error ? err.message : String(err);
         const is429 = /429|tasa|cuota|rate\s*limit|tokens?\s*per|TPD|TPM|RPD|RPM|quota/i.test(msg);
@@ -2065,11 +2101,20 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         q => (q.difficulty || 'easy') === activeDiff && isQuestionAllowedByFilters(q, typeFiltersRef.current)
       ).length;
       if (activeLevelCount >= 6 && compliantKitQuestionsRef.current.length >= 12) return;
+      const kitAgeMs = kit.createdAt ? Math.max(0, Date.now() - kit.createdAt) : Infinity;
+      if (kitAgeMs < 12000 && activeLevelCount >= 3) {
+        const timer = setTimeout(() => {
+          void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
+            isManualAction: false,
+          });
+        }, 12000 - kitAgeMs);
+        return () => clearTimeout(timer);
+      }
     }
     void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
       isManualAction: false,
     });
-  }, [kit.id, activePracticeLevel, currentIndex]);
+  }, [kit.id, kit.createdAt, activePracticeLevel, currentIndex]);
 
   // Pre-calentar en segundo plano el SIGUIENTE nivel solo con presupuesto/espaciado estricto
   useEffect(() => {
@@ -2234,18 +2279,45 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       ? resolveNextSocraticTarget(socraticProfile, targetIndex, lastAnsweredSubtopic)
       : null;
 
-    if (
-      socraticTarget &&
-      socraticTarget.reformulatedQuestion &&
-      socraticTarget.reformulatedQuestion.id !== excludeQuestionId &&
-      !completedSocraticIdsRef.current.has(socraticTarget.reformulatedQuestion.id) &&
-      isCategoryAllowed(sanitizeQuestionStructure(socraticTarget.reformulatedQuestion, kit.questions)) &&
-      explainStrictGeneratedQuestionLogicalDefect(
-        sanitizeQuestionStructure(socraticTarget.reformulatedQuestion, kit.questions)
-      ) === null
-    ) {
-      lastSocraticTriggerIndexRef.current = targetIndex;
-      return finalizeQuestionSelection(sanitizeQuestionStructure(socraticTarget.reformulatedQuestion, kit.questions));
+    if (socraticTarget) {
+      const sanitizedSocratic = socraticTarget.reformulatedQuestion
+        ? sanitizeQuestionStructure(socraticTarget.reformulatedQuestion, kit.questions)
+        : null;
+      const isValidSocratic = Boolean(
+        sanitizedSocratic &&
+        sanitizedSocratic.id !== excludeQuestionId &&
+        !completedSocraticIdsRef.current.has(sanitizedSocratic.id) &&
+        isCategoryAllowed(sanitizedSocratic) &&
+        explainStrictGeneratedQuestionLogicalDefect(sanitizedSocratic) === null
+      );
+      if (isValidSocratic && sanitizedSocratic) {
+        lastSocraticTriggerIndexRef.current = targetIndex;
+        return finalizeQuestionSelection(sanitizedSocratic);
+      }
+      // Si la intervención socrática estaba 'ready' pero quedó inválida o bloqueada, marcarla completada para no atascar la cola
+      if (socraticTarget.status === 'ready') {
+        const blockedId = socraticTarget.id;
+        setSocraticProfile(prev => ({
+          ...prev,
+          interventions: prev.interventions.map(it =>
+            it.id === blockedId ? { ...it, status: 'completed' as const } : it
+          ),
+        }));
+        const nextValidReady = socraticProfile.interventions.find(it => {
+          if (it.id === blockedId || it.status !== 'ready' || !it.reformulatedQuestion) return false;
+          const nextSan = sanitizeQuestionStructure(it.reformulatedQuestion, kit.questions);
+          return (
+            nextSan.id !== excludeQuestionId &&
+            !completedSocraticIdsRef.current.has(nextSan.id) &&
+            isCategoryAllowed(nextSan) &&
+            explainStrictGeneratedQuestionLogicalDefect(nextSan) === null
+          );
+        });
+        if (nextValidReady?.reformulatedQuestion) {
+          lastSocraticTriggerIndexRef.current = targetIndex;
+          return finalizeQuestionSelection(sanitizeQuestionStructure(nextValidReady.reformulatedQuestion, kit.questions));
+        }
+      }
     }
 
     // Distribución aleatoria inteligente (shuffle no repetitivo) entre los formatos activos (tuerca)
@@ -4242,6 +4314,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         socraticAiCountRef.current += 1;
         lastSocraticAiAtRef.current = nowMs;
         // Disparar generación socrática en segundo plano con IA para preparar la pregunta reformulada
+        const reqKitId = kit.id;
         const failedQ = currentQ;
         generateSocraticReformulatedQuestion(
           interventionScheduled.concept,
@@ -4249,16 +4322,29 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           userAnswerText,
           kit.chunks?.find(c => c.id === failedQ.sourceChunkId)?.text
         ).then(reformulated => {
+          if (kitRef.current.id !== reqKitId) return;
+          const sanitizedReform = sanitizeQuestionStructure(reformulated, kitRef.current.questions);
+          const defect = explainStrictGeneratedQuestionLogicalDefect(sanitizedReform);
           setSocraticProfile(prev => {
             const nextInts = prev.interventions.map(item => {
               if (item.id === interventionScheduled.id) {
-                return { ...item, reformulatedQuestion: reformulated, status: 'ready' as const };
+                if (defect !== null) {
+                  return { ...item, status: 'completed' as const };
+                }
+                return { ...item, reformulatedQuestion: sanitizedReform, status: 'ready' as const };
               }
               return item;
             });
             return { ...prev, interventions: nextInts };
           });
         }).catch(err => {
+          if (kitRef.current.id !== reqKitId) return;
+          setSocraticProfile(prev => ({
+            ...prev,
+            interventions: prev.interventions.map(item =>
+              item.id === interventionScheduled.id ? { ...item, status: 'completed' as const } : item
+            ),
+          }));
           console.warn('[SmartStudy Socratic Recall] Error generando reformulación con IA:', err);
         });
       }
@@ -4725,11 +4811,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       .map((chip, idx) => `[${idx + 1}] ${chip || '___'}`)
       .join(' , ');
 
-    // Reconstruir la oración completa con las palabras correctas
-    let completedSentence = effectiveTemplateSentence || '';
-    correctBlanks.forEach((blank, idx) => {
-      completedSentence = completedSentence.replace(new RegExp(`\\{${idx}\\}`, 'g'), blank);
-    });
+    // Reconstruir la oración completa con las palabras correctas (protegiendo bloques matemáticos LaTeX y $)
+    const completedSentence = fillTemplateBlanksOutsideMath(effectiveTemplateSentence || '', correctBlanks);
 
     const correctAns = completedSentence || correctBlanks
       .map((blank, idx) => `[${idx + 1}] ${blank}`)
@@ -4757,10 +4840,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       return currentQ.orderingItems.map((it, idx) => `${idx + 1}) ${it}`).join(' → ');
     }
     if (qType === 'drag-drop' && effectiveBlanksCorrect.length > 0) {
-      let completedSentence = effectiveTemplateSentence || '';
-      effectiveBlanksCorrect.forEach((blank, idx) => {
-        completedSentence = completedSentence.replace(new RegExp(`\\{${idx}\\}`, 'g'), blank);
-      });
+      const completedSentence = fillTemplateBlanksOutsideMath(effectiveTemplateSentence || '', effectiveBlanksCorrect);
       return completedSentence || effectiveBlanksCorrect.map((b, idx) => `[${idx + 1}] ${b}`).join(' , ');
     }
     return safeOptions[safeCorrectIndex] || 'Opción señalada en verde';
@@ -5339,46 +5419,56 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   const activeReadAloudAudioRef = useRef<HTMLAudioElement | null>(null);
 
+  const stopReadAloud = useCallback(() => {
+    readAloudReqIdRef.current += 1;
+    if (activeReadAloudAudioRef.current) {
+      activeReadAloudAudioRef.current.pause();
+      activeReadAloudAudioRef.current = null;
+    }
+    setActiveAzureAudioUrl(null);
+    setIsReadAloudLoading(false);
+    setIsSpeaking(false);
+  }, []);
+
   useEffect(() => {
     return () => {
-      if (activeReadAloudAudioRef.current) {
-        activeReadAloudAudioRef.current.pause();
-        activeReadAloudAudioRef.current = null;
-      }
+      stopReadAloud();
     };
-  }, []);
+  }, [kit.id, stopReadAloud]);
 
   // Text-to-speech helper exclusivamente con voz Microsoft Azure Neural
   const handleReadAloud = async (text: string) => {
     setReadAloudError(null);
     if (isSpeaking || isReadAloudLoading) {
-      if (activeReadAloudAudioRef.current) {
-        activeReadAloudAudioRef.current.pause();
-        activeReadAloudAudioRef.current = null;
-      }
-      setIsReadAloudLoading(false);
-      setIsSpeaking(false);
+      stopReadAloud();
       return;
     }
 
+    const reqId = ++readAloudReqIdRef.current;
     const signal = questionTransitionAbortRef.current?.signal;
+    const speechText = sanitizeMathForSpeech(text);
     setIsReadAloudLoading(true);
     setIsSpeaking(true);
     try {
-      const url = await synthesizeAzureEdgeSpeech(text, 'es-ES-ElviraNeural');
-      if (signal?.aborted) {
+      const url = await synthesizeAzureEdgeSpeech(speechText || text, 'es-ES-ElviraNeural');
+      if (signal?.aborted || reqId !== readAloudReqIdRef.current) {
         setIsReadAloudLoading(false);
         setIsSpeaking(false);
         return;
       }
+      setActiveAzureAudioUrl(url);
       const audio = new Audio(url);
       activeReadAloudAudioRef.current = audio;
       setIsReadAloudLoading(false);
       audio.onended = () => {
+        if (reqId !== readAloudReqIdRef.current) return;
+        setActiveAzureAudioUrl(null);
         setIsSpeaking(false);
         activeReadAloudAudioRef.current = null;
       };
       audio.onerror = () => {
+        if (reqId !== readAloudReqIdRef.current) return;
+        setActiveAzureAudioUrl(null);
         setIsSpeaking(false);
         setIsReadAloudLoading(false);
         activeReadAloudAudioRef.current = null;
@@ -5386,8 +5476,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       };
       await audio.play();
     } catch (e) {
-      if (signal?.aborted) return;
+      if (signal?.aborted || reqId !== readAloudReqIdRef.current) return;
       console.warn('[SmartStudy] Fallo en síntesis Azure Neural:', e);
+      setActiveAzureAudioUrl(null);
       activeReadAloudAudioRef.current = null;
       setIsReadAloudLoading(false);
       setIsSpeaking(false);

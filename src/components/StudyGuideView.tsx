@@ -1075,6 +1075,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                 <ConceptPopover
                   concept={activeConceptData.concept}
                   targetRect={activeConceptData.rect}
+                  category={currentKitState.category}
                   onClose={() => setActiveConceptData(null)}
                 />
               )}

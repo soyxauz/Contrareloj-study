@@ -196,7 +196,7 @@ export function extractGlossaryConcepts(kit: StudyKit, markdownText?: string): G
 
       const lower = normalizeTermKey(cleanTerm);
       if (!map.has(lower)) {
-        const accurateDef = getAccurateDefinitionSync(cleanTerm, cleanDefinitionSentence(rawDef));
+        const accurateDef = getAccurateDefinitionSync(cleanTerm, cleanDefinitionSentence(rawDef), kit.category);
         map.set(lower, {
           term: cleanTerm,
           definition: accurateDef,
@@ -219,7 +219,7 @@ export function extractGlossaryConcepts(kit: StudyKit, markdownText?: string): G
       if (isValidConceptTerm(cleanTerm, 'guide') && rawDef.length >= 15) {
         const lower = normalizeTermKey(cleanTerm);
         if (!map.has(lower)) {
-          const accurateDef = getAccurateDefinitionSync(cleanTerm, cleanDefinitionSentence(rawDef));
+          const accurateDef = getAccurateDefinitionSync(cleanTerm, cleanDefinitionSentence(rawDef), kit.category);
           map.set(lower, {
             term: cleanTerm,
             definition: accurateDef,
@@ -238,7 +238,7 @@ export function extractGlossaryConcepts(kit: StudyKit, markdownText?: string): G
       if (isValidConceptTerm(cleanTerm, 'guide') && rawDef.length >= 15) {
         const lower = normalizeTermKey(cleanTerm);
         if (!map.has(lower)) {
-          const accurateDef = getAccurateDefinitionSync(cleanTerm, cleanDefinitionSentence(rawDef));
+          const accurateDef = getAccurateDefinitionSync(cleanTerm, cleanDefinitionSentence(rawDef), kit.category);
           map.set(lower, {
             term: cleanTerm,
             definition: accurateDef,

@@ -1105,7 +1105,14 @@ export async function processContentAsync(
   description?: string,
   assets: DocumentAsset[] = [],
   onProgress?: (step: string) => void,
-  isTitleManuallyEdited: boolean = false
+  isTitleManuallyEdited: boolean = false,
+  options?: {
+    signal?: AbortSignal;
+    preclassified?: {
+      title?: string;
+      category?: string;
+    };
+  }
 ): Promise<ProcessedContent> {
   const cleanText = sanitizeExtractedText(rawText);
   const detectedSents = sentences(cleanText);
@@ -1144,7 +1151,58 @@ export async function processContentAsync(
       ? title
       : undefined;
 
-  const aiClassification = await classifyDocumentWithAI(cleanText, chunks, initialSections);
+  const extractDeterministicSectionTitles = (
+    secs: typeof initialSections,
+    mainTitle?: string
+  ): Record<number, string> | undefined => {
+    if (!secs || secs.length <= 1) return undefined;
+    const out: Record<number, string> = {};
+    const used = new Set<string>();
+    const mainNorm = (mainTitle || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    for (const s of secs) {
+      const cleaned = (s.title || '')
+        .replace(/^[#*\s\d.)\-–—:]+/, '')
+        .replace(/\*+/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 48);
+      const norm = cleaned.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+      const baseTitle = cleaned.length >= 3 && norm !== mainNorm ? cleaned : `Bloque temático ${s.index}`;
+      const baseNorm = baseTitle.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+      out[s.index] = used.has(baseNorm) ? `${baseTitle.slice(0, 38)} (${s.index})` : baseTitle;
+      used.add(out[s.index].toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim());
+    }
+    return out;
+  };
+
+  if (options?.signal?.aborted) {
+    throw new DOMException('Operación cancelada por el usuario', 'AbortError');
+  }
+
+  const aiClassification = options?.preclassified?.title
+    ? (() => {
+        const preTitle = options.preclassified.title.trim();
+        const preCategory = options.preclassified.category && options.preclassified.category !== 'General'
+          ? options.preclassified.category
+          : 'General';
+        const visuals = inferContentVisuals(preTitle, cleanText, [], preCategory);
+        return {
+          tema: preTitle,
+          materia: preCategory,
+          descripcion: description || `Study Kit de ${preCategory} sobre "${preTitle}".`,
+          palabrasClave: [] as string[],
+          icon: visuals.icon,
+          color: visuals.color,
+          detectedLanguage: langDetection.detectedLanguage,
+          isForeign: langDetection.isForeign,
+          sectionTitles: extractDeterministicSectionTitles(initialSections, preTitle),
+        };
+      })()
+    : await classifyDocumentWithAI(cleanText, chunks, initialSections);
+
+  if (options?.signal?.aborted) {
+    throw new DOMException('Operación cancelada por el usuario', 'AbortError');
+  }
 
   // Decisión de título (Tema):
   // Si el usuario no lo editó manualmente o si es un nombre de archivo/genérico, la IA decide el tema.
@@ -1168,7 +1226,8 @@ export async function processContentAsync(
     chunks,
     onProgress,
     { title: finalTitle || preliminaryTitle, category: finalCategory },
-    DEFAULT_SMART_STUDY_TYPE_FILTERS
+    DEFAULT_SMART_STUDY_TYPE_FILTERS,
+    options?.signal
   );
   const finalVisuals = aiClassification.icon
     ? { icon: aiClassification.icon, color: aiClassification.color }
@@ -1227,6 +1286,8 @@ export async function processContentAsync(
     assets,
     sourceLanguage: langDetection.detectedLanguage,
     sectionTitles: aiClassification.sectionTitles,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
   };
 
   return {

@@ -12,12 +12,14 @@ import {
 export interface ConceptPopoverProps {
   concept: GlossaryConcept | null;
   targetRect: DOMRect | null;
+  category?: string;
   onClose: () => void;
 }
 
 export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
   concept,
   targetRect,
+  category,
   onClose,
 }) => {
   const { theme } = useTheme();
@@ -31,14 +33,14 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
 
   const [definitionText, setDefinitionText] = useState<string>(() => {
     if (!concept) return '';
-    const cached = getCachedAccurateDefinitionSync(concept.term);
+    const cached = getCachedAccurateDefinitionSync(concept.term, category);
     if (cached) return cached;
     if (concept.source === 'flashcard' && concept.definition) return concept.definition;
     return '';
   });
   const [isLoadingDef, setIsLoadingDef] = useState<boolean>(() => {
     if (!concept) return false;
-    if (getCachedAccurateDefinitionSync(concept.term)) return false;
+    if (getCachedAccurateDefinitionSync(concept.term, category)) return false;
     if (concept.source === 'flashcard' && concept.definition) return false;
     return true;
   });
@@ -49,7 +51,7 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
       setIsLoadingDef(false);
       return;
     }
-    const cached = getCachedAccurateDefinitionSync(concept.term);
+    const cached = getCachedAccurateDefinitionSync(concept.term, category);
     if (cached) {
       setDefinitionText(cached);
       setIsLoadingDef(false);
@@ -66,7 +68,7 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
     setDefinitionText('');
     setIsLoadingDef(true);
 
-    fetchGoogleAccurateDefinition(concept.term, concept.definition)
+    fetchGoogleAccurateDefinition(concept.term, concept.definition, category)
       .then((resolved) => {
         if (cancelled) return;
         const clean = resolved && resolved.trim().length >= 8 ? resolved.trim() : '';
@@ -82,7 +84,7 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [concept]);
+  }, [concept, category]);
 
   // Calcular posición exacta con ajuste dinámico y clamping estricto al viewport
   useLayoutEffect(() => {

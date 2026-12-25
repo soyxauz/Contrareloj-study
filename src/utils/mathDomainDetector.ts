@@ -325,6 +325,31 @@ export function hasBlankPlaceholderOutsideMath(text: string): boolean {
 }
 
 /**
+ * Rellena marcadores `{0}`, `{1}`, ... ÚNICAMENTE fuera de segmentos matemáticos LaTeX.
+ * Protege subíndices como `$a_{0}$` y evita que `$` dentro del valor reemplazado sea interpretado
+ * como patrón especial (`$&`, `$$`) por `String.prototype.replace`.
+ */
+export function fillTemplateBlanksOutsideMath(
+  template: string,
+  values: Array<string | null | undefined>
+): string {
+  if (!template) return '';
+  if (!Array.isArray(values) || values.length === 0) return template;
+  const segs = splitTextAndMathSegments(template);
+  return segs
+    .map(seg => {
+      if (seg.type === 'math') return seg.raw;
+      return seg.value.replace(/\{(\d+)\}/g, (match, digitStr: string) => {
+        const idx = Number(digitStr);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= values.length) return match;
+        const val = values[idx];
+        return val === null || val === undefined ? match : String(val);
+      });
+    })
+    .join('');
+}
+
+/**
  * Reemplaza marcadores `{0}`, `{1}`, ... únicamente en segmentos de texto plano (fuera de LaTeX).
  */
 export function replaceBlankPlaceholdersOutsideMath(

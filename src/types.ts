@@ -223,6 +223,7 @@ export interface StudyKit {
   sourceLanguage?: string;
   targetTopic?: string;
   sectionTitles?: Record<number, string>;
+  createdAt?: number;
   updatedAt?: number;
   isImported?: boolean;
   // Metadatos internos de aligeramiento en RAM (se eliminan automáticamente al persistir/subir/compartir)

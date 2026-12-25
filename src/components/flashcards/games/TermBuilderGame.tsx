@@ -4,6 +4,7 @@ import { ArrowLeft, Grid, RotateCcw, Trophy, Delete } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { gameAudio } from './gameAudio';
 import { cleanConceptDefinition, cleanConceptTerm, maskTermInDefinition } from '../flashcardSanitizer';
+import { splitTextAndMathSegments } from '../../../utils/mathDomainDetector';
 import { FormattedText } from '../../FormattedText';
 import { useTheme } from '../../../services/themeService';
 
@@ -24,9 +25,27 @@ interface SyllableTile {
 const getCardTerm = (c: Flashcard): string => cleanConceptTerm(c.term || (c as any).frontText || '');
 const getCardDef = (c: Flashcard): string => cleanConceptDefinition(c.definition || (c as any).backText || '');
 
-// Splits a term into 2-3 char syllable-like chunks
+const hasMathExpression = (text: string): boolean =>
+  splitTextAndMathSegments(text).some(seg => seg.type === 'math') || /\\(?:frac|int|sum|lim|partial|sqrt|alpha|beta|gamma|delta|theta)\b/.test(text);
+
+// Splits a term into 2-3 char syllable-like chunks, keeping atomic $...$ LaTeX spans intact
 const splitIntoSyllables = (term: string): string[] => {
   const clean = term.trim();
+  if (hasMathExpression(clean)) {
+    const segs = splitTextAndMathSegments(clean);
+    const out: string[] = [];
+    for (const seg of segs) {
+      if (seg.type === 'math') {
+        out.push(seg.raw);
+      } else {
+        const plain = seg.value.trim();
+        if (plain) {
+          plain.split(/\s+/).filter(Boolean).forEach((w: string) => out.push(w));
+        }
+      }
+    }
+    return out.filter(Boolean);
+  }
   const chunks: string[] = [];
   let i = 0;
   while (i < clean.length) {
@@ -73,12 +92,14 @@ export const TermBuilderGame: React.FC<TermBuilderGameProps> = ({
   const [shakeBuilder, setShakeBuilder] = useState(false);
   const timerIntervalRef = useRef<any>(null);
 
-  // Pool of valid terms
+  // Pool of valid terms (prefer non-LaTeX terms; fallback to atomic math tiles if all terms contain LaTeX)
   const validCards = useMemo(() => {
-    return flashcards.filter(f => {
+    const base = flashcards.filter(f => {
       const term = getCardTerm(f);
       return term && term.length >= 3;
     });
+    const plainOnly = base.filter(f => !hasMathExpression(getCardTerm(f)));
+    return plainOnly.length > 0 ? plainOnly : base;
   }, [flashcards]);
 
   // Load a new term puzzle
@@ -388,7 +409,7 @@ export const TermBuilderGame: React.FC<TermBuilderGameProps> = ({
           <div className={`flex items-center gap-1 font-mono text-lg sm:text-xl font-bold tracking-wider overflow-x-auto py-1 ${
             theme === 'kitty' ? 'text-pink-950 font-black' : theme === 'light' ? 'text-slate-900 font-bold' : 'text-purple-200'
           }`}>
-            {assembledDisplay || <span className={`font-normal text-sm ${theme === 'kitty' ? 'text-pink-400' : theme === 'light' ? 'text-slate-400' : 'text-purple-400/40'}`}>Construye el término aquí...</span>}
+            {assembledDisplay ? <FormattedText text={assembledDisplay} inlineOnly /> : <span className={`font-normal text-sm ${theme === 'kitty' ? 'text-pink-400' : theme === 'light' ? 'text-slate-400' : 'text-purple-400/40'}`}>Construye el término aquí...</span>}
             <span className={`inline-block w-2.5 h-6 animate-pulse ml-0.5 rounded-sm ${theme === 'kitty' ? 'bg-pink-500' : theme === 'light' ? 'bg-indigo-600' : 'bg-purple-400'}`} />
           </div>
 
@@ -449,7 +470,7 @@ export const TermBuilderGame: React.FC<TermBuilderGameProps> = ({
               onClick={() => handleTileClick(tile)}
               className={`h-16 sm:h-20 rounded-2xl border font-bold text-sm sm:text-base tracking-wider flex items-center justify-center transition-all duration-150 cursor-pointer active-press shadow-md ${tileClass}`}
             >
-              <span>{tile.text}</span>
+              <span><FormattedText text={tile.text} inlineOnly /></span>
             </button>
           );
         })}

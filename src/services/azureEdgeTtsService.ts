@@ -217,14 +217,19 @@ export function revokeAllAzureAudioUrls(): void {
 }
 
 /**
- * Obtiene la conexión a la base de datos IndexedDB para caché persistente de audios.
+ * Obtiene la conexión singleton a la base de datos IndexedDB para caché persistente de audios.
  */
+let cachedAudioDbPromise: Promise<IDBDatabase | null> | null = null;
+
 function getAudioDatabase(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || !window.indexedDB) {
     return Promise.resolve(null);
   }
+  if (cachedAudioDbPromise) {
+    return cachedAudioDbPromise;
+  }
 
-  return new Promise((resolve) => {
+  cachedAudioDbPromise = new Promise((resolve) => {
     try {
       const request = indexedDB.open(DB_NAME, DB_VERSION);
       request.onupgradeneeded = (e) => {
@@ -236,15 +241,32 @@ function getAudioDatabase(): Promise<IDBDatabase | null> {
           db.createObjectStore('podcast_audio_cache', { keyPath: 'key' });
         }
       };
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          cachedAudioDbPromise = null;
+        };
+        db.onclose = () => {
+          cachedAudioDbPromise = null;
+        };
+        resolve(db);
+      };
+      request.onblocked = () => {
+        cachedAudioDbPromise = null;
+        resolve(null);
+      };
       request.onerror = (err) => {
+        cachedAudioDbPromise = null;
         console.warn('[AzureEdgeTTS] Error al abrir base de datos IndexedDB:', err);
         resolve(null);
       };
     } catch {
+      cachedAudioDbPromise = null;
       resolve(null);
     }
   });
+  return cachedAudioDbPromise;
 }
 
 function computeCacheKey(text: string, voice: string, rate?: string, pitch?: string): string {

@@ -48,6 +48,7 @@ import {
   getNextPodcastSpeaker,
   type DialogueTurnDraft,
 } from '../utils/podcastPromptBuilder';
+import { maskTermInDefinition } from '../components/flashcards/flashcardSanitizer';
 
 export interface AISettings {
   enabled: boolean;
@@ -2595,9 +2596,17 @@ async function runFetchAttemptWithTimeout(
   url: string,
   headers: Record<string, string>,
   payload: Record<string, unknown>,
-  timeoutMs: number
+  timeoutMs: number,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
+  if (externalSignal?.aborted) {
+    throw new DOMException('Operación cancelada por el usuario', 'AbortError');
+  }
   const attemptController = new AbortController();
+  const onExternalAbort = () => attemptController.abort();
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const attemptTimer = setTimeout(() => attemptController.abort(), Math.max(timeoutMs, 45000));
   try {
     return await fetchWithProxyFallback(
@@ -2612,6 +2621,9 @@ async function runFetchAttemptWithTimeout(
     );
   } finally {
     clearTimeout(attemptTimer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -2626,6 +2638,8 @@ interface QueryCompletionOptions {
   preferHighOutputModel?: boolean;
   maxRetryWaitMs?: number;
   onRetryWait?: (waitMs: number, status: number, attempt: number) => void;
+  signal?: AbortSignal;
+  disableStrictJsonObject?: boolean;
 }
 
 /**
@@ -2716,7 +2730,8 @@ function buildBodyWithKeyOutputCap(
   cleanBase: string,
   targetModel: string,
   activeKey: string,
-  desiredMaxTokens?: number
+  desiredMaxTokens?: number,
+  isJsonMode?: boolean
 ): Record<string, unknown> {
   const nextBody: Record<string, unknown> = {
     ...baseBody,
@@ -2732,7 +2747,7 @@ function buildBodyWithKeyOutputCap(
     nextBody['max_tokens'] = keyCap;
   }
   if (isGroq) {
-    if (nextBody['response_format']) {
+    if (nextBody['response_format'] || isJsonMode) {
       if (/qwen3/i.test(targetModel)) {
         nextBody['reasoning_effort'] = 'none';
       } else if (/gpt-oss/i.test(targetModel)) {
@@ -2789,7 +2804,31 @@ async function executeGroqAwareCompletion(
   let lastResponse: Response | null = null;
   const maxRotations = Math.max(candidateRoutes.length, 1);
 
+  const waitAbortable = (ms: number): Promise<void> =>
+    new Promise((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(new DOMException('Operación cancelada por el usuario', 'AbortError'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (options?.signal) {
+          options.signal.removeEventListener('abort', onAbort);
+        }
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException('Operación cancelada por el usuario', 'AbortError'));
+      };
+      if (options?.signal) {
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+
   for (let rotIdx = 0; rotIdx < maxRotations; rotIdx++) {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Operación cancelada por el usuario', 'AbortError');
+    }
     const activeKey = activeRoute.apiKey;
     const activeModel = activeRoute.model;
     triedRouteKeys.add(getGroqRouteKey(activeKey, activeModel));
@@ -2804,7 +2843,8 @@ async function executeGroqAwareCompletion(
       cleanBase,
       activeModel,
       activeKey,
-      desiredBaseMaxTokens
+      desiredBaseMaxTokens,
+      jsonMode
     );
 
     if (isGroqEndpoint) {
@@ -2820,7 +2860,7 @@ async function executeGroqAwareCompletion(
       };
     }
 
-    let response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
+    let response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs, options?.signal);
     lastErrorText = '';
     let markedCooldownOnCurrentAttempt = false;
 
@@ -2837,7 +2877,7 @@ async function executeGroqAwareCompletion(
         const noEffortBody: Record<string, unknown> = { ...currentBody };
         delete noEffortBody['reasoning_effort'];
         currentBody = noEffortBody;
-        response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
+        response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs, options?.signal);
         if (response.status !== 400) return;
       }
 
@@ -2849,7 +2889,7 @@ async function executeGroqAwareCompletion(
         relaxedBody['reasoning_effort'] = 'low';
       }
       currentBody = relaxedBody;
-      response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
+      response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs, options?.signal);
     };
 
     // Si Groq rechaza strict response_format o reasoning_effort, recuperar antes del bucle 413/429
@@ -2918,9 +2958,9 @@ async function executeGroqAwareCompletion(
             break;
           }
           options?.onRetryWait?.(waitMs, failedStatus, sameRouteRetryIdx + 1);
-          await new Promise(r => setTimeout(r, waitMs));
+          await waitAbortable(waitMs);
         } else if (failedStatus === 429) {
-          await new Promise(r => setTimeout(r, 100));
+          await waitAbortable(100);
         }
 
         const compactLimit = sameRouteRetryIdx === 0 ? 14000 : 8000;
@@ -2935,7 +2975,7 @@ async function executeGroqAwareCompletion(
             : {}),
         };
 
-        response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs);
+        response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs, options?.signal);
         lastErrorText = '';
       }
       // Si un reintento 413/429 terminó devolviendo HTTP 400 (ej. Failed to validate JSON), recuperarlo también
@@ -2997,7 +3037,7 @@ async function executeGroqAwareCompletion(
         ...currentBody,
         model: GROQ_FALLBACK_MODEL,
       };
-      const fallbackRes = await runFetchAttemptWithTimeout(url, attemptHeaders, retryBody, perAttemptTimeoutMs);
+      const fallbackRes = await runFetchAttemptWithTimeout(url, attemptHeaders, retryBody, perAttemptTimeoutMs, options?.signal);
       if (fallbackRes.ok) {
         const json = await fallbackRes.json();
         const choice = json.choices?.[0];
@@ -3045,10 +3085,10 @@ async function executeGroqAwareCompletion(
       if (options?.max_tokens) {
         groqBody['max_tokens'] = Math.min(options.max_tokens, 6000);
       }
-      if (jsonMode) {
+      if (jsonMode && !options?.disableStrictJsonObject) {
         groqBody['response_format'] = { type: 'json_object' };
       }
-      const groqRes = await runFetchAttemptWithTimeout(groqUrl, groqHeaders, groqBody, perAttemptTimeoutMs);
+      const groqRes = await runFetchAttemptWithTimeout(groqUrl, groqHeaders, groqBody, perAttemptTimeoutMs, options?.signal);
       if (groqRes.ok) {
         const json = await groqRes.json();
         const choice = json.choices?.[0];
@@ -3200,7 +3240,7 @@ export async function queryAICompletion(
     body['presence_penalty'] = 0.1;
   }
 
-  if (jsonMode) {
+  if (jsonMode && !options?.disableStrictJsonObject) {
     body['response_format'] = { type: 'json_object' };
   }
 
@@ -6694,6 +6734,7 @@ export async function generateAIPedagogicalQuestions(
     };
     enableSemanticAudit?: boolean;
     maxTokens?: number;
+    signal?: AbortSignal;
   }
 ): Promise<Question[]> {
   const settings = getAISettings();
@@ -6880,6 +6921,8 @@ PARÁMETROS:
 Genera el JSON estricto:`;
 
   try {
+    const hasLatexInSource = /\$[^$]+\$|\\(?:frac|int|sum|lim|partial|nabla|alpha|beta|gamma|delta|theta|sqrt|mathbb|mathcal|left|right)\b/.test(sourceRepresentation);
+    const disableStrictJsonObject = mathProfile.isMathSuggested || hasLatexInSource;
     const targetMaxTokens = customOptions?.maxTokens ?? (effectiveCount >= 8 ? 3200 : effectiveCount >= 5 ? 2600 : 1800);
     const rawResponse = await queryAICompletion(
       [
@@ -6888,7 +6931,12 @@ Genera el JSON estricto:`;
       ],
       true,
       undefined,
-      { max_tokens: targetMaxTokens, preferHighOutputModel: false }
+      {
+        max_tokens: targetMaxTokens,
+        preferHighOutputModel: false,
+        disableStrictJsonObject,
+        signal: customOptions?.signal,
+      }
     );
 
     const extractParsedQuestionsArray = (parsedObj: any): any[] | null => {
@@ -6904,7 +6952,7 @@ Genera el JSON estricto:`;
     let finalParsed = parsed;
     let parsedQuestions = extractParsedQuestionsArray(parsed);
 
-    if (!parsedQuestions && !getGroqQuotaGateStatus(false).allInCooldown) {
+    if (!parsedQuestions && !customOptions?.signal?.aborted && !getGroqQuotaGateStatus(false).allInCooldown) {
       const recoveryRaw = await queryAICompletion(
         [
           { role: 'system', content: systemPrompt },
@@ -6915,7 +6963,13 @@ Genera el JSON estricto:`;
         ],
         true,
         undefined,
-        { preferredRole: 'oral', max_tokens: targetMaxTokens, preferHighOutputModel: false }
+        {
+          preferredRole: 'oral',
+          max_tokens: targetMaxTokens,
+          preferHighOutputModel: false,
+          disableStrictJsonObject,
+          signal: customOptions?.signal,
+        }
       ).catch(() => '');
       const recovered = recoveryRaw ? safeParseAIJSON<any>(recoveryRaw) : null;
       const recoveredQs = extractParsedQuestionsArray(recovered);
@@ -6997,6 +7051,9 @@ Genera el JSON estricto:`;
     }
     return cappedBatch;
   } catch (err: unknown) {
+    if ((err as { name?: string })?.name === 'AbortError' || customOptions?.signal?.aborted) {
+      throw err;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[ContraReloj Study AI Engine] Error generando preguntas (${difficulty}):`, msg);
     throw new Error(`Fallo en llamada a IA (${difficulty}): ${msg}`);
@@ -7279,7 +7336,8 @@ export async function generateInitialFastKitBatch(
     title?: string;
     category?: string;
   },
-  allowedTypes: SmartStudyTypeFilters = DEFAULT_SMART_STUDY_TYPE_FILTERS
+  allowedTypes: SmartStudyTypeFilters = DEFAULT_SMART_STUDY_TYPE_FILTERS,
+  signal?: AbortSignal
 ): Promise<{
   questions: Question[];
   sections: DocumentSection[];
@@ -7322,7 +7380,7 @@ export async function generateInitialFastKitBatch(
     [],
     kitContext,
     slotPlan,
-    { allowedTypes, enableSemanticAudit: true, maxTokens: initialMaxTokens }
+    { allowedTypes, enableSemanticAudit: true, maxTokens: initialMaxTokens, signal }
   );
 
   const filtered = filterQuestionsByTypeFilters(generated, allowedTypes);
@@ -7380,6 +7438,7 @@ export async function generateInitialFastKitBatch(
           allowedTypes,
           enableSemanticAudit: true,
           maxTokens: Math.min(initialMathProfile.isMathSuggested ? 3400 : 2800, missingCount * 620 + 500),
+          signal,
         }
       );
       const topUpFiltered = filterQuestionsByTypeFilters(topUpRaw, allowedTypes);
@@ -7401,6 +7460,9 @@ export async function generateInitialFastKitBatch(
         safeInitial.push(...freshTopUp);
       }
     } catch (topUpErr) {
+      if ((topUpErr as { name?: string })?.name === 'AbortError' || signal?.aborted) {
+        throw topUpErr;
+      }
       console.warn('[generateInitialFastKitBatch] Pasada de refuerzo omitida:', topUpErr);
       break;
     }
@@ -7613,13 +7675,22 @@ export async function generateAIFlashcards(
   const settings = getAISettings();
   const langDetection = detectDocumentLanguage(rawText);
   const translationDirective = getSpanishTranslationDirective(langDetection.detectedLanguage);
+  const sampledSource = sampleDocumentBalanced(rawText, 12000, 0);
+  const fcMathProfile = detectMathDomain({
+    title,
+    category,
+    sampleText: sampledSource.slice(0, 4000),
+  });
+  const fcMathNote = fcMathProfile.isMathSuggested
+    ? `\nNOTACIÓN MATEMÁTICA (KaTeX): Conserva fórmulas, símbolos, integrales, derivadas y ecuaciones en formato LaTeX válido delimitado por \`$...$\` (ej. \`$F'(x) = f(x)$\`, \`$\\int_a^b f(x)\\,dx$\`). Escapa correctamente las barras invertidas dentro del JSON (\`\\\\frac\`, \`\\\\int\`).`
+    : '';
 
   const systemPrompt = `Eres un docente experto en técnicas de estudio activo y repetición espaciada de ContraReloj Study.
-A partir del texto del estudiante, extrae conceptos clave esenciales y genera exactamente entre 8 y 12 flashcards rigurosas en español.
+A partir del texto del estudiante, extrae conceptos clave esenciales y genera entre 12 y 16 flashcards rigurosas en español.
 
 ${translationDirective}
 
-${ANTI_METADATA_TRIVIA_DIRECTIVE}
+${ANTI_METADATA_TRIVIA_DIRECTIVE}${fcMathNote}
 
 COBERTURA EQUILIBRADA DE TODO EL DOCUMENTO:
 - OBLIGATORIO: Extrae términos y conceptos de TODAS las partes proporcionadas (inicio, intermedias y final), no te limites a la primera parte. Asegúrate de incluir conceptos avanzados o finales.
@@ -7640,8 +7711,7 @@ Responde ÚNICAMENTE con un JSON con la estructura:
   ]
 }`;
 
-  const sampledSource = sampleDocumentBalanced(rawText, 10000, 0);
-  const userPrompt = `Material ("${title}" - ${category}):\n\n${sampledSource}\n\nGenera las flashcards (70% palabras clave / 30% preguntas sumamente cortas, 100% en español):`;
+  const userPrompt = `Material ("${title}" - ${category}):\n\n${sampledSource}\n\nGenera entre 12 y 16 flashcards (70% palabras clave / 30% preguntas sumamente cortas, 100% en español):`;
 
   if (settings.enabled) {
     try {
@@ -7650,20 +7720,27 @@ Responde ÚNICAMENTE con un JSON con la estructura:
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt }
         ],
-        true
+        true,
+        undefined,
+        {
+          max_tokens: 2800,
+          disableStrictJsonObject: fcMathProfile.isMathSuggested,
+        }
       );
       const parsed = safeParseAIJSON<any>(res);
       if (parsed && Array.isArray(parsed.flashcards) && parsed.flashcards.length > 0) {
         return parsed.flashcards.map((f: { term: string; definition: string; type?: 'concept' | 'question' }, i: number) => {
-          const isQ = f.type === 'question' || /^\s*¿|\?\s*$/.test(f.term);
+          const cleanTerm = repairJsonMangledLatex(String(f.term || '')).trim();
+          const cleanDef = repairJsonMangledLatex(String(f.definition || '')).trim();
+          const isQ = f.type === 'question' || /^\s*¿|\?\s*$/.test(cleanTerm);
           return {
             id: `fc-ai-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-            term: f.term,
-            definition: f.definition,
+            term: cleanTerm,
+            definition: cleanDef,
             mastery: 'to-learn' as const,
             type: isQ ? ('question' as const) : ('concept' as const),
           };
-        });
+        }).filter((fc: Flashcard) => fc.term.length > 0 && fc.definition.length > 0);
       }
     } catch (e) {
       console.warn('[Flashcards AI] Error generando flashcards con IA:', e);
@@ -7709,6 +7786,11 @@ Responde ÚNICAMENTE con un JSON con la estructura:
 
   const offset = (existingTerms.length * 0.17) % 1;
   const sampledSource = sampleDocumentBalanced(rawText, 10000, offset);
+  const addFcMathProfile = detectMathDomain({
+    title,
+    category,
+    sampleText: sampledSource.slice(0, 4000),
+  });
   const userPrompt = `Material ("${title}" - ${category}):\n\n${sampledSource}\n\nGenera las ${count} flashcards adicionales (70% conceptos / 30% preguntas cortas, 100% en español):`;
 
   if (settings.enabled) {
@@ -7718,20 +7800,27 @@ Responde ÚNICAMENTE con un JSON con la estructura:
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt }
         ],
-        true
+        true,
+        undefined,
+        {
+          max_tokens: 2600,
+          disableStrictJsonObject: addFcMathProfile.isMathSuggested,
+        }
       );
       const parsed = safeParseAIJSON<any>(res);
       if (parsed && Array.isArray(parsed.flashcards) && parsed.flashcards.length > 0) {
         return parsed.flashcards.map((f: { term: string; definition: string; type?: 'concept' | 'question' }, i: number) => {
-          const isQ = f.type === 'question' || /^\s*¿|\?\s*$/.test(f.term);
+          const cleanTerm = repairJsonMangledLatex(String(f.term || '')).trim();
+          const cleanDef = repairJsonMangledLatex(String(f.definition || '')).trim();
+          const isQ = f.type === 'question' || /^\s*¿|\?\s*$/.test(cleanTerm);
           return {
             id: `fc-ai-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-            term: f.term,
-            definition: f.definition,
+            term: cleanTerm,
+            definition: cleanDef,
             mastery: 'to-learn' as const,
             type: isQ ? ('question' as const) : ('concept' as const),
           };
-        });
+        }).filter((fc: Flashcard) => fc.term.length > 0 && fc.definition.length > 0);
       }
     } catch (e) {
       console.warn('[Flashcards AI] Error generando flashcards adicionales con IA:', e);
@@ -9398,11 +9487,15 @@ export interface TopicResearchResult {
  */
 export async function researchTopicAndGenerateKit(
   topic: string,
-  focusArea?: string
+  focusArea?: string,
+  signal?: AbortSignal
 ): Promise<TopicResearchResult> {
   const cleanTopic = topic.trim();
   if (!cleanTopic) {
     throw new Error('Debes ingresar un tema para realizar la investigación.');
+  }
+  if (signal?.aborted) {
+    throw new DOMException('Operación cancelada por el usuario', 'AbortError');
   }
 
   const sources: string[] = [];
@@ -9530,7 +9623,9 @@ Redacta el dossier académico completo:`;
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
         ],
-        false
+        false,
+        undefined,
+        { signal }
       );
 
       if (aiSynthesized && aiSynthesized.trim().length > 250) {
@@ -9541,6 +9636,9 @@ Redacta el dossier académico completo:`;
         };
       }
     } catch (aiErr) {
+      if ((aiErr as { name?: string })?.name === 'AbortError' || signal?.aborted) {
+        throw aiErr;
+      }
       console.warn('[TopicResearch] Error en llamada a IA para síntesis de tema:', aiErr);
     }
   }
@@ -10009,7 +10107,7 @@ ${currentBatchTypes.map((t, idx) => `  * Pregunta ${idx + 1}: DEBE ser tipo '${t
 Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
 
     try {
-      const targetMaxTokens = effectiveCount >= 8 ? 2800 : 2500;
+      const targetMaxTokens = effectiveCount >= 8 ? 3000 : 2500;
       const rawResponse = await queryAICompletion(
         [
           { role: 'system', content: systemPrompt },
@@ -10017,7 +10115,11 @@ Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
         ],
         true,
         undefined,
-        { max_tokens: targetMaxTokens, preferHighOutputModel: false }
+        {
+          max_tokens: targetMaxTokens,
+          preferHighOutputModel: false,
+          disableStrictJsonObject: targetedMathProfile.isMathSuggested,
+        }
       );
 
       const parsed = safeParseAIJSON<any>(rawResponse);
@@ -10994,12 +11096,12 @@ Genera tu evaluación académica en formato JSON:`;
 
   if (idealTokens.length === 0) {
     return {
-      similarity: 70,
-      isCorrect: true,
-      score: 0.7,
-      feedback: 'Respuesta registrada satisfactoriamente.',
-      keyPointsCovered: ['Argumentación presentada'],
-      keyPointsMissed: [],
+      similarity: 0,
+      isCorrect: false,
+      score: 0,
+      feedback: 'No fue posible validar automáticamente tu respuesta sin conexión con IA. Compárala con la solución modelo y usa "¡Tenía razón!" si es equivalente.',
+      keyPointsCovered: [],
+      keyPointsMissed: ['Requiere revisión manual frente a la respuesta modelo'],
     };
   }
 
@@ -11156,6 +11258,52 @@ RESPUESTA CORRECTA O REFERENCIA: ${
 }
 
 /**
+ * Responde preguntas de sí o no en el juego "Adivina el Término" usando IA real
+ * sin sesgos ni expresiones regulares codificadas de una sola disciplina.
+ */
+export async function answerGuessTheTermQuestionWithAI(params: {
+  question: string;
+  targetTerm: string;
+  targetDefinition: string;
+  category?: string;
+  kitTitle?: string;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const { question, targetTerm, targetDefinition, category, kitTitle, signal } = params;
+  const settings = getAISettings();
+  if (!settings.enabled) {
+    throw new Error('IA desactivada');
+  }
+
+  const systemPrompt = `Eres el árbitro de un juego de "Adivina el Término" (preguntas de sí o no) sobre "${kitTitle || 'Material de estudio'}" (${category || 'General'}).
+Responde estrictamente en español con una frase corta (máximo 18 palabras) que comience con "Sí,", "No," o "Parcialmente,".
+REGLA CRÍTICA: JAMÁS menciones el término secreto, sus siglas ni lo deletrees.`;
+
+  const userPrompt = `Término secreto (PROHIBIDO nombrarlo): ${targetTerm}
+Definición de referencia: ${targetDefinition}
+Pregunta del estudiante: ${question}
+
+Responde en una sola frase breve (Sí/No/Parcialmente) sin revelar el término:`;
+
+  const raw = await queryAICompletion(
+    [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    false,
+    undefined,
+    {
+      max_tokens: 140,
+      temperature: 0.25,
+      signal,
+    }
+  );
+
+  const cleaned = maskTermInDefinition(targetTerm, raw.replace(/\s+/g, ' ').trim());
+  return cleaned || 'Parcialmente, analiza cómo se relaciona con el concepto principal.';
+}
+
+/**
  * ── GENERADOR DE EXÁMENES ACADÉMICOS ESPECIALIZADOS ──────────────────────────
  * Redacta un examen universitario riguroso ajustado a la rama de conocimiento
  * del documento, con soporte estricto de preguntas abiertas cortas y opción múltiple.
@@ -11166,28 +11314,48 @@ export async function generateSpecializedExamQuestions(
   discipline?: string,
   customInstructions?: string,
   formatPreference: 'all' | 'multiple-choice' | 'short-answer' = 'all',
-  chunks?: DocumentChunk[]
+  chunks?: DocumentChunk[],
+  options?: {
+    excludedTopics?: string[];
+    excludedStems?: string[];
+    coveredChunkIds?: string[];
+    batchIndex?: number;
+    totalBatches?: number;
+    signal?: AbortSignal;
+  }
 ): Promise<Question[]> {
-  const effectiveDiscipline = (discipline || 'General').trim();
-  let relevantChunks: DocumentChunk[] = [];
+  if (options?.signal?.aborted) {
+    throw new DOMException('Operación cancelada por el usuario', 'AbortError');
+  }
 
+  const effectiveDiscipline = (discipline || 'General').trim();
+  const effectiveBatchCount = Math.min(10, Math.max(1, count));
+  const coveredSet = new Set<string>(options?.coveredChunkIds || []);
+  let relevantChunks: DocumentChunk[] = [];
+  let sourceRepresentation = '';
+
+  const cleanedRawText = stripNonAcademicSlideNoise(rawText);
   if (chunks && chunks.length > 0) {
     const academicChunks = chunks.filter(c => !isNonAcademicBoilerplateChunk(c));
     const pool = academicChunks.length > 0 ? academicChunks : chunks;
-    relevantChunks = pool.slice(0, Math.min(pool.length, 12));
-  }
-
-  const cleanedRawText = stripNonAcademicSlideNoise(rawText);
-  let sourceRepresentation = '';
-  if (relevantChunks.length > 0) {
-    sourceRepresentation = relevantChunks
-      .map(c => ({ ...c, cleanText: stripNonAcademicSlideNoise(c.text) }))
-      .filter(c => c.cleanText.replace(/[^a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ]/g, '').length >= 25)
-      .map(c => `[SECCIÓN ACADÉMICA: ${c.heading || 'Documento'} | Pág: ${c.pageOrSlide || 1}]\n${c.cleanText}`)
-      .join('\n\n---\n\n');
+    const examSchedule: Array<'easy' | 'medium' | 'hard'> = Array.from(
+      { length: effectiveBatchCount },
+      (_, i) => (i % 2 === 0 ? 'hard' : 'medium')
+    );
+    const slotPlan = buildPerQuestionChunkPlan(pool, effectiveBatchCount, coveredSet, examSchedule, 9000);
+    if (slotPlan.selectedChunks.length > 0 && slotPlan.compactSourceText.trim().length > 0) {
+      relevantChunks = slotPlan.selectedChunks;
+      sourceRepresentation = slotPlan.compactSourceText;
+    } else {
+      relevantChunks = pool;
+      sourceRepresentation = formatChunksWithinBudget(pool, 9000);
+    }
   }
   if (!sourceRepresentation) {
-    sourceRepresentation = cleanedRawText.slice(0, 9000);
+    const offset = options?.batchIndex && options?.totalBatches && options.totalBatches > 1
+      ? (options.batchIndex / options.totalBatches) % 1
+      : 0;
+    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 9000, offset);
   }
 
   const formatInstruction =
@@ -11236,6 +11404,7 @@ FORMATO DE SALIDA (ESTRICTAMENTE JSON VÁLIDO):
   "preguntas": [
     {
       "id": 1,
+      "chunk_id_origen": "chk-0-abc",
       "tipo": "multiple-choice | short-answer",
       "dificultad": "hard | medium",
       "tema": "Subtema específico",
@@ -11251,16 +11420,26 @@ FORMATO DE SALIDA (ESTRICTAMENTE JSON VÁLIDO):
   ]
 }`;
 
+  const exclusionDirective = options?.excludedTopics && options.excludedTopics.length > 0
+    ? `\n- TEMAS YA EVALUADOS (PROHIBIDO REPETIR): ${options.excludedTopics.slice(-30).join(', ')}`
+    : '';
+  const stemsDirective = options?.excludedStems && options.excludedStems.length > 0
+    ? `\n- ENUNCIADOS YA FORMULADOS (PROHIBIDO REFORMULAR): ${options.excludedStems.slice(-16).map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, 75)}"`).join(' | ')}`
+    : '';
+  const batchNote = typeof options?.batchIndex === 'number' && typeof options?.totalBatches === 'number' && options.totalBatches > 1
+    ? `\n- Bloque ${options.batchIndex + 1} de ${options.totalBatches}: aborda fragmentos y subtemas distintos a bloques previos.`
+    : '';
+
   const userPrompt = `MATERIAL DE ESTUDIO BASE:
 ${sourceRepresentation}
 
 PARÁMETROS DEL EXAMEN:
 - Rama académica: ${effectiveDiscipline}
-- Cantidad de preguntas: ${count}
-- Preferencia de formato: ${formatPreference}
+- Cantidad exacta de preguntas en este bloque: ${effectiveBatchCount}
+- Preferencia de formato: ${formatPreference}${batchNote}${exclusionDirective}${stemsDirective}
 ${customInstructions ? `- INSTRUCCIONES ESPECÍFICAS DEL DOCENTE/ALUMNO: "${customInstructions}"` : ''}
 
-Redacta las ${count} preguntas en formato JSON estricto:`;
+Redacta las ${effectiveBatchCount} preguntas en formato JSON estricto:`;
 
   try {
     const rawResponse = await queryAICompletion(
@@ -11268,53 +11447,76 @@ Redacta las ${count} preguntas en formato JSON estricto:`;
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      true
+      true,
+      undefined,
+      {
+        max_tokens: examMathProfile.isMathSuggested ? 3400 : 3000,
+        disableStrictJsonObject: examMathProfile.isMathSuggested,
+        signal: options?.signal,
+      }
     );
 
     const parsed = safeParseAIJSON<any>(rawResponse);
     if (parsed && Array.isArray(parsed.preguntas) && parsed.preguntas.length > 0) {
       const mappedQuestions = parsed.preguntas.map((p: any, idx: number): Question => {
-          const rawType = String(p.tipo || '').toLowerCase();
-          const isShort = rawType.includes('short') || rawType.includes('abierta') || formatPreference === 'short-answer';
-          const type: Question['type'] = isShort ? 'short-answer' : 'multiple-choice';
+        const rawType = String(p.tipo || '').toLowerCase();
+        const isShort = rawType.includes('short') || rawType.includes('abierta') || formatPreference === 'short-answer';
+        const type: Question['type'] = isShort ? 'short-answer' : 'multiple-choice';
 
-          let opts = Array.isArray(p.opciones) && p.opciones.length >= 2
-            ? p.opciones.map(String).filter(Boolean)
+        let opts: string[] = Array.isArray(p.opciones) && p.opciones.length >= 2
+          ? p.opciones.map((o: unknown) => repairJsonMangledLatex(String(o || '')).trim()).filter(Boolean)
+          : p.opciones && typeof p.opciones === 'object'
+            ? Object.values(p.opciones).map((o: unknown) => repairJsonMangledLatex(String(o || '')).trim()).filter(Boolean)
             : [];
 
-          const correctIdx = typeof p.indice_correcto === 'number'
-            ? Math.max(0, Math.min(Math.max(0, opts.length - 1), p.indice_correcto))
-            : 0;
+        const rawKey = p.indice_correcto ?? p.respuesta_correcta ?? p.correctIndex ?? 0;
+        let correctIdx = opts.length > 0 ? parseCorrectIndex(rawKey, opts, p.opciones) : 0;
+        if (!isShort && opts.length >= 2) {
+          const shuffled = shuffleOptionsWithEqualProbability(opts, correctIdx);
+          opts = shuffled.options;
+          correctIdx = shuffled.correctIndex;
+        }
 
-          const idealAnswer = String(p.respuesta_ideal || p.idealAnswer || opts[correctIdx] || '').trim();
+        const idealAnswer = repairJsonMangledLatex(
+          String(p.respuesta_ideal || p.idealAnswer || (!isShort ? opts[correctIdx] : '') || '')
+        ).trim();
 
-          return sanitizeGeneratedQuestionDirectness({
-            id: `spec-exam-${Date.now()}-${idx + 1}`,
-            type,
-            question: String(p.pregunta || `Pregunta de examen ${idx + 1}`).trim(),
-            difficulty: (p.dificultad === 'easy' ? 'easy' : p.dificultad === 'medium' ? 'medium' : 'hard') as 'easy' | 'medium' | 'hard',
-            topic: String(p.tema || effectiveDiscipline).trim(),
-            explanation: stripMetaDocumentReferences(String(p.explicacion || 'Fundamentado en la evidencia disciplinar del tema.').trim()),
-            options: isShort ? undefined : opts,
-            correctIndex: isShort ? undefined : correctIdx,
-            idealAnswer: idealAnswer || undefined,
-            keyPoints: Array.isArray(p.puntos_clave) ? p.puntos_clave.map(String) : undefined,
-            rubric: p.rubrica ? String(p.rubrica) : undefined,
-            acceptableAnswers: Array.isArray(p.respuestas_aceptables) ? p.respuestas_aceptables.map(String) : undefined,
-          });
+        const rawChunkId = String(p.chunk_id_origen || '').trim() || undefined;
+        return sanitizeGeneratedQuestionDirectness({
+          id: `spec-exam-${Date.now()}-${options?.batchIndex ?? 0}-${idx + 1}`,
+          type,
+          question: repairJsonMangledLatex(String(p.pregunta || `Pregunta de examen ${idx + 1}`)).trim(),
+          difficulty: (p.dificultad === 'easy' ? 'easy' : p.dificultad === 'medium' ? 'medium' : 'hard') as 'easy' | 'medium' | 'hard',
+          topic: repairJsonMangledLatex(String(p.tema || effectiveDiscipline)).trim(),
+          explanation: repairJsonMangledLatex(stripMetaDocumentReferences(String(p.explicacion || 'Fundamentado en la evidencia disciplinar del tema.'))).trim(),
+          options: isShort ? undefined : opts,
+          correctIndex: isShort ? undefined : correctIdx,
+          idealAnswer: idealAnswer || undefined,
+          keyPoints: Array.isArray(p.puntos_clave) ? p.puntos_clave.map((k: unknown) => repairJsonMangledLatex(String(k || '')).trim()).filter(Boolean) : undefined,
+          rubric: p.rubrica ? repairJsonMangledLatex(String(p.rubrica)) : undefined,
+          acceptableAnswers: Array.isArray(p.respuestas_aceptables) ? p.respuestas_aceptables.map((a: unknown) => repairJsonMangledLatex(String(a || '')).trim()).filter(Boolean) : undefined,
+          sourceChunkId: rawChunkId || relevantChunks[idx % Math.max(1, relevantChunks.length)]?.id,
         });
-        const auditedExam = await auditAndSelfCorrectQuestionsWithSameAI(mappedQuestions, sourceRepresentation, 'hard', chunks);
-        const groundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}`;
-        const groundedExam = auditedExam.filter(q => {
-          const ok = isQuestionGroundedInSourceText(q, groundingSource);
-          if (!ok) {
-            console.warn(`[generateSpecializedExamQuestions] Pregunta descartada por falta de anclaje con la materia (${q.id}): ${q.question}`);
-          }
-          return ok;
-        });
-        return filterCompliantQuestions(groundedExam);
-      }
+      });
+
+      const preAudit = auditAndFilterGeneratedQuestions(mappedQuestions);
+      const auditedExam = preAudit.rejected.length > 0 && !options?.signal?.aborted && !getGroqQuotaGateStatus(false).allInCooldown
+        ? await auditAndSelfCorrectQuestionsWithSameAI(mappedQuestions, sourceRepresentation, 'hard', relevantChunks)
+        : preAudit.valid;
+      const groundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}`;
+      const groundedExam = auditedExam.filter(q => {
+        const ok = isQuestionGroundedInSourceText(q, groundingSource);
+        if (!ok) {
+          console.warn(`[generateSpecializedExamQuestions] Pregunta descartada por falta de anclaje con la materia (${q.id}): ${q.question}`);
+        }
+        return ok;
+      });
+      return filterCompliantQuestions(groundedExam);
+    }
   } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError' || options?.signal?.aborted) {
+      throw err;
+    }
     console.warn('[generateSpecializedExamQuestions] Fallback a preguntas adaptadas:', err);
   }
 

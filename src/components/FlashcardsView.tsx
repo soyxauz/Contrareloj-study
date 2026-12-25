@@ -3,7 +3,7 @@ import type { StudyKit, Flashcard } from '../types';
 import { authService } from '../services/authService';
 import { googleDriveService } from '../services/googleDriveService';
 import { Loader2, CheckCircle2, Plus } from 'lucide-react';
-import { generateAdditionalAIFlashcards } from '../services/aiService';
+import { generateAIFlashcards, generateAdditionalAIFlashcards } from '../services/aiService';
 import { useTheme } from '../services/themeService';
 import { SegmentedControl } from './ui/SegmentedControl';
 
@@ -55,53 +55,49 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     );
   };
 
-  const [cards, setCards] = useState<Flashcard[]>(() => {
-    let rawCards = (kit.flashcards && Array.isArray(kit.flashcards) && kit.flashcards.length > 0)
-      ? kit.flashcards
-      : (savedProgress?.cards && savedProgress.cards.length > 0 ? savedProgress.cards : []);
-
-    // Si el kit no tiene flashcards pregeneradas, derivar automáticamente del banco de preguntas y pares del kit
-    if (rawCards.length === 0 && kit.questions && kit.questions.length > 0) {
-      const extracted: Flashcard[] = [];
-      const seen = new Set<string>();
-
-      filterCompliantQuestions(kit.questions).forEach(q => {
-        if (q.matchingPairs && Array.isArray(q.matchingPairs)) {
-          q.matchingPairs.forEach(p => {
-            const t = cleanConceptTerm(p.term || '');
-            const d = cleanConceptDefinition(p.definition || '');
-            if (t && d && t.length >= 3 && d.length >= 5 && !seen.has(t.toLowerCase())) {
-              seen.add(t.toLowerCase());
-              extracted.push({
-                id: `card-auto-${extracted.length}-${Math.random().toString(36).substring(2, 6)}`,
-                term: t,
-                definition: d,
-                mastery: 'to-learn',
-                type: 'concept',
-              });
-            }
-          });
-        }
-        if (q.topic && q.explanation && !seen.has(q.topic.toLowerCase()) && q.topic.length >= 3 && q.topic.length <= 45) {
-          const t = cleanConceptTerm(q.topic);
-          const d = cleanConceptDefinition(q.explanation);
-          if (t && d && d.length >= 15) {
+  const extractTemporaryFallbackCards = useCallback((sourceKit: StudyKit): Flashcard[] => {
+    if (!sourceKit.questions || sourceKit.questions.length === 0) return [];
+    const extracted: Flashcard[] = [];
+    const seen = new Set<string>();
+    filterCompliantQuestions(sourceKit.questions).forEach(q => {
+      if (q.matchingPairs && Array.isArray(q.matchingPairs)) {
+        q.matchingPairs.forEach(p => {
+          const t = cleanConceptTerm(p.term || '');
+          const d = cleanConceptDefinition(p.definition || '');
+          if (t && d && t.length >= 3 && d.length >= 5 && !seen.has(t.toLowerCase())) {
             seen.add(t.toLowerCase());
             extracted.push({
-              id: `card-auto-${extracted.length}-${Math.random().toString(36).substring(2, 6)}`,
+              id: `card-tmp-${extracted.length}-${Math.random().toString(36).substring(2, 6)}`,
               term: t,
               definition: d,
               mastery: 'to-learn',
               type: 'concept',
             });
           }
-        }
-      });
-
-      if (extracted.length > 0) {
-        rawCards = extracted.slice(0, 27);
+        });
       }
-    }
+      if (q.topic && q.explanation && !seen.has(q.topic.toLowerCase()) && q.topic.length >= 3 && q.topic.length <= 45) {
+        const t = cleanConceptTerm(q.topic);
+        const d = cleanConceptDefinition(q.explanation);
+        if (t && d && d.length >= 15) {
+          seen.add(t.toLowerCase());
+          extracted.push({
+            id: `card-tmp-${extracted.length}-${Math.random().toString(36).substring(2, 6)}`,
+            term: t,
+            definition: d,
+            mastery: 'to-learn',
+            type: 'concept',
+          });
+        }
+      }
+    });
+    return extracted.slice(0, 16);
+  }, []);
+
+  const [cards, setCards] = useState<Flashcard[]>(() => {
+    const rawCards = (kit.flashcards && Array.isArray(kit.flashcards) && kit.flashcards.length > 0)
+      ? kit.flashcards
+      : (savedProgress?.cards && savedProgress.cards.length > 0 ? savedProgress.cards : []);
 
     const map = savedProgress?.masteryMap;
     return rawCards.map(c => ({
@@ -112,7 +108,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     }));
   });
 
-  const [archivedCards] = useState<Flashcard[]>(() => {
+  const [archivedCards, setArchivedCards] = useState<Flashcard[]>(() => {
     if (savedProgress?.archivedCards && savedProgress.archivedCards.length > 0) {
       return savedProgress.archivedCards;
     }
@@ -128,7 +124,11 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
   // AI Generation states
   const [isGeneratingMore, setIsGeneratingMore] = useState(false);
+  const [isGeneratingInitialDeck, setIsGeneratingInitialDeck] = useState(false);
+  const [isUsingTemporaryFallback, setIsUsingTemporaryFallback] = useState(false);
   const [statusNotification, setStatusNotification] = useState<string | null>(null);
+  const isTemporaryFallbackCardsRef = useRef<boolean>(false);
+  const initialGenAttemptedKitIdRef = useRef<string | null>(null);
 
   const masteryMapRef = useRef<Record<string, 'to-learn' | 'known' | 'mastered'>>(
     savedProgress?.masteryMap ? { ...savedProgress.masteryMap } : {}
@@ -152,6 +152,9 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
   // Sync helper
   const persistChanges = useCallback((nextCards: Flashcard[], nextArchived: Flashcard[] = archivedCards) => {
+    if (isTemporaryFallbackCardsRef.current) {
+      return;
+    }
     const map: Record<string, 'to-learn' | 'known' | 'mastered'> = { ...masteryMapRef.current };
     nextCards.forEach(c => {
       if (c.id) map[c.id] = c.mastery || 'to-learn';
@@ -180,12 +183,80 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     googleDriveService.flushAllPendingSyncs(userId || undefined);
   }, [archivedCards, kit.id, userId]);
 
-  // 1. Auto-persistencia en primer montaje si el kit no tenía flashcards y fueron auto-extraídas
-  useEffect(() => {
-    if ((!kit.flashcards || kit.flashcards.length === 0) && cards.length > 0) {
-      persistChanges(cards);
+  const generateInitialAIDeck = useCallback(async (forceRetry: boolean = false) => {
+    const activeKit = kitRef.current;
+    if (!forceRetry && initialGenAttemptedKitIdRef.current === activeKit.id) return;
+    initialGenAttemptedKitIdRef.current = activeKit.id;
+    const reqKitId = activeKit.id;
+    setIsGeneratingInitialDeck(true);
+    try {
+      const generated = await generateAIFlashcards(
+        activeKit.sourceText || activeKit.description || '',
+        activeKit.title,
+        activeKit.category
+      );
+      if (kitRef.current.id !== reqKitId) return;
+      if (generated.length > 0) {
+        const cleaned = generated.map(c => ({
+          ...c,
+          term: getCardTerm(c),
+          definition: cleanConceptDefinition(getCardDef(c)),
+          mastery: getCardMastery(c, masteryMapRef.current),
+        }));
+        isTemporaryFallbackCardsRef.current = false;
+        setIsUsingTemporaryFallback(false);
+        setCards(cleaned);
+        persistChanges(cleaned);
+        showNotification(`Se generaron ${cleaned.length} flashcards con IA.`);
+      } else {
+        const tempCards = extractTemporaryFallbackCards(activeKit);
+        if (tempCards.length > 0) {
+          isTemporaryFallbackCardsRef.current = true;
+          setIsUsingTemporaryFallback(true);
+          setCards(tempCards);
+        }
+      }
+    } catch {
+      if (kitRef.current.id !== reqKitId) return;
+      const tempCards = extractTemporaryFallbackCards(activeKit);
+      if (tempCards.length > 0) {
+        isTemporaryFallbackCardsRef.current = true;
+        setIsUsingTemporaryFallback(true);
+        setCards(tempCards);
+      }
+    } finally {
+      if (kitRef.current.id === reqKitId) {
+        setIsGeneratingInitialDeck(false);
+      }
     }
-  }, []);
+  }, [extractTemporaryFallbackCards, persistChanges]);
+
+  // 0. Resincronización limpia al cambiar de kit
+  useEffect(() => {
+    const progress = authService.getFlashcardProgress(userId, kit.id);
+    masteryMapRef.current = progress?.masteryMap ? { ...progress.masteryMap } : {};
+    const rawCards = (kit.flashcards && Array.isArray(kit.flashcards) && kit.flashcards.length > 0)
+      ? kit.flashcards
+      : (progress?.cards && progress.cards.length > 0 ? progress.cards : []);
+    const hydrated = rawCards.map(c => ({
+      ...c,
+      term: getCardTerm(c),
+      definition: cleanConceptDefinition(getCardDef(c)),
+      mastery: getCardMastery(c, masteryMapRef.current),
+    }));
+    isTemporaryFallbackCardsRef.current = false;
+    setIsUsingTemporaryFallback(false);
+    setActiveGame(null);
+    setCards(hydrated);
+    setArchivedCards(
+      progress?.archivedCards && progress.archivedCards.length > 0
+        ? progress.archivedCards
+        : (kit.archivedFlashcards && Array.isArray(kit.archivedFlashcards) ? kit.archivedFlashcards : [])
+    );
+    if (hydrated.length === 0) {
+      void generateInitialAIDeck(false);
+    }
+  }, [kit.id, userId]);
 
   // 2. Hidratación asíncrona desde IndexedDB si LocalStorage aún no la tenía
   useEffect(() => {
@@ -232,6 +303,11 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
   // Handle Add Card from List View
   const handleAddCard = (term: string, definition: string) => {
+    const wasTemp = isTemporaryFallbackCardsRef.current;
+    if (wasTemp) {
+      isTemporaryFallbackCardsRef.current = false;
+      setIsUsingTemporaryFallback(false);
+    }
     const newCard: Flashcard = {
       id: `card-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       term: cleanConceptTerm(term),
@@ -240,7 +316,8 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
       type: 'concept',
     };
 
-    const nextCards = [newCard, ...cards];
+    const baseCards = wasTemp ? [] : cards;
+    const nextCards = [newCard, ...baseCards];
     setCards(nextCards);
     persistChanges(nextCards);
     showNotification(`Se agregó "${newCard.term}" al mazo.`);
@@ -327,12 +404,17 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
       );
 
       if (additional.length > 0) {
+        const wasTemp = isTemporaryFallbackCardsRef.current;
+        if (wasTemp) {
+          isTemporaryFallbackCardsRef.current = false;
+          setIsUsingTemporaryFallback(false);
+        }
         const cleaned = additional.map(c => ({
           ...c,
           term: cleanConceptTerm(getCardTerm(c)),
           definition: cleanConceptDefinition(getCardDef(c)),
         }));
-        const nextCards = [...cards, ...cleaned];
+        const nextCards = wasTemp ? cleaned : [...cards, ...cleaned];
         setCards(nextCards);
         persistChanges(nextCards);
         showNotification(`¡Éxito! Se añadieron ${cleaned.length} flashcards generadas con IA.`);
@@ -387,6 +469,8 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
       return (
         <GuessTheTermGame
           flashcards={cards}
+          category={kit.category}
+          kitTitle={kit.title}
           onBack={() => setActiveGame(null)}
           onGameComplete={handleGameVictory}
         />
@@ -450,6 +534,26 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Aviso de generación inicial con IA o fallback temporal */}
+      {isGeneratingInitialDeck && (
+        <div className="mb-3 px-4 py-2.5 rounded-2xl border border-white/[0.1] bg-white/[0.04] text-xs flex items-center gap-2">
+          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span>Generando mazo inicial de flashcards con IA (sin recortar fórmulas)...</span>
+        </div>
+      )}
+      {isUsingTemporaryFallback && !isGeneratingInitialDeck && (
+        <div className="mb-3 px-4 py-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs flex items-center justify-between gap-3">
+          <span>Vista temporal mientras la IA recupera cuota. Este borrador no sobrescribirá tu mazo guardado.</span>
+          <button
+            type="button"
+            onClick={() => void generateInitialAIDeck(true)}
+            className="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 font-semibold whitespace-nowrap cursor-pointer"
+          >
+            Reintentar con IA
+          </button>
+        </div>
+      )}
 
       {/* Floating Status Notification */}
       {statusNotification && (
