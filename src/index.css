@@ -132,6 +132,19 @@ body {
 .safe-area-pt {
   padding-top: max(0.5rem, env(safe-area-inset-top, 0px));
 }
+.safe-area-header-pt {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+@media all and (display-mode: standalone) {
+  .safe-area-header-pt {
+    padding-top: max(env(safe-area-inset-top, 0px), 28px);
+  }
+}
+html.pwa-standalone .safe-area-header-pt {
+  padding-top: max(env(safe-area-inset-top, 0px), 28px);
+}
 .safe-area-mb {
   margin-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
 }

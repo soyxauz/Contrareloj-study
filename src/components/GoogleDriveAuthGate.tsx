@@ -239,7 +239,7 @@ export const GoogleDriveAuthGate: React.FC<GoogleDriveAuthGateProps> = ({
       </div>
 
       {/* Cabecera semántica pública con enlaces reales */}
-      <header className={`relative z-10 w-full border-b backdrop-blur-xl ${chromeBarClass}`}>
+      <header className={`sticky top-0 z-20 w-full border-b backdrop-blur-xl safe-area-header-pt ${chromeBarClass}`}>
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
           <a
             href="/"

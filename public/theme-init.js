@@ -8,6 +8,12 @@
     document.documentElement.setAttribute('data-theme', savedTheme);
     document.documentElement.classList.remove('dark', 'light', 'kitty');
     document.documentElement.classList.add(savedTheme);
+    var isStandalone =
+      (typeof window !== 'undefined' && window.navigator && window.navigator.standalone === true) ||
+      (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+    if (isStandalone) {
+      document.documentElement.classList.add('pwa-standalone');
+    }
   } catch (e) {
     document.documentElement.setAttribute('data-theme', 'dark');
     document.documentElement.classList.add('dark');
@@ -57,6 +63,11 @@
 
     var statusMeta = document.querySelector("meta[name='apple-mobile-web-app-status-bar-style']");
     if (statusMeta) statusMeta.setAttribute('content', targetStatusBar);
+
+    var themeColorMeta = document.querySelector("meta[name='theme-color']");
+    if (themeColorMeta) {
+      themeColorMeta.setAttribute('content', isKitty ? '#fff0f5' : savedTheme === 'light' ? '#fbf8f6' : '#0d090d');
+    }
   }
 
   applyIconsAndMeta();

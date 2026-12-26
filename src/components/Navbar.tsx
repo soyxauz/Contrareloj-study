@@ -106,11 +106,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   const navTabsDragScroll = useDragScroll<HTMLElement>();
 
   return (
-    <header className="sticky top-0 z-50 w-full max-w-full overflow-hidden bg-thea-surface/95 border-b border-thea-border/60 shadow-sm backdrop-blur-md thea-glass-chrome">
+    <header className="sticky top-0 z-50 w-full max-w-full overflow-hidden bg-thea-surface/95 border-b border-thea-border/60 shadow-sm backdrop-blur-md thea-glass-chrome safe-area-header-pt">
       {/* Top Brand & Status Bar */}
-      <div className="w-full max-w-[1680px] mx-auto px-2.5 sm:px-6 lg:px-8 xl:px-10 h-14 flex items-center justify-between gap-1.5 sm:gap-4 min-w-0">
+      <div className="w-full max-w-[1680px] mx-auto px-2.5 sm:px-4 lg:px-6 xl:px-10 h-14 flex items-center justify-between gap-2 xl:gap-4 min-w-0">
         {/* Left Side: Logo & Minimal Wordmark + 3-Button Theme Switcher */}
-        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
           <button
             type="button"
             onClick={() => onSelectMode('home')}
@@ -144,7 +144,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 className="col-start-1 row-start-1 invisible pointer-events-none select-none flex items-center"
               >
                 <span className="text-sm sm:text-base font-semibold tracking-tight">ContraReloj</span>
-                <span className="hidden sm:inline ml-1 text-xs font-normal">Study</span>
+                <span className="hidden lg:inline ml-1 text-xs font-normal">Study</span>
               </span>
               <span className="col-start-1 row-start-1 flex items-center">
                 <span className={`text-sm sm:text-base font-semibold tracking-tight ${
@@ -152,7 +152,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 }`}>
                   {theme === 'kitty' ? 'Kitty' : 'ContraReloj'}
                 </span>
-                <span className={`hidden sm:inline ml-1 text-xs font-normal ${
+                <span className={`hidden lg:inline ml-1 text-xs font-normal ${
                   theme === 'kitty' ? 'text-pink-600 font-medium' : theme === 'light' ? 'text-slate-500' : 'text-slate-400'
                 }`}>Study</span>
               </span>
@@ -164,14 +164,14 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
 
         {/* Right Badges & Controls */}
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 lg:gap-2 shrink-0">
           {/* Navigation Actions */}
           <div className="hidden md:flex items-center gap-1.5">
             {/* Create Kit Button */}
             <button
               onClick={() => onSelectMode('create')}
               title="Crear nuevo Study Kit"
-              className={`active-press flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition-[transform,filter,background-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
+              className={`active-press flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-[transform,filter,background-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
                 theme === 'kitty'
                   ? currentMode === 'create'
                     ? 'bg-pink-600 text-white border-pink-600 shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_2px_10px_rgba(236,72,153,0.35)]'
@@ -181,8 +181,9 @@ export const Navbar: React.FC<NavbarProps> = ({
                   : 'bg-gradient-to-b from-[#e11d48] to-[#be123c] text-white border-[#be123c]/20 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_10px_rgba(190,18,60,0.30)] hover:brightness-110'
               }`}
             >
-              <Plus className="w-3.5 h-3.5 stroke-[2.25]" />
-              <span>Crear Kit</span>
+              <Plus className="w-3.5 h-3.5 stroke-[2.25] shrink-0" />
+              <span>Crear</span>
+              <span className="hidden lg:inline">Kit</span>
             </button>
 
             {/* Home Button */}
@@ -206,7 +207,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
 
           {/* Subtle Divider */}
-          <div className={`hidden md:block h-4 w-px mx-1 ${theme === 'dark' ? 'bg-white/[0.08]' : theme === 'kitty' ? 'bg-pink-200/80' : 'bg-[#eae3df]'}`} />
+          <div className={`hidden lg:block h-4 w-px mx-1 ${theme === 'dark' ? 'bg-white/[0.08]' : theme === 'kitty' ? 'bg-pink-200/80' : 'bg-[#eae3df]'}`} />
 
           {/* Streak Indicator */}
           <div
@@ -262,7 +263,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 }`}
               />
             )}
-            <span className="hidden sm:inline">
+            <span className="hidden lg:inline whitespace-nowrap">
               {driveState.status === 'syncing'
                 ? 'Sincronizando'
                 : driveState.status === 'needs_reauth'
@@ -292,7 +293,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           <button
             onClick={onOpenAISettings}
             title="Configuración de IA (Ollama Cloud / API)"
-            className={`active-press hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+            className={`active-press hidden md:flex items-center gap-1.5 px-2 lg:px-2.5 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
               theme === 'dark'
                 ? 'bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-slate-300 hover:text-white'
                 : theme === 'kitty'
@@ -300,8 +301,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 : 'thea-glass-pill thea-glass-pill-hover text-slate-800'
             }`}
           >
-            <Bot className={`w-3.5 h-3.5 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-500'}`} />
-            <span>IA Engine</span>
+            <Bot className={`w-3.5 h-3.5 shrink-0 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-500'}`} />
+            <span className="hidden lg:inline">IA Engine</span>
             <span
               className={`w-1.5 h-1.5 rounded-full shadow-sm transition-colors duration-150 ${
                 aiConfigured ? 'bg-emerald-500' : 'bg-amber-400'
@@ -310,13 +311,13 @@ export const Navbar: React.FC<NavbarProps> = ({
           </button>
 
           {/* User Profile */}
-          <div className="hidden md:flex items-center gap-1.5 ml-1">
-            <div className={`h-4 w-px mr-1 ${theme === 'dark' ? 'bg-white/[0.08]' : 'bg-slate-200'}`} />
+          <div className="hidden md:flex items-center gap-1.5 ml-0.5 lg:ml-1">
+            <div className={`hidden lg:block h-4 w-px mr-1 ${theme === 'dark' ? 'bg-white/[0.08]' : 'bg-slate-200'}`} />
             {currentUser ? (
               <div className="flex items-center gap-1">
                 <div
                   title={`Conectado como @${currentUser.username}`}
-                  className={`flex items-center gap-2 px-2 py-1 rounded-lg border text-xs font-medium ${
+                  className={`flex items-center gap-2 px-1.5 lg:px-2 py-1 rounded-lg border text-xs font-medium ${
                     theme === 'dark'
                       ? 'bg-white/[0.04] border-white/[0.08] text-slate-300'
                       : theme === 'kitty'
@@ -333,7 +334,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   }`}>
                     {currentUser.displayName.charAt(0).toUpperCase()}
                   </div>
-                  <span className="hidden md:inline max-w-[90px] truncate">{currentUser.displayName}</span>
+                  <span className="hidden lg:inline max-w-[78px] xl:max-w-[110px] truncate">{currentUser.displayName}</span>
                 </div>
                 <button
                   type="button"
