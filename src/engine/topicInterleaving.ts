@@ -113,14 +113,16 @@ export function deriveGranularSubtopic(q: Question, kitTitle?: string): string {
   const normKit = normalizeTopicKey(kitTitle);
   const normTopic = normalizeTopicKey(rawTopic);
 
-  // Comprobar coincidencia léxica entre el tema y el título global del kit
+  // Comprobar coincidencia léxica: solo considerar redundante si el 100% de las palabras
+  // de `rawTopic` ya están contenidas en el título del kit (no borra subtemas diferenciadores
+  // como "Primer Teorema Fundamental" dentro de "Teorema fundamental del cálculo").
   let isKitTitleSubset = false;
   if (normKit && normTopic) {
     const kitWords = new Set(normKit.split(/\s+/).filter(w => w.length > 2));
     const topicWords = normTopic.split(/\s+/).filter(w => w.length > 2);
-    if (topicWords.length > 0) {
+    if (topicWords.length > 0 && topicWords.length <= kitWords.size) {
       const matchCount = topicWords.filter(w => kitWords.has(w)).length;
-      if (matchCount / topicWords.length >= 0.5) {
+      if (matchCount === topicWords.length) {
         isKitTitleSubset = true;
       }
     }
@@ -135,7 +137,7 @@ export function deriveGranularSubtopic(q: Question, kitTitle?: string): string {
     normTopic === 'fundamentos';
 
   if (!isGeneric && rawTopic.length >= 4) {
-    // Si viene con formato "Tema: Subtema" o "2.3 Subtema", limpiar prefijos numéricos y viñetas
+    // Si viene con formato "2.3 Subtema", limpiar prefijos numéricos y viñetas
     const cleaned = rawTopic.replace(/^\d+(\.\d+)*\s*[-–—:]*\s*/, '').replace(/^[•●▪\s*-]+/, '').replace(/[•●▪]/g, '').trim();
     if (cleaned.length >= 4) {
       return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
@@ -143,43 +145,32 @@ export function deriveGranularSubtopic(q: Question, kitTitle?: string): string {
     return rawTopic;
   }
 
-  // Si es genérico, clasificar mediante patrones académicos en el enunciado:
-  const fullText = `${q.question || ''} ${q.explanation || ''}`.toLowerCase();
-
-  if (/fisiopatol|patogen|hipergluc|resistencia\s+a\s+la\s+insulina|secrecion\s+pancreatica|celulas\s+beta/.test(fullText)) {
-    return 'Fisiopatología & Patogénesis';
-  }
-  if (/metformin|biguanid|ampk|gluconeogenesis|lactica/.test(fullText)) {
-    return 'Farmacología: Metformina (Biguanidas)';
-  }
-  if (/sulfonilurea|glibenclamid|glimepirid|glinida|sur-1|secretagogo/.test(fullText)) {
-    return 'Farmacología: Secretagogos de Insulina';
-  }
-  if (/sglt-2|sglt2|glucosuria|empagliflozina|dapagliflozina/.test(fullText)) {
-    return 'Farmacología: Inhibidores SGLT-2';
-  }
-  if (/glp-1|glp1|incretin|liraglutida|semaglutida|dpp-4|dpp4/.test(fullText)) {
-    return 'Farmacología: Vía de Incretinas';
-  }
-  if (/prevencion|factores\s+de\s+riesgo|sedentarismo|obesidad|estilo\s+de\s+vida|dieta/.test(fullText)) {
-    return 'Prevención & Factores de Riesgo';
-  }
-  if (/diagnostico|criterios|hba1c|hemoglobina\s+glicosilada|curva\s+de\s+tolerancia|glucosa\s+en\s+ayunas/.test(fullText)) {
-    return 'Criterios Diagnósticos & Laboratorio';
-  }
-  if (/complicacion|retinopat|nefropat|neuropat|pie\s+diabetico|microangiopat|macroangiopat/.test(fullText)) {
-    return 'Complicaciones Crónicas';
-  }
-  if (/cetoacidosis|estado\s+hiperosmolar|crisis\s+hiperglucemica/.test(fullText)) {
-    return 'Complicaciones Agudas';
+  // Fallback disciplinar neutral: usar consulta temática si aporta señal distinta al título
+  const overviewQuery = (q.googleOverview?.query || '').trim();
+  const normOverview = normalizeTopicKey(overviewQuery);
+  if (
+    overviewQuery.length >= 4 &&
+    overviewQuery.length <= 48 &&
+    normOverview &&
+    normOverview !== normKit &&
+    !/^(?:general|conceptos clave|conceptos fundamentales|fundamentos)$/.test(normOverview)
+  ) {
+    return overviewQuery.charAt(0).toUpperCase() + overviewQuery.slice(1);
   }
 
-  // Si ningún patrón predefinido coincide, inferir a partir de los tokens nucleares del enunciado
-  const stemTokens = Array.from(extractQuestionStemTokens(q, kitTitle));
+  const IMPERATIVE_NOISE = new Set([
+    'calcula', 'calcular', 'resuelve', 'resolver', 'determina', 'determinar', 'halla', 'hallar',
+    'deriva', 'derivar', 'integra', 'integrar', 'simplifica', 'evalua', 'factoriza', 'encuentra',
+    'demuestra', 'convierte', 'balancea', 'identifica', 'selecciona', 'indica', 'senala', 'elige',
+    'cual', 'cuales', 'valor', 'donde', 'resultado', 'siguiente', 'siguientes', 'enunciado',
+  ]);
+  const stemTokens = Array.from(extractQuestionStemTokens(q, kitTitle)).filter(
+    tok => tok.length >= 4 && !IMPERATIVE_NOISE.has(tok)
+  );
   if (stemTokens.length >= 2) {
     const w1 = stemTokens[0].charAt(0).toUpperCase() + stemTokens[0].slice(1);
     const w2 = stemTokens[1].charAt(0).toUpperCase() + stemTokens[1].slice(1);
-    return `${w1} & ${w2}`;
+    return `${w1} · ${w2}`;
   } else if (stemTokens.length === 1) {
     return stemTokens[0].charAt(0).toUpperCase() + stemTokens[0].slice(1);
   }

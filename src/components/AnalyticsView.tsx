@@ -518,7 +518,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       >
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs sm:text-sm">
                           <div className="flex items-center gap-2">
-                            <span className="font-bold text-slate-100">{item.topic}</span>
+                            <span className="font-bold text-slate-100">
+                              <FormattedText text={item.topic} inlineOnly={true} />
+                            </span>
                             {/* Badges de estado */}
                             {isUnstarted && (
                               <span className="text-[10px] px-2 py-0.5 rounded-md bg-thea-surfaceLight text-slate-400 font-medium border border-thea-border">

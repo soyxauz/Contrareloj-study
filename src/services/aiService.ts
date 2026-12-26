@@ -36,6 +36,7 @@ import {
   evaluateMathEquivalence,
   hasBlankPlaceholderOutsideMath,
   splitTemplateByBlanksOutsideMath,
+  fillTemplateBlanksOutsideMath,
 } from '../utils/mathDomainDetector';
 import {
   computePodcastLengthPlan,
@@ -3441,11 +3442,11 @@ function escapeBareLatexInJsonStrings(input: string): string {
       return !/^[0-9a-fA-F]{4}$/.test(s.slice(slashIdx + 2, slashIdx + 6));
     }
     const tail = s.slice(slashIdx + 2);
-    if (next === 'f') return /^(?:rac\b|orall\b|lat\b|rown\b|box\b)/.test(tail);
-    if (next === 't') return /^(?:heta\b|imes\b|ext(?:bf|it|rm|sf|tt)?\b|frac\b|au\b|an(?:h)?\b|ilde\b|o(?![a-zA-Z])|op\b|riangle|herefore\b|iny\b)/.test(tail);
-    if (next === 'b') return /^(?:eta\b|inom\b|ar\b|egin\b|ig(?:l|r|g|gl|gr)?\b|m\b|mod\b|ot\b|ullet\b|oldsymbol\b|f\b|oxed\b)/.test(tail);
-    if (next === 'r') return /^(?:ho\b|ight(?:arrow)?\b|m\b|angle\b|ceil\b|floor\b|e(?![a-zA-Z]))/.test(tail);
-    if (next === 'n') return /^(?:eq\b|abla\b|eg\b|atural\b|warrow\b|earrow\b|less\b|gtr\b|sim\b|mid\b|ot\b|u\b|exists\b)/.test(tail);
+    if (next === 'f') return /^(?:rac|orall|lat|rown|box)(?![a-zA-Z])/.test(tail);
+    if (next === 't') return /^(?:heta|imes|ext(?:bf|it|rm|sf|tt)?|frac|au|an(?:h)?|ilde|o|op|riangle(?:left|right|q)?|herefore|iny|wohead(?:rightarrow|leftarrow)?)(?![a-zA-Z])/.test(tail);
+    if (next === 'b') return /^(?:eta|inom|ar|egin|ig(?:l|r|g|gl|gr|m)?|m|mod|ot|ullet|oldsymbol|f|oxed|ackslash|igg?)(?![a-zA-Z])/.test(tail);
+    if (next === 'r') return /^(?:ho|ight(?:arrow|arrowtail|leftharpoons|squigarrow|harpoonup|harpoondown)?|m|angle|ceil|floor|Vert|vert|times|isingdotseq|e)(?![a-zA-Z])/.test(tail);
+    if (next === 'n') return /^(?:eq|abla|eg|atural|warrow|earrow|less|gtr|sim|mid|ot(?:in)?|orm|u|i|exists|ewcommand|subseteq|supseteq|leqslant|geqslant|parallel)(?![a-zA-Z])/.test(tail);
     return true;
   };
 
@@ -3943,8 +3944,8 @@ export function parseCorrectIndices(
 }
 
 /**
- * Distribuye aleatoriamente las opciones de respuesta para que cada posición (0, 1, 2, 3)
- * tenga exactamente una probabilidad idéntica del 25% de albergar la respuesta correcta.
+ * Distribuye aleatoriamente las opciones reales de respuesta para que cada posición (0..N-1)
+ * tenga exactamente probabilidad uniforme 1/N de albergar la respuesta correcta, sin inyectar relleno.
  */
 export function shuffleOptionsWithEqualProbability(
   options: string[],
@@ -3956,31 +3957,26 @@ export function shuffleOptionsWithEqualProbability(
   if (rawCorrectIndex < 0 || rawCorrectIndex >= options.length) {
     return { options: [...options], correctIndex: -1 };
   }
-  const cleanOptions = [...options];
-  while (cleanOptions.length < 4) {
-    cleanOptions.push(`Alternativa adicional ${cleanOptions.length + 1}`);
-  }
+  const cleanOptions = options.map(o => String(o ?? ''));
+  const n = cleanOptions.length;
+  const correctText = cleanOptions[rawCorrectIndex];
+  const distractors = cleanOptions.filter((_, idx) => idx !== rawCorrectIndex);
 
-  const validCorrectIdx = rawCorrectIndex;
-  const correctText = cleanOptions[validCorrectIdx];
-  const distractors = cleanOptions.filter((_, idx) => idx !== validCorrectIdx);
-
-  // Mezclar distractores aleatoriamente
+  // Mezclar distractores reales con Fisher-Yates
   for (let i = distractors.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [distractors[i], distractors[j]] = [distractors[j], distractors[i]];
   }
 
-  // Asignar slot con distribución uniforme matemática (25% cada posición: 0, 1, 2, 3)
-  const targetSlot = Math.floor(Math.random() * 4);
-  const shuffled: string[] = new Array(4);
+  // Asignar slot con distribución uniforme exacta (1/N cada posición real)
+  const targetSlot = Math.floor(Math.random() * n);
+  const shuffled: string[] = new Array(n);
   shuffled[targetSlot] = correctText;
 
   let dIdx = 0;
-  for (let slot = 0; slot < 4; slot++) {
+  for (let slot = 0; slot < n; slot++) {
     if (slot !== targetSlot) {
-      shuffled[slot] = distractors[dIdx] || `Alternativa ${slot + 1}`;
-      dIdx++;
+      shuffled[slot] = distractors[dIdx++];
     }
   }
 
@@ -5268,10 +5264,7 @@ function buildFormatAwareAnswerSummary(params: {
     return matchingPairs.map(pair => `${pair.term}: ${pair.definition}`).join(' | ');
   }
   if (qType === 'drag-drop' && Array.isArray(blanksCorrect) && blanksCorrect.length > 0) {
-    let sentence = templateSentence || '';
-    blanksCorrect.forEach((b, i) => {
-      sentence = sentence.replace(new RegExp(`\\{${i}\\}`, 'g'), b);
-    });
+    const sentence = fillTemplateBlanksOutsideMath(templateSentence || '', blanksCorrect);
     return sentence || blanksCorrect.join(', ');
   }
   if (qType === 'multi-select' && Array.isArray(correctIndices) && correctIndices.length > 0) {
@@ -5370,8 +5363,9 @@ function bindQuestionRagMetadata(q: Question, chunks?: DocumentChunk[]): Questio
   };
 }
 
-const STRICT_LOGIC_AND_MATH_DIRECTIVE = `PROHIBICIÓN ABSOLUTA DE TAUTOLOGÍAS Y RIGOR MATEMÁTICO ESTRICTO:
+const STRICT_LOGIC_AND_MATH_DIRECTIVE = `PROHIBICIÓN ABSOLUTA DE TAUTOLOGÍAS, OPCIONES POSICIONALES Y RIGOR MATEMÁTICO ESTRICTO:
 - CERO TAUTOLOGÍAS CIRCULARES: Jamás redactes afirmaciones de Verdadero/Falso, opciones ni pares donde el predicado repita las palabras del sujeto (PROHIBIDO: "El patrón radiológico de la tuberculosis miliar se describe como un patrón radiológico miliar"). Exige siempre atributos concretos verificables (ej. micronódulos difusos de 1 a 2 mm), mecanismos fisiopatológicos, dosis o criterios exactos.
+- CERO OPCIONES POSICIONALES O ASIMETRIA DELATORA: PROHIBIDO usar "Todas las anteriores", "Ninguna de las anteriores", "Ambas son correctas" o "A y B son correctas". En opción múltiple, las 4 alternativas deben tener longitud equilibrada (±25%) y tono técnico homogéneo (jamás hagas la correcta un párrafo largo junto a distractores de 2 palabras).
 - CÁLCULOS CLÍNICOS VERIFICADOS Y SIN VALORES EN LA FRONTERA: Cuando formules un caso con valores de laboratorio, cocientes o fórmulas (p. ej. Criterios de Light, FEV1/FVC, anion gap, SAAG, TFG, dosis), calcula internamente el cociente o diferencia ANTES de redactar la pregunta y sus opciones. Queda TERMINANTEMENTE PROHIBIDO elegir valores límite ambiguos cerca de ±0.03 del umbral (NUNCA uses 3.5/7.0 = 0.50 exacto ni 150/250 = 0.60 exacto en Light; usa márgenes inequívocos como 2.1/7.0 = 0.30 para trasudado o 4.5/6.5 = 0.69 para exudado) y verifica que toda comparación ("menor a", "mayor a") concuerde exactamente con tus números.`;
 
 const SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE = `REGLA INQUEBRANTABLE DE FIDELIDAD DOCUMENTAL Y VERIFICACIÓN DE POLARIDAD:
@@ -5421,10 +5415,10 @@ function normalizeAuditedRepairItem(
     ? 'short-answer'
     : 'multiple-choice';
 
-  const rawOptions = extractRepairOptions(p);
+  const rawOptions = extractRepairOptions(p).map(o => repairJsonMangledLatex(o));
   const optionsArray = qType === 'true-false'
     ? ['Verdadero', 'Falso']
-    : rawOptions.length >= 2
+    : rawOptions.length >= 3
     ? rawOptions
     : Array.isArray(orig.options)
     ? orig.options
@@ -5432,39 +5426,47 @@ function normalizeAuditedRepairItem(
 
   let finalOptions = optionsArray;
   let finalCorrectIndex = parseCorrectIndex(p?.respuesta_correcta ?? p?.indice_correcto, optionsArray, qType);
-  if (qType === 'multiple-choice' && optionsArray.length >= 2) {
+  if (qType === 'multiple-choice' && optionsArray.length >= 3) {
     const balanced = shuffleOptionsWithEqualProbability(optionsArray, finalCorrectIndex);
     finalOptions = balanced.options;
     finalCorrectIndex = balanced.correctIndex;
   }
 
-  const rawStem = stripMetaDocumentReferences(String(p?.pregunta || orig.question || '').trim());
-  const contexto = stripMetaDocumentReferences(String(p?.contexto_o_enunciado || '').trim());
+  const rawStem = stripMetaDocumentReferences(repairJsonMangledLatex(String(p?.pregunta || orig.question || '')).trim());
+  const contexto = stripMetaDocumentReferences(repairJsonMangledLatex(String(p?.contexto_o_enunciado || '')).trim());
   const fullQuestion = qType === 'true-false'
     ? `"${rawStem.replace(/^["'“«]+|["'”»]+$/g, '').trim()}"`
     : combineCaseContextAndQuestion(contexto, rawStem, contexto.length > 40);
 
   const matchingPairs = qType === 'matching'
-    ? sanitizeRawMatchingPairs(p?.pares_emparejamiento) || orig.matchingPairs
+    ? (sanitizeRawMatchingPairs(p?.pares_emparejamiento) || orig.matchingPairs)?.map(pair => ({
+        term: repairJsonMangledLatex(pair.term),
+        definition: repairJsonMangledLatex(pair.definition),
+      }))
     : undefined;
   const correctIndices = qType === 'multi-select' && Array.isArray(p?.indices_correctos)
     ? parseCorrectIndices(p.indices_correctos, optionsArray)
     : orig.correctIndices;
 
-  const templateSentence = p?.oracion_plantilla || orig.templateSentence;
+  const templateSentence = p?.oracion_plantilla
+    ? repairJsonMangledLatex(String(p.oracion_plantilla))
+    : orig.templateSentence;
   const blanksCorrect = Array.isArray(p?.huecos_correctos)
-    ? p.huecos_correctos.map((h: any) => String(h).trim())
+    ? p.huecos_correctos.map((h: any) => repairJsonMangledLatex(String(h)).trim())
     : orig.blanksCorrect;
   const wordBank = Array.isArray(p?.banco_palabras)
-    ? p.banco_palabras.map((w: any) => String(w).trim())
+    ? p.banco_palabras.map((w: any) => repairJsonMangledLatex(String(w)).trim())
     : orig.wordBank;
   const orderingItems =
-    sanitizeRawOrderingItems(p?.elementos_ordenados ?? p?.orderingItems ?? p?.pasos_ordenados) || orig.orderingItems;
+    (sanitizeRawOrderingItems(p?.elementos_ordenados ?? p?.orderingItems ?? p?.pasos_ordenados) || orig.orderingItems)
+      ?.map(it => repairJsonMangledLatex(it));
   const orderingHint =
     typeof (p?.pista_orden ?? p?.orderingHint) === 'string' && String(p?.pista_orden ?? p?.orderingHint).trim().length > 0
-      ? String(p?.pista_orden ?? p?.orderingHint).trim()
+      ? repairJsonMangledLatex(String(p?.pista_orden ?? p?.orderingHint).trim())
       : orig.orderingHint;
-  const idealAnswer = String(p?.respuesta_ideal || p?.idealAnswer || (qType === 'multiple-choice' ? finalOptions[finalCorrectIndex] : '') || orig.idealAnswer || '').trim();
+  const idealAnswer = repairJsonMangledLatex(
+    String(p?.respuesta_ideal || p?.idealAnswer || (qType === 'multiple-choice' ? finalOptions[finalCorrectIndex] : '') || orig.idealAnswer || '')
+  ).trim();
 
   const correctAnswerSummary = buildFormatAwareAnswerSummary({
     qType,
@@ -5514,7 +5516,7 @@ function normalizeAuditedRepairItem(
       keyPoints: Array.isArray(p?.puntos_clave) ? p.puntos_clave.map(String) : orig.keyPoints,
       rubric: p?.rubrica ? String(p.rubrica) : orig.rubric,
       acceptableAnswers: Array.isArray(p?.respuestas_aceptables) ? p.respuestas_aceptables.map(String) : orig.acceptableAnswers,
-      explanation: p?.explicacion ? stripMetaDocumentReferences(String(p.explicacion)) : explanation,
+      explanation: p?.explicacion ? repairJsonMangledLatex(stripMetaDocumentReferences(String(p.explicacion))) : explanation,
       googleOverview,
       sourceChunkId: orig.sourceChunkId,
       sourceChunkText: orig.sourceChunkText,
@@ -5594,12 +5596,20 @@ ${JSON.stringify(defectPayload, null, 2)}
 Devuelve exactamente ${defectPayload.length} preguntas corregidas en JSON:`;
 
   try {
+    const auditHasMath = /\$[^$]+\$|\\(?:frac|int|sum|lim|partial|nabla|alpha|beta|gamma|delta|theta|sqrt|mathbb|mathcal)\b/.test(
+      `${sourceText || ''} ${JSON.stringify(defectPayload)}`
+    );
     const rawAuditReply = await queryAICompletion(
       [
         { role: 'system', content: auditSystemPrompt },
         { role: 'user', content: auditUserPrompt },
       ],
-      true
+      true,
+      undefined,
+      {
+        max_tokens: 1400,
+        disableStrictJsonObject: auditHasMath,
+      }
     );
     const parsedAudit = safeParseAIJSON<any>(rawAuditReply);
     if (parsedAudit && Array.isArray(parsedAudit.preguntas) && parsedAudit.preguntas.length > 0) {
@@ -5848,6 +5858,9 @@ ${JSON.stringify(compactItems)}
 Devuelve exactamente ${compactItems.length} evaluaciones en JSON:`;
 
   try {
+    const auditHasMath = /\$[^$]+\$|\\(?:frac|int|sum|lim|partial|nabla|alpha|beta|gamma|delta|theta|sqrt|mathbb|mathcal)\b/.test(
+      `${compactReference} ${JSON.stringify(compactItems)}`
+    );
     const rawAuditReply = await queryAICompletion(
       [
         { role: 'system', content: systemPrompt },
@@ -5857,10 +5870,11 @@ Devuelve exactamente ${compactItems.length} evaluaciones en JSON:`;
       undefined,
       {
         temperature: 0.15,
-        max_tokens: 750,
+        max_tokens: 1400,
         maxRetryWaitMs: 6000,
         preferredRole: 'oral',
         preferHighOutputModel: false,
+        disableStrictJsonObject: auditHasMath,
       }
     );
     const parsedAudit = safeParseAIJSON<any>(rawAuditReply);
@@ -5949,15 +5963,35 @@ const GROUNDING_STOPWORDS = new Set([
   'documento', 'archivo', 'material', 'contenido', 'texto', 'fuente',
 ]);
 
+const SHORT_TECH_EXCLUDED_UPPER = new Set([
+  'NO', 'SI', 'DE', 'LA', 'EL', 'EN', 'AL', 'DEL', 'LOS', 'LAS', 'POR', 'CON', 'SIN', 'MAS', 'QUE', 'UNA', 'UNO',
+  'II', 'III', 'IV', 'VI', 'VII', 'VIII', 'IX', 'XI', 'XII', 'PDF', 'URL', 'HTTP', 'HTTPS', 'HTML', 'JSON',
+]);
+
+const CURATED_SHORT_TECH_LOWER = new Set([
+  'ph', 'atp', 'adn', 'arn', 'ldh', 'fev1', 'fvc', 'epoc', 'vih', 'pib', 'iva', 'imc', 'tas', 'tad',
+  'tfg', 'asa', 'ige', 'igg', 'iga', 'igm', 'nadh', 'fadh', 'ampk', 'glp1', 'dpp4', 'sglt', 'saag',
+  'ion', 'mol', 'ohm', 'volt', 'watt', 'gen', 'eje', 'area', 'masa', 'onda', 'seno', 'raiz', 'tasa', 'flujo',
+]);
+
 function extractGroundingTokens(text: string): Set<string> {
-  const norm = (text || '')
+  const tokens = new Set<string>();
+  const raw = text || '';
+  const acronymMatches = raw.match(/\b(?:pH|HbA1c|[A-Z]{2,4}[0-9]{0,2}|[A-Z][0-9]{1,2})\b/g);
+  if (acronymMatches) {
+    for (const acr of acronymMatches) {
+      if (SHORT_TECH_EXCLUDED_UPPER.has(acr)) continue;
+      const normAcr = acr.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      if (normAcr.length >= 2) tokens.add(normAcr);
+    }
+  }
+  const norm = raw
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9\s]/g, ' ');
-  const tokens = new Set<string>();
   for (const w of norm.split(/\s+/)) {
-    if (w.length >= 5 && !GROUNDING_STOPWORDS.has(w)) {
+    if ((w.length >= 5 && !GROUNDING_STOPWORDS.has(w)) || CURATED_SHORT_TECH_LOWER.has(w)) {
       tokens.add(w);
     }
   }
@@ -6401,7 +6435,7 @@ export function normalizeRawAIQuestionItem(
   } else if (explicitType === 'multiple-choice') {
     if (isTfPairOptions && !isSelectionPrompt) {
       qType = 'true-false';
-    } else if (extractedOpts.filteredOptions.length >= 2) {
+    } else if (extractedOpts.filteredOptions.length >= 3) {
       qType = 'multiple-choice';
     }
   } else if (explicitType === 'image-labeling') {
@@ -6419,7 +6453,7 @@ export function normalizeRawAIQuestionItem(
     else if (Array.isArray(rawMultiIndices) && rawMultiIndices.length > 1 && hasMultipleRealOptions) qType = 'multi-select';
     else if (ctx.allowShortAnswer !== false && hasValidShortAnswer && !hasMultipleRealOptions) qType = 'short-answer';
     else if (isTfPairOptions && !isSelectionPrompt) qType = 'true-false';
-    else if (extractedOpts.filteredOptions.length >= 2) qType = 'multiple-choice';
+    else if (extractedOpts.filteredOptions.length >= 3) qType = 'multiple-choice';
     else if (ctx.scheduledType === 'true-false' && p.respuesta_correcta !== undefined && p.respuesta_correcta !== null) {
       qType = 'true-false';
     }
@@ -6440,7 +6474,7 @@ export function normalizeRawAIQuestionItem(
       ? optsInfo.filteredOptions
       : [];
 
-  if ((qType === 'multiple-choice' && optionsArray.length < 2) || (qType === 'multi-select' && optionsArray.length < 3)) {
+  if ((qType === 'multiple-choice' && optionsArray.length < 3) || (qType === 'multi-select' && optionsArray.length < 3)) {
     return null;
   }
 
@@ -6559,7 +6593,7 @@ export function normalizeRawAIQuestionItem(
 
   let fullQuestion = combineCaseContextAndQuestion(contexto, rawPregunta, isCase);
 
-  // Normalización específica exclusivamente para drag-drop
+  // Normalización específica exclusivamente para drag-drop (paridad estricta 1-a-1, cero distractores inventados)
   if (qType === 'drag-drop') {
     if (!templateSentence && hasBlankPlaceholderOutsideMath(fullQuestion)) {
       templateSentence = fullQuestion;
@@ -6568,30 +6602,32 @@ export function normalizeRawAIQuestionItem(
       const topicLabel = p.concepto_evaluado ? ` sobre **${String(p.concepto_evaluado).trim()}**` : '';
       fullQuestion = `Completa los espacios en blanco${topicLabel} del siguiente enunciado:`;
     }
-    if (templateSentence) {
-      const numSlots = splitTemplateByBlanksOutsideMath(templateSentence).filter(
-        seg => seg.type === 'blank'
-      ).length;
-      if (numSlots > 0) {
-        if (!blanksCorrect || blanksCorrect.length === 0) {
-          if (Array.isArray(p.opciones_multiples) && p.opciones_multiples.length >= numSlots) {
-            blanksCorrect = p.opciones_multiples.slice(0, numSlots).map((x: any) => String(x).trim());
-          }
-        } else if (blanksCorrect.length === 1 && numSlots > 1) {
-          blanksCorrect = Array(numSlots).fill(blanksCorrect[0]);
-        } else if (blanksCorrect.length < numSlots) {
-          while (blanksCorrect.length < numSlots) {
-            blanksCorrect.push(blanksCorrect[blanksCorrect.length - 1]);
-          }
-        }
-      }
+    if (!templateSentence) {
+      return null;
+    }
+    const distinctSlotIndices = Array.from(
+      new Set(
+        splitTemplateByBlanksOutsideMath(templateSentence)
+          .filter((seg): seg is { type: 'blank'; slotIdx: number } => seg.type === 'blank')
+          .map(seg => seg.slotIdx)
+      )
+    )
+      .filter(idx => idx >= 0)
+      .sort((a, b) => a - b);
+
+    const isContiguousSlots =
+      distinctSlotIndices.length > 0 && distinctSlotIndices.every((idx, pos) => idx === pos);
+    if (!isContiguousSlots || !blanksCorrect || blanksCorrect.length !== distinctSlotIndices.length) {
+      return null;
     }
 
-    const initialBank: string[] = Array.isArray(wordBank) ? [...wordBank] : [];
+    const initialBank: string[] = Array.isArray(wordBank)
+      ? wordBank.filter(item => item && !isPlaceholderOption(item))
+      : [];
     const finalWordBank: string[] = [];
 
     const neededCounts = new Map<string, number>();
-    (blanksCorrect || []).forEach(b => {
+    blanksCorrect.forEach(b => {
       if (b) {
         const key = String(b).trim().toLowerCase();
         neededCounts.set(key, (neededCounts.get(key) || 0) + 1);
@@ -6600,29 +6636,40 @@ export function normalizeRawAIQuestionItem(
 
     const initialCounts = new Map<string, number>();
     initialBank.forEach(item => {
-      if (item) {
-        const key = String(item).trim().toLowerCase();
-        initialCounts.set(key, (initialCounts.get(key) || 0) + 1);
-        finalWordBank.push(String(item).trim());
-      }
+      const cleanItem = String(item).trim();
+      const key = cleanItem.toLowerCase();
+      initialCounts.set(key, (initialCounts.get(key) || 0) + 1);
+      finalWordBank.push(cleanItem);
     });
 
     neededCounts.forEach((needed, key) => {
       const current = initialCounts.get(key) || 0;
       if (current < needed) {
-        const originalVal = (blanksCorrect || []).find(b => b && String(b).trim().toLowerCase() === key) || key;
+        const originalVal = blanksCorrect!.find(b => b && String(b).trim().toLowerCase() === key) || key;
         for (let i = 0; i < (needed - current); i++) {
           finalWordBank.push(String(originalVal).trim());
         }
       }
     });
 
-    const distractorsPool = ['ninguno de los anteriores', 'caso especial', 'excepción teórica', 'condición previa'];
-    for (const dist of distractorsPool) {
-      if (finalWordBank.length >= ((blanksCorrect?.length || 2) + 2)) break;
-      if (!finalWordBank.some(w => w.toLowerCase() === dist.toLowerCase())) {
-        finalWordBank.push(dist);
+    const targetBankSize = blanksCorrect.length + 2;
+    if (finalWordBank.length < targetBankSize && ctx.effectiveChunks && ctx.effectiveChunks.length > 0) {
+      const tplLower = templateSentence.toLowerCase();
+      const existingLower = new Set(finalWordBank.map(w => w.toLowerCase()));
+      const sourceBlob = ctx.effectiveChunks.map(c => c.text || '').join(' ');
+      const words = sourceBlob.match(/[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{5,22}/g) || [];
+      for (const rawW of words) {
+        if (finalWordBank.length >= targetBankSize) break;
+        const normW = rawW.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        const lowerW = rawW.toLowerCase();
+        if (GROUNDING_STOPWORDS.has(normW) || tplLower.includes(lowerW) || existingLower.has(lowerW)) continue;
+        existingLower.add(lowerW);
+        finalWordBank.push(lowerW);
       }
+    }
+
+    if (finalWordBank.length < blanksCorrect.length + 1) {
+      return null;
     }
     wordBank = finalWordBank.sort(() => Math.random() - 0.5);
   } else {
@@ -9719,7 +9766,9 @@ PRINCIPIOS SOCRÁTICOS DE REFORMULACIÓN OBLIGATORIOS:
 6. PREGUNTAS DIRECTAS (CERO REFERENCIAS AL TEXTO O MATERIAL):
    - Queda TERMINANTEMENTE PROHIBIDO incluir frases meta-documentales como "descritas en el material", "citadas en el texto", "expuesto en el documento", "según el texto", "en la lectura" o similares.
    - Si mencionas una institución, guía o norma real (OMS, ADA, etc.), consérvala directamente ("Según la OMS...") sin añadir "citadas en el texto".
-7. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}${socraticMathDirective}
+7. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+8. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}
+9. ${ANTI_METADATA_TRIVIA_DIRECTIVE}${socraticMathDirective}
 
 FORMATO DE SALIDA (JSON ÚNICAMENTE):
 {
@@ -9752,98 +9801,89 @@ REGLA ESTRICTA DE OPCIONES:
 - Cada una de las 4 opciones debe contener la explicación o respuesta técnica completa.`;
 
   const referenceText = contextChunkText || originalQuestion.sourceChunkText || originalQuestion.explanation;
-  const userPrompt = `Material de estudio de referencia sobre el concepto "${concept}":
-${referenceText ? referenceText.slice(0, 4000) : 'Fundamenta la pregunta en la definición académica y operativa del concepto.'}
+  const groundingSource = `${referenceText || ''} ${originalQuestion.question} ${concept}`;
+
+  const runSocraticAttempt = async (extraFeedback?: string): Promise<Question> => {
+    const userPrompt = `Material de estudio de referencia sobre el concepto "${concept}":
+${referenceText ? referenceText.slice(0, 4000) : 'Fundamenta la pregunta en la definición académica y operativa del concepto.'}${
+      extraFeedback ? `\n\nCORRECCIÓN OBLIGATORIA (el intento previo fue rechazado por: ${extraFeedback}). Formula una nueva versión corregida.` : ''
+    }
 
 Genera la pregunta socrática reformulada en formato JSON:`;
 
-  const rawResponse = await queryAICompletion(
-    [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-    true
-  );
+    const rawResponse = await queryAICompletion(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      true,
+      undefined,
+      {
+        max_tokens: 1400,
+        disableStrictJsonObject: socraticMathProfile.isMathSuggested,
+      }
+    );
 
-  const parsed = safeParseAIJSON<any>(rawResponse);
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error('La respuesta de reformulación socrática no contuvo un objeto JSON válido.');
+    const parsed = safeParseAIJSON<any>(rawResponse);
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('La respuesta de reformulación socrática no contuvo un objeto JSON válido.');
+    }
+
+    const normalized = normalizeRawAIQuestionItem(
+      {
+        ...parsed,
+        tipo: 'multiple-choice',
+        concepto_evaluado: parsed.concepto_evaluado || concept,
+      },
+      0,
+      {
+        requestedDifficulty: originalQuestion.difficulty || 'medium',
+        topicFallback: concept,
+        allowShortAnswer: false,
+      }
+    );
+
+    if (!normalized) {
+      throw new Error('La reformulación socrática no devolvió una pregunta válida de opción múltiple.');
+    }
+
+    const enriched: Question = sanitizeGeneratedQuestionDirectness({
+      ...normalized,
+      id: `q-socratic-recall-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      topic: concept,
+      sourceChunkId: originalQuestion.sourceChunkId,
+      sourceChunkText: originalQuestion.sourceChunkText,
+      sourcePageOrSlide: originalQuestion.sourcePageOrSlide,
+      isSocraticReformulation: true,
+      reformedConcept: concept,
+      originalFailedQuestionId: originalQuestion.id,
+      socraticAngle: parsed.angulo_socratico || 'Reformulación cognitiva de Active Recall',
+    });
+
+    const directCheck = auditAndFilterGeneratedQuestions([enriched]);
+    if (directCheck.valid.length === 0) {
+      throw new Error(directCheck.rejected[0]?.reason || 'La pregunta socrática no pasó la auditoría lógica.');
+    }
+    const validQ = directCheck.valid[0];
+    if (!isQuestionGroundedInSourceText(validQ, groundingSource)) {
+      throw new Error('La pregunta socrática se desvió del contenido de referencia.');
+    }
+    return validQ;
+  };
+
+  try {
+    return await runSocraticAttempt();
+  } catch (firstErr) {
+    if (!getGroqQuotaGateStatus(false).allInCooldown) {
+      const reason = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      try {
+        return await runSocraticAttempt(reason);
+      } catch (retryErr) {
+        console.warn('[generateSocraticReformulatedQuestion] Reintento socrático falló:', retryErr);
+      }
+    }
+    throw new Error('La pregunta socrática generada no cumple con el estándar lógico y pedagógico.');
   }
-
-  const optsObj = parsed.opciones || {};
-  const optionsArray: string[] = [
-    String(optsObj.A || optsObj['a'] || '').trim(),
-    String(optsObj.B || optsObj['b'] || '').trim(),
-    String(optsObj.C || optsObj['c'] || '').trim(),
-    String(optsObj.D || optsObj['d'] || '').trim(),
-  ].filter(Boolean);
-
-  if (optionsArray.length < 2) {
-    throw new Error('La reformulación socrática no devolvió opciones suficientes.');
-  }
-
-  const rawCorrectIndex = parseCorrectIndex(parsed.respuesta_correcta, optionsArray, 'multiple-choice');
-  const balanced = shuffleOptionsWithEqualProbability(optionsArray, rawCorrectIndex);
-  const optionsArrayFinal = balanced.options;
-  const correctIndex = balanced.correctIndex;
-
-  const rawPregunta = stripMetaDocumentReferences(String(parsed.pregunta || '').trim());
-  const contexto = stripMetaDocumentReferences(String(parsed.contexto_o_enunciado || '').trim());
-  const isCase = /\b(caso|supuesto|paciente|clínic|escenario)\b/i.test(`${contexto} ${rawPregunta}`);
-  let fullQuestion = combineCaseContextAndQuestion(contexto, rawPregunta, isCase);
-  fullQuestion = enforceQuestionLengthLimit(fullQuestion, isCase);
-
-  const query = String(
-    parsed.retroalimentacion?.busqueda_google?.consulta ||
-    (concept ? `${concept}` : parsed.pregunta || 'Refuerzo socrático')
-  ).trim();
-
-  const sanitizedOptions = optionsArrayFinal.map(o => stripMetaDocumentReferences(o) || o);
-  const correctOptText = sanitizedOptions[correctIndex] || '';
-  const distList = sanitizedOptions.filter((_, idx) => idx !== correctIndex);
-  const { explanation, googleOverview } = formatTheaSearchOverview(parsed.retroalimentacion, query, {
-    question: fullQuestion,
-    correctAnswer: correctOptText,
-    topic: originalQuestion.topic || concept,
-    concept,
-    distractors: distList,
-    options: sanitizedOptions,
-  });
-
-  const candidateQuestion: Question = sanitizeGeneratedQuestionDirectness({
-    id: `q-socratic-recall-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    type: 'multiple-choice',
-    difficulty: originalQuestion.difficulty || 'medium',
-    topic: concept,
-    question: fullQuestion || 'Pregunta de refuerzo socrático.',
-    options: sanitizedOptions,
-    correctIndex,
-    explanation,
-    googleOverview,
-    sourceChunkId: originalQuestion.sourceChunkId,
-    sourceChunkText: originalQuestion.sourceChunkText,
-    sourcePageOrSlide: originalQuestion.sourcePageOrSlide,
-    isSocraticReformulation: true,
-    reformedConcept: concept,
-    originalFailedQuestionId: originalQuestion.id,
-    socraticAngle: parsed.angulo_socratico || 'Reformulación cognitiva de Active Recall',
-  });
-
-  const directCheck = auditAndFilterGeneratedQuestions([candidateQuestion]);
-  if (directCheck.valid.length > 0) {
-    return directCheck.valid[0];
-  }
-
-  const repairedBatch = await auditAndSelfCorrectQuestionsWithSameAI(
-    [candidateQuestion],
-    referenceText || '',
-    candidateQuestion.difficulty || 'medium'
-  );
-  if (repairedBatch.length > 0) {
-    return repairedBatch[0];
-  }
-
-  throw new Error('La pregunta socrática generada no cumple con el estándar lógico y pedagógico.');
 }
 
 /**
@@ -10054,7 +10094,7 @@ FORMATO DE SALIDA (JSON ÚNICAMENTE):
   const nonMcRotation: Array<Question['type']> = [];
   if (options?.allowTrueFalse !== false) nonMcRotation.push('true-false');
   if (options?.allowPractical !== false) nonMcRotation.push('matching', 'ordering', 'drag-drop', 'multi-select');
-  if (options?.allowShortAnswer !== false) nonMcRotation.push('short-answer');
+  if (options?.allowShortAnswer === true) nonMcRotation.push('short-answer');
 
   let nonMcIndex = 0;
   const scheduledTypes: Array<Question['type']> = [];
@@ -11395,8 +11435,9 @@ DIRECTRICES DE EXCELENCIA ACADÉMICA:
 5. TODA PREGUNTA debe incluir una explicación exhaustiva fundamentada en la evidencia científica o doctrinal del tema.
 6. INTEGRIDAD Y AUTOSUFICIENCIA DEL ENUNCIADO: Si la pregunta describe un caso clínico, paciente, litigio o escenario fáctico concreto, ES OBLIGATORIO redactar la descripción completa de los hechos y síntomas en el campo "pregunta" antes de la interrogación. Queda terminantemente prohibido preguntar por "este paciente" o "el caso citado" sin haber expuesto los antecedentes completos en ese mismo enunciado.
 7. PROHIBICIÓN ABSOLUTA DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS): Queda prohibido escribir "según el texto", "descritas en el material", "citadas en el texto", "expuesto en el documento", "en la lectura" o similares. Formula SIEMPRE preguntas directas sobre la materia (conserva instituciones reales como OMS o ADA sin añadir "citadas en el texto").
-8. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}${examMathDirective}
-9. TODO EL CONTENIDO DEBE ESTAR 100% EN ESPAÑOL ACADÉMICO.
+8. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
+9. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${examMathDirective}
+10. TODO EL CONTENIDO DEBE ESTAR 100% EN ESPAÑOL ACADÉMICO.
 
 FORMATO DE SALIDA (ESTRICTAMENTE JSON VÁLIDO):
 {
@@ -11409,8 +11450,8 @@ FORMATO DE SALIDA (ESTRICTAMENTE JSON VÁLIDO):
       "dificultad": "hard | medium",
       "tema": "Subtema específico",
       "pregunta": "¿Enunciado de la pregunta académica rigurosa?",
-      "opciones": ["Alternativa A", "Alternativa B", "Alternativa C", "Alternativa D"],
-      "indice_correcto": 0,
+      "opciones": { "A": "...", "B": "...", "C": "...", "D": "..." },
+      "respuesta_correcta": "A",
       "respuesta_ideal": "Respuesta modelo exacta esperada (requerida para short-answer)",
       "puntos_clave": ["concepto clave 1", "término 2"],
       "rubrica": "Criterio de evaluación de la respuesta abierta",
@@ -11469,9 +11510,9 @@ Redacta las ${effectiveBatchCount} preguntas en formato JSON estricto:`;
             ? Object.values(p.opciones).map((o: unknown) => repairJsonMangledLatex(String(o || '')).trim()).filter(Boolean)
             : [];
 
-        const rawKey = p.indice_correcto ?? p.respuesta_correcta ?? p.correctIndex ?? 0;
-        let correctIdx = opts.length > 0 ? parseCorrectIndex(rawKey, opts, p.opciones) : 0;
-        if (!isShort && opts.length >= 2) {
+        const rawKey = p.respuesta_correcta ?? p.indice_correcto ?? p.correctIndex ?? 0;
+        let correctIdx = opts.length > 0 ? parseCorrectIndex(rawKey, opts, 'multiple-choice') : 0;
+        if (!isShort && opts.length >= 3) {
           const shuffled = shuffleOptionsWithEqualProbability(opts, correctIdx);
           opts = shuffled.options;
           correctIdx = shuffled.correctIndex;

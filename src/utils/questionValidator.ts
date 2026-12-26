@@ -4,6 +4,7 @@ import {
   hasBlankPlaceholderOutsideMath,
   parseSafeNumericExpression,
   splitTextAndMathSegments,
+  splitTemplateByBlanksOutsideMath,
 } from './mathDomainDetector';
 
 /**
@@ -38,6 +39,35 @@ const SINGLE_LETTER_REGEX = /^[a-e][\.\)\:\-]?$/i;
 const PLACEHOLDER_MATCHING_VALUE_REGEX =
   /^(?:elemento|concepto|termino|t[eé]rmino|item|[ií]tem|definici[oó]n|descripci[oó]n|fase|etapa|fase\s+o\s+(?:etapa|componente)|propiedad|respuesta|significado|match|clave|valor|n\/a|ningun[oa]?|undefined|null)(?:\s*(?:#?\d+|[a-e]))?$/i;
 
+const FORBIDDEN_POSITIONAL_OPTION_REGEX =
+  /^(?:(?:todas|ninguna|ninguno)\s+(?:las|los|de\s+las|de\s+los)?\s*(?:anteriores|opciones|alternativas|afirmaciones|enunciados)(?:\s+son\s+(?:correct[oa]s?|verdader[oa]s?|fals[oa]s?|v[aá]lid[oa]s?))?|(?:todas|ninguna)\s+son\s+(?:correctas|verdaderas|falsas|v[aá]lidas)|(?:solo|[uú]nicamente|solamente|tanto)?\s*(?:las?\s+)?(?:opciones?\s+|alternativas?\s+|literales?\s+|incisos?\s+)?[a-e]\s*(?:,|\s+y\s+|\s+e\s+|\s+o\s+)\s*(?:la\s+)?[a-e](?:\s+y\s+[a-e])?(?:\s+son\s+(?:correct[oa]s?|verdader[oa]s?|fals[oa]s?))?|ambas\s+(?:opciones|alternativas|afirmaciones|respuestas)?\s*(?:son\s+(?:correctas|verdaderas|falsas))?)[.!]*$/i;
+
+const FORBIDDEN_DRAG_DROP_FILLER_REGEX =
+  /^(?:ninguno de los anteriores|ninguna de las anteriores|caso especial|excepci[oó]n te[oó]rica|condici[oó]n previa)$/i;
+
+export function isForbiddenPositionalOrAllNoneOption(text: string | null | undefined): boolean {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return FORBIDDEN_POSITIONAL_OPTION_REGEX.test(trimmed);
+}
+
+function normalizeOptionDupKey(opt: string): string {
+  const trimmed = String(opt || '').trim();
+  if (!trimmed) return '';
+  if (isMathOrNumericValue(trimmed)) {
+    return trimmed.replace(/\s+/g, ' ').toLowerCase();
+  }
+  return trimmed
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/^[.,;:!?"'()\[\]]+|[.,;:!?"'()\[\]]+$/g, '')
+    .replace(/^(?:el|la|los|las|un|una|unos|unas)\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Determina si un término o definición dentro de un par de emparejamiento es vacío o texto de relleno.
  */
@@ -66,6 +96,7 @@ export function isPlaceholderOption(text: string | null | undefined): boolean {
 
   if (SINGLE_LETTER_REGEX.test(trimmed)) return true;
   if (PLACEHOLDER_OPTION_REGEX.test(trimmed)) return true;
+  if (isForbiddenPositionalOrAllNoneOption(trimmed)) return true;
 
   // Permitir respuestas numéricas, símbolos y expresiones LaTeX cortas (ej. "0", "1", "5", "$x$", "$e$")
   if (isMathOrNumericValue(trimmed)) return false;
@@ -385,18 +416,20 @@ export function explainQuestionNonCompliance(q: any): string | null {
   const type: QuestionType = q.type || 'multiple-choice';
 
   if (type === 'multiple-choice') {
-    if (!Array.isArray(q.options) || q.options.length < 2) {
-      return `Tipo multiple-choice requiere al menos 2 opciones (tiene ${q.options?.length || 0})`;
+    if (!Array.isArray(q.options) || q.options.length < 3) {
+      return `Tipo multiple-choice requiere al menos 3 opciones sustantivas (tiene ${q.options?.length || 0})`;
     }
     for (let i = 0; i < q.options.length; i++) {
       if (isPlaceholderOption(q.options[i])) {
-        return `La opción ${i + 1} ("${q.options[i]}") es un marcador de posición no admisible`;
+        return `La opción ${i + 1} ("${q.options[i]}") es un marcador o alternativa posicional no admisible`;
       }
     }
-    // Verificar duplicados exactos
-    const unique = new Set(q.options.map((o: string) => (typeof o === 'string' ? o.trim().toLowerCase() : '')));
+    // Verificar duplicados exactos o cuasi-idénticos (artículo inicial / puntuación final)
+    const unique = new Set(
+      q.options.map((o: string) => (typeof o === 'string' ? normalizeOptionDupKey(o) : ''))
+    );
     if (unique.size !== q.options.length) {
-      return 'Existen opciones duplicadas en la pregunta';
+      return 'Existen opciones duplicadas o cuasi-idénticas en la pregunta';
     }
     if (typeof q.correctIndex !== 'number' || q.correctIndex < 0 || q.correctIndex >= q.options.length) {
       return `Índice de respuesta correcta inválido (${q.correctIndex})`;
@@ -414,9 +447,9 @@ export function explainQuestionNonCompliance(q: any): string | null {
         return `La opción multi-select ${i + 1} ("${opts[i]}") es un marcador de posición ('Opción A/B', etc.) no admisible`;
       }
     }
-    const unique = new Set(opts.map((o: string) => (typeof o === 'string' ? o.trim().toLowerCase() : '')));
+    const unique = new Set(opts.map((o: string) => (typeof o === 'string' ? normalizeOptionDupKey(o) : '')));
     if (unique.size !== opts.length) {
-      return 'Existen opciones multi-select duplicadas';
+      return 'Existen opciones multi-select duplicadas o cuasi-idénticas';
     }
     const correct = Array.isArray(q.correctIndices)
       ? q.correctIndices
@@ -434,6 +467,15 @@ export function explainQuestionNonCompliance(q: any): string | null {
     }
     if (new Set(correct).size !== correct.length) {
       return 'Pregunta multi-select con índices correctos duplicados';
+    }
+    if (correct.length >= opts.length) {
+      return 'Pregunta multi-select inválida: todas las opciones están marcadas como correctas';
+    }
+    const isPluralMulti = /\b(?:cu[aá]les|selecciona\s+las|marca\s+las|elige\s+las|indica\s+las|dos\s+afirmaciones|opciones\s+correctas|afirmaciones\s+correctas)\b/i.test(
+      String(q.question || '')
+    );
+    if (isPluralMulti && correct.length < 2) {
+      return 'Pregunta multi-select plural con menos de 2 respuestas correctas';
     }
     return null;
   }
@@ -459,6 +501,7 @@ export function explainQuestionNonCompliance(q: any): string | null {
       return `Tipo matching requiere al menos 2 pares de conceptos (tiene ${pairs?.length || 0})`;
     }
     const seenTerms = new Set<string>();
+    const seenDefs = new Set<string>();
     for (let i = 0; i < pairs.length; i++) {
       const p = pairs[i];
       const term = String(p?.term || p?.termino || '').trim();
@@ -474,6 +517,11 @@ export function explainQuestionNonCompliance(q: any): string | null {
         return `Par ${i + 1} repite el término "${term}"`;
       }
       seenTerms.add(normTerm);
+      const normDef = normalizeOptionDupKey(def);
+      if (normDef && seenDefs.has(normDef)) {
+        return `Par ${i + 1} repite la misma definición en múltiples conceptos`;
+      }
+      if (normDef) seenDefs.add(normDef);
     }
     return null;
   }
@@ -483,21 +531,46 @@ export function explainQuestionNonCompliance(q: any): string | null {
     if (!hasBlankPlaceholderOutsideMath(template)) {
       return 'Pregunta drag-drop sin marcador de hueco {0} fuera de fórmulas en la oración plantilla';
     }
+    const blankParts = splitTemplateByBlanksOutsideMath(template).filter(
+      (seg): seg is { type: 'blank'; slotIdx: number } => seg.type === 'blank'
+    );
+    const slotIndices = Array.from(new Set(blankParts.map(seg => seg.slotIdx)))
+      .filter(idx => idx >= 0)
+      .sort((a, b) => a - b);
     const blanks = q.blanksCorrect || q.huecos_correctos;
     if (!Array.isArray(blanks) || blanks.length === 0) {
       return 'Pregunta drag-drop sin palabras correctas para los huecos';
+    }
+    if (slotIndices.length > 0) {
+      const isContiguous = slotIndices.every((idx, pos) => idx === pos);
+      if (!isContiguous || blanks.length !== slotIndices.length) {
+        return `Pregunta drag-drop con paridad inválida entre huecos (${slotIndices.join(',')}) y respuestas (${blanks.length})`;
+      }
     }
     if (blanks.some((b: unknown) => typeof b !== 'string' || !b.trim() || isPlaceholderOption(b))) {
       return 'Pregunta drag-drop con huecos vacíos o marcadores de posición';
     }
     const bank = q.wordBank || q.banco_palabras;
-    if (!Array.isArray(bank) || bank.length < blanks.length) {
-      return 'Banco de palabras insuficiente para drag-drop';
+    if (!Array.isArray(bank) || bank.length < blanks.length + 1) {
+      return 'Banco de palabras sin distractores reales suficientes para drag-drop';
     }
-    const bankNormSet = new Set(bank.map((w: unknown) => String(w || '').trim().toLowerCase()).filter(Boolean));
-    const missingFromBank = blanks.some((b: string) => !bankNormSet.has(b.trim().toLowerCase()));
-    if (missingFromBank) {
-      return 'Pregunta drag-drop con respuesta correcta ausente del banco de palabras';
+    if (bank.some((w: unknown) => typeof w === 'string' && (isForbiddenPositionalOrAllNoneOption(w) || FORBIDDEN_DRAG_DROP_FILLER_REGEX.test(w.trim())))) {
+      return 'Banco de palabras de drag-drop contiene distractores sintéticos prohibidos';
+    }
+    const bankCounts = new Map<string, number>();
+    for (const w of bank) {
+      const k = String(w || '').trim().toLowerCase();
+      if (k) bankCounts.set(k, (bankCounts.get(k) || 0) + 1);
+    }
+    const neededCounts = new Map<string, number>();
+    for (const b of blanks) {
+      const k = String(b || '').trim().toLowerCase();
+      if (k) neededCounts.set(k, (neededCounts.get(k) || 0) + 1);
+    }
+    for (const [key, need] of neededCounts.entries()) {
+      if ((bankCounts.get(key) || 0) < need) {
+        return 'Pregunta drag-drop con respuesta correcta ausente o insuficiente en el banco de palabras';
+      }
     }
     return null;
   }
@@ -845,8 +918,8 @@ export function repairQuestionStructure(q: Question): Question {
     };
   }
 
-  // 3. Si tiene opciones de multiple-choice / multi-select (al menos 2 opciones sustantivas)
-  if (cleanOptions.length >= 2) {
+  // 3. Si tiene opciones de multiple-choice / multi-select (al menos 3 opciones sustantivas)
+  if (cleanOptions.length >= 3) {
     const stemWords = promptText.split(/\s+/).filter(Boolean);
     const endsWithSentencePunctuation = /[.!?:]\s*$/.test(promptText);
     const startsWithDirectiveOrQuestion =
@@ -1556,9 +1629,22 @@ export function detectMathExerciseDefect(q: any): string | null {
   if (!q || typeof q !== 'object') return null;
   const textsToCheck: Array<{ label: string; value: string }> = [];
   if (typeof q.question === 'string') textsToCheck.push({ label: 'enunciado', value: q.question });
+  if (typeof q.templateSentence === 'string') textsToCheck.push({ label: 'oración plantilla', value: q.templateSentence });
+  if (typeof q.idealAnswer === 'string') textsToCheck.push({ label: 'respuesta modelo', value: q.idealAnswer });
   if (Array.isArray(q.options)) {
     q.options.forEach((opt: unknown, i: number) => {
       if (typeof opt === 'string') textsToCheck.push({ label: `opción ${i + 1}`, value: opt });
+    });
+  }
+  if (Array.isArray(q.orderingItems)) {
+    q.orderingItems.forEach((it: unknown, i: number) => {
+      if (typeof it === 'string') textsToCheck.push({ label: `paso ${i + 1}`, value: it });
+    });
+  }
+  if (Array.isArray(q.matchingPairs)) {
+    q.matchingPairs.forEach((pair: any, i: number) => {
+      if (typeof pair?.term === 'string') textsToCheck.push({ label: `término ${i + 1}`, value: pair.term });
+      if (typeof pair?.definition === 'string') textsToCheck.push({ label: `definición ${i + 1}`, value: pair.definition });
     });
   }
 
@@ -1581,9 +1667,20 @@ export function detectMathExerciseDefect(q: any): string | null {
     if (openParen !== closeParen) {
       return `Delimitador matemático "\\(...\\)" desbalanceado en ${item.label}`;
     }
-    // Verificar si una fórmula contiene un cierre corrupto detectado por splitTextAndMathSegments
-    if (/\\[a-zA-Z]+\s*\{[^}]*$/.test(s) && splitTextAndMathSegments(s).some(seg => seg.type === 'math')) {
+    // Verificar si una fórmula contiene un cierre corrupto o '$' simple sin cerrar (excluyendo moneda)
+    const segs = splitTextAndMathSegments(s);
+    if (/\\[a-zA-Z]+\s*\{[^}]*$/.test(s) && segs.some(seg => seg.type === 'math')) {
       return `Comando LaTeX truncado con llave sin cerrar en ${item.label}`;
+    }
+    for (const seg of segs) {
+      if (seg.type !== 'text' || !seg.value.includes('$')) continue;
+      const withoutCurrency = seg.value.replace(
+        /(?<!\\)\$\s*\d+(?:[.,]\d+)*(?:\s*(?:mil|millones|usd|eur|mxn|cop|pen|clp|ars|%))?(?![a-zA-Z\\^_{}=])/gi,
+        ''
+      );
+      if (/(?<!\\)\$/.test(withoutCurrency)) {
+        return `Delimitador matemático "$" sin cerrar o desbalanceado en ${item.label}`;
+      }
     }
   }
 
@@ -1616,6 +1713,35 @@ export function detectMathExerciseDefect(q: any): string | null {
   return null;
 }
 
+export function detectOptionLengthGiveaway(q: any): string | null {
+  if (!q || typeof q !== 'object') return null;
+  if ((q.type || 'multiple-choice') !== 'multiple-choice') return null;
+  if (!Array.isArray(q.options) || q.options.length < 3) return null;
+  if (typeof q.correctIndex !== 'number' || q.correctIndex < 0 || q.correctIndex >= q.options.length) return null;
+  if (q.options.some((o: unknown) => typeof o !== 'string' || isMathOrNumericValue(o) || /\$|\\[a-zA-Z]+/.test(o))) {
+    return null;
+  }
+  const wordCount = (s: string) => s.trim().split(/\s+/).filter(Boolean).length;
+  const correctWords = wordCount(String(q.options[q.correctIndex] || ''));
+  const distCounts = q.options
+    .filter((_: unknown, idx: number) => idx !== q.correctIndex)
+    .map((o: string) => wordCount(o))
+    .sort((a: number, b: number) => a - b);
+  if (distCounts.length < 2) return null;
+  const mid = Math.floor(distCounts.length / 2);
+  const medianDistWords = distCounts.length % 2 === 0 ? (distCounts[mid - 1] + distCounts[mid]) / 2 : distCounts[mid];
+  const maxDistWords = distCounts[distCounts.length - 1];
+  if (
+    correctWords >= 18 &&
+    correctWords - medianDistWords >= 13 &&
+    correctWords / Math.max(1, medianDistWords) > 2.8 &&
+    correctWords > maxDistWords * 1.9
+  ) {
+    return `Sesgo extremo de longitud: la opción correcta (${correctWords} palabras) es desproporcionadamente más extensa que los distractores (mediana ${medianDistWords})`;
+  }
+  return null;
+}
+
 /**
  * Audita de forma estricta la calidad lógica, anti-tautología y coherencia matemática
  * de una pregunta RECIÉN GENERADA (sin alterar bancos guardados previos).
@@ -1623,6 +1749,9 @@ export function detectMathExerciseDefect(q: any): string | null {
 export function explainStrictGeneratedQuestionLogicalDefect(q: any): string | null {
   const baseErr = explainQuestionNonCompliance(q);
   if (baseErr) return baseErr;
+
+  const lengthErr = detectOptionLengthGiveaway(q);
+  if (lengthErr) return lengthErr;
 
   const tautErr = detectCircularTautology(q);
   if (tautErr) return tautErr;

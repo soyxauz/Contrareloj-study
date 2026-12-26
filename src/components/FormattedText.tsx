@@ -407,8 +407,8 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
     return nodes.length > 0 ? nodes : [plainStr];
   };
 
-  // Renderizado inline de matemáticas (aisladas primero con escáner consciente de llaves y moneda),
-  // negrita, cursiva, código y enlaces
+  // Renderizado inline de matemáticas enmascaradas primero con PUA (permite **...** sobre fórmulas KaTeX),
+  // negrita, cursiva, código y enlaces, limpiando marcadores ** huérfanos de la IA.
   const renderInline = (
     str: string,
     keyPrefix: string = 'inline',
@@ -416,18 +416,59 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
   ): React.ReactNode[] => {
     const mathSegments = splitTextAndMathSegments(str);
     const parts: React.ReactNode[] = [];
+    const mathTokenMap = new Map<string, { value: string; display: boolean; start: number }>();
+    const PUA_DIGITS = '\uE000\uE001\uE002\uE003\uE004\uE005\uE006\uE007\uE008\uE009';
+    const PUA_END = '\uE00A';
+    const canMaskWithPUA = !/[\uE000-\uE00A]/.test(str);
 
-    const pushPlain = (rawText: string, idxKey: string | number) => {
-      const cleaned = cleanPlainGapText(rawText);
-      if (!cleaned) return;
-      if (allowGlossary && glossaryRegex && glossaryMap && onConceptClick) {
-        parts.push(...renderPlainGlossaryNodes(cleaned, `${keyPrefix}-${idxKey}`));
-      } else {
-        parts.push(cleaned);
+    const makeMathNode = (
+      entry: { value: string; display: boolean; start: number },
+      nodeKey: string
+    ): React.ReactNode => {
+      const html = renderKatexSafe(entry.value, entry.display);
+      if (entry.display) {
+        return (
+          <span
+            key={nodeKey}
+            className={`katex-display-inline max-w-full overflow-x-auto overflow-y-hidden py-1 align-middle text-inherit ${
+              inlineOnly ? 'my-0.5 mx-1 inline-block' : 'my-1.5 block text-center'
+            }`}
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        );
       }
+      return (
+        <span
+          key={nodeKey}
+          className="katex-inline mx-0.5 text-inherit"
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      );
     };
 
-    const renderMarkdownTextSegment = (textSeg: string, segIdx: number) => {
+    const pushPlain = (rawText: string, idxKey: string | number) => {
+      if (!rawText) return;
+      const chunks = canMaskWithPUA && mathTokenMap.size > 0
+        ? rawText.split(/([\uE000-\uE009]+\uE00A)/g)
+        : [rawText];
+      chunks.forEach((chunk, cIdx) => {
+        if (!chunk) return;
+        const mathEntry = mathTokenMap.get(chunk);
+        if (mathEntry) {
+          parts.push(makeMathNode(mathEntry, `${keyPrefix}-katex-${idxKey}-${cIdx}-${mathEntry.start}`));
+          return;
+        }
+        const cleaned = cleanPlainGapText(chunk).replace(/\*{2,}/g, '');
+        if (!cleaned) return;
+        if (allowGlossary && glossaryRegex && glossaryMap && onConceptClick) {
+          parts.push(...renderPlainGlossaryNodes(cleaned, `${keyPrefix}-${idxKey}-${cIdx}`));
+        } else {
+          parts.push(cleaned);
+        }
+      });
+    };
+
+    const renderMarkdownTextSegment = (textSeg: string, segIdx: number, segAllowGlossary: boolean = allowGlossary) => {
       const mdRegex = /(\*\*[\s\S]+?\*\*|__[\s\S]+?__|`[^`]+`|\*[^*]+?\*|_([^_]+)_|\[([^\]]+)\]\(([^)]+)\))/g;
       let lastIndex = 0;
       let match: RegExpExecArray | null;
@@ -445,7 +486,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
             <strong key={`${keyPrefix}-${segIdx}-b-${match.index}`} className={`font-bold tracking-normal ${
               theme === 'kitty' ? 'text-[#be185d]' : theme === 'dark' ? 'text-white' : 'text-zinc-950 font-black'
             }`}>
-              {renderInline(content, `${keyPrefix}-${segIdx}-b-${match.index}`, allowGlossary && !isBoldDefinitionLabel)}
+              {renderMarkdownInlineNodes(content, `${keyPrefix}-${segIdx}-b-${match.index}`, segAllowGlossary && !isBoldDefinitionLabel)}
             </strong>
           );
         } else if (token.startsWith('__') && token.endsWith('__')) {
@@ -455,7 +496,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
             <strong key={`${keyPrefix}-${segIdx}-b-${match.index}`} className={`font-bold tracking-normal ${
               theme === 'kitty' ? 'text-[#be185d]' : theme === 'dark' ? 'text-white' : 'text-zinc-950 font-black'
             }`}>
-              {renderInline(content, `${keyPrefix}-${segIdx}-b-${match.index}`, allowGlossary && !isBoldDefinitionLabel)}
+              {renderMarkdownInlineNodes(content, `${keyPrefix}-${segIdx}-b-${match.index}`, segAllowGlossary && !isBoldDefinitionLabel)}
             </strong>
           );
         } else if (token.startsWith('`') && token.endsWith('`')) {
@@ -480,7 +521,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
             <em key={`${keyPrefix}-${segIdx}-i-${match.index}`} className={`italic ${
               theme === 'dark' ? 'text-slate-200' : 'text-zinc-800'
             }`}>
-              {renderInline(content, `${keyPrefix}-${segIdx}-i-${match.index}`, allowGlossary)}
+              {renderMarkdownInlineNodes(content, `${keyPrefix}-${segIdx}-i-${match.index}`, segAllowGlossary)}
             </em>
           );
         } else if (token.startsWith('_') && token.endsWith('_')) {
@@ -489,7 +530,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
             <em key={`${keyPrefix}-${segIdx}-i-${match.index}`} className={`italic ${
               theme === 'dark' ? 'text-slate-200' : 'text-zinc-800'
             }`}>
-              {renderInline(content, `${keyPrefix}-${segIdx}-i-${match.index}`, allowGlossary)}
+              {renderMarkdownInlineNodes(content, `${keyPrefix}-${segIdx}-i-${match.index}`, segAllowGlossary)}
             </em>
           );
         } else if (token.startsWith('[') && token.includes('](')) {
@@ -510,7 +551,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
                     : 'text-[#fb7185] hover:text-[#fda4af]'
                 }`}
               >
-                {linkMatch[1]}
+                {renderMarkdownInlineNodes(linkMatch[1], `${keyPrefix}-${segIdx}-al-${match.index}`, false)}
               </a>
             );
           } else {
@@ -528,32 +569,54 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       }
     };
 
-    mathSegments.forEach((seg, segIdx) => {
-      if (seg.type === 'math') {
-        const html = renderKatexSafe(seg.value, seg.display);
-        if (seg.display) {
-          parts.push(
-            <span
-              key={`${keyPrefix}-katex-block-${segIdx}-${seg.start}`}
-              className={`katex-display-inline max-w-full overflow-x-auto overflow-y-hidden py-1 align-middle text-inherit ${
-                inlineOnly ? 'my-0.5 mx-1 inline-block' : 'my-1.5 block text-center'
-              }`}
-              dangerouslySetInnerHTML={{ __html: html }}
-            />
-          );
-        } else {
-          parts.push(
-            <span
-              key={`${keyPrefix}-katex-inline-${segIdx}-${seg.start}`}
-              className="katex-inline mx-0.5 text-inherit"
-              dangerouslySetInnerHTML={{ __html: html }}
-            />
-          );
+    const renderMarkdownInlineNodes = (
+      innerStr: string,
+      innerKey: string,
+      innerAllowGlossary: boolean
+    ): React.ReactNode[] => {
+      const savedLen = parts.length;
+      const chunks = canMaskWithPUA && mathTokenMap.size > 0
+        ? innerStr.split(/([\uE000-\uE009]+\uE00A)/g)
+        : [innerStr];
+      chunks.forEach((chunk, idx) => {
+        if (!chunk) return;
+        const entry = mathTokenMap.get(chunk);
+        if (entry) {
+          parts.push(makeMathNode(entry, `${innerKey}-mk-${idx}-${entry.start}`));
+          return;
         }
-      } else {
-        renderMarkdownTextSegment(seg.value, segIdx);
+        const cleaned = cleanPlainGapText(chunk).replace(/\*{2,}/g, '');
+        if (!cleaned) return;
+        if (innerAllowGlossary && glossaryRegex && glossaryMap && onConceptClick) {
+          parts.push(...renderPlainGlossaryNodes(cleaned, `${innerKey}-g-${idx}`));
+        } else {
+          parts.push(cleaned);
+        }
+      });
+      return parts.splice(savedLen);
+    };
+
+    if (canMaskWithPUA && mathSegments.some(s => s.type === 'math')) {
+      let masked = '';
+      for (const seg of mathSegments) {
+        if (seg.type === 'math') {
+          const tok = [...String(mathTokenMap.size)].map(d => PUA_DIGITS[Number(d)]).join('') + PUA_END;
+          mathTokenMap.set(tok, { value: seg.value, display: seg.display, start: seg.start });
+          masked += tok;
+        } else {
+          masked += seg.value;
+        }
       }
-    });
+      renderMarkdownTextSegment(masked, 0, allowGlossary);
+    } else {
+      mathSegments.forEach((seg, segIdx) => {
+        if (seg.type === 'math') {
+          parts.push(makeMathNode({ value: seg.value, display: seg.display, start: seg.start }, `${keyPrefix}-katex-${segIdx}-${seg.start}`));
+        } else {
+          renderMarkdownTextSegment(seg.value, segIdx, allowGlossary);
+        }
+      });
+    }
 
     if (parts.length === 0) {
       pushPlain(str, 'empty');

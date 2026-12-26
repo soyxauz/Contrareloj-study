@@ -60,15 +60,15 @@ export function repairJsonMangledLatex(input: string): string {
   // Backspace (\x08): \beta, \binom, \bar, \begin, \big, \bm, \bmod, \bot, \bullet, ...
   out = out.replace(/\x08(?=[a-zA-Z])/g, '\\b');
 
-  // Tab (\x09): comandos LaTeX reales que inician con \t (preserva tabulaciones reales fuera de comandos)
+  // Tab (\x09): comandos LaTeX reales que inician con \t (soporta subíndices como \tau_1, \tan_0, \top_1)
   out = out.replace(
-    /\x09(?=(?:heta|imes|ext(?:bf|it|rm|sf|tt)?|frac|au\b|an(?:h)?\b|ilde|o(?![a-zA-Z])|op\b|riangle|herefore|iny|wohead))/g,
+    /\x09(?=(?:heta|imes|ext(?:bf|it|rm|sf|tt)?|frac|au|an(?:h)?|ilde|o|op|riangle|herefore|iny|wohead)(?![a-zA-Z]))/g,
     '\\t'
   );
 
-  // Carriage return (\x0d) NO seguido de \n: \rho, \right, \rightarrow, \rm, \rangle, \rceil, \rfloor, \Re
+  // Carriage return (\x0d) NO seguido de \n: \rho, \right*, \rm, \rangle, \rceil, \rfloor, \Re
   out = out.replace(
-    /\x0d(?!\n)(?=(?:ho\b|ight(?:arrow)?\b|m(?![a-zA-Z])|angle\b|ceil\b|floor\b|e(?![a-zA-Z])))/g,
+    /\x0d(?!\n)(?=(?:ho|ight(?:arrow|arrowtail|leftharpoons|squigarrow|harpoonup|harpoondown)?|m|angle|ceil|floor|Vert|vert|times|isingdotseq|e)(?![a-zA-Z]))/g,
     '\\r'
   );
 
@@ -76,16 +76,25 @@ export function repairJsonMangledLatex(input: string): string {
   // o precedido de un token matemático sin cerrar
   const repairNewlineCommands = (s: string) =>
     s.replace(
-      /\n(?=(?:eq(?![a-zA-Z])|abla\b|eg(?![a-zA-Z])|u(?![a-zA-Z])|ot(?![a-zA-Z])|atural\b|warrow\b|earrow\b|less\b|gtr\b|sim\b|mid\b|parallel\b))/g,
+      /\n(?=(?:eq|abla|eg|u|i|ot(?:in)?|orm|atural|ewcommand|subseteq|supseteq|leqslant|geqslant|warrow|earrow|less|gtr|sim|mid|parallel)(?![a-zA-Z]))/g,
       '\\n'
     );
 
-  // Solo reparar \n -> \\n cuando está dentro de un delimitador matemático abierto o un comando obvio con contexto $ / \
-  out = out.replace(/(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\\)\$[^$\n]*\n[^$\n]*(?<!\\)\$)/g, match =>
+  // Reparar `\n` -> `\n` de comandos LaTeX y colapsar saltos accidentales dentro de `$...$` inline
+  out = out.replace(/(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\))/g, match =>
     repairNewlineCommands(match)
   );
+  out = out.replace(/(?<!\\|\$)\$(?!\$)([^$]{1,260}?)(?<!\\|\$)\$(?!\$)/g, (match, inner: string) => {
+    if (!inner.includes('\n') || /\n[ \t]*\n/.test(inner)) return match;
+    const fixedCmds = repairNewlineCommands(inner);
+    if (LATEX_COMMAND_HINT_REGEX.test(fixedCmds) || /\\[a-zA-Z]+/.test(fixedCmds)) {
+      const collapsed = fixedCmds.replace(/[ \t]*\r?\n[ \t]*/g, ' ').replace(/[ \t]{2,}/g, ' ').trim();
+      return `$${collapsed}$`;
+    }
+    return `$${fixedCmds}$`;
+  });
   // También capturar casos sueltos como "x \neq 0" donde \n partió la línea justo antes de "eq " entre símbolos matemáticos
-  out = out.replace(/([0-9a-zA-Z)\]}]\s*)\n(?=(?:eq(?![a-zA-Z])|abla\b)\s*[0-9a-zA-Z(\\[{+-])/g, '$1\\n');
+  out = out.replace(/([0-9a-zA-Z)\]}]\s*)\n(?=(?:eq|abla)(?![a-zA-Z])\s*[0-9a-zA-Z(\\[{+-])/g, '$1\\n');
 
   // Restaurar `\partial` cuando la IA omitió la barra invertida dentro de delimitadores matemáticos
   // (p. ej. "$\frac{partial f}{partial x}$" -> "$\frac{\partial f}{\partial x}$"), sin afectar prosa.
