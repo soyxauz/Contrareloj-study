@@ -14,34 +14,112 @@ export function normalizeTopicKey(topic?: string): string {
     .replace(/\s+/g, ' ');
 }
 
+const TOPIC_STOPWORDS = new Set([
+  'de', 'del', 'la', 'el', 'los', 'las', 'un', 'una', 'unos', 'unas',
+  'en', 'por', 'para', 'con', 'sin', 'sobre', 'entre', 'hacia', 'desde',
+  'y', 'e', 'o', 'u', 'a', 'al', 'se', 'su', 'sus', 'como', 'que',
+]);
+
+const CONFLICTING_TOPIC_QUALIFIER_GROUPS: RegExp[][] = [
+  [/\bagud[oa]s?\b/, /\bcronic[oa]s?\b/],
+  [/\bprimari[oa]s?\b/, /\bsecundari[oa]s?\b/, /\bterciari[oa]s?\b/],
+  [/\bluminos[oa]s?\b|\bluminic[oa]s?\b/, /\boscur[oa]s?\b|\bcalvin\b/],
+  [/\bizquierd[oa]s?\b/, /\bderech[oa]s?\b/],
+  [/\bsuperior(?:es)?\b/, /\binferior(?:es)?\b/],
+  [/\banterior(?:es)?\b/, /\bposterior(?:es)?\b/],
+  [/\bintern[oa]s?\b|\bintracelular(?:es)?\b|\bendogen[oa]s?\b/, /\bextern[oa]s?\b|\bextracelular(?:es)?\b|\bexogen[oa]s?\b/],
+  [/\bpositiv[oa]s?\b/, /\bnegativ[oa]s?\b/],
+  [/\bdirect[oa]s?\b/, /\binvers[oa]s?\b|\bindirect[oa]s?\b/],
+  [/\baerobi[oa]s?\b|\baerobic[oa]s?\b/, /\banaerobi[oa]s?\b|\banaerobic[oa]s?\b/],
+  [/\bsistolic[oa]s?\b|\bsistole\b/, /\bdiastolic[oa]s?\b|\bdiastole\b/],
+  [/\bactiv[oa]s?\b/, /\bpasiv[oa]s?\b/],
+  [/\bventajas?\b|\bbeneficios?\b/, /\bdesventajas?\b|\blimitaciones?\b|\briesgos?\b/],
+  [/\belementos?\b|\brequisitos?\b|\bcaracteristicas?\b|\bdefinicion\b/, /\bobligaciones?\b|\befectos?\b|\bconsecuencias?\b|\bextincion\b/],
+  [
+    /\bcausas?\b|\betiologia\b|\bfactores?\s+de\s+riesgo\b/,
+    /\bdiagnostico\w*\b|\bcriterios?\b/,
+    /\btratamiento\w*\b|\bterapia\w*\b|\bmanejo\b|\bfarmacolog\w*\b/,
+    /\bcomplicaciones?\b|\bpronostico\b|\bprevencion\b|\bcontraindicaciones?\b/,
+  ],
+];
+
+function extractTopicPartMarkers(normTopic: string): Set<string> {
+  const markers = new Set<string>();
+  const explicitPartRe = /\b(?:parte|tipo|fase|etapa|nivel|grado|ley|regla|capitulo|modulo|unidad|seccion|paso|estadio|clase)\s+([0-9]+|[ivx]+)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = explicitPartRe.exec(normTopic)) !== null) {
+    markers.add(m[1]);
+  }
+  if (markers.size === 0) {
+    const numMatches = normTopic.match(/\b\d+\b/g) || [];
+    for (const n of numMatches) markers.add(n);
+  }
+  return markers;
+}
+
+function hasConflictingTopicQualifier(normA: string, normB: string): boolean {
+  const partsA = extractTopicPartMarkers(normA);
+  const partsB = extractTopicPartMarkers(normB);
+  if (partsA.size > 0 && partsB.size > 0) {
+    let anyShared = false;
+    for (const p of partsA) {
+      if (partsB.has(p)) anyShared = true;
+    }
+    if (!anyShared) return true;
+  }
+
+  for (const group of CONFLICTING_TOPIC_QUALIFIER_GROUPS) {
+    let hitA = -1;
+    let hitB = -1;
+    for (let i = 0; i < group.length; i++) {
+      if (group[i].test(normA)) hitA = hitA === -1 ? i : -2;
+      if (group[i].test(normB)) hitB = hitB === -1 ? i : -2;
+    }
+    if (hitA >= 0 && hitB >= 0 && hitA !== hitB) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Determina si dos temas son idénticos o están estrechamente relacionados (mismo subtema/concepto).
+ * Determina si dos temas son idénticos o están estrechamente relacionados (mismo subtema/concepto),
+ * evitando fusionar subtemas hermanos distintos (p. ej. "Parte 1" vs "Parte 2", "aguda" vs "crónica").
  */
 export function isSameOrRelatedTopic(topicA?: string, topicB?: string): boolean {
   const normA = normalizeTopicKey(topicA);
   const normB = normalizeTopicKey(topicB);
   if (!normA || !normB) return false;
   if (normA === normB) return true;
+  if (hasConflictingTopicQualifier(normA, normB)) return false;
 
-  // Si uno está contenido en el otro con suficiente longitud (>= 5 caracteres para evitar coincidencias espurias)
-  if (normA.length >= 5 && normB.length >= 5) {
-    if (normA.includes(normB) || normB.includes(normA)) {
-      return true;
-    }
+  const tokensA = normA.split(' ').filter(w => w.length >= 3 && !TOPIC_STOPWORDS.has(w));
+  const tokensB = normB.split(' ').filter(w => w.length >= 3 && !TOPIC_STOPWORDS.has(w));
+  const setA = new Set(tokensA);
+  const setB = new Set(tokensB);
+  if (setA.size === 0 || setB.size === 0) return false;
+
+  let shared = 0;
+  for (const w of setA) {
+    if (setB.has(w)) shared++;
+  }
+  const unionSize = setA.size + setB.size - shared;
+  if (shared === setA.size && shared === setB.size) return true;
+
+  // Subconjunto estricto (ej. "Teorema de Stokes" vs "Teorema de Stokes en superficies") con margen acotado
+  const minSize = Math.min(setA.size, setB.size);
+  const maxSize = Math.max(setA.size, setB.size);
+  if (shared === minSize && minSize >= 2 && maxSize - minSize <= 2) {
+    return true;
+  }
+  if (shared === 1 && minSize === 1 && maxSize === 2) {
+    const onlyTok = minSize === setA.size ? tokensA[0] : tokensB[0];
+    if (onlyTok.length >= 7) return true;
   }
 
-  // Token matching: Si comparten al menos 2 palabras clave significativas (longitud > 4 letras)
-  const wordsA = normA.split(' ').filter(w => w.length > 4);
-  const wordsB = new Set(normB.split(' ').filter(w => w.length > 4));
-  let sharedWords = 0;
-  for (const w of wordsA) {
-    if (wordsB.has(w)) {
-      sharedWords++;
-      if (sharedWords >= 2) return true;
-    }
-  }
-
-  return false;
+  // Alta similitud simétrica (Jaccard >= 0.68 con al menos 2 tokens clave compartidos)
+  const jaccard = unionSize > 0 ? shared / unionSize : 0;
+  return shared >= 2 && jaccard >= 0.68;
 }
 
 /**

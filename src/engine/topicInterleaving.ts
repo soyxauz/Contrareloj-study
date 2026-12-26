@@ -17,12 +17,35 @@ const SPANISH_STOPWORDS = new Set([
   'nuestra', 'nuestros', 'nuestras', 'vuestro', 'vuestra', 'vuestros', 'vuestras',
   // Palabras genéricas de exámenes y preguntas:
   'cuales', 'siguiente', 'siguientes', 'afirmacion', 'afirmaciones', 'correcta',
-  'incorrecta', 'correctas', 'incorrectas', 'enunciado', 'enunciados', 'indica', 'senala',
-  'marca', 'selecciona', 'respecto', 'acerca', 'funcion', 'proceso', 'principal', 'explica',
-  'paciente', 'presenta', 'cuadro', 'caso', 'clinico', 'opcion', 'alternativa', 'falso',
-  'verdadero', 'excepto', 'mejor', 'cada', 'segun', 'muestra', 'debido', 'asociado',
-  'completa', 'espacios', 'blanco', 'termino', 'definicion', 'relacionado', 'pregunta'
+  'incorrecta', 'correctas', 'incorrectas', 'correcto', 'incorrecto', 'enunciado', 'enunciados',
+  'indica', 'indique', 'senala', 'senale', 'marca', 'marque', 'selecciona', 'seleccione',
+  'identifica', 'identifique', 'menciona', 'mencione', 'describe', 'describa',
+  'respecto', 'acerca', 'funcion', 'proceso', 'principal', 'principales', 'explica', 'explique',
+  'establece', 'corresponde', 'produce', 'representa', 'denomina', 'caracteriza', 'consiste',
+  'permite', 'exige', 'requiere', 'garantizar', 'garantiza', 'asegurar', 'asegura', 'sucede', 'varia',
+  'paciente', 'presenta', 'cuadro', 'caso', 'clinico', 'opcion', 'opciones', 'alternativa', 'alternativas',
+  'falso', 'verdadero', 'excepto', 'mejor', 'cada', 'segun', 'muestra', 'debido', 'asociado',
+  'completa', 'espacios', 'blanco', 'termino', 'definicion', 'relacionado', 'relacion', 'consecuencia',
+  'pregunta', 'preguntas', 'respuesta', 'respuestas'
 ]);
+
+/**
+ * Stemmer ligero de sufijos españoles para unificar variantes morfológicas
+ * (ej. "inhibición"/"inhibir", "competitiva"/"competitivamente", "enzimática"/"enzima")
+ * sin fusionar términos técnicos distintos.
+ */
+function stemSpanishConceptToken(word: string): string {
+  if (word.length < 6 || /^\d+$/.test(word)) return word;
+  const suffixRe =
+    /(?:amientos|amiento|imientos|imiento|aciones|acion|iciones|icion|idades|idad|ivamente|amente|mente|aticos|aticas|atico|atica|ativos|ativas|ativo|ativa|itorios|itorias|itorio|itoria|adores|adoras|ador|adora|ancias|ancia|encias|encia|ismos|ismo|istas|ista|antes|ante|entes|ente|ibles|ible|ables|able|icos|icas|ico|ica|ivos|ivas|ivo|iva|ando|iendo|ados|adas|ado|ada|idos|idas|ido|ida|aron|ieron|aban|ian|ar|er|ir|es)$/;
+  let stemmed = word.replace(suffixRe, '');
+  if (stemmed.length < 4) stemmed = word;
+  if (stemmed.length >= 6 && /[ao]s?$/.test(stemmed)) {
+    const trimmedGender = stemmed.replace(/[ao]s?$/, '');
+    if (trimmedGender.length >= 5) stemmed = trimmedGender;
+  }
+  return stemmed;
+}
 
 export interface QuestionSignature {
   id: string;
@@ -48,7 +71,9 @@ export function extractCleanTokens(text?: string, extraStopwords: Set<string> = 
     if (w.length < 3) continue; // Descartar palabras muy cortas
     if (SPANISH_STOPWORDS.has(w)) continue;
     if (extraStopwords.has(w)) continue;
-    result.add(w);
+    const stemmed = stemSpanishConceptToken(w);
+    if (SPANISH_STOPWORDS.has(stemmed) || extraStopwords.has(stemmed)) continue;
+    result.add(stemmed);
   }
 
   return result;
@@ -444,8 +469,32 @@ export function areQuestionsSemanticallyDuplicate(
     }
   }
 
+function alphaCanonicalizeMathExpr(expr: string): string {
+  // Reemplazar variables simbólicas de 1 letra fuera de comandos LaTeX por 'V'
+  // para detectar equivalencia estructural de teoremas renombrados ($f'(c)=0$ == $g'(t)=0$)
+  // preservando intactos comandos LaTeX, operadores y literales numéricos.
+  return expr
+    .replace(/\\([a-z]+)/g, '§$1§')
+    .replace(/(?<![a-z§])[a-z](?![a-z§])/g, 'V')
+    .replace(/§([a-z]+)§/g, '\\$1');
+}
+
+function extractNonTrivialMathNumbers(q: Question): Set<string> {
+  const combined = repairJsonMangledLatex(
+    `${getEffectiveQuestionTextForDedup(q)} ${getCorrectAnswerTextForMathSig(q)}`
+  );
+  const nums = combined.match(/\d+(?:[.,/]\d+)?/g) || [];
+  const out = new Set<string>();
+  for (const n of nums) {
+    // '0' aislado en teoremas simbólicos ($f'(c)=0$) no distingue instancias numéricas por sí solo
+    if (n !== '0') out.add(n);
+  }
+  return out;
+}
+
   // En ejercicios matemáticos concretos, comparar fórmulas y literales numéricos
-  // antes de los tokens verbales para no descartar ejercicios distintos del mismo tema.
+  // antes de los tokens verbales para no descartar ejercicios distintos del mismo tema,
+  // pero SIN dejar pasar preguntas conceptuales del mismo teorema solo por renombrar variables ($f(a)=f(b)$ vs $g(p)=g(q)$).
   if (isConcreteMathExerciseQuestion(a) && isConcreteMathExerciseQuestion(b)) {
     const exprsA = extractNormalizedMathExpressions(a);
     const exprsB = extractNormalizedMathExpressions(b);
@@ -467,7 +516,19 @@ export function areQuestionsSemanticallyDuplicate(
     if (sharesMainFormula && (sameAnswer || quantSim >= 0.72)) {
       return true;
     }
-    if (quantA.size > 0 && quantB.size > 0 && quantSim < 0.50) {
+
+    const alphaSetA = new Set(exprsA.filter(e => e.length >= 3).map(alphaCanonicalizeMathExpr));
+    const alphaSetB = new Set(exprsB.filter(e => e.length >= 3).map(alphaCanonicalizeMathExpr));
+    const alphaSim = computeSemanticSimilarity(alphaSetA, alphaSetB);
+    const nonTrivialNumsA = extractNonTrivialMathNumbers(a);
+    const nonTrivialNumsB = extractNonTrivialMathNumbers(b);
+    const hasDistinctConcreteCalculation =
+      nonTrivialNumsA.size > 0 &&
+      nonTrivialNumsB.size > 0 &&
+      alphaSim < 0.75;
+
+    // Solo omitir dedup verbal si son cálculos numéricos con estructura matemática distinta (no teoremas simbólicos renombrados)
+    if (hasDistinctConcreteCalculation && quantA.size > 0 && quantB.size > 0 && quantSim < 0.50) {
       return false;
     }
   }

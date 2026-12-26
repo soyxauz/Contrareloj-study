@@ -112,6 +112,7 @@ import {
   DEFAULT_SMART_STUDY_TYPE_FILTERS,
   cleanSectionTitleLabel,
   computeDynamicChunkCap,
+  computeMaxPerChunkForBatch,
   filterQuestionsByTypeFilters,
   hasDuplicateOrGenericSectionTitles,
   isNoisyOrGenericSectionTitle,
@@ -1480,7 +1481,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         } else {
           const freshUnique = deduplicateAndDiversifyQuestions(generated, latestCompliant, {
             kitTitle: latestKit.title,
-            maxPerChunk: Math.max(2, Math.ceil(switchBatchSize / Math.max(1, targetChunksPool?.length || 1))),
+            maxPerChunk: computeMaxPerChunkForBatch(targetChunksPool?.length || 0, switchBatchSize),
           });
           if (freshUnique.length === 0) {
             setTargetErrorNotice('No llegaron preguntas nuevas distintas para esta configuración. Puedes reintentar o continuar con tu sesión actual.');
@@ -4797,12 +4798,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     hasUserInteractedRef.current = true;
     setDragDropChecked(true);
     const correctBlanks = effectiveBlanksCorrect;
+    const normalizeDragChip = (s: string) =>
+      s
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, ' ');
     const allCorrect = placedChips.length >= correctBlanks.length && correctBlanks.every((blank, idx) => {
       const chip = placedChips[idx];
       if (!chip) return false;
       const expected = blank || '';
       return (
-        chip.trim().toLowerCase() === expected.trim().toLowerCase() ||
+        normalizeDragChip(chip) === normalizeDragChip(expected) ||
         evaluateMathEquivalence(chip, expected).isEquivalent
       );
     });

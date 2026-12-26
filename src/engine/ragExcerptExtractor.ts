@@ -40,7 +40,7 @@ const SPANISH_STOPWORDS = new Set([
 ]);
 
 const GENERIC_BOILERPLATE =
-  /^(american|diabetes|association|ada|asociacion|mellitus|capitulo|segun|cual|siguientes|paciente|diagnostico|tratamiento|clinico|clinica|estudio|tema|concepto)$/i;
+  /^(capitulo|segun|cual|siguientes|estudio|tema|concepto|tabla|figura|esquema|cuadro|grafico|pagina|seccion|articulo|apartado|adaptado)$/i;
 
 /**
  * Repara textos de PDF con saltos de línea con guión (de-hyphenation) y artefactos de OCR
@@ -106,7 +106,15 @@ function computeOcrNoiseMultiplier(text: string): number {
   return 1.0;
 }
 
-const GENERIC_DOMAIN_WORDS = new Set([
+const UNIVERSAL_STRUCTURAL_WORDS = new Set([
+  'tabla', 'tablas', 'figura', 'figuras', 'esquema', 'cuadro', 'grafico', 'capitulo',
+  'pagina', 'seccion', 'articulo', 'apartado', 'adaptado', 'diferencia', 'ejemplo',
+  'via', 'vias', 'tipo', 'tipos', 'nivel', 'niveles', 'perfil', 'mecanismo', 'mecanismos',
+  'caracteristica', 'caracteristicas', 'forma', 'formas', 'estado', 'proceso', 'procesos',
+  'sistema', 'metodo', 'clase', 'grupo', 'fase', 'etapa', 'valor', 'criterio', 'criterios',
+]);
+
+const MEDICAL_CONTEXT_GENERIC_WORDS = new Set([
   'insulina', 'insulinas', 'analogo', 'analogos', 'farmaco', 'farmacos', 'medicamento',
   'diabetes', 'mellitus', 'glucosa', 'glucemia', 'glicemia', 'accion', 'efecto', 'inicio',
   'duracion', 'pico', 'maximo', 'perfil', 'farmacocinetico', 'farmacocinetica', 'mecanismo',
@@ -114,9 +122,18 @@ const GENERIC_DOMAIN_WORDS = new Set([
   'enfermedad', 'sindrome', 'paciente', 'pacientes', 'via', 'subcutanea', 'oral',
   'administracion', 'dosis', 'tipo', 'tipos', 'nivel', 'niveles', 'criterio', 'criterios',
   'rapida', 'rapido', 'lenta', 'lento', 'intermedia', 'prolongada', 'ultrarrapida', 'corta',
-  'tabla', 'tablas', 'figura', 'figuras', 'esquema', 'cuadro', 'grafico', 'capitulo',
-  'pagina', 'seccion', 'articulo', 'apartado', 'adaptado', 'diferencia', 'ejemplo'
 ]);
+
+function isMedicalDomainText(text: string): boolean {
+  return /\b(?:insulina|diabetes|glucemia|glicemia|farmaco|medicamento|paciente|clinico|clinica|patologia|sindrome|terapia|subcutanea|dosis)\b/i.test(
+    text || ''
+  );
+}
+
+function isLowWeightDomainWord(token: string, isMedicalContext: boolean): boolean {
+  if (UNIVERSAL_STRUCTURAL_WORDS.has(token)) return true;
+  return isMedicalContext && MEDICAL_CONTEXT_GENERIC_WORDS.has(token);
+}
 
 const INSTITUTIONAL_ACRONYMS = new Set([
   'oms', 'who', 'ops', 'paho', 'cdc', 'nih', 'nice', 'fda', 'ema', 'ada', 'easd',
@@ -135,9 +152,10 @@ function extractDiscriminatingEntities(questionText: string, concept: string = '
   const combined = `${concept || ''} ${questionText || ''}`.trim();
   if (!combined) return new Set();
 
+  const isMedicalContext = isMedicalDomainText(combined);
   const entities = new Set<string>();
 
-  // 1. Códigos clínicos / fármacos alfanuméricos con barras o guiones (ej. 2HRZE/4HR, FEV1/FVC, FEF25-75, GLP-1, HbA1c)
+  // 1. Códigos clínicos / técnicos alfanuméricos con barras o guiones (ej. 2HRZE/4HR, FEV1/FVC, FEF25-75, GLP-1, HbA1c, ISO-9001)
   const regimenMatches = combined.match(/\b(?=[A-Z0-9\/\-]*\d)(?=[A-Z0-9\/\-]*[A-ZÁÉÍÓÚÑ])[A-Z0-9][A-Z0-9\/\-]{2,18}\b/gi) || [];
   for (const reg of regimenMatches) {
     const normFull = normalizeForMatch(reg);
@@ -151,7 +169,7 @@ function extractDiscriminatingEntities(questionText: string, concept: string = '
     }
   }
 
-  // 2. Siglas o identificadores en mayúsculas específicos (NPH, FOXO1, PEPCK, AMPK, SGLT2, FVC) sin instituciones ni romanos
+  // 2. Siglas o identificadores en mayúsculas específicos sin instituciones ni romanos
   const acronymMatches = combined.match(/\b[A-ZÁÉÍÓÚÑ][A-Z0-9\/\-]{1,12}\b/g) || [];
   for (const acr of acronymMatches) {
     const norm = normalizeForMatch(acr);
@@ -161,7 +179,7 @@ function extractDiscriminatingEntities(questionText: string, concept: string = '
       !isRomanNumeral &&
       !INSTITUTIONAL_ACRONYMS.has(norm) &&
       !SPANISH_STOPWORDS.has(norm) &&
-      !GENERIC_DOMAIN_WORDS.has(norm)
+      !isLowWeightDomainWord(norm, isMedicalContext)
     ) {
       if (norm === 'tb') {
         entities.add('tuberculosis');
@@ -171,16 +189,40 @@ function extractDiscriminatingEntities(questionText: string, concept: string = '
     }
   }
 
-  // 3. Entidades farmacológicas/moleculares conocidas aunque aparezcan en minúsculas dentro de la pregunta
+  // 3. Nombres propios / teoremas / leyes / figuras conceptuales de cualquier disciplina
+  // (ej. "Teorema de Lagrange", "Rolle", "Stokes", "Comodato", "Keynes", "Kirchhoff")
+  const namedAnchorRe = /\b(?:teorema|ley|principio|regla|ecuaci[oó]n|efecto|ciclo|contrato|criterio|modelo|paradoja|m[eé]todo)\s+(?:de(?:l)?\s+)?([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{4,24})\b/gi;
+  let namedMatch: RegExpExecArray | null;
+  while ((namedMatch = namedAnchorRe.exec(combined)) !== null) {
+    const normNamed = normalizeForMatch(namedMatch[1]);
+    if (normNamed.length >= 4 && !SPANISH_STOPWORDS.has(normNamed) && !GENERIC_BOILERPLATE.test(normNamed)) {
+      entities.add(normNamed);
+    }
+  }
+  const midProperNounMatches = combined.match(/(?<=\s)[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{3,22}\b/g) || [];
+  for (const pn of midProperNounMatches) {
+    const normPn = normalizeForMatch(pn);
+    if (
+      normPn.length >= 4 &&
+      !SPANISH_STOPWORDS.has(normPn) &&
+      !INSTITUTIONAL_ACRONYMS.has(normPn) &&
+      !GENERIC_BOILERPLATE.test(normPn) &&
+      !isLowWeightDomainWord(normPn, isMedicalContext)
+    ) {
+      entities.add(normPn);
+    }
+  }
+
+  // 4. Entidades farmacológicas/moleculares conocidas (lista altamente específica y aditiva)
   const normCombined = normalizeForMatch(combined);
   const specificMatches = normCombined.match(KNOWN_DISCRIMINATING_ENTITY_REGEX) || [];
   for (const sm of specificMatches) {
-    if (!GENERIC_DOMAIN_WORDS.has(sm) && !INSTITUTIONAL_ACRONYMS.has(sm)) {
+    if (!isLowWeightDomainWord(sm, isMedicalContext) && !INSTITUTIONAL_ACRONYMS.has(sm)) {
       entities.add(sm);
     }
   }
 
-  // 4. Sustantivos discriminadores del tema (concepto evaluado) que no son palabras genéricas ni instituciones
+  // 5. Sustantivos discriminadores del tema (concepto evaluado) que no son palabras genéricas ni instituciones
   if (concept && concept.trim().length >= 3) {
     const cTokens = normalizeForMatch(concept).split(/\s+/).filter(Boolean);
     for (const w of cTokens) {
@@ -190,7 +232,7 @@ function extractDiscriminatingEntities(questionText: string, concept: string = '
         !INSTITUTIONAL_ACRONYMS.has(clean) &&
         !SPANISH_STOPWORDS.has(clean) &&
         !GENERIC_BOILERPLATE.test(clean) &&
-        !GENERIC_DOMAIN_WORDS.has(clean) &&
+        !isLowWeightDomainWord(clean, isMedicalContext) &&
         !/^\d+$/.test(clean)
       ) {
         entities.add(clean);
@@ -520,9 +562,10 @@ function scoreUnitAgainstTarget(
   }
 
   // 5. Coincidencia de concepto evaluado (ayuda a desambiguar cuando dos líneas mencionan números parecidos)
+  const isMedicalCtx = isMedicalDomainText(`${target.questionText || ''} ${target.concept || ''} ${normUnit}`);
   for (const t of conceptTokens) {
     if (unitTokens.has(t)) {
-      const weight = GENERIC_DOMAIN_WORDS.has(t) ? 1.0 : t.startsWith('norm_') ? 8.0 : 5.0;
+      const weight = isLowWeightDomainWord(t, isMedicalCtx) ? 1.0 : t.startsWith('norm_') ? 8.0 : 5.0;
       score += weight;
     }
   }
@@ -538,15 +581,15 @@ function scoreUnitAgainstTarget(
   // 7. Tokens discriminadores de la pregunta (bajo peso para evitar resaltar premisas sin respuesta)
   for (const t of queryTokens) {
     if (unitTokens.has(t)) {
-      score += GENERIC_BOILERPLATE.test(t) || GENERIC_DOMAIN_WORDS.has(t) ? 0.2 : 1.5;
+      score += GENERIC_BOILERPLATE.test(t) || isLowWeightDomainWord(t, isMedicalCtx) ? 0.2 : 1.5;
     }
   }
 
-  // Si la pregunta evalúa específicamente una entidad discriminadora (ej. "NPH"), pero esta unidad NO la menciona
-  // y en cambio menciona otra variante farmacológica/sustantiva competidora ("regular", "lispro", "aspart"), penalizar fuerte
+  // Si la pregunta evalúa específicamente una entidad discriminadora (ej. "Lagrange", "NPH", "Mutuo"),
+  // pero esta unidad NO la menciona, penalizar fuerte especialmente si menciona una variante competidora.
   if (discEntities.size > 0 && discMatches === 0) {
-    const SIBLING_ENTITIES = /\b(?:regular|cristalina|lispro|aspart|glulisina|glargina|detemir|degludec|nph|metformina|glibenclamida|glipizida|sitagliptina|exenatida|liraglutida|empagliflozina|pioglitazona)\b/i;
-    if (SIBLING_ENTITIES.test(normUnit)) {
+    const SIBLING_MEDICAL_ENTITIES = /\b(?:regular|cristalina|lispro|aspart|glulisina|glargina|detemir|degludec|nph|metformina|glibenclamida|glipizida|sitagliptina|exenatida|liraglutida|empagliflozina|pioglitazona)\b/i;
+    if (isMedicalCtx && SIBLING_MEDICAL_ENTITIES.test(normUnit)) {
       score *= 0.08;
     } else {
       score *= 0.45;

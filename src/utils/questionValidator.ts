@@ -1001,10 +1001,17 @@ export function repairQuestionStructure(q: Question): Question {
               p?.derecha ??
               ''
           ).trim();
-          // Inversión semántica: si el término es largo (definición) y la definición es corta (término/concepto), invertirlos
+          // Inversión semántica: solo si el término es una oración descriptiva larga (>= 6 palabras)
+          // y la definición es un concepto nominal corto no matemático ni sigla/valor con unidades
+          const defLooksCodeOrFormula =
+            isMathOrNumericValue(def) ||
+            /^[A-Z0-9\-/+%°µμ]{2,12}$/.test(def) ||
+            /\d/.test(def) ||
+            def.replace(/[^a-zA-ZáéíóúüñÁÉÍÓÚÜÑ]/g, '').length < 4;
           if (
-            term.split(/\s+/).length > 5 &&
-            def.split(/\s+/).length <= 4 &&
+            term.split(/\s+/).length >= 6 &&
+            def.split(/\s+/).length <= 3 &&
+            !defLooksCodeOrFormula &&
             !isPlaceholderMatchingValue(def, 'term') &&
             !isPlaceholderMatchingValue(term, 'definition')
           ) {
@@ -1214,11 +1221,37 @@ export function detectCircularTautology(q: any): string | null {
       if (defConcrete.length === 0) {
         return `Par de emparejamiento ${i + 1} tautológico o vacío ("${term}" -> "${def}")`;
       }
+      const normTermFull = normalizeLogicText(term).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+      const normDefFull = normalizeLogicText(def).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (normTermFull.length >= 5) {
+        const escapedTerm = normTermFull.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(?:^|\\s)${escapedTerm}(?:\\s|$)`).test(normDefFull)) {
+          return `Par de emparejamiento ${i + 1} filtra el término literal "${term}" dentro de su propia definición`;
+        }
+      }
       const overlapCount = defAll.filter(dt => termTokens.some(tt => tokensStemMatch(dt, tt))).length;
       const novelConcrete = defConcrete.filter(dt => !termTokens.some(tt => tokensStemMatch(dt, tt))).length;
       if (overlapCount > 0 && (novelConcrete === 0 || (overlapCount >= 2 && novelConcrete <= 1))) {
         return `Par de emparejamiento ${i + 1} circular ("${term}" repite "${def}" sin aportar explicación suficiente)`;
       }
+    }
+    return null;
+  }
+
+  if (type === 'ordering' && Array.isArray(q.orderingItems)) {
+    const explicitSeqCueRegex =
+      /^(?:primero|en\s+primer\s+lugar|segundo|en\s+segundo\s+lugar|tercero|en\s+tercer\s+lugar|cuarto|en\s+cuarto\s+lugar|quinto|inicialmente|finalmente|por\s+[uú]ltimo|a\s+continuaci[oó]n|posteriormente|despu[eé]s|luego)\b[\s,:-]*/i;
+    const explicitOrdinalRankRegex =
+      /^(?:primero|en\s+primer\s+lugar|en\s+segundo\s+lugar|en\s+tercer\s+lugar|finalmente|por\s+[uú]ltimo)\b[\s,:-]*/i;
+    let cueHits = 0;
+    let rankHits = 0;
+    for (const item of q.orderingItems) {
+      const s = String(item || '').trim();
+      if (explicitSeqCueRegex.test(s)) cueHits++;
+      if (explicitOrdinalRankRegex.test(s)) rankHits++;
+    }
+    if (cueHits >= 2 || rankHits >= 2) {
+      return 'Elementos de ordenamiento revelan explícitamente su posición secuencial ("Primero", "En segundo lugar", "Finalmente")';
     }
     return null;
   }
@@ -1504,22 +1537,53 @@ export function detectClinicalMathDefect(q: any): string | null {
 }
 
 const POLARITY_EXCLUDED_TOKENS = new Set([
-  'nunca', 'jamas', 'ninguno', 'ninguna', 'ausencia', 'carece',
-  'aumenta', 'aumentan', 'incrementa', 'incrementan', 'eleva', 'elevan', 'ascenso',
-  'disminuye', 'disminuyen', 'reduce', 'reducen', 'baja', 'bajan', 'descenso',
+  'nunca', 'jamas', 'ninguno', 'ninguna', 'ausencia', 'carece', 'siempre',
+  'exclusivamente', 'unicamente', 'obligatoriamente', 'ocasionalmente', 'parcialmente', 'esporadicamente',
+  'aumenta', 'aumentan', 'incrementa', 'incrementan', 'eleva', 'elevan', 'ascenso', 'acelera', 'aceleran',
+  'disminuye', 'disminuyen', 'reduce', 'reducen', 'baja', 'bajan', 'descenso', 'ralentiza', 'frena',
   'indicado', 'indicada', 'indicados', 'indicadas', 'primera', 'linea', 'eleccion',
   'recomendado', 'recomendada', 'contraindicado', 'contraindicada', 'proscrito',
   'proscrita', 'evitar', 'inadecuado', 'inadecuada', 'positivo', 'positiva',
   'negativo', 'negativa', 'presente', 'ausente', 'activo', 'activa', 'inactivo',
-  'inactiva', 'estimula', 'inhibe', 'benigno', 'benigna', 'maligno', 'maligna',
-  'favorable', 'desfavorable', 'reversible', 'irreversible',
+  'inactiva', 'estimula', 'inhibe', 'bloquea', 'suprime', 'impide', 'previene', 'protege', 'evita',
+  'induce', 'provoca', 'desencadena', 'promueve', 'facilita',
+  'benigno', 'benigna', 'maligno', 'maligna', 'favorable', 'desfavorable',
+  'reversible', 'irreversible', 'directamente', 'directo', 'directa', 'inversamente', 'inverso', 'inversa', 'indirectamente', 'indirecto', 'indirecta',
+  'agudo', 'aguda', 'agudos', 'agudas', 'subito', 'subita', 'inmediato', 'inmediata',
+  'cronico', 'cronica', 'cronicos', 'cronicas', 'prolongado', 'prolongada', 'tardio', 'tardia',
+  'necesario', 'necesaria', 'indispensable', 'obligatorio', 'obligatoria',
+  'innecesario', 'innecesaria', 'prescindible', 'opcional',
+  'interno', 'interna', 'intracelular', 'endogeno', 'endogena',
+  'externo', 'externa', 'extracelular', 'exogeno', 'exogena',
+  'mayor', 'mayores', 'superior', 'superiores', 'maximo', 'maxima',
+  'menor', 'menores', 'inferior', 'inferiores', 'minimo', 'minima',
+  'converge', 'convergente', 'diverge', 'divergente', 'creciente', 'decreciente',
+  'continuo', 'continua', 'discontinuo', 'discontinua',
+  'permeable', 'soluble', 'impermeable', 'insoluble',
+  'aerobio', 'aerobia', 'aerobico', 'aerobica', 'anaerobio', 'anaerobia', 'anaerobico', 'anaerobica',
+  'simetrico', 'simetrica', 'asimetrico', 'asimetrica',
+  'acido', 'acida', 'acidosis', 'alcalino', 'alcalina', 'alcalosis',
 ]);
 
 const POLARITY_ANTONYM_PAIRS: Array<[RegExp, RegExp]> = [
-  [/\b(?:aumenta[n]?|incrementa[n]?|eleva[n]?|ascenso)\b/, /\b(?:disminuye[n]?|reduce[n]?|baja[n]?|descenso)\b/],
+  [/\b(?:aumenta[n]?|incrementa[n]?|eleva[n]?|ascenso|acelera[n]?)\b/, /\b(?:disminuye[n]?|reduce[n]?|baja[n]?|descenso|ralentiza[n]?|frena[n]?)\b/],
   [/\b(?:indicad[oa]s?|primera\s+linea|de\s+eleccion|recomendad[oa]s?)\b/, /\b(?:contraindicad[oa]s?|proscrit[oa]s?|inadecuad[oa]s?)\b/],
   [/\b(?:positiv[oa]s?|presente[s]?|activ[oa]s?|estimula[n]?)\b/, /\b(?:negativ[oa]s?|ausente[s]?|inactiv[oa]s?|inhibe[n]?)\b/],
   [/\b(?:benign[oa]s?|favorable[s]?|reversible[s]?)\b/, /\b(?:malign[oa]s?|desfavorable[s]?|irreversible[s]?)\b/],
+  [/\b(?:directamente|direct[oa]s?)\b/, /\b(?:inversamente|invers[oa]s?|indirectamente|indirect[oa]s?)\b/],
+  [/\b(?:previene[n]?|protege[n]?|evita[n]?|bloquea[n]?|suprime[n]?|impide[n]?)\b/, /\b(?:induce[n]?|provoca[n]?|desencadena[n]?|promueve[n]?|facilita[n]?)\b/],
+  [/\b(?:agud[oa]s?|subit[oa]s?|inmediat[oa]s?)\b/, /\b(?:cronic[oa]s?|prolongad[oa]s?|tardi[oa]s?)\b/],
+  [/\b(?:necesari[oa]s?|indispensables?|obligatori[oa]s?)\b/, /\b(?:innecesari[oa]s?|prescindibles?|opcionales?)\b/],
+  [/\b(?:intern[oa]s?|intracelular(?:es)?|endogen[oa]s?)\b/, /\b(?:extern[oa]s?|extracelular(?:es)?|exogen[oa]s?)\b/],
+  [/\b(?:mayor(?:es)?|superior(?:es)?|maxim[oa]s?)\b/, /\b(?:menor(?:es)?|inferior(?:es)?|minim[oa]s?)\b/],
+  [/\b(?:siempre|exclusivamente|unicamente|obligatoriamente)\b/, /\b(?:ocasionalmente|parcialmente|rara\s+vez|esporadicamente)\b/],
+  [/\b(?:converge[n]?|convergente[s]?)\b/, /\b(?:diverge[n]?|divergente[s]?)\b/],
+  [/\b(?:creciente[s]?)\b/, /\b(?:decreciente[s]?)\b/],
+  [/\b(?:continu[oa]s?)\b/, /\b(?:discontinu[oa]s?)\b/],
+  [/\b(?:permeable[s]?|soluble[s]?)\b/, /\b(?:impermeable[s]?|insoluble[s]?)\b/],
+  [/\b(?:aerobi[oa]s?|aerobic[oa]s?)\b/, /\b(?:anaerobi[oa]s?|anaerobic[oa]s?)\b/],
+  [/\b(?:simetric[oa]s?)\b/, /\b(?:asimetric[oa]s?)\b/],
+  [/\b(?:acid[oa]s?|acidosis)\b/, /\b(?:alcalin[oa]s?|alcalosis)\b/],
 ];
 
 function extractPolarityCompareTokens(text: string): Set<string> {
@@ -1617,6 +1681,62 @@ export function detectAnswerExplanationContradiction(q: any): string | null {
     }
   }
 
+  // Contradicción clave vs explicación en opción múltiple positiva (shuffle-safe: compara texto sustantivo, no letras)
+  if (
+    type === 'multiple-choice' &&
+    !isNegativeQuestionStem(stem) &&
+    Array.isArray(q.options) &&
+    typeof q.correctIndex === 'number' &&
+    q.correctIndex >= 0 &&
+    q.correctIndex < q.options.length
+  ) {
+    const fullExplNorm = normalizeLogicText(
+      `${String(q.explanation || '').slice(0, 420)} ${String(q.googleOverview?.bullets?.[0] || '').slice(0, 260)}`
+    );
+    const claimMatch = fullExplNorm.match(
+      /\b(?:la\s+respuesta\s+correcta\s+es|la\s+opcion\s+correcta\s+es|la\s+alternativa\s+correcta\s+es|el\s+mecanismo\s+correcto\s+es|la\s+solucion\s+correcta\s+es)\s+([^.;\n]{10,180})/i
+    );
+    if (claimMatch && claimMatch[1]) {
+      const toContentSet = (s: string) =>
+        new Set(
+          normalizeLogicText(s)
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .split(/\s+/)
+            .filter(w => w.length >= 4 && !LOGIC_STOPWORDS.has(w))
+        );
+      const claimedSet = toContentSet(claimMatch[1]);
+      const markedSet = toContentSet(String(q.options[q.correctIndex] || ''));
+      if (claimedSet.size >= 2 && markedSet.size >= 2) {
+        let markedShared = 0;
+        for (const t of markedSet) {
+          if (claimedSet.has(t)) markedShared++;
+        }
+        const markedRatio = markedShared / markedSet.size;
+
+        let bestDistShared = 0;
+        let bestDistRatio = 0;
+        for (let i = 0; i < q.options.length; i++) {
+          if (i === q.correctIndex) continue;
+          const distSet = toContentSet(String(q.options[i] || ''));
+          if (distSet.size < 2) continue;
+          let s = 0;
+          for (const t of distSet) {
+            if (claimedSet.has(t)) s++;
+          }
+          const r = s / distSet.size;
+          if (s > bestDistShared || (s === bestDistShared && r > bestDistRatio)) {
+            bestDistShared = s;
+            bestDistRatio = r;
+          }
+        }
+
+        if (bestDistShared >= 3 && bestDistRatio >= 0.55 && markedShared <= 1 && markedRatio < 0.25) {
+          return 'Contradicción en opción múltiple: la explicación identifica otra alternativa como respuesta correcta en lugar de la clave marcada';
+        }
+      }
+    }
+  }
+
   return null;
 }
 
@@ -1710,6 +1830,70 @@ export function detectMathExerciseDefect(q: any): string | null {
     }
   }
 
+  // Validaciones transversales de sanidad matemática/física (probabilidades, magnitudes no negativas y aritmética elemental explícita)
+  const rawStemForMath = String(q.question || '');
+  const isNegStemForMath = isNegativeQuestionStem(rawStemForMath);
+  const markedTexts: string[] = [];
+  if (!isNegStemForMath) {
+    if (type === 'multiple-choice' && Array.isArray(q.options) && typeof q.correctIndex === 'number' && q.options[q.correctIndex]) {
+      markedTexts.push(String(q.options[q.correctIndex]));
+    } else if (type === 'multi-select' && Array.isArray(q.options) && Array.isArray(q.correctIndices)) {
+      for (const idx of q.correctIndices) {
+        if (q.options[idx]) markedTexts.push(String(q.options[idx]));
+      }
+    } else if (type === 'short-answer' && typeof q.idealAnswer === 'string') {
+      markedTexts.push(q.idealAnswer);
+    }
+  }
+  const stemNormMath = normalizeLogicText(rawStemForMath);
+  const markedCombined = markedTexts.join(' ');
+  const markedNormMath = normalizeLogicText(markedCombined);
+
+  // 1. Probabilidad fuera de [0, 1] o [0%, 100%] (excluyendo función de densidad de probabilidad)
+  const isDensityContext = /\b(?:funcion\s+de\s+densidad|densidad\s+de\s+probabilidad|f\s*\(\s*x\s*\)|pdf)\b/i.test(
+    `${stemNormMath} ${markedNormMath}`
+  );
+  if (!isNegStemForMath && !isDensityContext && /\bprobabilidad\b/i.test(`${stemNormMath} ${markedNormMath}`)) {
+    const probInlineMatch = markedCombined.match(
+      /\bprobabilidad\b[^.\n]{0,35}?(?:es(?:\s+de)?|vale|igual\s+a|=|:)\s*\$?\s*([+-]?\d+(?:[.,]\d+)?)\s*(%)?/i
+    );
+    if (probInlineMatch) {
+      const pVal = parseNumericLiteral(probInlineMatch[1]);
+      const isPct = Boolean(probInlineMatch[2]);
+      if (pVal !== null && ((isPct && (pVal < 0 || pVal > 100.01)) || (!isPct && (pVal < 0 || pVal > 1.0001)))) {
+        return `Valor de probabilidad imposible en la respuesta correcta (${probInlineMatch[1]}${isPct ? '%' : ''})`;
+      }
+    }
+  }
+
+  // 2. Magnitudes geométricas/físicas/estadísticas estrictamente no negativas declaradas con signo negativo
+  const nonNegativeCheckBlob = `${markedCombined} ${String(q.explanation || '')}`;
+  const negMagnitudeRegex =
+    /\b(?:el\s+[aá]rea|la\s+superficie|el\s+volumen|el\s+per[ií]metro|la\s+distancia|la\s+longitud|la\s+masa|la\s+varianza|la\s+desviaci[oó]n\s+(?:est[aá]ndar|t[ií]pica)|la\s+temperatura\s+(?:absoluta|en\s+kelvin))\b[^.\n]{0,35}?(?:es(?:\s+de)?|vale|resulta|equivale\s+a|=|:)\s*\$?\s*-\s*(\d+(?:[.,]\d+)?)/i;
+  const negMagMatch = nonNegativeCheckBlob.match(negMagnitudeRegex);
+  if (negMagMatch && parseNumericLiteral(negMagMatch[1])! > 0) {
+    return `Magnitud estrictamente no negativa expresada con valor negativo ("-${negMagMatch[1]}")`;
+  }
+
+  // 3. Aritmética binaria explícita contradictoria en explicación o respuesta marcada (ej. "6 * 4 = 20", "3 + 5 = 12")
+  const arithBlob = `${markedCombined} ${String(q.explanation || '')}`;
+  const arithEqRegex =
+    /(?<![a-zA-Z0-9^/*+\-\\])(\d+(?:[.,]\d+)?)\s*([+*×\-])\s*(\d+(?:[.,]\d+)?)\s*=\s*(-?\d+(?:[.,]\d+)?)(?![a-zA-Z0-9^/*+\-\\])/g;
+  let arithMatch: RegExpExecArray | null;
+  while ((arithMatch = arithEqRegex.exec(arithBlob)) !== null) {
+    const a = parseNumericLiteral(arithMatch[1]);
+    const op = arithMatch[2];
+    const b = parseNumericLiteral(arithMatch[3]);
+    const stated = parseNumericLiteral(arithMatch[4]);
+    if (a === null || b === null || stated === null) continue;
+    const expected =
+      op === '+' ? a + b : op === '-' ? a - b : a * b;
+    const tol = Math.max(0.02, Math.abs(expected) * 0.02);
+    if (Math.abs(expected - stated) > tol) {
+      return `Error aritmético explícito (${arithMatch[1]} ${op} ${arithMatch[3]} = ${stated}, pero el resultado real es ${Number(expected.toFixed(4))})`;
+    }
+  }
+
   return null;
 }
 
@@ -1742,6 +1926,21 @@ export function detectOptionLengthGiveaway(q: any): string | null {
   return null;
 }
 
+const ROBOTIC_TEMPLATE_EXPLANATION_REGEX =
+  /mecanismo\s+y\s+v[ií]a\s+explicativa:\s*los\s+procesos\s+y\s+principios\s+propios\s+de|diferenciaci[oó]n\s+conceptual:\s*se\s+descartan\s+las\s+alternativas\s+err[oó]neas|diferenciaci[oó]n\s+conceptual:\s*en\s+el\s+an[aá]lisis\s+de[\s\S]{0,80}es\s+fundamental\s+distinguir\s+esta\s+entidad|el\s+postulado\s+central\s+confirma\s+el\s+criterio\s+espec[ií]fico\s+correspondiente\s+a|fundamentado\s+en\s+la\s+evidencia\s+disciplinar\s+del\s+tema/i;
+
+export function detectMissingOrRoboticExplanation(q: any): string | null {
+  if (!q || typeof q !== 'object') return null;
+  const expl = String(q.explanation || '').trim();
+  if (expl.length === 0) {
+    return 'Pregunta recién generada sin explicación o fundamento real';
+  }
+  if (ROBOTIC_TEMPLATE_EXPLANATION_REGEX.test(expl)) {
+    return 'Explicación fabricada mediante plantilla genérica sin fundamento real del documento';
+  }
+  return null;
+}
+
 /**
  * Audita de forma estricta la calidad lógica, anti-tautología y coherencia matemática
  * de una pregunta RECIÉN GENERADA (sin alterar bancos guardados previos).
@@ -1749,6 +1948,9 @@ export function detectOptionLengthGiveaway(q: any): string | null {
 export function explainStrictGeneratedQuestionLogicalDefect(q: any): string | null {
   const baseErr = explainQuestionNonCompliance(q);
   if (baseErr) return baseErr;
+
+  const explErr = detectMissingOrRoboticExplanation(q);
+  if (explErr) return explErr;
 
   const lengthErr = detectOptionLengthGiveaway(q);
   if (lengthErr) return lengthErr;
