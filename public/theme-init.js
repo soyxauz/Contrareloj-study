@@ -22,17 +22,43 @@
   var clockUri = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(clockSvg);
   var targetUri = isKitty ? '/favicon-kitty.png?v=9' : clockUri;
   var targetType = isKitty ? 'image/png' : 'image/svg+xml';
+  var targetAppleTouchIcon = isKitty ? '/apple-touch-icon-kitty.png?v=1' : '/apple-touch-icon.png?v=1';
+  var targetAppTitle = isKitty ? 'Kitty Study' : 'ContraReloj';
+  var targetStatusBar = savedTheme === 'dark' ? 'black-translucent' : 'default';
 
-  function applyFavicon() {
-    var links = document.querySelectorAll("link[rel*='icon']");
-    links.forEach(function (l) { l.remove(); });
+  function applyIconsAndMeta() {
+    // Actualizar SOLO favicons estándar (jamás borrar ni sobrescribir rel="apple-touch-icon" con SVG)
+    var standardIcons = document.querySelectorAll("link[rel='icon'], link[rel='shortcut icon']");
+    standardIcons.forEach(function (l) { l.remove(); });
     var link = document.createElement('link');
     link.rel = 'icon';
     link.type = targetType;
     link.href = targetUri;
     document.head.appendChild(link);
+
+    // Mantener siempre un PNG opaco real 180x180 para iOS "Añadir a pantalla de inicio"
+    var appleIcons = document.querySelectorAll("link[rel='apple-touch-icon']");
+    if (appleIcons.length > 0) {
+      appleIcons.forEach(function (al) {
+        if (al.getAttribute('href') !== targetAppleTouchIcon) {
+          al.setAttribute('href', targetAppleTouchIcon);
+        }
+      });
+    } else {
+      var appleLink = document.createElement('link');
+      appleLink.rel = 'apple-touch-icon';
+      appleLink.sizes = '180x180';
+      appleLink.href = targetAppleTouchIcon;
+      document.head.appendChild(appleLink);
+    }
+
+    var titleMeta = document.querySelector("meta[name='apple-mobile-web-app-title']");
+    if (titleMeta) titleMeta.setAttribute('content', targetAppTitle);
+
+    var statusMeta = document.querySelector("meta[name='apple-mobile-web-app-status-bar-style']");
+    if (statusMeta) statusMeta.setAttribute('content', targetStatusBar);
   }
 
-  applyFavicon();
-  window.addEventListener('DOMContentLoaded', applyFavicon);
+  applyIconsAndMeta();
+  window.addEventListener('DOMContentLoaded', applyIconsAndMeta);
 })();

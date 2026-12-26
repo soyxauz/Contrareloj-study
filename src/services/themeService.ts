@@ -85,13 +85,23 @@ export function applyThemeToDom(theme: ThemeMode): void {
   if (theme === 'kitty') {
     metaThemeColor.setAttribute('content', '#fff0f5');
   } else if (theme === 'light') {
-    metaThemeColor.setAttribute('content', '#f8f9fb');
+    metaThemeColor.setAttribute('content', '#fbf8f6');
   } else {
-    metaThemeColor.setAttribute('content', '#0d0408');
+    metaThemeColor.setAttribute('content', '#0d090d');
   }
 
-  // Favicon dinámico: Hello Kitty auténtica en Modo Kitty, Reloj en Modo Claro/Oscuro
-  const iconLinks = document.querySelectorAll<HTMLLinkElement>('link[rel*="icon"]');
+  // Metatags iOS PWA (título y estilo de barra de estado)
+  const appleTitleMeta = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+  if (appleTitleMeta) {
+    appleTitleMeta.setAttribute('content', theme === 'kitty' ? 'Kitty Study' : 'ContraReloj');
+  }
+  const appleStatusMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+  if (appleStatusMeta) {
+    appleStatusMeta.setAttribute('content', theme === 'dark' ? 'black-translucent' : 'default');
+  }
+
+  // Favicon dinámico (solo rel="icon" / "shortcut icon", sin tocar apple-touch-icon)
+  const iconLinks = document.querySelectorAll<HTMLLinkElement>('link[rel="icon"], link[rel="shortcut icon"]');
   const targetFavicon = theme === 'kitty' ? HELLO_KITTY_PNG_DATA_URL : DEFAULT_CLOCK_FAVICON_DATA_URL;
   const targetType = theme === 'kitty' ? 'image/png' : 'image/svg+xml';
 
@@ -108,6 +118,23 @@ export function applyThemeToDom(theme: ThemeMode): void {
     link.type = targetType;
     link.href = targetFavicon;
     document.head.appendChild(link);
+  }
+
+  // Ícono PNG opaco 180x180 para pantalla de inicio de iPhone/iPad (dinámico según tema al instalar)
+  const targetAppleTouchIcon = theme === 'kitty' ? '/apple-touch-icon-kitty.png?v=1' : '/apple-touch-icon.png?v=1';
+  const appleTouchLinks = document.querySelectorAll<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+  if (appleTouchLinks.length > 0) {
+    appleTouchLinks.forEach((link) => {
+      if (link.getAttribute('href') !== targetAppleTouchIcon) {
+        link.setAttribute('href', targetAppleTouchIcon);
+      }
+    });
+  } else {
+    const appleLink = document.createElement('link');
+    appleLink.rel = 'apple-touch-icon';
+    appleLink.setAttribute('sizes', '180x180');
+    appleLink.href = targetAppleTouchIcon;
+    document.head.appendChild(appleLink);
   }
 }
 

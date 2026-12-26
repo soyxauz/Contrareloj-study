@@ -54,7 +54,7 @@
       "destination": "/api/$1"
     },
     {
-      "source": "/((?!api/|assets/|tesseract/|\\.well-known/|robots\\.txt$|sitemap\\.xml$|llms\\.txt$|site\\.webmanifest$|og-image\\.png$|theme-init\\.js$|pdf\\.worker\\.min\\.mjs$|favicon).*)",
+      "source": "/((?!api/|assets/|tesseract/|\\.well-known/|robots\\.txt$|sitemap\\.xml$|llms\\.txt$|site\\.webmanifest$|og-image\\.png$|theme-init\\.js$|pdf\\.worker\\.min\\.mjs$|favicon|apple-touch-icon|icon-).*)",
       "destination": "/index.html"
     }
   ]
