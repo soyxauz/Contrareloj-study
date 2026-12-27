@@ -225,6 +225,8 @@ export interface TheaOverviewContext {
   topic?: string;
   concept?: string;
   sourceExcerpt?: string;
+  directExplanation?: string;
+  fallbackChunkText?: string;
   distractors?: string[];
   options?: string[];
   type?: string;
@@ -260,23 +262,36 @@ export function formatTheaSearchOverview(
   const query = rawQuery.replace(/¿c[oó]mo funciona\s+/i, '').replace(/[¿?¡!]/g, '').trim() || defaultQuery || 'Fundamento conceptual';
 
   // 1. Extraer viñetas de la IA que NO sean boilerplate
+  const bulletArrayCandidate = Array.isArray(busqueda.tres_vinetas)
+    ? busqueda.tres_vinetas
+    : Array.isArray(busqueda.vinetas)
+    ? busqueda.vinetas
+    : Array.isArray(retro?.tres_vinetas)
+    ? retro.tres_vinetas
+    : Array.isArray(retro?.vinetas)
+    ? retro.vinetas
+    : null;
   let rawBullets: string[] = [];
-  if (Array.isArray(busqueda.tres_vinetas) && busqueda.tres_vinetas.length >= 1) {
-    rawBullets = busqueda.tres_vinetas
+  if (bulletArrayCandidate && bulletArrayCandidate.length >= 1) {
+    rawBullets = bulletArrayCandidate
       .map((b: any) => cleanExplanationBullet(String(b)))
       .filter((b: string) => !isGenericBoilerplateBullet(b));
   }
 
-  // Si faltan viñetas, extraer oraciones lógicas de la retroalimentación
+  // Si faltan viñetas, extraer oraciones lógicas de la retroalimentación o explicación plana del ítem
   if (rawBullets.length < 3) {
     const candidates = [
       retro?.explicacion_logica,
+      retro?.explicacion,
+      retro?.explanation,
+      retro?.justificacion,
       retro?.por_que_fallan_las_otras,
       retro?.desmonte_del_error,
       typeof retro === 'string' ? retro : '',
+      context?.directExplanation,
     ]
       .filter(Boolean)
-      .flatMap((c: string) => c.split(/(?<=[.!?])\s+|\n+/))
+      .flatMap((c: string) => String(c).split(/(?<=[.!?])\s+|\n+/))
       .map(cleanExplanationBullet)
       .filter((b: string) => b.length >= 20 && !isGenericBoilerplateBullet(b));
 
@@ -288,7 +303,7 @@ export function formatTheaSearchOverview(
     }
   }
 
-  // Solo conservar viñetas reales de la IA (o cita documental verificada si existe);
+  // Solo conservar viñetas reales de la IA o evidencia documental real del fragmento asignado;
   // NUNCA inventar viñetas plantilla genéricas ni voltear respuestas V/F vacías a "Verdadero".
   const topicName = String(context?.concept || context?.topic || query || 'el tema').trim();
 
@@ -296,6 +311,45 @@ export function formatTheaSearchOverview(
     const excerpt = context.sourceExcerpt.trim();
     const truncated = excerpt.length > 180 ? excerpt.slice(0, 175) + '…' : excerpt;
     rawBullets.push(`Fundamento documental: "${truncated}".`);
+  } else if (rawBullets.length === 0 && context?.fallbackChunkText && context.fallbackChunkText.trim().length >= 25) {
+    const cleanedChunk = context.fallbackChunkText
+      .replace(/\[FRAGMENTO[^\]]*\]/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const sentences = cleanedChunk
+      .split(/(?<=[.!?])\s+/)
+      .map(s => s.trim())
+      .filter(s => s.length >= 25 && !isGenericBoilerplateBullet(s));
+    if (sentences.length > 0) {
+      const normalizeAscii = (s: string) =>
+        s
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+      const focusWords = Array.from(
+        new Set(
+          normalizeAscii(`${context?.concept || ''} ${context?.correctAnswer || ''} ${context?.question || ''}`)
+            .split(/[^a-z0-9]+/)
+            .filter(w => w.length >= 4)
+        )
+      );
+      let bestSentence = sentences[0];
+      let bestScore = -1;
+      for (const sent of sentences) {
+        const normSent = normalizeAscii(sent);
+        let score = 0;
+        for (const w of focusWords) {
+          if (normSent.includes(w)) score++;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestSentence = sent;
+        }
+      }
+      const cleanSent = bestSentence.replace(/[.]+$/, '').trim();
+      const truncated = cleanSent.length > 180 ? cleanSent.slice(0, 175) + '…' : cleanSent;
+      rawBullets.push(`Fundamento documental: "${truncated}".`);
+    }
   }
 
   const cleanBullets = rawBullets.slice(0, 3).map(b => b.charAt(0).toUpperCase() + b.slice(1));
@@ -2605,15 +2659,17 @@ interface QueryCompletionOptions {
 }
 
 /**
- * Guardia preventiva pre-vuelo para modelos Groq con techo TPM estricto (p. ej. gpt-oss-120b: 8,000 TPM).
- * Compacta mensajes y acota `max_tokens` antes de enviar la petición para impedir HTTP 413 (`Requested > 8000`).
+ * Guardia preventiva pre-vuelo para modelos Groq con techo TPM estricto (8,000 TPM en Free Tier para Qwen 3.8 y gpt-oss-120b).
+ * Compacta mensajes y acota `max_tokens` antes de enviar la petición para impedir HTTP 413/429 (`Requested > 8000`).
  */
 export function fitMessagesToGroqTpmBudget(
   messages: ChatMessage[],
   model: string,
   maxTokens?: number
 ): { messages: ChatMessage[]; maxTokens?: number } {
-  if (!/gpt-oss/i.test(model || '')) {
+  const isGptOss = /gpt-oss/i.test(model || '');
+  const isQwen = /qwen/i.test(model || '');
+  if (!isGptOss && !isQwen) {
     return { messages, maxTokens };
   }
 
@@ -2623,8 +2679,10 @@ export function fitMessagesToGroqTpmBudget(
     return Math.ceil(totalChars / 3.0);
   };
 
+  const modelMaxOutCap = isQwen ? 3200 : 2800;
+  const defaultOutCap = isQwen ? 2600 : 2400;
   let fittedMessages = messages;
-  let boundedMaxTokens = typeof maxTokens === 'number' ? Math.min(maxTokens, 2800) : 2400;
+  let boundedMaxTokens = typeof maxTokens === 'number' ? Math.min(maxTokens, modelMaxOutCap) : defaultOutCap;
   const initialInputTokens = estimateInputTokens(fittedMessages);
 
   if (initialInputTokens + boundedMaxTokens > SAFE_TOTAL_TPM) {
@@ -2831,6 +2889,39 @@ async function executeGroqAwareCompletion(
       const err400Text = await response.clone().text().catch(() => '');
       lastErrorText = err400Text || lastErrorText;
       const errLower = err400Text.toLowerCase();
+
+      // Si Groq cortó el JSON al final (`json_validate_failed`) pero `failed_generation` ya trae >= 3 preguntas completas, rescatarlas en 0ms
+      if (errLower.includes('json_validate_failed')) {
+        try {
+          const parsed400 = JSON.parse(err400Text);
+          const failedGen = parsed400?.error?.failed_generation;
+          if (typeof failedGen === 'string' && failedGen.length > 120) {
+            const salvaged = safeParseAIJSON<any>(failedGen);
+            const salvagedArr = Array.isArray(salvaged)
+              ? salvaged
+              : Array.isArray(salvaged?.preguntas)
+              ? salvaged.preguntas
+              : Array.isArray(salvaged?.questions)
+              ? salvaged.questions
+              : null;
+            if (Array.isArray(salvagedArr) && salvagedArr.length >= 3) {
+              response = new Response(
+                JSON.stringify({
+                  choices: [
+                    {
+                      message: { content: JSON.stringify({ preguntas: salvagedArr }) },
+                      finish_reason: 'stop',
+                    },
+                  ],
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              );
+              return;
+            }
+          }
+        } catch {}
+      }
+
       const hasResponseFormat = Boolean(currentBody['response_format']);
       const hasReasoningEffort = currentBody['reasoning_effort'] !== undefined;
       if (!hasResponseFormat && !hasReasoningEffort) return;
@@ -2845,10 +2936,13 @@ async function executeGroqAwareCompletion(
 
       const relaxedBody: Record<string, unknown> = { ...currentBody };
       delete relaxedBody['response_format'];
-      if (!/gpt-oss/i.test(activeModel)) {
-        delete relaxedBody['reasoning_effort'];
-      } else {
+      // Preservar reasoning_effort='none' en Qwen3 para impedir que active <think> y agote max_tokens en el reintento
+      if (/qwen3/i.test(activeModel) && !errLower.includes('reasoning_effort')) {
+        relaxedBody['reasoning_effort'] = 'none';
+      } else if (/gpt-oss/i.test(activeModel) && !errLower.includes('reasoning_effort')) {
         relaxedBody['reasoning_effort'] = 'low';
+      } else {
+        delete relaxedBody['reasoning_effort'];
       }
       currentBody = relaxedBody;
       response = await runFetchAttemptWithTimeout(url, attemptHeaders, currentBody, perAttemptTimeoutMs, options?.signal);
@@ -5987,7 +6081,7 @@ RESPONDE ÚNICAMENTE con JSON válido (para las correctas usa solo {"indice": i,
     candidates.map((c) => c.question),
     chunks,
     sourceText,
-    5400
+    3000
   );
 
   const userPrompt = `REFERENCIA:
@@ -6011,7 +6105,7 @@ Devuelve exactamente ${compactItems.length} evaluaciones en JSON:`;
       undefined,
       {
         temperature: 0.15,
-        max_tokens: 2400,
+        max_tokens: 1500,
         maxRetryWaitMs: 6000,
         preferredRole: 'oral',
         preferHighOutputModel: false,
@@ -6964,12 +7058,30 @@ export function normalizeRawAIQuestionItem(
 
   const distractors = finalOptions ? finalOptions.filter((_, i) => i !== finalCorrectIndex) : [];
 
+  const directExplanation =
+    String(
+      p.explicacion ??
+      p.explanation ??
+      p.justificacion ??
+      p.fundamento ??
+      ''
+    ).trim() || undefined;
+
+  const assignedChunkObj =
+    ctx.assignedSlot?.chunk ||
+    (p.chunk_id_origen
+      ? ctx.effectiveChunks?.find(c => c.id === p.chunk_id_origen)
+      : undefined) ||
+    ctx.effectiveChunks?.[0];
+
   const { explanation, googleOverview } = formatTheaSearchOverview(p.retroalimentacion, query, {
     question: fullQuestion,
     correctAnswer: correctAnswerString,
     topic: ctx.topicFallback,
     concept: p.concepto_evaluado,
     sourceExcerpt,
+    directExplanation,
+    fallbackChunkText: assignedChunkObj?.text,
     distractors,
     options: finalOptions,
     type: qType,
@@ -7104,17 +7216,18 @@ export async function generateAIPedagogicalQuestions(
   const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
   const effectiveCount = hasSlotPlan ? slotPlan!.slots.length : count;
   const effectiveChunks = hasSlotPlan && slotPlan!.selectedChunks.length > 0 ? slotPlan!.selectedChunks : chunks;
+  const allReferenceChunks = chunks && chunks.length > 0 ? chunks : effectiveChunks;
 
   const cleanedRawText = stripNonAcademicSlideNoise(rawText);
   let sourceRepresentation = '';
   if (hasSlotPlan) {
     sourceRepresentation = slotPlan!.compactSourceText;
   } else if (sectionMeta && cleanedRawText) {
-    sourceRepresentation = cleanedRawText.slice(0, 6200);
+    sourceRepresentation = cleanedRawText.slice(0, 4800);
   } else if (effectiveChunks && effectiveChunks.length > 0) {
-    sourceRepresentation = formatChunksWithinBudget(effectiveChunks, 6200);
+    sourceRepresentation = formatChunksWithinBudget(effectiveChunks, 4800);
   } else {
-    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 6200);
+    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 4800);
   }
 
   const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
@@ -7168,17 +7281,16 @@ JSON ESTRICTO (sin texto fuera del JSON):
       "pregunta": "Enunciado completo directo en español",
       "opciones": { "A": "...", "B": "...", "C": "...", "D": "..." },
       "respuesta_correcta": "A",
-      "cita_textual_exacta": "Oración literal exacta del documento que sustenta esta pregunta.",
-      "verificacion_fidelidad": "Confirmación breve de coincidencia y polaridad.",
+      "cita_textual_exacta": "Frase literal breve (8-20 palabras) del fragmento",
       "retroalimentacion": {
         "busqueda_google": {
-          "consulta": "Consulta factual natural sobre el concepto",
+          "consulta": "Consulta factual breve sobre el concepto",
           "tres_vinetas": [
-            "Confirmación científica directa de la respuesta.",
-            "Principio causal o mecanismo que la sustenta.",
-            "Por qué fallan los distractores o errores comunes."
+            "Confirmación directa y rigurosa (1 oración).",
+            "Mecanismo o principio causal del documento (1 oración).",
+            "Por qué se descartan los distractores (1 oración)."
           ],
-          "termino_imagen": "palabras clave diagrama web"
+          "termino_imagen": "palabras clave diagrama"
         }
       }
     }
@@ -7227,7 +7339,7 @@ Genera el JSON estricto:`;
     const disableStrictJsonObject = mathProfile.isMathSuggested || hasLatexInSource;
     const targetMaxTokens =
       customOptions?.maxTokens ??
-      (effectiveCount >= 9 ? 4800 : effectiveCount >= 7 ? 4000 : effectiveCount >= 5 ? 3200 : 2200);
+      (effectiveCount >= 8 ? 3000 : effectiveCount >= 6 ? 2500 : effectiveCount >= 4 ? 2000 : 1600);
     const rawResponse = await queryAICompletion(
       [
         { role: 'system', content: systemPrompt },
@@ -7334,33 +7446,34 @@ Genera el JSON estricto:`;
           requestedDifficulty: difficulty,
           assignedSlot: resolveAssignedSlot(p),
           topicFallback,
-          effectiveChunks,
+          effectiveChunks: allReferenceChunks,
           allowShortAnswer: allowSA,
         })
       )
       .filter((q): q is Question => q !== null);
 
-    // Auditoría determinista + Auditoría semántica/lógica:
-    // Si enableSemanticAudit === true y la cuota está sana, auditar SIEMPRE todo lote nuevo (no solo cuando fallan regexes).
+    // Auditoría determinista estricta (< 2ms) SIEMPRE activa;
+    // la 2ª llamada LLM de reparación semántica solo se ejecuta si el validador determinista detectó defectos que dejan el lote corto,
+    // evitando duplicar latencia y desbordar los 8,000 TPM de Groq en lotes ya limpios.
     const preAudit = auditAndFilterGeneratedQuestions(mappedQuestions);
+    const minHealthyWithoutRepair = Math.min(4, Math.max(2, Math.ceil(effectiveCount * 0.6)));
     const shouldRunSemanticAudit =
-      customOptions?.enableSemanticAudit === true
-        ? (preAudit.valid.length > 0 || preAudit.rejected.length > 0) && !getGroqQuotaGateStatus(false).allInCooldown
-        : customOptions?.enableSemanticAudit !== false &&
-          (preAudit.rejected.length > 0 || preAudit.valid.length < Math.min(3, Math.ceil(effectiveCount * 0.6))) &&
-          !getGroqQuotaGateStatus(false).allInCooldown;
+      customOptions?.enableSemanticAudit !== false &&
+      preAudit.rejected.length > 0 &&
+      preAudit.valid.length < minHealthyWithoutRepair &&
+      !getGroqQuotaGateStatus(false).allInCooldown;
     const auditedQuestions = shouldRunSemanticAudit
       ? await verifyAndRefineQuestionBatchWithAI(
           preAudit.valid,
           preAudit.rejected,
           sourceRepresentation,
           difficulty === 'mixed' ? 'medium' : difficulty,
-          effectiveChunks,
+          allReferenceChunks,
           customOptions?.allowedTypes,
           customOptions?.signal
         )
       : preAudit.valid;
-    const groundingSource = `${sourceRepresentation}\n${(effectiveChunks || []).map(c => c.text).join('\n')}`;
+    const groundingSource = `${sourceRepresentation}\n${(allReferenceChunks || []).map(c => c.text).join('\n')}`;
     const groundedQuestions = auditedQuestions.filter(q => {
       const ok = isQuestionGroundedInSourceText(q, groundingSource);
       if (!ok) {
@@ -7374,7 +7487,7 @@ Genera el JSON estricto:`;
       : compliantQuestions;
     // Filtro estricto de tipos: nunca devolver tipos desactivados por el usuario como fallback silencioso
     const poolToReturn = customOptions?.allowedTypes ? typeFiltered : compliantQuestions;
-    const maxPerChunkInBatch = computeMaxPerChunkForBatch(effectiveChunks?.length || 0, effectiveCount);
+    const maxPerChunkInBatch = computeMaxPerChunkForBatch(allReferenceChunks?.length || 0, effectiveCount);
     const cappedBatch = deduplicateAndDiversifyQuestions(poolToReturn, [], {
       kitTitle: kitContext?.title,
       maxPerChunk: maxPerChunkInBatch,
@@ -7757,14 +7870,14 @@ export async function generateInitialFastKitBatch(
   const poolChunks = academicChunks.length > 0 ? academicChunks : (chunks || []);
 
   const initialCount = poolChunks.length > 0
-    ? Math.min(10, Math.max(8, poolChunks.length))
-    : 10;
+    ? Math.min(8, Math.max(6, poolChunks.length))
+    : 8;
 
   onProgress?.('Sintetizando y auditando primer bloque de preguntas de alta calidad...');
 
-  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'easy', 'easy', 'easy', 'easy', 'easy', 'easy', 'medium', 'medium', 'hard'];
+  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'easy', 'easy', 'easy', 'easy', 'medium', 'medium', 'hard'];
   const slotPlan = poolChunks.length > 0
-    ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 6400)
+    ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 4800)
     : undefined;
 
   const initialMathProfile = detectMathDomain({
@@ -7772,13 +7885,13 @@ export async function generateInitialFastKitBatch(
     category: kitContext?.category,
     sampleText: (slotPlan?.compactSourceText || rawText).slice(0, 4500),
   });
-  const initialMaxTokens = initialMathProfile.isMathSuggested ? 5600 : 4800;
+  const initialMaxTokens = initialMathProfile.isMathSuggested ? 3200 : 3000;
 
   const generated = await generateAIPedagogicalQuestions(
-    slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 5400),
+    slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 4800),
     slotPlan && slotPlan.slots.length > 0 ? slotPlan.slots.length : initialCount,
     'mixed',
-    slotPlan && slotPlan.selectedChunks.length > 0 ? slotPlan.selectedChunks : chunks,
+    poolChunks.length > 0 ? poolChunks : chunks,
     undefined,
     [],
     [],
@@ -10224,7 +10337,7 @@ export async function generateTargetedPedagogicalQuestions(
   const academicRelevant = relevantChunks.filter(c => !isNonAcademicBoilerplateChunk(c));
   const poolChunks = academicRelevant.length > 0 ? academicRelevant : relevantChunks;
 
-  const targetTotal = Math.max(1, Math.min(12, count || 10));
+  const targetTotal = Math.max(1, Math.min(10, count || 8));
   const coveredSet = new Set<string>(options?.coveredChunkIds || []);
   const slotPlan = poolChunks.length > 0
     ? buildPerQuestionChunkPlan(
@@ -10232,18 +10345,19 @@ export async function generateTargetedPedagogicalQuestions(
         targetTotal,
         coveredSet,
         Array<'easy' | 'medium' | 'hard'>(targetTotal).fill(difficulty),
-        targetTotal >= 9 ? 6400 : targetTotal >= 7 ? 5800 : 5000
+        targetTotal >= 8 ? 4800 : targetTotal >= 6 ? 4200 : 3600
       )
     : undefined;
   const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
   const effectiveChunks = hasSlotPlan ? slotPlan!.selectedChunks : poolChunks;
+  const groundingChunks = poolChunks.length > 0 ? poolChunks : (chunks || effectiveChunks);
 
   const cleanedRawText = stripNonAcademicSlideNoise(rawText);
   const sourceRepresentation = hasSlotPlan
     ? slotPlan!.compactSourceText
     : poolChunks.length > 0
-    ? formatChunksWithinBudget(poolChunks, 6200)
-    : sampleDocumentBalanced(cleanedRawText, 6000);
+    ? formatChunksWithinBudget(poolChunks, 4800)
+    : sampleDocumentBalanced(cleanedRawText, 4600);
 
   const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
     .replace(/\[FRAGMENTO[^\]]*\]/g, '')
@@ -10279,23 +10393,23 @@ export async function generateTargetedPedagogicalQuestions(
     sampleText: sourceRepresentation.slice(0, 4500),
   });
   const baseMaxTokens =
-    targetTotal >= 9
-      ? targetedMathProfile.isMathSuggested ? 5600 : 4800
-      : targetTotal >= 7
-      ? targetedMathProfile.isMathSuggested ? 4800 : 4200
-      : targetedMathProfile.isMathSuggested ? 3800 : 3400;
+    targetTotal >= 8
+      ? targetedMathProfile.isMathSuggested ? 3200 : 3000
+      : targetTotal >= 6
+      ? targetedMathProfile.isMathSuggested ? 2800 : 2500
+      : targetedMathProfile.isMathSuggested ? 2200 : 1900;
 
   const kitContext = {
     title: options?.kitTitle,
     category: options?.kitCategory,
   };
 
-  // Pasada principal unificada con el mismo motor de alta calidad + auditoría semántica completa de la creación inicial
+  // Pasada principal rápida ajustada al techo de 8,000 TPM de Groq + auditoría determinista estricta
   const pass1Raw = await generateAIPedagogicalQuestions(
     sourceRepresentation,
     hasSlotPlan ? slotPlan!.slots.length : targetTotal,
     difficulty,
-    effectiveChunks.length > 0 ? effectiveChunks : chunks,
+    groundingChunks.length > 0 ? groundingChunks : chunks,
     undefined,
     excludedTopics,
     options?.existingStems,
@@ -10360,7 +10474,7 @@ export async function generateTargetedPedagogicalQuestions(
           missingCount,
           coveredAfterPass1,
           Array<'easy' | 'medium' | 'hard'>(missingCount).fill(difficulty),
-          4800
+          3800
         )
       : undefined;
 
@@ -10368,10 +10482,10 @@ export async function generateTargetedPedagogicalQuestions(
       const topUpRaw = await generateAIPedagogicalQuestions(
         topUpPlan && topUpPlan.compactSourceText
           ? topUpPlan.compactSourceText
-          : sampleDocumentBalanced(cleanedRawText, 4800, 0.3),
+          : sampleDocumentBalanced(cleanedRawText, 3800, 0.3),
         topUpPlan && topUpPlan.slots.length > 0 ? topUpPlan.slots.length : missingCount,
         difficulty,
-        topUpPlan && topUpPlan.selectedChunks.length > 0 ? topUpPlan.selectedChunks : effectiveChunks,
+        groundingChunks.length > 0 ? groundingChunks : effectiveChunks,
         undefined,
         topUpTopics,
         topUpStems,
@@ -10382,7 +10496,7 @@ export async function generateTargetedPedagogicalQuestions(
           revisitRound: options?.revisitRound,
           allowedTypes: effectiveTypeFilters,
           enableSemanticAudit: options?.enableSemanticAudit !== false,
-          maxTokens: Math.min(targetedMathProfile.isMathSuggested ? 4400 : 3800, missingCount * 620 + 600),
+          maxTokens: Math.min(targetedMathProfile.isMathSuggested ? 2800 : 2400, missingCount * 420 + 600),
           signal: options?.signal,
           levelPrecisionDirective: `${levelPrecisionDirectives[level] || levelPrecisionDirectives[3]}${topicFocusNote}`,
         }

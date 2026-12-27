@@ -1460,9 +1460,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               .join('\n\n')
           : '';
 
-      // Bloque amplio de 10 preguntas con el mismo estándar de calidad + auditoría semántica completa + refuerzo automático
-      const switchBatchSize = 10;
-      const rawTargeted = await generateTargetedPedagogicalQuestions(
+      // Primera oleada rápida (8 preguntas en ~3-4s bajo techo de 8,000 TPM de Groq) + precarga silenciosa continua detrás
+      const switchBatchSize = 8;
+      let rawTargeted = await generateTargetedPedagogicalQuestions(
         focusedSourceText || kit.sourceText || kit.description,
         '',
         effectiveCalibratedLevel,
@@ -1486,7 +1486,36 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
       if (kitRef.current.id !== requestKitId || targetedController.signal.aborted) return;
 
-      const generated = filterQuestionsByTypeFilters(rawTargeted, typeFilters);
+      let generated = filterQuestionsByTypeFilters(rawTargeted, typeFilters);
+      if (
+        generated.length === 0 &&
+        !targetedController.signal.aborted &&
+        !getGroqQuotaGateStatus(false).allInCooldown
+      ) {
+        rawTargeted = await generateTargetedPedagogicalQuestions(
+          focusedSourceText || kit.sourceText || kit.description,
+          '',
+          effectiveCalibratedLevel,
+          4,
+          targetChunksPool,
+          existingTopics.slice(-8),
+          {
+            kitTitle: kit.title,
+            kitCategory: kit.category,
+            allowShortAnswer: typeFilters.shortAnswer,
+            allowMultipleChoice: typeFilters.multipleChoice,
+            allowTrueFalse: typeFilters.trueFalse,
+            allowPractical: typeFilters.practical,
+            customDirections: customDirections.trim() || undefined,
+            existingStems: existingStems.slice(-8),
+            coveredChunkIds,
+            enableSemanticAudit: false,
+            signal: targetedController.signal,
+          }
+        ).catch(() => []);
+        if (kitRef.current.id !== requestKitId || targetedController.signal.aborted) return;
+        generated = filterQuestionsByTypeFilters(rawTargeted, typeFilters);
+      }
       const latestKit = kitRef.current;
       const latestCompliant = compliantKitQuestionsRef.current;
       if (generated.length > 0 && (latestKit.chunks?.length || latestKit.assets?.length)) {
@@ -1943,17 +1972,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const eligibleAcademicChunkIds = (academicEligibleChunks.length > 0 ? academicEligibleChunks : rawEligibleChunks)
       .map(c => c.id);
 
-    const blockSize = 10;
-    const sameDiffQuestions = compliantQuestions.filter(q => (q.difficulty || 'easy') === targetDiff);
-    const dynamicCap = computeDynamicChunkCap(
-      sameDiffQuestions,
-      eligibleAcademicChunkIds.length > 0
-        ? eligibleAcademicChunkIds
-        : (kit.chunks?.filter(c => !isNonAcademicBoilerplateChunk(c)).map(c => c.id) || []),
-      false,
-      blockSize
-    );
-
     const unseenInPoolCount = countEligibleUnseenQuestions({
       questions: compliantQuestions,
       targetDifficulty: targetDiff,
@@ -1965,6 +1983,17 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
     });
     const isPoolCompletelyExhausted = unseenInPoolCount === 0;
+    // Si el estudiante está esperando con la cola en 0, pedir oleada rápida de 6 (~3s) y luego recargar bloques de 8 en segundo plano
+    const blockSize = isPoolCompletelyExhausted ? 6 : 8;
+    const sameDiffQuestions = compliantQuestions.filter(q => (q.difficulty || 'easy') === targetDiff);
+    const dynamicCap = computeDynamicChunkCap(
+      sameDiffQuestions,
+      eligibleAcademicChunkIds.length > 0
+        ? eligibleAcademicChunkIds
+        : (kit.chunks?.filter(c => !isNonAcademicBoilerplateChunk(c)).map(c => c.id) || []),
+      false,
+      blockSize
+    );
     const now = Date.now();
     const msSinceLastPrefetchAttempt =
       lastPrefetchAttemptAtRef.current > 0
@@ -2098,13 +2127,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         const levelCoveredChunkIds = new Set(
           sameDiffQuestions.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
         );
+        const slotCharBudget = isPoolCompletelyExhausted ? 4200 : 4800;
         const prefetchSlotPlan = candidateChunks.length > 0
           ? buildPerQuestionChunkPlan(
               candidateChunks,
               blockSize,
               levelCoveredChunkIds,
               schedule,
-              6400
+              slotCharBudget
             )
           : undefined;
 
@@ -2116,13 +2146,24 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             ? 'NIVEL 3 (MÁXIMA EXIGENCIA — OPCIONES SIMILARES): Formula casos de diagnóstico diferencial, excepciones finas o mecanismos complejos con 4 opciones de estructura y vocabulario casi idénticos.'
             : undefined;
 
+        const groundingSectionChunks =
+          academicEligibleChunks.length > 0
+            ? academicEligibleChunks
+            : candidateChunks.length > 0
+            ? candidateChunks
+            : (kit.chunks || []);
+
+        const prefetchMaxTokens = isPoolCompletelyExhausted
+          ? (kitMathProfile.isMathSuggested ? 2800 : 2500)
+          : (kitMathProfile.isMathSuggested ? 3200 : 3000);
+
         const rawGenerated = await generateAIPedagogicalQuestions(
           prefetchSlotPlan && prefetchSlotPlan.compactSourceText
             ? prefetchSlotPlan.compactSourceText
             : (targetSectionFallback?.prioritizedText || targetSectionFallback?.section.text || kit.sourceText || ''),
           prefetchSlotPlan && prefetchSlotPlan.slots.length > 0 ? prefetchSlotPlan.slots.length : blockSize,
           batchDiffArg,
-          prefetchSlotPlan && prefetchSlotPlan.selectedChunks.length > 0 ? prefetchSlotPlan.selectedChunks : candidateChunks,
+          groundingSectionChunks,
           sectionMeta,
           existingSubtopics,
           existingStems,
@@ -2133,7 +2174,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             revisitRound: dynamicCap,
             allowedTypes: effectiveTypeFilters,
             enableSemanticAudit: true,
-            maxTokens: kitMathProfile.isMathSuggested ? 5600 : 4800,
+            maxTokens: prefetchMaxTokens,
             signal: prefetchController.signal,
             levelPrecisionDirective: levelPrecisionHint,
           }
@@ -2143,83 +2184,120 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         await new Promise((resolve) => setTimeout(resolve, 0));
         if (kitRef.current.id !== requestKitId || prefetchRequestGenRef.current !== requestGen) return;
 
-        const generated = filterQuestionsByTypeFilters(rawGenerated, effectiveTypeFilters);
-
-        if (generated.length > 0 && onUpdateKit) {
-          const latestKit = kitRef.current;
-          const latestCompliant = compliantKitQuestionsRef.current;
-          const latestChunks = latestKit.chunks || [];
-          const latestAssets = latestKit.assets || [];
-
-          if (latestChunks.length > 0 || latestAssets.length > 0) {
-            for (const q of generated) {
-              attachQuestionRagMetadata(q, latestChunks, latestAssets);
+        const prepareFreshCandidates = (rawBatch: Question[], desiredCount: number): Question[] => {
+          const typeOk = filterQuestionsByTypeFilters(rawBatch, effectiveTypeFilters);
+          if (typeOk.length === 0) return [];
+          const latestKitSnap = kitRef.current;
+          const latestChunksSnap = latestKitSnap.chunks || [];
+          const latestAssetsSnap = latestKitSnap.assets || [];
+          if (latestChunksSnap.length > 0 || latestAssetsSnap.length > 0) {
+            for (const q of typeOk) {
+              attachQuestionRagMetadata(q, latestChunksSnap, latestAssetsSnap);
             }
           }
-
-          const fresh = mergeFreshGeneratedQuestions(generated, latestCompliant, {
-            kitTitle: latestKit.title,
+          return mergeFreshGeneratedQuestions(typeOk, compliantKitQuestionsRef.current, {
+            kitTitle: latestKitSnap.title,
             targetDifficulty: targetDiff,
             eligibleAcademicChunkIds,
-            desiredBatchSize: blockSize,
+            desiredBatchSize: desiredCount,
           });
-          if (fresh.length > 0) {
-            lastAttemptFailedWith429Ref.current = false;
-            setQuotaCooldownUntilMs(0);
-            setIsDailyQuotaExhausted(false);
-            if (!isManualAction) {
-              autoBlocksGeneratedThisSessionRef.current += 1;
-            }
-            setPrefetchError(null);
-            const interleavedFresh = interleaveQuestionsBySectionAndChunk(
-              fresh,
-              (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
-              { randomizeBucketOrder: true }
-            );
-            const nextQuestionsAll = [...latestCompliant, ...interleavedFresh];
-            startTransition(() => {
-              onUpdateKit({
-                ...latestKit,
-                targetTopic: undefined,
-                questions: nextQuestionsAll,
-              });
-            });
+        };
 
-            // Verificar si tras este bloque el colchón sigue <= 5 (ej. usuario avanzó muy rápido) para encadenar otro bloque suave
-            const remainingAfterCommit = countEligibleUnseenQuestions({
+        let fresh = prepareFreshCandidates(rawGenerated, blockSize);
+
+        // Rescate compacto automático (4 preguntas rápidas) antes de mostrar cartel de reintento manual al estudiante
+        if (
+          fresh.length === 0 &&
+          !prefetchController.signal.aborted &&
+          kitRef.current.id === requestKitId &&
+          prefetchRequestGenRef.current === requestGen &&
+          !getGroqQuotaGateStatus(false).allInCooldown
+        ) {
+          const rescuePool = groundingSectionChunks;
+          const rescueCount = 4;
+          const rescuePlan = rescuePool.length > 0
+            ? buildPerQuestionChunkPlan(
+                rescuePool,
+                rescueCount,
+                levelCoveredChunkIds,
+                Array<'easy' | 'medium' | 'hard'>(rescueCount).fill(targetDiff),
+                3400
+              )
+            : undefined;
+          const rescueRaw = await generateAIPedagogicalQuestions(
+            rescuePlan && rescuePlan.compactSourceText
+              ? rescuePlan.compactSourceText
+              : (targetSectionFallback?.prioritizedText || targetSectionFallback?.section.text || kit.sourceText || ''),
+            rescuePlan && rescuePlan.slots.length > 0 ? rescuePlan.slots.length : rescueCount,
+            targetDiff,
+            rescuePool,
+            sectionMeta,
+            existingSubtopics.slice(-10),
+            existingStems.slice(-10),
+            { title: kit.title, category: kit.category },
+            rescuePlan,
+            {
+              customDirections: effectiveCustomDirections.trim() || undefined,
+              revisitRound: dynamicCap + 1,
+              allowedTypes: effectiveTypeFilters,
+              enableSemanticAudit: false,
+              maxTokens: kitMathProfile.isMathSuggested ? 2200 : 1900,
+              signal: prefetchController.signal,
+              levelPrecisionDirective: levelPrecisionHint,
+            }
+          ).catch(() => []);
+          if (kitRef.current.id !== requestKitId || prefetchRequestGenRef.current !== requestGen) return;
+          fresh = prepareFreshCandidates(rescueRaw, rescueCount);
+        }
+
+        if (fresh.length > 0 && onUpdateKit) {
+          const latestKit = kitRef.current;
+          const latestCompliant = compliantKitQuestionsRef.current;
+          lastAttemptFailedWith429Ref.current = false;
+          setQuotaCooldownUntilMs(0);
+          setIsDailyQuotaExhausted(false);
+          if (!isManualAction) {
+            autoBlocksGeneratedThisSessionRef.current += 1;
+          }
+          setPrefetchError(null);
+          const interleavedFresh = interleaveQuestionsBySectionAndChunk(
+            fresh,
+            (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
+            { randomizeBucketOrder: true }
+          );
+          const nextQuestionsAll = [...latestCompliant, ...interleavedFresh];
+          startTransition(() => {
+            onUpdateKit({
+              ...latestKit,
+              targetTopic: undefined,
               questions: nextQuestionsAll,
-              targetDifficulty: targetDiff,
-              typeFilters: effectiveTypeFilters,
-              selectedSectionIndices: effectiveSelectedSections,
-              getQuestionSectionIndex,
-              isAnswered: isQuestionAnswered,
-              isCorrectlyAnswered: isQuestionCorrectlyAnswered,
-              isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
             });
-            if (
-              remainingAfterCommit <= 5 &&
-              !getGroqQuotaGateStatus(false).allInCooldown &&
-              prefetchRetryTimerRef.current === null
-            ) {
-              const capturedOverrides = optsObj?.overrides;
-              prefetchRetryTimerRef.current = setTimeout(() => {
-                prefetchRetryTimerRef.current = null;
-                void checkAndPrefetchQuestionsRef.current(activeLevel, _activeIndex, {
-                  isManualAction: false,
-                  overrides: capturedOverrides,
-                });
-              }, 3200);
-            }
-          } else {
-            const postGate = getGroqQuotaGateStatus(false);
-            if (postGate.allInCooldown && postGate.cooldownUntilMs > Date.now()) {
-              lastAttemptFailedWith429Ref.current = true;
-              setQuotaCooldownUntilMs(postGate.cooldownUntilMs);
-              setIsDailyQuotaExhausted(postGate.isDailyQuotaExhausted);
-            } else {
-              lastAttemptFailedWith429Ref.current = false;
-            }
-            setPrefetchError('No llegaron preguntas distintas en este intento. Puedes reintentar para ampliar el banco.');
+          });
+
+          // Verificar si tras este bloque el colchón sigue <= 5 (ej. oleada rápida desde 0 o usuario avanzando rápido) para encadenar otro bloque suave
+          const remainingAfterCommit = countEligibleUnseenQuestions({
+            questions: nextQuestionsAll,
+            targetDifficulty: targetDiff,
+            typeFilters: effectiveTypeFilters,
+            selectedSectionIndices: effectiveSelectedSections,
+            getQuestionSectionIndex,
+            isAnswered: isQuestionAnswered,
+            isCorrectlyAnswered: isQuestionCorrectlyAnswered,
+            isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
+          });
+          if (
+            remainingAfterCommit <= 5 &&
+            !getGroqQuotaGateStatus(false).allInCooldown &&
+            prefetchRetryTimerRef.current === null
+          ) {
+            const capturedOverrides = optsObj?.overrides;
+            prefetchRetryTimerRef.current = setTimeout(() => {
+              prefetchRetryTimerRef.current = null;
+              void checkAndPrefetchQuestionsRef.current(activeLevel, _activeIndex, {
+                isManualAction: false,
+                overrides: capturedOverrides,
+              });
+            }, 3200);
           }
         } else {
           const postGate = getGroqQuotaGateStatus(false);
@@ -3277,18 +3355,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       return;
     }
 
-    if (autoBlocksGeneratedThisSessionRef.current >= 12) {
-      setPrefetchError(
-        'Has completado los bloques automáticos de esta sesión. Pulsa reintentar para generar un nuevo lote.'
-      );
-      return;
-    }
-
+    const targetWaitMs = lastAttemptFailedWith429Ref.current ? 8100 : 1800;
     const elapsedSinceLast =
       lastPrefetchAttemptAtRef.current > 0
         ? Math.max(0, Date.now() - lastPrefetchAttemptAtRef.current)
-        : 8100;
-    const remainingWaitMs = Math.max(200, 8100 - elapsedSinceLast);
+        : targetWaitMs;
+    const remainingWaitMs = Math.max(200, targetWaitMs - elapsedSinceLast);
 
     const timer = setTimeout(() => {
       void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
