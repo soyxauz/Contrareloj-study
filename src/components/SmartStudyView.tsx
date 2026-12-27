@@ -125,6 +125,9 @@ import {
   classifyShortAnswerStatus,
   createDeterministicDerangedOrder,
   computeLevelProgressSummary,
+  createCalibrationDraft,
+  hasCalibrationDraftChanges,
+  toggleTypeFilterInDraft,
   resolveAdaptiveDifficultyForMode,
   pickLeastRecentlySeenQuestion,
   shouldDeferToPrefetchInsteadOfRepeating,
@@ -922,24 +925,94 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     return { ...DEFAULT_SMART_STUDY_TYPE_FILTERS };
   });
 
+  // ── Estado Borrador Estricto para el Panel «Calibración Pedagógica» ──
+  // Nada cambia ni se guarda ni se genera hasta que el usuario pulse «Generar y Evaluar Ahora».
+  const [draftDifficultyMode, setDraftDifficultyMode] = useState<'auto' | 'easy' | 'medium' | 'hard'>(difficultyMode);
+  const [draftTargetLevel, setDraftTargetLevel] = useState<1 | 2 | 3>(targetLevel);
+  const [draftSelectedSectionIndices, setDraftSelectedSectionIndices] = useState<number[]>(selectedSectionIndices);
+  const [draftCustomDirections, setDraftCustomDirections] = useState<string>(customDirections);
+  const [draftTypeFilters, setDraftTypeFilters] = useState<SmartStudyTypeFilters>(typeFilters);
+
+  const hasDraftChanges = useMemo(
+    () =>
+      hasCalibrationDraftChanges(
+        {
+          difficultyMode,
+          targetLevel,
+          selectedSectionIndices,
+          customDirections,
+          typeFilters,
+        },
+        {
+          difficultyMode: draftDifficultyMode,
+          targetLevel: draftTargetLevel,
+          selectedSectionIndices: draftSelectedSectionIndices,
+          customDirections: draftCustomDirections,
+          typeFilters: draftTypeFilters,
+        }
+      ),
+    [
+      difficultyMode,
+      targetLevel,
+      selectedSectionIndices,
+      customDirections,
+      typeFilters,
+      draftDifficultyMode,
+      draftTargetLevel,
+      draftSelectedSectionIndices,
+      draftCustomDirections,
+      draftTypeFilters,
+    ]
+  );
+
+  const draftMathProfile = useMemo(() => {
+    const sample =
+      kit.chunks && kit.chunks.length > 0
+        ? kit.chunks
+            .slice(0, 6)
+            .map(c => c.text || '')
+            .join('\n')
+            .slice(0, 4500)
+        : (kit.sourceText || '').slice(0, 4500);
+    return detectMathDomain({
+      title: kit.title,
+      category: kit.category,
+      targetTopic: kit.targetTopic,
+      customDirections: draftCustomDirections,
+      sampleText: sample,
+    });
+  }, [kit.title, kit.category, kit.targetTopic, kit.chunks, kit.sourceText, draftCustomDirections]);
+
+  const openConfigDrawer = () => {
+    const snapshot = createCalibrationDraft({
+      difficultyMode,
+      targetLevel,
+      selectedSectionIndices,
+      customDirections,
+      typeFilters,
+    });
+    setDraftDifficultyMode(snapshot.difficultyMode);
+    setDraftTargetLevel(snapshot.targetLevel);
+    setDraftSelectedSectionIndices(snapshot.selectedSectionIndices);
+    setDraftCustomDirections(snapshot.customDirections);
+    setDraftTypeFilters(snapshot.typeFilters);
+    setTargetErrorNotice('');
+    setTargetSuccessNotice('');
+    setShowConfigDrawer(true);
+  };
+
+  const closeConfigDrawer = () => {
+    // Descarta silenciosamente el borrador: cero mutaciones, cero escrituras y cero llamadas IA
+    setShowConfigDrawer(false);
+  };
+
   const isCategoryAllowed = useCallback(
     (q: Question) => isQuestionAllowedByFilters(q, typeFilters),
     [typeFilters]
   );
 
-  const toggleTypeFilter = (key: keyof SmartStudyTypeFilters) => {
-    setTypeFilters(prev => {
-      const candidate: SmartStudyTypeFilters = {
-        ...prev,
-        [key]: !prev[key],
-      };
-      const anyEnabled = candidate.multipleChoice || candidate.trueFalse || candidate.practical || candidate.shortAnswer;
-      const next = anyEnabled ? candidate : prev;
-      try {
-        safeLocalStorageSetItem(`thea_study_type_filters_${kit.id}`, JSON.stringify(next));
-      } catch {}
-      return next;
-    });
+  const toggleDraftTypeFilter = (key: keyof SmartStudyTypeFilters) => {
+    setDraftTypeFilters(prev => toggleTypeFilterInDraft(prev, key));
   };
 
   // Referencia para barajado inteligente de categorías (evita rachas monótonas consecutivas)
@@ -1217,23 +1290,30 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     authService.saveSmartStudySession(userId || null, kit.id, merged, { source });
   }, [kit?.id, userId, buildSessionSignature, revealedQuestionIds.length]);
 
-  const handleSelectDifficulty = (selectedLvl: 1 | 2 | 3) => {
-    // La selección de nivel en el panel de calibración es una preferencia previa;
-    // no conmuta la pregunta activa ni dispara peticiones hasta hacer clic en "Generar y Evaluar Ahora".
-    setTargetLevel(selectedLvl);
-    setDifficultyMode(selectedLvl === 1 ? 'easy' : selectedLvl === 2 ? 'medium' : 'hard');
+  const handleSelectDraftDifficulty = (selectedLvl: 1 | 2 | 3) => {
+    // Solo edita el borrador del panel; no toca la sesión activa hasta pulsar "Generar y Evaluar Ahora".
+    setDraftTargetLevel(selectedLvl);
+    setDraftDifficultyMode(selectedLvl === 1 ? 'easy' : selectedLvl === 2 ? 'medium' : 'hard');
     setTargetErrorNotice('');
     setTargetSuccessNotice('');
   };
 
-  const handleSelectDifficultyMode = (mode: 'auto' | 'easy' | 'medium' | 'hard') => {
-    setDifficultyMode(mode);
-    if (mode === 'easy') setTargetLevel(1);
-    else if (mode === 'medium') setTargetLevel(2);
-    else if (mode === 'hard') setTargetLevel(3);
-    else setTargetLevel(Math.min(3, Math.max(1, level)) as 1 | 2 | 3);
+  const handleSelectDraftDifficultyMode = (mode: 'auto' | 'easy' | 'medium' | 'hard') => {
+    setDraftDifficultyMode(mode);
+    if (mode === 'easy') setDraftTargetLevel(1);
+    else if (mode === 'medium') setDraftTargetLevel(2);
+    else if (mode === 'hard') setDraftTargetLevel(3);
+    else setDraftTargetLevel(Math.min(3, Math.max(1, level)) as 1 | 2 | 3);
     setTargetErrorNotice('');
     setTargetSuccessNotice('');
+  };
+
+  const toggleDraftSectionFocus = (sectionIdx: number) => {
+    setDraftSelectedSectionIndices(prev =>
+      prev.includes(sectionIdx)
+        ? prev.filter(idx => idx !== sectionIdx)
+        : [...prev, sectionIdx].sort((a, b) => a - b)
+    );
   };
 
   const toggleSectionFocus = (sectionIdx: number) => {
@@ -1248,28 +1328,46 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     if (isGeneratingTargeted) return;
     setTargetErrorNotice('');
     setTargetSuccessNotice('');
+
+    // Confirmar atómicamente el borrador del panel al pulsar "Generar y Evaluar Ahora"
+    const nextDifficultyMode = draftDifficultyMode;
+    const nextTargetLevel = draftTargetLevel;
+    const nextSelectedSectionIndices = [...draftSelectedSectionIndices];
+    const nextCustomDirections = draftCustomDirections;
+    const nextTypeFilters: SmartStudyTypeFilters = { ...draftTypeFilters };
+
+    setDifficultyMode(nextDifficultyMode);
+    setTargetLevel(nextTargetLevel);
+    setSelectedSectionIndices(nextSelectedSectionIndices);
+    setCustomDirections(nextCustomDirections);
+    setTypeFilters(nextTypeFilters);
+    typeFiltersRef.current = nextTypeFilters;
+    try {
+      safeLocalStorageSetItem(`thea_study_type_filters_${kit.id}`, JSON.stringify(nextTypeFilters));
+    } catch {}
+
     // Cierre inmediato del panel lateral conforme a la solicitud del usuario
     setShowConfigDrawer(false);
 
     const effectiveModeDiff = resolveAdaptiveDifficultyForMode(
-      difficultyMode,
-      difficultyMode === 'auto' ? level : targetLevel,
+      nextDifficultyMode,
+      nextDifficultyMode === 'auto' ? level : nextTargetLevel,
       socraticProfile.activeComplexityLevel
     );
     const effectiveCalibratedLevel: 1 | 2 | 3 =
       effectiveModeDiff === 'easy' ? 1 : effectiveModeDiff === 'medium' ? 2 : 3;
     const targetDiff: 'easy' | 'medium' | 'hard' = effectiveModeDiff;
-    const hasCustomDirections = Boolean(customDirections.trim());
+    const hasCustomDirections = Boolean(nextCustomDirections.trim());
 
     // Cambio instantáneo (0ms) cuando ya existen preguntas frescas del nivel y secciones elegidas
     const existingCompliant = compliantKitQuestionsRef.current;
     const matchingFreshPool = existingCompliant.filter(q => {
       if ((q.difficulty || 'easy') !== targetDiff) return false;
-      if (!isQuestionAllowedByFilters(q, typeFilters)) return false;
+      if (!isQuestionAllowedByFilters(q, nextTypeFilters)) return false;
       if (isQuestionAnswered(q.id) || isQuestionCorrectlyAnswered(q.id) || skippedQuestionIdsRef.current.has(q.id)) {
         return false;
       }
-      if (selectedSectionIndices.length > 0 && !selectedSectionIndices.includes(getQuestionSectionIndex(q))) {
+      if (nextSelectedSectionIndices.length > 0 && !nextSelectedSectionIndices.includes(getQuestionSectionIndex(q))) {
         return false;
       }
       return true;
@@ -1343,8 +1441,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         level,
         activePracticeLevel: effectiveCalibratedLevel,
         targetTopic: undefined,
-        difficultyMode,
-        selectedSectionIndices,
+        difficultyMode: nextDifficultyMode,
+        selectedSectionIndices: nextSelectedSectionIndices,
         customDirections: undefined,
         currentQuestionId: instantQ.id,
         currentQuestion: instantQ,
@@ -1380,28 +1478,27 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         shuffleSeed,
       });
 
-      if (matchingFreshPool.length <= 5) {
-        // Cancelar cualquier prefetch en vuelo de una dificultad/sección anterior para no bloquear el nuevo ajuste
-        prefetchRequestGenRef.current += 1;
-        prefetchAbortRef.current?.abort();
-        prefetchAbortRef.current = null;
-        inFlightPrefetchPromiseRef.current = null;
-        isAutoGeneratingRef.current = false;
-        if (prefetchRetryTimerRef.current !== null) {
-          clearTimeout(prefetchRetryTimerRef.current);
-          prefetchRetryTimerRef.current = null;
-        }
-        void checkAndPrefetchQuestions(effectiveCalibratedLevel, 0, {
-          isManualAction: false,
-          bypassSpacing: true,
-          overrides: {
-            difficultyMode,
-            selectedSectionIndices,
-            typeFilters,
-            customDirections,
-          },
-        });
+      // Aun en cambio instantáneo (0ms), seguir generando un nuevo bloque en segundo plano
+      prefetchRequestGenRef.current += 1;
+      prefetchAbortRef.current?.abort();
+      prefetchAbortRef.current = null;
+      inFlightPrefetchPromiseRef.current = null;
+      isAutoGeneratingRef.current = false;
+      if (prefetchRetryTimerRef.current !== null) {
+        clearTimeout(prefetchRetryTimerRef.current);
+        prefetchRetryTimerRef.current = null;
       }
+      void checkAndPrefetchQuestions(effectiveCalibratedLevel, 0, {
+        isManualAction: false,
+        bypassSpacing: true,
+        bypassBuffer: true,
+        overrides: {
+          difficultyMode: nextDifficultyMode,
+          selectedSectionIndices: nextSelectedSectionIndices,
+          typeFilters: nextTypeFilters,
+          customDirections: nextCustomDirections,
+        },
+      });
       return;
     }
 
@@ -1443,9 +1540,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       );
 
       const focusedChunks =
-        selectedSectionIndices.length > 0
+        nextSelectedSectionIndices.length > 0
           ? documentSections
-              .filter(s => selectedSectionIndices.includes(s.index))
+              .filter(s => nextSelectedSectionIndices.includes(s.index))
               .flatMap(s => s.chunks)
           : kit.chunks;
       const targetChunksPool = focusedChunks && focusedChunks.length > 0 ? focusedChunks : kit.chunks;
@@ -1453,9 +1550,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         .filter(c => c?.id && !isNonAcademicBoilerplateChunk(c))
         .map(c => c.id);
       const focusedSourceText =
-        selectedSectionIndices.length > 0
+        nextSelectedSectionIndices.length > 0
           ? documentSections
-              .filter(s => selectedSectionIndices.includes(s.index))
+              .filter(s => nextSelectedSectionIndices.includes(s.index))
               .map(s => s.text)
               .join('\n\n')
           : '';
@@ -1472,11 +1569,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         {
           kitTitle: kit.title,
           kitCategory: kit.category,
-          allowShortAnswer: typeFilters.shortAnswer,
-          allowMultipleChoice: typeFilters.multipleChoice,
-          allowTrueFalse: typeFilters.trueFalse,
-          allowPractical: typeFilters.practical,
-          customDirections: customDirections.trim() || undefined,
+          allowShortAnswer: nextTypeFilters.shortAnswer,
+          allowMultipleChoice: nextTypeFilters.multipleChoice,
+          allowTrueFalse: nextTypeFilters.trueFalse,
+          allowPractical: nextTypeFilters.practical,
+          customDirections: nextCustomDirections.trim() || undefined,
           existingStems,
           coveredChunkIds,
           enableSemanticAudit: true,
@@ -1486,7 +1583,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
       if (kitRef.current.id !== requestKitId || targetedController.signal.aborted) return;
 
-      let generated = filterQuestionsByTypeFilters(rawTargeted, typeFilters);
+      let generated = filterQuestionsByTypeFilters(rawTargeted, nextTypeFilters);
       if (
         generated.length === 0 &&
         !targetedController.signal.aborted &&
@@ -1502,11 +1599,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           {
             kitTitle: kit.title,
             kitCategory: kit.category,
-            allowShortAnswer: typeFilters.shortAnswer,
-            allowMultipleChoice: typeFilters.multipleChoice,
-            allowTrueFalse: typeFilters.trueFalse,
-            allowPractical: typeFilters.practical,
-            customDirections: customDirections.trim() || undefined,
+            allowShortAnswer: nextTypeFilters.shortAnswer,
+            allowMultipleChoice: nextTypeFilters.multipleChoice,
+            allowTrueFalse: nextTypeFilters.trueFalse,
+            allowPractical: nextTypeFilters.practical,
+            customDirections: nextCustomDirections.trim() || undefined,
             existingStems: existingStems.slice(-8),
             coveredChunkIds,
             enableSemanticAudit: false,
@@ -1514,7 +1611,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           }
         ).catch(() => []);
         if (kitRef.current.id !== requestKitId || targetedController.signal.aborted) return;
-        generated = filterQuestionsByTypeFilters(rawTargeted, typeFilters);
+        generated = filterQuestionsByTypeFilters(rawTargeted, nextTypeFilters);
       }
       const latestKit = kitRef.current;
       const latestCompliant = compliantKitQuestionsRef.current;
@@ -1626,9 +1723,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           level,
           activePracticeLevel: effectiveCalibratedLevel,
           targetTopic: undefined,
-          difficultyMode,
-          selectedSectionIndices,
-          customDirections: customDirections.trim() || undefined,
+          difficultyMode: nextDifficultyMode,
+          selectedSectionIndices: nextSelectedSectionIndices,
+          customDirections: nextCustomDirections.trim() || undefined,
           currentQuestionId: firstTargetedQ.id,
           currentQuestion: firstTargetedQ,
           levelCorrectCount: currentLevelCorrect,
@@ -1675,8 +1772,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         const unseenAfterTargeted = countEligibleUnseenQuestions({
           questions: updatedQuestions,
           targetDifficulty: targetDiff,
-          typeFilters,
-          selectedSectionIndices,
+          typeFilters: nextTypeFilters,
+          selectedSectionIndices: nextSelectedSectionIndices,
           getQuestionSectionIndex,
           isAnswered: isQuestionAnswered,
           isCorrectlyAnswered: isQuestionCorrectlyAnswered,
@@ -1687,10 +1784,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             clearTimeout(prefetchRetryTimerRef.current);
           }
           const capturedOverrides = {
-            difficultyMode,
-            selectedSectionIndices: [...selectedSectionIndices],
-            typeFilters: { ...typeFilters },
-            customDirections,
+            difficultyMode: nextDifficultyMode,
+            selectedSectionIndices: [...nextSelectedSectionIndices],
+            typeFilters: { ...nextTypeFilters },
+            customDirections: nextCustomDirections,
           };
           prefetchRetryTimerRef.current = setTimeout(() => {
             prefetchRetryTimerRef.current = null;
@@ -1761,6 +1858,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             forceLookahead?: boolean;
             isManualAction?: boolean;
             bypassSpacing?: boolean;
+            bypassBuffer?: boolean;
             overrides?: {
               difficultyMode?: 'auto' | 'easy' | 'medium' | 'hard';
               selectedSectionIndices?: number[];
@@ -1929,6 +2027,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           forceLookahead?: boolean;
           isManualAction?: boolean;
           bypassSpacing?: boolean;
+          bypassBuffer?: boolean;
           overrides?: {
             difficultyMode?: 'auto' | 'easy' | 'medium' | 'hard';
             selectedSectionIndices?: number[];
@@ -1949,6 +2048,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         : null;
     const isManualAction = Boolean(optsObj?.isManualAction);
     const bypassSpacing = Boolean(optsObj?.bypassSpacing);
+    const bypassBuffer = Boolean(optsObj?.bypassBuffer);
     const effectiveDifficultyMode = optsObj?.overrides?.difficultyMode ?? difficultyMode;
     const effectiveSelectedSections = optsObj?.overrides?.selectedSectionIndices ?? selectedSectionIndices;
     const effectiveTypeFilters = optsObj?.overrides?.typeFilters ?? typeFilters;
@@ -2013,6 +2113,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       allRoutesInCooldown: quotaGate.allInCooldown,
       isManualAction,
       bypassSpacing,
+      bypassBuffer,
       autoBlocksGeneratedThisSession: autoBlocksGeneratedThisSessionRef.current,
       isAlreadyInFlight: Boolean(inFlightPrefetchPromiseRef.current),
       lastAttemptFailedWith429: lastAttemptFailedWith429Ref.current,
@@ -2353,8 +2454,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   checkAndPrefetchQuestionsRef.current = checkAndPrefetchQuestions;
 
-  // Disparar verificación y precarga continua cuando cambia el kit, nivel o avance de pregunta
-  // (pausado mientras el cajón de configuración de la tuerca está abierto para evitar llamadas prematuras)
+  // Disparar verificación y precarga continua cuando cambia el kit, nivel o avance de pregunta.
+  // No incluye `showConfigDrawer` en deps para que abrir y pulsar Cancelar/X jamás dispare llamadas.
   useEffect(() => {
     if (showConfigDrawer || isGeneratingTargeted) return;
     const activeDiff: 'easy' | 'medium' | 'hard' =
@@ -2375,7 +2476,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
       isManualAction: false,
     });
-  }, [kit.id, activePracticeLevel, currentIndex, showConfigDrawer, isGeneratingTargeted]);
+  }, [kit.id, activePracticeLevel, currentIndex, isGeneratingTargeted]);
 
   // Pre-calentar en segundo plano el SIGUIENTE nivel solo con presupuesto/espaciado estricto
   useEffect(() => {
@@ -3448,9 +3549,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     };
   }, [isLoaderVisible, isQuotaPaused, isGeneratingTargeted, isPrefetching, prefetchError]);
 
-  // Si el usuario desactiva el modo de la pregunta actual en el Drawer, reemplazarla de inmediato y generar del formato activo
+  // Cuando se aplican nuevos filtros de formato (al confirmar "Generar"), reemplazar si la pregunta activa ya no coincide.
+  // No incluye `showConfigDrawer` en deps para que cerrar con Cancelar/X jamás sustituya preguntas ni llame a la IA.
   useEffect(() => {
-    if (!currentQ) return;
+    if (!currentQ || showConfigDrawer || isGeneratingTargeted) return;
     const compliantAllowed = filterQuestionsByTypeFilters(compliantKitQuestions, typeFilters);
 
     if (currentQ.id === 'thea-placeholder-loading') {
@@ -3461,7 +3563,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           setCurrentQuestion(nextQ);
           resetQuestionAnswerState(nextQ);
         }
-      } else if (!showConfigDrawer && !isGeneratingTargeted && kit.questions && kit.questions.length > 0) {
+      } else if (kit.questions && kit.questions.length > 0) {
         void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
       }
       return;
@@ -3495,9 +3597,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           topic: 'General',
           type: 'multiple-choice',
         });
-        if (!showConfigDrawer && !isGeneratingTargeted) {
-          void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
-        }
+        void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
       }
     } else {
       skipNextQuestionResetRef.current = true;
@@ -3511,11 +3611,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         topic: 'General',
         type: 'multiple-choice',
       });
-      if (!showConfigDrawer && !isGeneratingTargeted) {
-        void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
-      }
+      void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
     }
-  }, [typeFilters, showConfigDrawer, isGeneratingTargeted, currentQ, isAnswered, kit.questions, activePracticeLevel, currentIndex, resolveNextQuestion, checkAndPrefetchQuestions, isQuestionAnswered]);
+  }, [typeFilters, isGeneratingTargeted, currentQ, isAnswered, kit.questions, activePracticeLevel, currentIndex, resolveNextQuestion, checkAndPrefetchQuestions, isQuestionAnswered]);
 
   // Carga bajo demanda ultra-ligera de imagen especifica si la pregunta actual la requiere (cero consumo de RAM en kits)
   const [activeAssetDataUrl, setActiveAssetDataUrl] = useState<string | null>(null);
@@ -6643,7 +6741,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
               <button
                 type="button"
-                onClick={() => setShowConfigDrawer(true)}
+                onClick={openConfigDrawer}
                 title="Calibrar Dificultad y Enfoque Temático"
                 className={`w-8 h-8 rounded-full border flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.96] ${
                   theme === 'light'
@@ -6724,8 +6822,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 <button
                   type="button"
                   onClick={() => {
-                    setShowConfigDrawer(true);
-                    setTargetErrorNotice('');
+                    openConfigDrawer();
                   }}
                   className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 hover:text-white text-xs font-semibold cursor-pointer transition-colors"
                 >
@@ -8071,7 +8168,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     <div className="fixed inset-0 z-50 overflow-hidden animate-fadeIn">
       {/* Backdrop */}
       <div
-        onClick={() => !isGeneratingTargeted && setShowConfigDrawer(false)}
+        onClick={() => !isGeneratingTargeted && closeConfigDrawer()}
         className="fixed inset-0 bg-black/80 transition-opacity"
       />
 
@@ -8088,12 +8185,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                   Calibración Pedagógica
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Ajuste de nivel de exigencia y enfoque temático
+                  {hasDraftChanges
+                    ? 'Cambios en borrador · se aplican al generar'
+                    : 'Ajuste de nivel de exigencia y enfoque temático'}
                 </p>
               </div>
             </div>
             <button
-              onClick={() => setShowConfigDrawer(false)}
+              onClick={closeConfigDrawer}
               disabled={isGeneratingTargeted}
               className="w-8 h-8 rounded-xl bg-thea-surfaceLight border border-thea-border flex items-center justify-center text-slate-400 hover:text-white transition-colors cursor-pointer disabled:opacity-50"
             >
@@ -8101,7 +8200,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             </button>
           </div>
 
-          {/* Drawer Content (Steerable Smart Study) */}
+          {/* Drawer Content (Steerable Smart Study — Modo Borrador Estricto) */}
           <div className="p-6 space-y-5 overflow-y-auto flex-1">
             {/* 1. Selector de Modo / Nivel de Dificultad (Auto + 1/2/3) */}
             <div>
@@ -8111,10 +8210,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => handleSelectDifficultyMode('auto')}
+                  onClick={() => handleSelectDraftDifficultyMode('auto')}
                   disabled={isGeneratingTargeted}
                   className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer disabled:opacity-50 ${
-                    difficultyMode === 'auto'
+                    draftDifficultyMode === 'auto'
                       ? 'bg-rose-950/60 border-rose-400 text-white shadow-md ring-1 ring-rose-400/40'
                       : 'bg-thea-surfaceLight border-thea-border text-slate-400 hover:text-slate-200'
                   }`}
@@ -8126,10 +8225,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
                 <button
                   type="button"
-                  onClick={() => handleSelectDifficulty(1)}
+                  onClick={() => handleSelectDraftDifficulty(1)}
                   disabled={isGeneratingTargeted}
                   className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer disabled:opacity-50 ${
-                    difficultyMode === 'easy'
+                    draftDifficultyMode === 'easy'
                       ? 'bg-emerald-950/50 border-emerald-500 text-white shadow-md ring-1 ring-emerald-500/40'
                       : 'bg-thea-surfaceLight border-thea-border text-slate-400 hover:text-slate-200'
                   }`}
@@ -8141,10 +8240,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
                 <button
                   type="button"
-                  onClick={() => handleSelectDifficulty(2)}
+                  onClick={() => handleSelectDraftDifficulty(2)}
                   disabled={isGeneratingTargeted}
                   className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer disabled:opacity-50 ${
-                    difficultyMode === 'medium'
+                    draftDifficultyMode === 'medium'
                       ? 'bg-blue-950/50 border-blue-500 text-white shadow-md ring-1 ring-blue-500/40'
                       : 'bg-thea-surfaceLight border-thea-border text-slate-400 hover:text-slate-200'
                   }`}
@@ -8156,10 +8255,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
                 <button
                   type="button"
-                  onClick={() => handleSelectDifficulty(3)}
+                  onClick={() => handleSelectDraftDifficulty(3)}
                   disabled={isGeneratingTargeted}
                   className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer relative disabled:opacity-50 ${
-                    difficultyMode === 'hard'
+                    draftDifficultyMode === 'hard'
                       ? 'bg-purple-950/60 border-amber-400 text-white shadow-md ring-1 ring-amber-400/50'
                       : 'bg-thea-surfaceLight border-thea-border text-slate-400 hover:text-slate-200'
                   }`}
@@ -8180,26 +8279,26 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                   </label>
                   <button
                     type="button"
-                    onClick={() => setSelectedSectionIndices([])}
+                    onClick={() => setDraftSelectedSectionIndices([])}
                     className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-[transform,background-color,border-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer tabular-nums ${
-                      selectedSectionIndices.length === 0
+                      draftSelectedSectionIndices.length === 0
                         ? 'bg-rose-600 border-rose-500 text-white shadow-sm'
                         : 'bg-thea-surfaceLight border-thea-border text-slate-300 hover:text-white hover:border-slate-500'
                     }`}
                   >
-                    {selectedSectionIndices.length === 0
+                    {draftSelectedSectionIndices.length === 0
                       ? 'Todas'
-                      : `${selectedSectionIndices.length} selec. · Ver todas`}
+                      : `${draftSelectedSectionIndices.length} selec. · Ver todas`}
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-2 max-h-60 overflow-y-auto p-0.5 pr-1">
                   {documentSections.map(sec => {
-                    const active = selectedSectionIndices.includes(sec.index);
+                    const active = draftSelectedSectionIndices.includes(sec.index);
                     return (
                       <button
                         key={sec.index}
                         type="button"
-                        onClick={() => toggleSectionFocus(sec.index)}
+                        onClick={() => toggleDraftSectionFocus(sec.index)}
                         title={sec.title}
                         className={`w-full flex items-start gap-2 px-2.5 py-2 rounded-xl border text-left transition-[transform,background-color,border-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
                           active
@@ -8233,23 +8332,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                   Indicaciones para la IA
                 </label>
                 <span className="text-[11px] text-slate-500 tabular-nums">
-                  {customDirections.length}/400
+                  {draftCustomDirections.length}/400
                 </span>
               </div>
               <textarea
                 rows={2}
                 maxLength={400}
-                value={customDirections}
-                onChange={e => setCustomDirections(e.target.value)}
+                value={draftCustomDirections}
+                onChange={e => setDraftCustomDirections(e.target.value)}
                 placeholder={
-                  kitMathProfile.isMathSuggested
+                  draftMathProfile.isMathSuggested
                     ? 'Ej: Ejercicios de cálculo paso a paso, despejes y trampas de signo...'
                     : 'Ej: Enfócate en dosis, excepciones y diferencias entre tratamientos...'
                 }
                 className="w-full px-3.5 py-2.5 rounded-2xl bg-thea-surfaceLight border border-thea-border text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-hidden focus:border-amber-500/80 transition-colors resize-none"
               />
               <div className="flex flex-wrap gap-1.5 mt-2">
-                {(kitMathProfile.isMathSuggested
+                {(draftMathProfile.isMathSuggested
                   ? [
                       'Ejercicios prácticos con cálculos',
                       'Problemas paso a paso con fórmulas',
@@ -8267,7 +8366,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                     key={chip}
                     type="button"
                     onClick={() =>
-                      setCustomDirections(prev => {
+                      setDraftCustomDirections(prev => {
                         const clean = prev.trim();
                         if (clean.toLowerCase().includes(chip.toLowerCase())) return prev;
                         return (clean ? `${clean}. ${chip}` : chip).slice(0, 400);
@@ -8298,12 +8397,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                     { key: 'shortAnswer', label: 'Respuesta Corta', sub: 'Abierta + voz IA' },
                   ] as Array<{ key: keyof SmartStudyTypeFilters; label: string; sub: string }>
                 ).map(fmt => {
-                  const active = typeFilters[fmt.key];
+                  const active = draftTypeFilters[fmt.key];
                   return (
                     <button
                       key={fmt.key}
                       type="button"
-                      onClick={() => toggleTypeFilter(fmt.key)}
+                      onClick={() => toggleDraftTypeFilter(fmt.key)}
                       aria-pressed={active}
                       className={`p-3 rounded-2xl border text-left transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
                         active
@@ -8400,7 +8499,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           <div className="p-6 border-t border-thea-border/80 bg-thea-surfaceLight/30 flex items-center gap-3">
             <button
               type="button"
-              onClick={() => setShowConfigDrawer(false)}
+              onClick={closeConfigDrawer}
               disabled={isGeneratingTargeted}
               className="px-4 py-2.5 rounded-xl border border-thea-border text-xs font-bold text-slate-400 hover:text-white hover:bg-thea-surfaceLight transition-colors cursor-pointer"
             >

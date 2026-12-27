@@ -589,6 +589,83 @@ async function main() {
     assert.equal(audited2.valid.length, 1, `Question grounded in assigned chunk must synthesize documentary explanation and pass audit, rejected: ${audited2.rejected[0]?.reason}`);
   });
 
+  // 10. Calibration drawer strict draft helpers never mutate live state and detect pending changes
+  await run('Calibration draft helpers isolate edits from live state and preserve >= 1 active type filter', () => {
+    const createDraftFn = (planner as any).createCalibrationDraft;
+    const toggleDraftTypeFn = (planner as any).toggleTypeFilterInDraft;
+    const hasChangesFn = (planner as any).hasCalibrationDraftChanges;
+    assert.equal(typeof createDraftFn, 'function', 'createCalibrationDraft must be exported');
+    assert.equal(typeof toggleDraftTypeFn, 'function', 'toggleTypeFilterInDraft must be exported');
+    assert.equal(typeof hasChangesFn, 'function', 'hasCalibrationDraftChanges must be exported');
+
+    const live = {
+      difficultyMode: 'easy' as const,
+      targetLevel: 1 as const,
+      selectedSectionIndices: [1, 2],
+      customDirections: 'Enfócate en rutas',
+      typeFilters: {
+        multipleChoice: true,
+        trueFalse: true,
+        practical: false,
+        shortAnswer: false,
+      },
+    };
+    const draft = createDraftFn(live);
+    assert.equal(hasChangesFn(live, draft), false);
+
+    draft.difficultyMode = 'hard';
+    draft.targetLevel = 3;
+    draft.selectedSectionIndices.push(3);
+    draft.typeFilters = toggleDraftTypeFn(draft.typeFilters, 'multipleChoice');
+
+    // Live state MUST remain untouched
+    assert.equal(live.difficultyMode, 'easy');
+    assert.deepEqual(live.selectedSectionIndices, [1, 2]);
+    assert.equal(live.typeFilters.multipleChoice, true);
+    assert.equal(hasChangesFn(live, draft), true);
+
+    // Attempting to turn off the last remaining active format (trueFalse) MUST be ignored
+    const stillTF = toggleDraftTypeFn(draft.typeFilters, 'trueFalse');
+    assert.equal(stillTF.trueFalse, true);
+  });
+
+  // 11. Instant switch with bypassBuffer continues generating 1 batch in the background even when unseen > 5
+  await run('computePrefetchRetryDelayMs supports bypassBuffer for background generation after instant switch while honoring cooldown', () => {
+    const delayWithFreshPool = planner.computePrefetchRetryDelayMs({
+      unseenInPoolCount: 8,
+      isPoolCompletelyExhausted: false,
+      msSinceLastPrefetchAttempt: 100,
+      allRoutesInCooldown: false,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 2,
+      bypassSpacing: true,
+      bypassBuffer: true,
+    } as any);
+    assert.equal(delayWithFreshPool, 0, `Expected 0ms when bypassBuffer+bypassSpacing are true, got ${delayWithFreshPool}`);
+
+    const delayInCooldown = planner.computePrefetchRetryDelayMs({
+      unseenInPoolCount: 8,
+      isPoolCompletelyExhausted: false,
+      msSinceLastPrefetchAttempt: 100,
+      allRoutesInCooldown: true,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 2,
+      bypassSpacing: true,
+      bypassBuffer: true,
+    } as any);
+    assert.equal(delayInCooldown, null, 'Must never bypass Groq cooldown');
+
+    const delayNormalBuffer = planner.computePrefetchRetryDelayMs({
+      unseenInPoolCount: 8,
+      isPoolCompletelyExhausted: false,
+      msSinceLastPrefetchAttempt: 60000,
+      allRoutesInCooldown: false,
+      isManualAction: false,
+      autoBlocksGeneratedThisSession: 2,
+    });
+    assert.equal(delayNormalBuffer, null, 'Normal rolling prefetch must stay paused above buffer');
+  });
+
   const failed = results.filter(r => !r.pass);
   console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`);
   if (failed.length > 0) process.exit(1);

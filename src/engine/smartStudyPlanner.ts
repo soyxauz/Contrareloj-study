@@ -638,6 +638,74 @@ export function countEligibleUnseenQuestions(params: CountEligibleUnseenParams):
   return count;
 }
 
+export interface CalibrationDrawerDraft {
+  difficultyMode: 'auto' | 'easy' | 'medium' | 'hard';
+  targetLevel: 1 | 2 | 3;
+  selectedSectionIndices: number[];
+  customDirections: string;
+  typeFilters: SmartStudyTypeFilters;
+}
+
+/**
+ * Crea una copia aislada (borrador) de la configuración de Calibración Pedagógica
+ * para impedir que editar opciones dentro del panel mute la sesión activa antes de pulsar "Generar".
+ */
+export function createCalibrationDraft(source: CalibrationDrawerDraft): CalibrationDrawerDraft {
+  return {
+    difficultyMode: source.difficultyMode,
+    targetLevel: source.targetLevel,
+    selectedSectionIndices: [...source.selectedSectionIndices],
+    customDirections: source.customDirections,
+    typeFilters: { ...source.typeFilters },
+  };
+}
+
+/**
+ * Alterna un formato de pregunta sobre un borrador inmutable asegurando que siempre quede al menos 1 activo.
+ */
+export function toggleTypeFilterInDraft(
+  prev: SmartStudyTypeFilters,
+  key: keyof SmartStudyTypeFilters
+): SmartStudyTypeFilters {
+  const candidate: SmartStudyTypeFilters = {
+    ...prev,
+    [key]: !prev[key],
+  };
+  const anyEnabled =
+    candidate.multipleChoice ||
+    candidate.trueFalse ||
+    candidate.practical ||
+    candidate.shortAnswer;
+  return anyEnabled ? candidate : prev;
+}
+
+/**
+ * Detecta si existen cambios pendientes en el borrador respecto a la configuración activa aplicada.
+ */
+export function hasCalibrationDraftChanges(
+  live: CalibrationDrawerDraft,
+  draft: CalibrationDrawerDraft
+): boolean {
+  if (live.difficultyMode !== draft.difficultyMode) return true;
+  if (live.targetLevel !== draft.targetLevel) return true;
+  if (live.customDirections.trim() !== draft.customDirections.trim()) return true;
+  if (
+    live.typeFilters.multipleChoice !== draft.typeFilters.multipleChoice ||
+    live.typeFilters.trueFalse !== draft.typeFilters.trueFalse ||
+    live.typeFilters.practical !== draft.typeFilters.practical ||
+    live.typeFilters.shortAnswer !== draft.typeFilters.shortAnswer
+  ) {
+    return true;
+  }
+  const liveSecs = [...live.selectedSectionIndices].sort((a, b) => a - b);
+  const draftSecs = [...draft.selectedSectionIndices].sort((a, b) => a - b);
+  if (liveSecs.length !== draftSecs.length) return true;
+  for (let i = 0; i < liveSecs.length; i++) {
+    if (liveSecs[i] !== draftSecs[i]) return true;
+  }
+  return false;
+}
+
 export interface PrefetchDecisionInput {
   unseenInPoolCount: number;
   isPoolCompletelyExhausted: boolean;
@@ -650,6 +718,7 @@ export interface PrefetchDecisionInput {
   minBackgroundSpacingMs?: number;  // default 3000
   exhaustedRetryFloorMs?: number;   // default 1500 (8000 si el intento previo fue 429)
   bypassSpacing?: boolean;          // true en cambio instantáneo de tuerca para arrancar precarga en 0ms
+  bypassBuffer?: boolean;           // true tras confirmar "Generar" con cambio instantáneo para seguir generando en segundo plano
   isAlreadyInFlight?: boolean;
   lastAttemptFailedWith429?: boolean;
 }
@@ -673,7 +742,9 @@ export function computePrefetchRetryDelayMs(input: PrefetchDecisionInput): numbe
     input.exhaustedRetryFloorMs ?? (input.lastAttemptFailedWith429 ? 8000 : 1500);
 
   if (input.autoBlocksGeneratedThisSession >= maxAutoBlocks) return null;
-  if (!input.isPoolCompletelyExhausted && input.unseenInPoolCount > minUnseenBuffer) return null;
+  if (!input.bypassBuffer && !input.isPoolCompletelyExhausted && input.unseenInPoolCount > minUnseenBuffer) {
+    return null;
+  }
 
   if (input.bypassSpacing && !input.lastAttemptFailedWith429) {
     return 0;
