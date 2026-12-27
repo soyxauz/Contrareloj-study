@@ -1,5 +1,6 @@
 import type { Question, SmartStudyTypeFilters } from '../types';
 import { normalizeTopicKey } from './socraticEngine';
+import { deduplicateAndDiversifyQuestions } from './topicInterleaving';
 
 export const DEFAULT_SMART_STUDY_TYPE_FILTERS: SmartStudyTypeFilters = {
   multipleChoice: true,
@@ -503,6 +504,140 @@ export function shouldDeferToPrefetchInsteadOfRepeating<T extends { id: string }
   return false;
 }
 
+export interface MergeFreshGeneratedOptions {
+  kitTitle?: string;
+  targetDifficulty?: 'easy' | 'medium' | 'hard';
+  eligibleAcademicChunkIds?: string[];
+  desiredBatchSize?: number;
+}
+
+/**
+ * Fusiona preguntas recién generadas con el banco existente SIN el recorte agresivo
+ * que amputaba lotes de 8-10 a 2 preguntas cuando quedaban 1-2 fragmentos sin cubrir
+ * o al cambiar de dificultad en la tuerca:
+ * 1. Deduplicación semántica global contra TODO el kit (cero paráfrasis/duplicados).
+ * 2. Diversidad intra-lote por fragmento (`computeMaxPerChunkForBatch`) respetada.
+ * 3. Prioriza primero los fragmentos menos cubiertos en la dificultad activa (excluyendo portada/sílabo),
+ *    sin descartar el resto del lote válido si son semánticamente distintos.
+ */
+export function mergeFreshGeneratedQuestions(
+  candidates: Question[],
+  existingQuestions: Question[],
+  options: MergeFreshGeneratedOptions = {}
+): Question[] {
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+
+  // 1. Filtro semántico estricto contra todo el banco previo (evita duplicados entre niveles)
+  const semanticallyUnique = deduplicateAndDiversifyQuestions(candidates, existingQuestions || [], {
+    kitTitle: options.kitTitle,
+  });
+  if (semanticallyUnique.length === 0) return [];
+
+  // 2. Ordenar priorizando fragmentos menos cubiertos en la dificultad objetivo (uncovered primero)
+  const relevantExisting = options.targetDifficulty
+    ? (existingQuestions || []).filter(q => (q.difficulty || 'easy') === options.targetDifficulty)
+    : (existingQuestions || []);
+
+  const existingChunkHits = new Map<string, number>();
+  for (const q of relevantExisting) {
+    if (q.sourceChunkId) {
+      existingChunkHits.set(q.sourceChunkId, (existingChunkHits.get(q.sourceChunkId) || 0) + 1);
+    }
+  }
+
+  const prioritized = semanticallyUnique
+    .map((q, idx) => ({
+      q,
+      idx,
+      hits: q.sourceChunkId ? (existingChunkHits.get(q.sourceChunkId) || 0) : 0,
+    }))
+    .sort((a, b) => a.hits - b.hits || a.idx - b.idx)
+    .map(entry => entry.q);
+
+  // 3. Tope intra-lote por fragmento (sobre chunks académicos elegibles, nunca sobre preguntas de otras dificultades)
+  const academicChunkCount = Array.isArray(options.eligibleAcademicChunkIds) && options.eligibleAcademicChunkIds.length > 0
+    ? new Set(options.eligibleAcademicChunkIds.filter(Boolean)).size
+    : new Set(prioritized.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))).size;
+  const desiredBatch = Math.max(1, options.desiredBatchSize || prioritized.length);
+  const maxPerChunkInThisBatch = computeMaxPerChunkForBatch(academicChunkCount, desiredBatch);
+
+  const intraBatchCounts = new Map<string, number>();
+  const accepted: Question[] = [];
+  const overflow: Question[] = [];
+
+  for (const q of prioritized) {
+    if (!q.sourceChunkId) {
+      accepted.push(q);
+      continue;
+    }
+    const usedInBatch = intraBatchCounts.get(q.sourceChunkId) || 0;
+    if (usedInBatch < maxPerChunkInThisBatch) {
+      intraBatchCounts.set(q.sourceChunkId, usedInBatch + 1);
+      accepted.push(q);
+    } else {
+      overflow.push(q);
+    }
+  }
+
+  // Si la mayoría vino del mismo chunk (ej. documento ultra corto o 1 sección pequeña) pero son semánticamente únicas,
+  // no truncar por debajo de un lote saludable cuando había más preguntas válidas.
+  const minHealthyFromCandidates = Math.min(semanticallyUnique.length, Math.min(6, desiredBatch));
+  if (accepted.length < minHealthyFromCandidates && overflow.length > 0) {
+    for (const extra of overflow) {
+      if (accepted.length >= minHealthyFromCandidates) break;
+      accepted.push(extra);
+    }
+  }
+
+  return accepted;
+}
+
+export interface CountEligibleUnseenParams {
+  questions: Question[];
+  targetDifficulty: 'easy' | 'medium' | 'hard';
+  typeFilters?: Partial<SmartStudyTypeFilters>;
+  selectedSectionIndices?: number[];
+  getQuestionSectionIndex?: (q: Question) => number;
+  isAnswered: (id: string) => boolean;
+  isCorrectlyAnswered: (id: string) => boolean;
+  isSkipped?: (id: string) => boolean;
+}
+
+/**
+ * Cuenta únicamente las preguntas realmente jugables y aún sin responder/saltar
+ * que coinciden con la dificultad activa, los filtros de formato y las secciones seleccionadas.
+ */
+export function countEligibleUnseenQuestions(params: CountEligibleUnseenParams): number {
+  const {
+    questions,
+    targetDifficulty,
+    typeFilters,
+    selectedSectionIndices,
+    getQuestionSectionIndex,
+    isAnswered,
+    isCorrectlyAnswered,
+    isSkipped,
+  } = params;
+  if (!Array.isArray(questions) || questions.length === 0) return 0;
+
+  const hasSectionFilter =
+    Array.isArray(selectedSectionIndices) &&
+    selectedSectionIndices.length > 0 &&
+    typeof getQuestionSectionIndex === 'function';
+
+  let count = 0;
+  for (const q of questions) {
+    if (!q || !q.id) continue;
+    if ((q.difficulty || 'easy') !== targetDifficulty) continue;
+    if (typeFilters && !isQuestionAllowedByFilters(q, typeFilters)) continue;
+    if (hasSectionFilter && !selectedSectionIndices!.includes(getQuestionSectionIndex!(q))) continue;
+    if (isAnswered(q.id) || isCorrectlyAnswered(q.id)) continue;
+    if (isSkipped && isSkipped(q.id)) continue;
+    count++;
+  }
+  return count;
+}
+
 export interface PrefetchDecisionInput {
   unseenInPoolCount: number;
   isPoolCompletelyExhausted: boolean;
@@ -510,36 +645,56 @@ export interface PrefetchDecisionInput {
   allRoutesInCooldown: boolean;
   isManualAction: boolean;
   autoBlocksGeneratedThisSession: number;
-  maxAutoBlocksPerSession?: number; // default 12
-  minBackgroundSpacingMs?: number;  // default 8000
-  exhaustedRetryFloorMs?: number;   // default 8000
+  maxAutoBlocksPerSession?: number; // default Infinity (continuo mientras el usuario siga estudiando)
+  minUnseenBuffer?: number;         // default 5 (dispara el siguiente bloque al quedar <= 5 sin responder)
+  minBackgroundSpacingMs?: number;  // default 3000
+  exhaustedRetryFloorMs?: number;   // default 1500 (8000 si el intento previo fue 429)
+  bypassSpacing?: boolean;          // true en cambio instantáneo de tuerca para arrancar precarga en 0ms
   isAlreadyInFlight?: boolean;
   lastAttemptFailedWith429?: boolean;
 }
 
 /**
- * Compuerta pura estilo Thea para decidir cuándo disparar un lote de prefetch en Smart Study.
- * Protege contra tormentas de llamadas al abrir kits frescos, ráfagas en estado agotado y
- * solicitudes automáticas mientras todas las rutas de cuota están en enfriamiento.
+ * Calcula cuántos ms faltan para poder disparar el siguiente prefetch automático.
+ * Devuelve:
+ * - `0` si puede ejecutarse inmediatamente.
+ * - `> 0` si debe programarse un temporizador diferido al vencer el espaciado.
+ * - `null` si NO corresponde precargar ahora (en vuelo, pausa por cuota, colchón suficiente o tope explícito).
  */
-export function shouldTriggerSmartStudyPrefetch(input: PrefetchDecisionInput): boolean {
-  if (input.isAlreadyInFlight) return false;
-  if (input.allRoutesInCooldown && !input.isManualAction) return false;
-  if (input.isManualAction) return true;
+export function computePrefetchRetryDelayMs(input: PrefetchDecisionInput): number | null {
+  if (input.isAlreadyInFlight) return null;
+  if (input.allRoutesInCooldown && !input.isManualAction) return null;
+  if (input.isManualAction) return 0;
 
-  const maxAutoBlocks = input.maxAutoBlocksPerSession ?? 12;
-  const minBackgroundSpacingMs = input.minBackgroundSpacingMs ?? 8000;
-  const exhaustedRetryFloorMs = input.exhaustedRetryFloorMs ?? 8000;
+  const maxAutoBlocks = input.maxAutoBlocksPerSession ?? Number.POSITIVE_INFINITY;
+  const minUnseenBuffer = input.minUnseenBuffer ?? 5;
+  const minBackgroundSpacingMs = input.minBackgroundSpacingMs ?? 3000;
+  const exhaustedRetryFloorMs =
+    input.exhaustedRetryFloorMs ?? (input.lastAttemptFailedWith429 ? 8000 : 1500);
 
-  if (input.autoBlocksGeneratedThisSession >= maxAutoBlocks) return false;
-  if (!input.isPoolCompletelyExhausted && input.unseenInPoolCount > 6) return false;
+  if (input.autoBlocksGeneratedThisSession >= maxAutoBlocks) return null;
+  if (!input.isPoolCompletelyExhausted && input.unseenInPoolCount > minUnseenBuffer) return null;
 
-  if (input.isPoolCompletelyExhausted) {
-    if (input.lastAttemptFailedWith429) {
-      return input.msSinceLastPrefetchAttempt >= exhaustedRetryFloorMs;
-    }
-    return input.msSinceLastPrefetchAttempt >= exhaustedRetryFloorMs;
+  if (input.bypassSpacing && !input.lastAttemptFailedWith429) {
+    return 0;
   }
 
-  return input.msSinceLastPrefetchAttempt >= minBackgroundSpacingMs;
+  const requiredSpacing = input.isPoolCompletelyExhausted
+    ? exhaustedRetryFloorMs
+    : minBackgroundSpacingMs;
+  const elapsed = Number.isFinite(input.msSinceLastPrefetchAttempt)
+    ? Math.max(0, input.msSinceLastPrefetchAttempt)
+    : Number.POSITIVE_INFINITY;
+
+  if (elapsed >= requiredSpacing) return 0;
+  return Math.max(100, Math.ceil(requiredSpacing - elapsed));
+}
+
+/**
+ * Compuerta pura estilo Thea para decidir cuándo disparar un lote de prefetch en Smart Study.
+ * Mantiene un colchón continuo (dispara al quedar <= 5 sin responder), permite precarga inmediata
+ * tras cambios en la tuerca y protege contra tormentas de llamadas o rutas en enfriamiento 429.
+ */
+export function shouldTriggerSmartStudyPrefetch(input: PrefetchDecisionInput): boolean {
+  return computePrefetchRetryDelayMs(input) === 0;
 }

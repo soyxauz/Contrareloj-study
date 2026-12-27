@@ -62,6 +62,7 @@ import {
   generateSocraticReformulatedQuestion,
   generateTargetedPedagogicalQuestions,
   getGroqQuotaGateStatus,
+  isNonAcademicBoilerplateChunk,
   mergeRecalibratedLevelQuestions,
   evaluateShortAnswer,
   parseCorrectIndex,
@@ -85,7 +86,6 @@ import {
   extractQuestionSemanticTokens,
   calculateInterleavingPenalty,
   isQuestionThematicallyRecent,
-  deduplicateAndDiversifyQuestions,
   interleaveQuestionsBySectionAndChunk,
   type QuestionSignature,
 } from '../engine/topicInterleaving';
@@ -112,11 +112,13 @@ import {
   DEFAULT_SMART_STUDY_TYPE_FILTERS,
   cleanSectionTitleLabel,
   computeDynamicChunkCap,
-  computeMaxPerChunkForBatch,
+  computePrefetchRetryDelayMs,
+  countEligibleUnseenQuestions,
   filterQuestionsByTypeFilters,
   hasDuplicateOrGenericSectionTitles,
   isNoisyOrGenericSectionTitle,
   isQuestionAllowedByFilters,
+  mergeFreshGeneratedQuestions,
   scoreMatchingAttempt,
   scoreMultiSelectAttempt,
   scoreOrderingAttempt,
@@ -126,7 +128,6 @@ import {
   resolveAdaptiveDifficultyForMode,
   pickLeastRecentlySeenQuestion,
   shouldDeferToPrefetchInsteadOfRepeating,
-  shouldTriggerSmartStudyPrefetch,
   type AnswerGradeStatus,
 } from '../engine/smartStudyPlanner';
 import { synthesizeAzureEdgeSpeech, setActiveAzureAudioUrl } from '../services/azureEdgeTtsService';
@@ -1379,14 +1380,42 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         shuffleSeed,
       });
 
-      if (matchingFreshPool.length < 6) {
-        void checkAndPrefetchQuestions(effectiveCalibratedLevel, 0, { isManualAction: false });
+      if (matchingFreshPool.length <= 5) {
+        // Cancelar cualquier prefetch en vuelo de una dificultad/sección anterior para no bloquear el nuevo ajuste
+        prefetchRequestGenRef.current += 1;
+        prefetchAbortRef.current?.abort();
+        prefetchAbortRef.current = null;
+        inFlightPrefetchPromiseRef.current = null;
+        isAutoGeneratingRef.current = false;
+        if (prefetchRetryTimerRef.current !== null) {
+          clearTimeout(prefetchRetryTimerRef.current);
+          prefetchRetryTimerRef.current = null;
+        }
+        void checkAndPrefetchQuestions(effectiveCalibratedLevel, 0, {
+          isManualAction: false,
+          bypassSpacing: true,
+          overrides: {
+            difficultyMode,
+            selectedSectionIndices,
+            typeFilters,
+            customDirections,
+          },
+        });
       }
       return;
     }
 
-    // Invalidar cualquier prefetch de fondo en vuelo para que no sobreescriba la calibración manual
+    // Invalidar cualquier prefetch o temporizador de fondo en vuelo para que no compita con la calibración manual
     prefetchRequestGenRef.current += 1;
+    prefetchAbortRef.current?.abort();
+    prefetchAbortRef.current = null;
+    if (prefetchRetryTimerRef.current !== null) {
+      clearTimeout(prefetchRetryTimerRef.current);
+      prefetchRetryTimerRef.current = null;
+    }
+    targetedAbortRef.current?.abort();
+    const targetedController = new AbortController();
+    targetedAbortRef.current = targetedController;
     setLoadingReason('settings');
     setPrefetchError(null);
     setIsGeneratingTargeted(true);
@@ -1420,6 +1449,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               .flatMap(s => s.chunks)
           : kit.chunks;
       const targetChunksPool = focusedChunks && focusedChunks.length > 0 ? focusedChunks : kit.chunks;
+      const eligibleAcademicChunkIds = (targetChunksPool || [])
+        .filter(c => c?.id && !isNonAcademicBoilerplateChunk(c))
+        .map(c => c.id);
       const focusedSourceText =
         selectedSectionIndices.length > 0
           ? documentSections
@@ -1428,8 +1460,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               .join('\n\n')
           : '';
 
-      // 1 sola pasada rápida y auditada de 6 preguntas (en lugar de 2 llamadas lentas de 5)
-      const switchBatchSize = 6;
+      // Bloque amplio de 10 preguntas con el mismo estándar de calidad + auditoría semántica completa + refuerzo automático
+      const switchBatchSize = 10;
       const rawTargeted = await generateTargetedPedagogicalQuestions(
         focusedSourceText || kit.sourceText || kit.description,
         '',
@@ -1448,10 +1480,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           existingStems,
           coveredChunkIds,
           enableSemanticAudit: true,
+          signal: targetedController.signal,
         }
       );
 
-      if (kitRef.current.id !== requestKitId) return;
+      if (kitRef.current.id !== requestKitId || targetedController.signal.aborted) return;
 
       const generated = filterQuestionsByTypeFilters(rawTargeted, typeFilters);
       const latestKit = kitRef.current;
@@ -1463,7 +1496,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
 
       if (generated && generated.length > 0) {
-        // Fusión NO destructiva al cambiar dificultad; solo reemplaza pendientes cuando hay instrucciones personalizadas
+        // Fusión NO destructiva al cambiar dificultad/secciones; solo reemplaza pendientes cuando hay instrucciones personalizadas
         let updatedQuestions: Question[];
         let newCandidatesToShow: Question[];
         if (hasCustomDirections) {
@@ -1479,9 +1512,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             newCandidatesToShow = generated;
           }
         } else {
-          const freshUnique = deduplicateAndDiversifyQuestions(generated, latestCompliant, {
+          // Deduplicación semántica global + tope intra-lote por dificultad activa (jamás descartar preguntas de Nivel 2/3 por chunks usados en Nivel 1)
+          const freshUnique = mergeFreshGeneratedQuestions(generated, latestCompliant, {
             kitTitle: latestKit.title,
-            maxPerChunk: computeMaxPerChunkForBatch(targetChunksPool?.length || 0, switchBatchSize),
+            targetDifficulty: targetDiff,
+            eligibleAcademicChunkIds,
+            desiredBatchSize: switchBatchSize,
           });
           if (freshUnique.length === 0) {
             setTargetErrorNotice('No llegaron preguntas nuevas distintas para esta configuración. Puedes reintentar o continuar con tu sesión actual.');
@@ -1598,12 +1634,44 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           shuffleSeed,
         });
 
+        lastPrefetchAttemptAtRef.current = Date.now();
         lastAttemptFailedWith429Ref.current = false;
         setQuotaCooldownUntilMs(0);
         setIsDailyQuotaExhausted(false);
         setTargetSuccessNotice(
-          `Se generaron ${generated.length} preguntas de Nivel ${effectiveCalibratedLevel} listas para responder.`
+          `Se generaron ${newCandidatesToShow.length} preguntas de Nivel ${effectiveCalibratedLevel} listas para responder.`
         );
+
+        // Si el lote llegó con <= 5 preguntas en la configuración activa, precalentar de inmediato el siguiente bloque en segundo plano
+        const unseenAfterTargeted = countEligibleUnseenQuestions({
+          questions: updatedQuestions,
+          targetDifficulty: targetDiff,
+          typeFilters,
+          selectedSectionIndices,
+          getQuestionSectionIndex,
+          isAnswered: isQuestionAnswered,
+          isCorrectlyAnswered: isQuestionCorrectlyAnswered,
+          isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
+        });
+        if (unseenAfterTargeted <= 5 && !getGroqQuotaGateStatus(false).allInCooldown) {
+          if (prefetchRetryTimerRef.current !== null) {
+            clearTimeout(prefetchRetryTimerRef.current);
+          }
+          const capturedOverrides = {
+            difficultyMode,
+            selectedSectionIndices: [...selectedSectionIndices],
+            typeFilters: { ...typeFilters },
+            customDirections,
+          };
+          prefetchRetryTimerRef.current = setTimeout(() => {
+            prefetchRetryTimerRef.current = null;
+            void checkAndPrefetchQuestionsRef.current(effectiveCalibratedLevel, 0, {
+              isManualAction: false,
+              bypassSpacing: true,
+              overrides: capturedOverrides,
+            });
+          }, 1500);
+        }
 
         setTimeout(() => {
           setTargetSuccessNotice('');
@@ -1620,6 +1688,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         }
       }
     } catch (e: unknown) {
+      if ((e as { name?: string })?.name === 'AbortError' || targetedController.signal.aborted) {
+        return;
+      }
       const msg = e instanceof Error ? e.message : 'Error al generar preguntas calibradas.';
       const is429 = /429|tasa|cuota|rate\s*limit|tokens?\s*per|TPD|TPM|RPD|RPM|quota/i.test(msg);
       if (is429) {
@@ -1655,17 +1726,37 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     (
       activeLevel: 1 | 2 | 3,
       activeIndex: number,
-      optionsOrForceLookahead?: boolean | { forceLookahead?: boolean; isManualAction?: boolean }
+      optionsOrForceLookahead?:
+        | boolean
+        | {
+            forceLookahead?: boolean;
+            isManualAction?: boolean;
+            bypassSpacing?: boolean;
+            overrides?: {
+              difficultyMode?: 'auto' | 'easy' | 'medium' | 'hard';
+              selectedSectionIndices?: number[];
+              typeFilters?: SmartStudyTypeFilters;
+              customDirections?: string;
+            };
+          }
     ) => Promise<void>
   >(async () => {});
 
   const prefetchAbortRef = useRef<AbortController | null>(null);
+  const targetedAbortRef = useRef<AbortController | null>(null);
+  const prefetchRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const readAloudReqIdRef = useRef<number>(0);
 
   // Reiniciar contadores de sesión al cambiar de kit (sincronizando enfriamiento global de Groq si aplica)
   useEffect(() => {
     prefetchAbortRef.current?.abort();
     prefetchAbortRef.current = null;
+    targetedAbortRef.current?.abort();
+    targetedAbortRef.current = null;
+    if (prefetchRetryTimerRef.current !== null) {
+      clearTimeout(prefetchRetryTimerRef.current);
+      prefetchRetryTimerRef.current = null;
+    }
     autoBlocksGeneratedThisSessionRef.current = 0;
     lastPrefetchAttemptAtRef.current = 0;
     lastAttemptFailedWith429Ref.current = false;
@@ -1685,6 +1776,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     return () => {
       prefetchAbortRef.current?.abort();
       prefetchAbortRef.current = null;
+      targetedAbortRef.current?.abort();
+      targetedAbortRef.current = null;
+      if (prefetchRetryTimerRef.current !== null) {
+        clearTimeout(prefetchRetryTimerRef.current);
+        prefetchRetryTimerRef.current = null;
+      }
     };
   }, [kit.id]);
 
@@ -1797,46 +1894,77 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const checkAndPrefetchQuestions = useCallback(async (
     activeLevel: 1 | 2 | 3,
     _activeIndex: number,
-    optionsOrForceLookahead?: boolean | { forceLookahead?: boolean; isManualAction?: boolean }
+    optionsOrForceLookahead?:
+      | boolean
+      | {
+          forceLookahead?: boolean;
+          isManualAction?: boolean;
+          bypassSpacing?: boolean;
+          overrides?: {
+            difficultyMode?: 'auto' | 'easy' | 'medium' | 'hard';
+            selectedSectionIndices?: number[];
+            typeFilters?: SmartStudyTypeFilters;
+            customDirections?: string;
+          };
+        }
   ): Promise<void> => {
     // Semáforo single-flight estilo Thea: si ya hay una promesa en vuelo, reutilizarla sin duplicar peticiones
     if (inFlightPrefetchPromiseRef.current) {
       return inFlightPrefetchPromiseRef.current;
     }
-    if (isHydratingQuestions) return;
+    if (isHydratingQuestions || isGeneratingTargeted) return;
 
-    // `forceLookahead` booleano heredado NUNCA salta enfriamiento ni espaciado; solo acciones manuales explícitas
-    const isManualAction =
+    const optsObj =
       typeof optionsOrForceLookahead === 'object' && optionsOrForceLookahead !== null
-        ? Boolean(optionsOrForceLookahead.isManualAction)
-        : false;
+        ? optionsOrForceLookahead
+        : null;
+    const isManualAction = Boolean(optsObj?.isManualAction);
+    const bypassSpacing = Boolean(optsObj?.bypassSpacing);
+    const effectiveDifficultyMode = optsObj?.overrides?.difficultyMode ?? difficultyMode;
+    const effectiveSelectedSections = optsObj?.overrides?.selectedSectionIndices ?? selectedSectionIndices;
+    const effectiveTypeFilters = optsObj?.overrides?.typeFilters ?? typeFilters;
+    const effectiveCustomDirections = optsObj?.overrides?.customDirections ?? customDirections;
 
     const compliantQuestions = compliantKitQuestionsRef.current;
-    const adaptiveDiff = difficultyMode === 'auto'
+    const adaptiveDiff = effectiveDifficultyMode === 'auto'
       ? resolveAdaptiveDifficultyForMode('auto', Math.max(level, activeLevel), socraticProfile.activeComplexityLevel)
-      : difficultyMode;
-    const targetDiff = activeLevel === level && difficultyMode !== 'auto'
-      ? adaptiveDiff
-      : (activeLevel === 1 ? 'easy' : activeLevel === 2 ? 'medium' : 'hard');
+      : effectiveDifficultyMode;
+    const targetDiff: 'easy' | 'medium' | 'hard' =
+      activeLevel === level && effectiveDifficultyMode !== 'auto'
+        ? adaptiveDiff
+        : (activeLevel === 1 ? 'easy' : activeLevel === 2 ? 'medium' : 'hard');
     const eligibleSections =
-      selectedSectionIndices.length > 0
-        ? documentSections.filter(s => selectedSectionIndices.includes(s.index))
+      effectiveSelectedSections.length > 0
+        ? documentSections.filter(s => effectiveSelectedSections.includes(s.index))
         : documentSections;
     const activeSections = eligibleSections.length > 0 ? eligibleSections : documentSections;
-    const eligibleChunkIds = activeSections.flatMap(s => s.chunks.map(c => c.id)).filter(Boolean);
-    const blockSize = 8;
+    const rawEligibleChunks = activeSections.flatMap(s => s.chunks).filter(c => Boolean(c?.id));
+    const academicEligibleChunks = rawEligibleChunks.filter(c => !isNonAcademicBoilerplateChunk(c));
+    const eligibleAcademicChunkIds = (academicEligibleChunks.length > 0 ? academicEligibleChunks : rawEligibleChunks)
+      .map(c => c.id);
+
+    const blockSize = 10;
+    const sameDiffQuestions = compliantQuestions.filter(q => (q.difficulty || 'easy') === targetDiff);
     const dynamicCap = computeDynamicChunkCap(
-      compliantQuestions,
-      eligibleChunkIds.length > 0 ? eligibleChunkIds : (kit.chunks?.map(c => c.id) || []),
+      sameDiffQuestions,
+      eligibleAcademicChunkIds.length > 0
+        ? eligibleAcademicChunkIds
+        : (kit.chunks?.filter(c => !isNonAcademicBoilerplateChunk(c)).map(c => c.id) || []),
       false,
       blockSize
     );
 
-    const currentPool = compliantQuestions.filter(
-      q => (q.difficulty || 'easy') === targetDiff && isQuestionAllowedByFilters(q, typeFilters)
-    );
-    const unseenInPool = currentPool.filter(q => !isQuestionAnswered(q.id) && !isQuestionCorrectlyAnswered(q.id));
-    const isPoolCompletelyExhausted = currentPool.length === 0 || unseenInPool.length === 0;
+    const unseenInPoolCount = countEligibleUnseenQuestions({
+      questions: compliantQuestions,
+      targetDifficulty: targetDiff,
+      typeFilters: effectiveTypeFilters,
+      selectedSectionIndices: effectiveSelectedSections,
+      getQuestionSectionIndex,
+      isAnswered: isQuestionAnswered,
+      isCorrectlyAnswered: isQuestionCorrectlyAnswered,
+      isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
+    });
+    const isPoolCompletelyExhausted = unseenInPoolCount === 0;
     const now = Date.now();
     const msSinceLastPrefetchAttempt =
       lastPrefetchAttemptAtRef.current > 0
@@ -1849,18 +1977,38 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       setIsDailyQuotaExhausted(quotaGate.isDailyQuotaExhausted);
     }
 
-    const shouldPrefetch = shouldTriggerSmartStudyPrefetch({
-      unseenInPoolCount: unseenInPool.length,
+    const retryDelayMs = computePrefetchRetryDelayMs({
+      unseenInPoolCount,
       isPoolCompletelyExhausted,
       msSinceLastPrefetchAttempt,
       allRoutesInCooldown: quotaGate.allInCooldown,
       isManualAction,
+      bypassSpacing,
       autoBlocksGeneratedThisSession: autoBlocksGeneratedThisSessionRef.current,
       isAlreadyInFlight: Boolean(inFlightPrefetchPromiseRef.current),
       lastAttemptFailedWith429: lastAttemptFailedWith429Ref.current,
     });
 
-    if (!shouldPrefetch) return;
+    if (retryDelayMs === null) return;
+    if (retryDelayMs > 0) {
+      // Programar un único reintento diferido al vencer el espaciado (jamás abandonar la cola en pantalla de carga)
+      if (prefetchRetryTimerRef.current === null) {
+        const capturedOverrides = optsObj?.overrides;
+        prefetchRetryTimerRef.current = setTimeout(() => {
+          prefetchRetryTimerRef.current = null;
+          void checkAndPrefetchQuestionsRef.current(activeLevel, _activeIndex, {
+            isManualAction: false,
+            overrides: capturedOverrides,
+          });
+        }, retryDelayMs);
+      }
+      return;
+    }
+
+    if (prefetchRetryTimerRef.current !== null) {
+      clearTimeout(prefetchRetryTimerRef.current);
+      prefetchRetryTimerRef.current = null;
+    }
 
     const requestKitId = kit.id;
     const requestGen = prefetchRequestGenRef.current;
@@ -1875,20 +2023,28 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     let runPromise: Promise<void> | null = null;
     runPromise = (async () => {
       try {
+        // Priorizar 100% el nivel activo si la cola está baja (<=3) o en modo dificultad fija;
+        // en modo Auto con colchón de 4-5, generar 80% nivel activo + 20% precalentamiento del siguiente nivel.
+        const activeRatio =
+          effectiveDifficultyMode !== 'auto' || unseenInPoolCount <= 3 || targetDiff === 'hard'
+            ? 1
+            : 0.8;
+
         const multiSelection = activeSections.length > 0
           ? selectDiverseChunksForProgressiveBlock(
               activeSections,
-              compliantQuestions,
+              sameDiffQuestions,
               targetDiff,
-              difficultyMode,
+              effectiveDifficultyMode,
               blockSize,
-              recentPrefetchedSectionsRef.current
+              recentPrefetchedSectionsRef.current,
+              { activeRatio }
             )
           : null;
 
         const targetSectionFallback = multiSelection ? null : selectUncoveredSectionAndChunks(
           activeSections,
-          compliantQuestions,
+          sameDiffQuestions,
           targetDiff,
           recentPrefetchedSectionsRef.current
         );
@@ -1940,7 +2096,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           : Array<'easy' | 'medium' | 'hard'>(blockSize).fill(targetDiff);
 
         const levelCoveredChunkIds = new Set(
-          currentPool.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
+          sameDiffQuestions.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
         );
         const prefetchSlotPlan = candidateChunks.length > 0
           ? buildPerQuestionChunkPlan(
@@ -1948,12 +2104,17 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               blockSize,
               levelCoveredChunkIds,
               schedule,
-              5400
+              6400
             )
           : undefined;
 
         const batchDiffArg: 'easy' | 'medium' | 'hard' | 'mixed' =
-          difficultyMode === 'auto' ? 'mixed' : targetDiff;
+          activeRatio >= 0.99 ? targetDiff : 'mixed';
+
+        const levelPrecisionHint =
+          targetDiff === 'hard'
+            ? 'NIVEL 3 (MÁXIMA EXIGENCIA — OPCIONES SIMILARES): Formula casos de diagnóstico diferencial, excepciones finas o mecanismos complejos con 4 opciones de estructura y vocabulario casi idénticos.'
+            : undefined;
 
         const rawGenerated = await generateAIPedagogicalQuestions(
           prefetchSlotPlan && prefetchSlotPlan.compactSourceText
@@ -1968,12 +2129,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           { title: kit.title, category: kit.category },
           prefetchSlotPlan,
           {
-            customDirections: customDirections.trim() || undefined,
+            customDirections: effectiveCustomDirections.trim() || undefined,
             revisitRound: dynamicCap,
-            allowedTypes: typeFilters,
+            allowedTypes: effectiveTypeFilters,
             enableSemanticAudit: true,
-            maxTokens: kitMathProfile.isMathSuggested ? 3200 : 2700,
+            maxTokens: kitMathProfile.isMathSuggested ? 5600 : 4800,
             signal: prefetchController.signal,
+            levelPrecisionDirective: levelPrecisionHint,
           }
         );
 
@@ -1981,7 +2143,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         await new Promise((resolve) => setTimeout(resolve, 0));
         if (kitRef.current.id !== requestKitId || prefetchRequestGenRef.current !== requestGen) return;
 
-        const generated = filterQuestionsByTypeFilters(rawGenerated, typeFilters);
+        const generated = filterQuestionsByTypeFilters(rawGenerated, effectiveTypeFilters);
 
         if (generated.length > 0 && onUpdateKit) {
           const latestKit = kitRef.current;
@@ -1995,18 +2157,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             }
           }
 
-          const freshCapped = deduplicateAndDiversifyQuestions(generated, latestCompliant, {
+          const fresh = mergeFreshGeneratedQuestions(generated, latestCompliant, {
             kitTitle: latestKit.title,
-            maxPerChunk: dynamicCap,
+            targetDifficulty: targetDiff,
+            eligibleAcademicChunkIds,
+            desiredBatchSize: blockSize,
           });
-          // Si el cupo por fragmento descartó TODAS las preguntas nuevas (ej. dossier con chunk de resumen),
-          // reintentar deduplicación puramente semántica para no perder preguntas legítimamente distintas.
-          const fresh =
-            freshCapped.length > 0
-              ? freshCapped
-              : deduplicateAndDiversifyQuestions(generated, latestCompliant, {
-                  kitTitle: latestKit.title,
-                });
           if (fresh.length > 0) {
             lastAttemptFailedWith429Ref.current = false;
             setQuotaCooldownUntilMs(0);
@@ -2020,13 +2176,40 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
               { randomizeBucketOrder: true }
             );
+            const nextQuestionsAll = [...latestCompliant, ...interleavedFresh];
             startTransition(() => {
               onUpdateKit({
                 ...latestKit,
                 targetTopic: undefined,
-                questions: [...latestCompliant, ...interleavedFresh],
+                questions: nextQuestionsAll,
               });
             });
+
+            // Verificar si tras este bloque el colchón sigue <= 5 (ej. usuario avanzó muy rápido) para encadenar otro bloque suave
+            const remainingAfterCommit = countEligibleUnseenQuestions({
+              questions: nextQuestionsAll,
+              targetDifficulty: targetDiff,
+              typeFilters: effectiveTypeFilters,
+              selectedSectionIndices: effectiveSelectedSections,
+              getQuestionSectionIndex,
+              isAnswered: isQuestionAnswered,
+              isCorrectlyAnswered: isQuestionCorrectlyAnswered,
+              isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
+            });
+            if (
+              remainingAfterCommit <= 5 &&
+              !getGroqQuotaGateStatus(false).allInCooldown &&
+              prefetchRetryTimerRef.current === null
+            ) {
+              const capturedOverrides = optsObj?.overrides;
+              prefetchRetryTimerRef.current = setTimeout(() => {
+                prefetchRetryTimerRef.current = null;
+                void checkAndPrefetchQuestionsRef.current(activeLevel, _activeIndex, {
+                  isManualAction: false,
+                  overrides: capturedOverrides,
+                });
+              }, 3200);
+            }
           } else {
             const postGate = getGroqQuotaGateStatus(false);
             if (postGate.allInCooldown && postGate.cooldownUntilMs > Date.now()) {
@@ -2088,34 +2271,33 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     inFlightPrefetchPromiseRef.current = runPromise;
     return runPromise;
-  }, [kit.id, kit.chunks, kit.sourceText, kit.title, kit.category, isHydratingQuestions, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, typeFilters, kitMathProfile.isMathSuggested, onUpdateKit, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+  }, [kit.id, kit.chunks, kit.sourceText, kit.title, kit.category, isHydratingQuestions, isGeneratingTargeted, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, typeFilters, kitMathProfile.isMathSuggested, onUpdateKit, getQuestionSectionIndex, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   checkAndPrefetchQuestionsRef.current = checkAndPrefetchQuestions;
 
-  // Disparar verificación y generación continua solo cuando cambia el kit, nivel o índice
-  // (al abrir en currentIndex === 0 solo omite prefetch si ya hay >= 6 en el nivel activo y >= 12 totales en el kit)
+  // Disparar verificación y precarga continua cuando cambia el kit, nivel o avance de pregunta
+  // (pausado mientras el cajón de configuración de la tuerca está abierto para evitar llamadas prematuras)
   useEffect(() => {
+    if (showConfigDrawer || isGeneratingTargeted) return;
+    const activeDiff: 'easy' | 'medium' | 'hard' =
+      activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard';
     if (currentIndex === 0) {
-      const activeDiff =
-        activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard';
-      const activeLevelCount = compliantKitQuestionsRef.current.filter(
-        q => (q.difficulty || 'easy') === activeDiff && isQuestionAllowedByFilters(q, typeFiltersRef.current)
-      ).length;
-      if (activeLevelCount >= 6 && compliantKitQuestionsRef.current.length >= 12) return;
-      const kitAgeMs = kit.createdAt ? Math.max(0, Date.now() - kit.createdAt) : Infinity;
-      if (kitAgeMs < 12000 && activeLevelCount >= 3) {
-        const timer = setTimeout(() => {
-          void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
-            isManualAction: false,
-          });
-        }, 12000 - kitAgeMs);
-        return () => clearTimeout(timer);
-      }
+      const eligibleUnseenAtZero = countEligibleUnseenQuestions({
+        questions: compliantKitQuestionsRef.current,
+        targetDifficulty: activeDiff,
+        typeFilters: typeFiltersRef.current,
+        selectedSectionIndices,
+        getQuestionSectionIndex,
+        isAnswered: isQuestionAnswered,
+        isCorrectlyAnswered: isQuestionCorrectlyAnswered,
+        isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
+      });
+      if (eligibleUnseenAtZero > 5) return;
     }
     void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
       isManualAction: false,
     });
-  }, [kit.id, kit.createdAt, activePracticeLevel, currentIndex]);
+  }, [kit.id, activePracticeLevel, currentIndex, showConfigDrawer, isGeneratingTargeted]);
 
   // Pre-calentar en segundo plano el SIGUIENTE nivel solo con presupuesto/espaciado estricto
   useEffect(() => {

@@ -4743,7 +4743,10 @@ export function selectDiverseChunksForProgressiveBlock(
   activeDifficulty: 'easy' | 'medium' | 'hard',
   difficultyMode: 'auto' | 'easy' | 'medium' | 'hard',
   desiredCount: number = 10,
-  recentSectionIndices: number[] = []
+  recentSectionIndices: number[] = [],
+  options?: {
+    activeRatio?: number;
+  }
 ): ProgressiveBlockSelection {
   const safeTarget = Math.max(1, desiredCount);
   const recentSet = new Set(recentSectionIndices);
@@ -4865,35 +4868,44 @@ export function selectDiverseChunksForProgressiveBlock(
 
   selectedChunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
 
-  // Construir calendario equilibrado de dificultades
+  // Construir calendario equilibrado de dificultades:
+  // - En modo fijo o `activeRatio >= 0.99`: 100% dificultad activa.
+  // - Con `options.activeRatio` (p. ej. 0.8 en precarga continua): 80% nivel activo PRIMERO + 20% siguiente nivel.
+  // - Sin `options.activeRatio` en modo auto: mantiene 60/20/20 clásico con prioridad al nivel activo primero.
   const difficultySchedule: Array<'easy' | 'medium' | 'hard'> = [];
-  if (difficultyMode === 'auto' && safeTarget >= 5) {
-    const others = (['easy', 'medium', 'hard'] as const).filter((d) => d !== activeDifficulty);
-    const otherCountEach = Math.max(1, Math.floor(safeTarget * 0.2));
-    const activeCount = Math.max(1, safeTarget - otherCountEach * 2);
-    const pool: Array<'easy' | 'medium' | 'hard'> = [];
-    for (let i = 0; i < activeCount; i++) pool.push(activeDifficulty);
-    for (let i = 0; i < otherCountEach; i++) pool.push(others[0]);
-    for (let i = 0; i < otherCountEach; i++) pool.push(others[1]);
-    // Intercalar limpiamente para que el bloque nunca quede agrupado
-    const buckets: Record<'easy' | 'medium' | 'hard', Array<'easy' | 'medium' | 'hard'>> = {
-      easy: pool.filter((d) => d === 'easy'),
-      medium: pool.filter((d) => d === 'medium'),
-      hard: pool.filter((d) => d === 'hard'),
-    };
-    const order: Array<'easy' | 'medium' | 'hard'> = [activeDifficulty, others[0], activeDifficulty, others[1], activeDifficulty];
-    let guard = 0;
-    while (difficultySchedule.length < safeTarget && guard < 40) {
-      guard++;
-      for (const d of order) {
-        if (difficultySchedule.length >= safeTarget) break;
-        if (buckets[d].length > 0) {
-          difficultySchedule.push(buckets[d].pop()!);
-        }
+  const requestedActiveRatio =
+    typeof options?.activeRatio === 'number' && Number.isFinite(options.activeRatio)
+      ? Math.min(1, Math.max(0.5, options.activeRatio))
+      : null;
+
+  if (difficultyMode === 'auto' && safeTarget >= 5 && (requestedActiveRatio === null || requestedActiveRatio < 0.99)) {
+    if (requestedActiveRatio !== null) {
+      const nextWarmupDiff: 'easy' | 'medium' | 'hard' =
+        activeDifficulty === 'easy' ? 'medium' : 'hard';
+      const activeCount =
+        nextWarmupDiff === activeDifficulty
+          ? safeTarget
+          : Math.min(safeTarget, Math.max(1, Math.round(safeTarget * requestedActiveRatio)));
+      for (let i = 0; i < activeCount; i++) {
+        difficultySchedule.push(activeDifficulty);
       }
-    }
-    while (difficultySchedule.length < safeTarget) {
-      difficultySchedule.push(activeDifficulty);
+      while (difficultySchedule.length < safeTarget) {
+        difficultySchedule.push(nextWarmupDiff);
+      }
+    } else {
+      const others = (['easy', 'medium', 'hard'] as const).filter((d) => d !== activeDifficulty);
+      const otherCountEach = Math.max(1, Math.floor(safeTarget * 0.2));
+      const activeCount = Math.max(1, safeTarget - otherCountEach * 2);
+      for (let i = 0; i < activeCount; i++) difficultySchedule.push(activeDifficulty);
+      for (let i = 0; i < otherCountEach && difficultySchedule.length < safeTarget; i++) {
+        difficultySchedule.push(others[0]);
+      }
+      for (let i = 0; i < otherCountEach && difficultySchedule.length < safeTarget; i++) {
+        difficultySchedule.push(others[1]);
+      }
+      while (difficultySchedule.length < safeTarget) {
+        difficultySchedule.push(activeDifficulty);
+      }
     }
   } else {
     for (let i = 0; i < safeTarget; i++) {
@@ -5750,14 +5762,16 @@ export function applySemanticAuditVerdicts(
 }
 
 /**
- * Construye una referencia ultracompacta para la auditoría semántica (máx. 2,200 chars),
- * tomando únicamente un extracto breve por fragmento asignado y evitando re-enviar el documento entero.
+ * Construye una referencia compacta pero completa para la auditoría semántica:
+ * reparte equitativamente `maxTotalChars` entre TODOS los fragmentos de los candidatos
+ * e incluye la ventana exacta donde aparece la evidencia/cita (o inicio + final del bloque)
+ * para evitar falsos descartes de preguntas basadas en la segunda mitad de un fragmento.
  */
 export function buildCompactAuditReferenceText(
   candidates: Question[],
   chunks?: DocumentChunk[],
   fallbackSourceText?: string,
-  maxTotalChars: number = 2200
+  maxTotalChars: number = 5400
 ): string {
   const safeLimit = Math.max(320, maxTotalChars);
   const chunkMap = new Map<string, DocumentChunk>();
@@ -5765,9 +5779,9 @@ export function buildCompactAuditReferenceText(
     if (c?.id) chunkMap.set(c.id, c);
   }
 
-  const parts: string[] = [];
-  const seenKeys = new Set<string>();
-  let totalLen = 0;
+  // Agrupar entradas únicas por fragmento conservando pistas de cita/enunciado de cada pregunta asignada
+  const uniqueEntries: Array<{ chunkId: string; fullText: string; hints: string[] }> = [];
+  const entryByKey = new Map<string, { chunkId: string; fullText: string; hints: string[] }>();
 
   for (const q of candidates || []) {
     const chunkId = q?.sourceChunkId || '';
@@ -5779,42 +5793,121 @@ export function buildCompactAuditReferenceText(
       '';
     if (!rawSnippet) continue;
 
-    const dedupKey = chunkId || rawSnippet.slice(0, 80);
-    if (seenKeys.has(dedupKey)) continue;
-    seenKeys.add(dedupKey);
+    const cleaned = (stripNonAcademicSlideNoise(rawSnippet) || rawSnippet).replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
 
-    const cleaned = stripNonAcademicSlideNoise(rawSnippet).replace(/\s+/g, ' ').trim();
-    const snippet = (cleaned || rawSnippet.replace(/\s+/g, ' ').trim()).slice(0, 320);
-    if (!snippet) continue;
+    const dedupKey = chunkId || cleaned.slice(0, 80);
+    const hintParts = [q.sourceExcerpt || '', q.topic || '', q.question || '']
+      .map(s => s.replace(/\s+/g, ' ').trim())
+      .filter(s => s.length >= 6);
 
-    const label = chunkId ? `[${chunkId}] ` : '';
-    const entry = `${label}${snippet}`;
-    const nextSep = parts.length > 0 ? 1 : 0;
-    if (totalLen + nextSep + entry.length > safeLimit) {
-      const remaining = safeLimit - totalLen - nextSep;
-      if (remaining >= 60) {
-        parts.push(entry.slice(0, remaining));
-      }
-      break;
+    const existingEntry = entryByKey.get(dedupKey);
+    if (existingEntry) {
+      existingEntry.hints.push(...hintParts);
+    } else {
+      const entry = { chunkId, fullText: cleaned, hints: hintParts };
+      entryByKey.set(dedupKey, entry);
+      uniqueEntries.push(entry);
     }
-    parts.push(entry);
-    totalLen += nextSep + entry.length;
   }
 
-  if (parts.length > 0) {
-    return parts.join('\n').slice(0, safeLimit);
+  if (uniqueEntries.length === 0) {
+    return stripNonAcademicSlideNoise(fallbackSourceText || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, safeLimit);
   }
 
-  return stripNonAcademicSlideNoise(fallbackSourceText || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, safeLimit);
+  const labelOverhead = uniqueEntries.reduce((acc, e) => acc + (e.chunkId ? e.chunkId.length + 3 : 0), 0);
+  const sepOverhead = Math.max(0, uniqueEntries.length - 1);
+  const usableBudget = Math.max(200, safeLimit - labelOverhead - sepOverhead);
+  const perChunkBudget = Math.max(160, Math.min(900, Math.floor(usableBudget / uniqueEntries.length)));
+
+  const buildSmartSnippet = (text: string, hints: string[], budget: number): string => {
+    if (text.length <= budget) return text;
+
+    // 1. Buscar la ubicación real de la cita o término clave dentro del fragmento
+    const lowerText = text.toLowerCase();
+    let matchPos = -1;
+    let matchLen = 0;
+    for (const h of hints) {
+      const cleanHint = h.replace(/^["""'«»]+|["""'«»]+$/g, '').trim();
+      if (cleanHint.length >= 16) {
+        const probe = cleanHint.slice(0, Math.min(42, cleanHint.length)).toLowerCase();
+        const idx = lowerText.indexOf(probe);
+        if (idx !== -1) {
+          matchPos = idx;
+          matchLen = Math.min(cleanHint.length, Math.floor(budget * 0.7));
+          break;
+        }
+      }
+    }
+    if (matchPos === -1) {
+      const hintTokens = hints
+        .join(' ')
+        .toLowerCase()
+        .match(/[a-záéíóúüñ0-9-]{6,}/gi) || [];
+      for (const tok of hintTokens) {
+        const idx = lowerText.indexOf(tok.toLowerCase());
+        if (idx >= Math.floor(budget * 0.45)) {
+          matchPos = idx;
+          matchLen = tok.length;
+          break;
+        }
+      }
+    }
+
+    if (matchPos !== -1) {
+      // Si el dato clave aparece en la primera porción, basta desde el inicio
+      if (matchPos + matchLen <= budget) {
+        return text.slice(0, budget);
+      }
+      // Preservar contexto inicial corto + ventana exacta centrada en el dato clave
+      const headLen = Math.min(120, Math.floor(budget * 0.25));
+      const remaining = budget - headLen - 5; // ' ... '
+      if (remaining >= 100) {
+        const winStart = Math.max(headLen, Math.min(text.length - remaining, matchPos - Math.floor(remaining * 0.35)));
+        return `${text.slice(0, headLen).trim()} ... ${text.slice(winStart, winStart + remaining).trim()}`.slice(0, budget);
+      }
+      const start = Math.max(0, Math.min(text.length - budget, matchPos - Math.floor(budget * 0.3)));
+      return text.slice(start, start + budget);
+    }
+
+    // 2. Sin coincidencia puntual: incluir inicio (45%) + final (55%) del fragmento
+    const headLen = Math.floor((budget - 5) * 0.45);
+    const tailLen = Math.max(40, budget - headLen - 5);
+    return `${text.slice(0, headLen).trim()} ... ${text.slice(text.length - tailLen).trim()}`.slice(0, budget);
+  };
+
+  const parts: string[] = [];
+  let totalLen = 0;
+
+  for (let i = 0; i < uniqueEntries.length; i++) {
+    const entry = uniqueEntries[i];
+    const remainingEntries = uniqueEntries.length - i;
+    const label = entry.chunkId ? `[${entry.chunkId}] ` : '';
+    const nextSep = parts.length > 0 ? 1 : 0;
+    const remainingLimit = safeLimit - totalLen - nextSep;
+    if (remainingLimit <= label.length + 24) break;
+
+    const adaptiveBudget = Math.min(
+      perChunkBudget,
+      Math.max(80, Math.floor((remainingLimit - label.length * remainingEntries) / remainingEntries) + 20),
+      remainingLimit - label.length
+    );
+    const snippet = buildSmartSnippet(entry.fullText, entry.hints, Math.max(40, adaptiveBudget));
+    const line = `${label}${snippet}`.slice(0, remainingLimit);
+    parts.push(line);
+    totalLen += nextSep + line.length;
+  }
+
+  return parts.join('\n').slice(0, safeLimit);
 }
 
 /**
  * Auditoría semántica y lógica con IA para TODO el bloque generado:
  * comprueba coherencia lógica, fidelidad estricta, polaridad (V/F y EXCEPTO) y distractores.
- * Opera de forma ultracompacta y se enruta a Qwen (`max_tokens: 750`) para no consumir la cuota TPM de GPT-OSS 120B.
+ * Recibe referencia completa (hasta 5,400 chars con ventana exacta por fragmento) para no descartar preguntas válidas.
  */
 async function verifyAndRefineQuestionBatchWithAI(
   validQuestions: Question[],
@@ -5827,7 +5920,8 @@ async function verifyAndRefineQuestionBatchWithAI(
     shortAnswer?: boolean;
     trueFalse?: boolean;
     practical?: boolean;
-  }
+  },
+  signal?: AbortSignal
 ): Promise<Question[]> {
   const candidates: Array<{ question: Question; preRejectReason?: string }> = [
     ...validQuestions.map((q) => ({ question: q })),
@@ -5893,7 +5987,7 @@ RESPONDE ÚNICAMENTE con JSON válido (para las correctas usa solo {"indice": i,
     candidates.map((c) => c.question),
     chunks,
     sourceText,
-    2200
+    5400
   );
 
   const userPrompt = `REFERENCIA:
@@ -5917,11 +6011,12 @@ Devuelve exactamente ${compactItems.length} evaluaciones en JSON:`;
       undefined,
       {
         temperature: 0.15,
-        max_tokens: 1400,
+        max_tokens: 2400,
         maxRetryWaitMs: 6000,
         preferredRole: 'oral',
         preferHighOutputModel: false,
         disableStrictJsonObject: auditHasMath,
+        signal,
       }
     );
     const parsedAudit = safeParseAIJSON<any>(rawAuditReply);
@@ -6938,6 +7033,7 @@ export async function generateAIPedagogicalQuestions(
     enableSemanticAudit?: boolean;
     maxTokens?: number;
     signal?: AbortSignal;
+    levelPrecisionDirective?: string;
   }
 ): Promise<Question[]> {
   const settings = getAISettings();
@@ -7109,6 +7205,9 @@ JSON ESTRICTO (sin texto fuera del JSON):
     customOptions?.customDirections,
     customOptions?.revisitRound
   );
+  const precisionDirectiveNote = customOptions?.levelPrecisionDirective
+    ? `\n- CALIBRACIÓN PEDAGÓGICA ESPECÍFICA:\n${customOptions.levelPrecisionDirective}`
+    : '';
   const mathUserNote = mathProfile.isMathSuggested
     ? `\n- ENFOQUE CUANTITATIVO ACTIVO (${mathProfile.detectedSubdomains.join(', ')}): ~${Math.round(mathProfile.exerciseTargetRatio * 100)}% del lote DEBE consistir en ejercicios prácticos resolubles con cálculo/despeje y formato KaTeX (\`$...$\` / \`$$...$$\`) en enunciado, opciones y explicación paso a paso.`
     : '';
@@ -7118,7 +7217,7 @@ JSON ESTRICTO (sin texto fuera del JSON):
 ${sourceRepresentation}
 
 PARÁMETROS:
-- Cantidad exacta: ${effectiveCount} preguntas | Nivel: ${difficulty.toUpperCase()}${sectionDirective}${slotPlanDirective}${customDirectionsDirective}${mathUserNote}${allowedTypesDirective}${exclusionDirective}${stemsDirective}
+- Cantidad exacta: ${effectiveCount} preguntas | Nivel: ${difficulty.toUpperCase()}${sectionDirective}${slotPlanDirective}${precisionDirectiveNote}${customDirectionsDirective}${mathUserNote}${allowedTypesDirective}${exclusionDirective}${stemsDirective}
 - Distribuye las preguntas entre todos los fragmentos sin concentrarte en el inicio. Usa español académico 100% directo sobre la disciplina.
 
 Genera el JSON estricto:`;
@@ -7126,7 +7225,9 @@ Genera el JSON estricto:`;
   try {
     const hasLatexInSource = /\$[^$]+\$|\\(?:frac|int|sum|lim|partial|nabla|alpha|beta|gamma|delta|theta|sqrt|mathbb|mathcal|left|right)\b/.test(sourceRepresentation);
     const disableStrictJsonObject = mathProfile.isMathSuggested || hasLatexInSource;
-    const targetMaxTokens = customOptions?.maxTokens ?? (effectiveCount >= 8 ? 3200 : effectiveCount >= 5 ? 2600 : 1800);
+    const targetMaxTokens =
+      customOptions?.maxTokens ??
+      (effectiveCount >= 9 ? 4800 : effectiveCount >= 7 ? 4000 : effectiveCount >= 5 ? 3200 : 2200);
     const rawResponse = await queryAICompletion(
       [
         { role: 'system', content: systemPrompt },
@@ -7255,7 +7356,8 @@ Genera el JSON estricto:`;
           sourceRepresentation,
           difficulty === 'mixed' ? 'medium' : difficulty,
           effectiveChunks,
-          customOptions?.allowedTypes
+          customOptions?.allowedTypes,
+          customOptions?.signal
         )
       : preAudit.valid;
     const groundingSource = `${sourceRepresentation}\n${(effectiveChunks || []).map(c => c.text).join('\n')}`;
@@ -7655,14 +7757,14 @@ export async function generateInitialFastKitBatch(
   const poolChunks = academicChunks.length > 0 ? academicChunks : (chunks || []);
 
   const initialCount = poolChunks.length > 0
-    ? Math.min(8, Math.max(6, poolChunks.length))
-    : 8;
+    ? Math.min(10, Math.max(8, poolChunks.length))
+    : 10;
 
   onProgress?.('Sintetizando y auditando primer bloque de preguntas de alta calidad...');
 
-  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'easy', 'easy', 'easy', 'easy', 'medium', 'medium', 'hard'];
+  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'easy', 'easy', 'easy', 'easy', 'easy', 'easy', 'medium', 'medium', 'hard'];
   const slotPlan = poolChunks.length > 0
-    ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 5400)
+    ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 6400)
     : undefined;
 
   const initialMathProfile = detectMathDomain({
@@ -7670,7 +7772,7 @@ export async function generateInitialFastKitBatch(
     category: kitContext?.category,
     sampleText: (slotPlan?.compactSourceText || rawText).slice(0, 4500),
   });
-  const initialMaxTokens = initialMathProfile.isMathSuggested ? 3400 : 3000;
+  const initialMaxTokens = initialMathProfile.isMathSuggested ? 5600 : 4800;
 
   const generated = await generateAIPedagogicalQuestions(
     slotPlan && slotPlan.compactSourceText ? slotPlan.compactSourceText : sampleDocumentBalanced(rawText, 5400),
@@ -7710,7 +7812,7 @@ export async function generateInitialFastKitBatch(
     const countDiffNow = (d: 'easy' | 'medium' | 'hard') =>
       safeInitial.filter(q => (q.difficulty || 'easy') === d).length;
     const topUpSchedule: Array<'easy' | 'medium' | 'hard'> = [];
-    for (let k = countDiffNow('easy'); k < 5 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('easy');
+    for (let k = countDiffNow('easy'); k < 7 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('easy');
     for (let k = countDiffNow('medium'); k < 2 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('medium');
     for (let k = countDiffNow('hard'); k < 1 && topUpSchedule.length < missingCount; k++) topUpSchedule.push('hard');
     while (topUpSchedule.length < missingCount) topUpSchedule.push('easy');
@@ -7774,7 +7876,9 @@ export async function generateInitialFastKitBatch(
   const rebalanceInitialDifficulties = rebalanceDifficultiesConservatively;
 
   const balancedInitial =
-    safeInitial.length >= 8
+    safeInitial.length >= 10
+      ? rebalanceInitialDifficulties(safeInitial, { easy: 7, medium: 2, hard: 1 })
+      : safeInitial.length >= 8
       ? rebalanceInitialDifficulties(safeInitial, { easy: 5, medium: 2, hard: 1 })
       : safeInitial.length >= 6
       ? rebalanceInitialDifficulties(safeInitial, { easy: 4, medium: 1, hard: 1 })
@@ -10085,7 +10189,7 @@ export async function generateTargetedPedagogicalQuestions(
   rawText: string,
   topicQuery: string,
   level: 1 | 2 | 3,
-  count: number = 5,
+  count: number = 10,
   chunks?: DocumentChunk[],
   excludedTopics?: string[],
   options?: {
@@ -10100,6 +10204,7 @@ export async function generateTargetedPedagogicalQuestions(
     existingStems?: string[];
     coveredChunkIds?: string[];
     enableSemanticAudit?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<Question[]> {
   const settings = getAISettings();
@@ -10116,30 +10221,29 @@ export async function generateTargetedPedagogicalQuestions(
 
   // RAG Filtrado y Cobertura Estratificada tolerante a tildes y raíces léxicas
   const { chunks: relevantChunks, hasDirectMatch } = selectTargetedDocumentChunks(chunks, topicQuery);
+  const academicRelevant = relevantChunks.filter(c => !isNonAcademicBoilerplateChunk(c));
+  const poolChunks = academicRelevant.length > 0 ? academicRelevant : relevantChunks;
 
-  const targetTotal = Math.max(1, Math.min(10, count || 6));
+  const targetTotal = Math.max(1, Math.min(12, count || 10));
   const coveredSet = new Set<string>(options?.coveredChunkIds || []);
-  const slotPlan = relevantChunks.length > 0
+  const slotPlan = poolChunks.length > 0
     ? buildPerQuestionChunkPlan(
-        relevantChunks,
+        poolChunks,
         targetTotal,
         coveredSet,
         Array<'easy' | 'medium' | 'hard'>(targetTotal).fill(difficulty),
-        targetTotal >= 8 ? 6000 : 5200
+        targetTotal >= 9 ? 6400 : targetTotal >= 7 ? 5800 : 5000
       )
     : undefined;
   const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
-  const effectiveChunks = hasSlotPlan ? slotPlan!.selectedChunks : relevantChunks;
+  const effectiveChunks = hasSlotPlan ? slotPlan!.selectedChunks : poolChunks;
 
   const cleanedRawText = stripNonAcademicSlideNoise(rawText);
-  let sourceRepresentation = '';
-  if (hasSlotPlan) {
-    sourceRepresentation = slotPlan!.compactSourceText;
-  } else if (relevantChunks.length > 0) {
-    sourceRepresentation = formatChunksWithinBudget(relevantChunks, 5600);
-  } else {
-    sourceRepresentation = sampleDocumentBalanced(cleanedRawText, 5400);
-  }
+  const sourceRepresentation = hasSlotPlan
+    ? slotPlan!.compactSourceText
+    : poolChunks.length > 0
+    ? formatChunksWithinBudget(poolChunks, 6200)
+    : sampleDocumentBalanced(cleanedRawText, 6000);
 
   const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
     .replace(/\[FRAGMENTO[^\]]*\]/g, '')
@@ -10148,361 +10252,169 @@ export async function generateTargetedPedagogicalQuestions(
     return [];
   }
 
-  const levelInstructions: Record<number, string> = {
-    1: `NIVEL 1 - FUNDAMENTOS Y RETENCIÓN BÁSICA:
-- Evalúa definiciones operativas esenciales, principios rectores y terminología fundamental del tema.
-- Preguntas conceptuales directas con 4 opciones claramente formuladas, donde los 3 distractores sean conceptos del mismo tema.`,
-
-    2: `NIVEL 2 - APLICACIÓN PRÁCTICA Y ESCENARIOS:
-- Evalúa relaciones causa-efecto, aplicación de procedimientos o resolución de situaciones prácticas a partir del texto.
-- Formula un caso o premisa lógica previa que obligue a deducir la respuesta correcta en lugar de recordarla de memoria.`,
-
-    3: `NIVEL 3 - MÁXIMA EXIGENCIA CON OPCIONES SIMILARES (DISCRIMINACIÓN FINA):
-- EXIGENCIA CRÍTICA: Casos clínicos de diagnóstico diferencial, conflictos normativos complejos o mecanismos de acción sutiles.
-- REGLA OBLIGATORIA DE OPCIONES SIMILARES:
-  1. Las 4 opciones de respuesta (A, B, C, D) deben tener UNA ESTRUCTURA GRAMATICAL, EXTENSIÓN Y VOCABULARIO TÉCNICO PRÁCTICAMENTE IDÉNTICOS.
-  2. Los 3 distractores deben ser variantes sumamente sutiles y plausibles fundamentadas en el documento (ej. ligeras diferencias en dosis, mecanismos adyacentes, plazos jurídicos o matices taxonómicos reales).
-  3. Está TERMINANTEMENTE PROHIBIDO incluir distractores absurdos o descartables por longitud o tono. El estudiante debe dominar los matices más finos para no equivocarse.`
+  const levelPrecisionDirectives: Record<number, string> = {
+    1: `NIVEL 1 (FUNDAMENTOS): Evalúa definiciones operativas esenciales, principios rectores y terminología clave con 4 opciones claras y distractores plausibles del mismo temario.`,
+    2: `NIVEL 2 (APLICACIÓN PRÁCTICA): Evalúa relaciones causa-efecto, aplicación de procedimientos o escenarios breves que obliguen a deducir la respuesta a partir del temario.`,
+    3: `NIVEL 3 (MÁXIMA EXIGENCIA — OPCIONES SIMILARES): Formula casos de diagnóstico diferencial, conflictos complejos o mecanismos finos. Las 4 opciones deben compartir estructura gramatical, extensión y vocabulario técnico casi idénticos, diferenciándose por matices sutiles del documento (sin distractores absurdos).`,
   };
 
-  const langDetection = detectDocumentLanguage(rawText);
-  const translationDirective = getSpanishTranslationDirective(langDetection.detectedLanguage);
-  const targetedMathProfile = detectMathDomain({
-    title: options?.kitTitle,
-    category: options?.kitCategory,
-    targetTopic: topicQuery,
-    customDirections: options?.customDirections,
-    sampleText: sourceRepresentation,
-  });
-  const targetedMathDirective = buildMathPromptDirective(targetedMathProfile, 'targeted');
+  const topicFocusNote = topicQuery.trim()
+    ? hasDirectMatch
+      ? `\n- ENFOQUE TEMÁTICO: Prioriza estrictamente "${topicQuery.trim()}" usando evidencia directa del material.`
+      : `\n- ENFOQUE TEMÁTICO: Formula preguntas aplicadas relacionadas con "${topicQuery.trim()}" manteniendo coherencia absoluta con el material base.`
+    : '';
 
-  const systemPrompt = `Eres el evaluador de alta exigencia académica de ContraReloj Study.
-Tu objetivo es formular preguntas de evaluación altamente especializadas, enfocadas rigurosamente en el subtema solicitado por el usuario y calibradas al nivel pedagógico elegido.
-
-${translationDirective}
-
-${levelInstructions[level]}
-
-DIRECTRICES GENERALES DE GENERACIÓN:
-1. Fidelidad temática al material: Las preguntas y opciones deben evaluar los conceptos clave del texto provisto.
-2. REGLA ESTRICTA DE RETROALIMENTACIÓN (BÚSQUEDA FACTUAL EXTERNA):
-   - NO cites fragmentos, diapositivas, números de diapositiva ni uses frases como 'Referencia en el texto'.
-   - La justificación DEBE formularse como una búsqueda enciclopédica externa en Google/Wikipedia ("Google Overview") con exactamente 3 viñetas completas, gramaticalmente perfectas y con rigor científico universal.
-3. PROHIBICIÓN TOTAL DE PREÁMBULOS VACÍOS O METATEXTO:
-   - Queda TERMINANTEMENTE PROHIBIDO anteponer preámbulos tipo "Análisis Crítico:", "Evalúa la rigurosidad conceptual de la siguiente proposición:", "A continuación se presenta...", etc.
-   - El enunciado debe formular el escenario o la interrogante directamente, nombrando la patología, fármaco, precepto o concepto involucrado.
-4. PROHIBICIÓN DE REFERENCIAS AL TEXTO O MATERIAL (PREGUNTAS DIRECTAS) Y CERO TRIVIA EDITORIAL:
-   - NUNCA uses "según el texto", "conforme al documento", "descritas en el material", "descritas en el texto", "citadas en el texto", "expuesto en el documento", "en la lectura", "en los apuntes" ni frases similares (ni en pregunta, ni en opciones). Las preguntas evalúan directamente la materia.
-   - Si citas una organización, guía o institución real ("Según las recomendaciones de la OMS..."), conserva la institución pero elimina cualquier muletilla ("citadas en el texto", "descritas en el material").
-   - PROHIBIDO generar preguntas sobre agradecimientos ("Muchas gracias"), portadas, índices, bibliografía, número o posición secuencial de diapositivas, títulos de secciones o estructura formal del documento.
-   - PROHIBIDO mencionar secciones o páginas numeradas ("en la sección 10", "diapositiva 8") o hacer referencias ciegas a gráficos, figuras o tablas no adjuntas ("los gráficos visuales de la sección 10", "la figura 2", "según el gráfico"). Evalúa el concepto médico/académico directamente sin aludir a gráficos ni secciones del PDF.
-5. PROHIBICIÓN DE COMILLAS ANGULARES «»:
-   - Queda prohibido usar « y ». Usa comillas dobles estándar " o negritas **...**.
-6. OPCIONES EQUILIBRADAS Y PARALELAS:
-   - Las 4 opciones deben ser frases u oraciones completas, con longitud similar (±20%), misma categoría gramatical y alta plausibilidad pedagógica.
-   - Prohibido terminantemente opciones fragmentarias como "las siguientes:", palabras sueltas o mezclar opciones de 2 palabras con opciones de 40 palabras.
-7. VERDADERO/FALSO DECLARATIVO:
-   - Para "true-false", el campo "pregunta" DEBE ser una aseveración declarativa directa completa. NUNCA redactar como selección múltiple ("¿Cuál de las siguientes...").
-8. DISTRIBUCIÓN DE EXTENSIÓN (RELACIÓN 1:8 CORTAS vs DENSAS):
-   - La gran mayoría (~80%-85%) DEBEN ser enunciados CORTOS Y DIRECTOS (entre 8 y 22 palabras, 1 a 2 líneas concisas sin preámbulos).
-   - Máximo 1 de cada 8 preguntas puede ser un caso clínico aplicado más extenso (entre 35 y 50 palabras).
-9. Tema Enfocado: ${topicQuery.trim() ? `TODAS las preguntas deben abordar exclusivamente: "${topicQuery.trim()}".` : 'Aborda los núcleos temáticos más desafiantes del documento.'}
-10. DISTRIBUCIÓN OBLIGATORIA DE FORMATOS (~45% OPCIÓN MÚLTIPLE / ~55% ESTILOS INTERACTIVOS VARIADOS):
-   - Las preguntas de 'multiple-choice' (4 opciones) representan ~45% del lote.
-   - El ~55% restante DEBE rotar de forma activa entre 'true-false' (Verdadero/Falso), 'matching' (Emparejamiento), 'ordering' (Secuencia o jerarquía en "elementos_ordenados" con 3 a 5 pasos sin prefijos numéricos), 'drag-drop' (Completar huecos), 'multi-select' (Selección múltiple) y 'short-answer' (Respuesta corta con "respuesta_modelo" y "puntos_clave").
-   - Respeta estrictamente los tipos solicitados para cada pregunta y rota también el ángulo cognitivo (definición, causa-efecto, caso práctico, comparación, cifra/criterio exacto, excepción o secuencia) usando distintos fragmentos del documento.
-11. PROHIBICIÓN ESTRICTA DE ENCABEZADOS O TÍTULOS COMO PREGUNTAS:
-   - El campo "pregunta" NUNCA debe ser una frase nominal o título suelto (ej. 'lesión cutánea elemental...', 'fisiopatología de la diabetes...'). Debe ser SIEMPRE una pregunta gramaticalmente completa con signos de interrogación ¿?, o una viñeta clínica/caso práctico contextualizado.
-12. REGLA ESTRICTA DE EMPAREJAMIENTO (MATCHING):
-   - En "pares_emparejamiento", el campo "termino" debe ser el concepto o término breve (1 a 4 palabras) y el campo "definicion" debe ser la explicación descriptiva (oración o frase completa de 5 a 20 palabras). NUNCA invertirlos.
-13. CERO PREFIJOS EN OPCIONES:
-   - Queda PROHIBIDO incluir prefijos como "A)", "B)", "Literal C)" dentro del texto de las opciones. Cada opción debe contener únicamente el texto sustantivo.
-14. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
-15. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${targetedMathDirective}
-16. MODO DE ANCLAJE TEMÁTICO Y DISCIPLINAR:
-${
-  options?.kitTitle || options?.kitCategory
-    ? `   - Contexto del Kit: "${options?.kitTitle || 'Material de Estudio'}" (Disciplina: ${options?.kitCategory || 'General'}).`
-    : ''
-}
-${
-  !topicQuery.trim() || hasDirectMatch
-    ? '   - Cobertura Directa en el Documento: Todos los datos, cifras, criterios y mecanismos evaluados deben ser 100% fieles a la tesis y afirmaciones del material provisto (sin invertirlos ni contradecirlos).'
-    : `   - Expansión Fiel Inspirada en el Tema "${topicQuery.trim()}": El tema solicitado tiene escasa mención literal en el extracto. Formula preguntas y escenarios aplicados inspirados en "${topicQuery.trim()}" manteniendo coherencia absoluta con la disciplina, terminología, principios y postura del documento base, SIN contradecir ninguna afirmación del material ni derivar hacia materias ajenas.`
-}
-
-CAMPOS POR TIPO (CRÍTICO: incluye ÚNICAMENTE los campos específicos del "tipo" elegido; PROHIBIDO rellenar "oracion_plantilla", "pares_emparejamiento", "elementos_ordenados", "opciones_multiples", etc. en preguntas de otro tipo):
-   - Si tipo="multiple-choice": añade SOLO "opciones": {"A":"...","B":"...","C":"...","D":"..."} y "respuesta_correcta": "A"|"B"|"C"|"D".
-   - Si tipo="true-false": añade SOLO "opciones": {"A":"Verdadero","B":"Falso"} y "respuesta_correcta": "A"|"B".
-   - Si tipo="multi-select": añade SOLO "opciones_multiples": ["...","...","...","..."] e "indices_correctos": [0, 2].
-   - Si tipo="matching": añade SOLO "pares_emparejamiento": [{"termino":"...","definicion":"..."}].
-   - Si tipo="drag-drop": añade SOLO "oracion_plantilla" (con {0} y {1}), "huecos_correctos": ["...","..."] y "banco_palabras": ["..."].
-   - Si tipo="ordering": añade SOLO "elementos_ordenados": ["...","...","..."] y "pista_orden": "...".
-   - Si tipo="short-answer": añade SOLO "respuesta_modelo": "..." y "puntos_clave": ["...","..."].
-
-FORMATO DE SALIDA (JSON ÚNICAMENTE):
-{
-  "tema_calibrado": "${topicQuery.trim() || 'Subtema evaluado'}",
-  "nivel_calibrado": ${level},
-  "preguntas": [
-    {
-      "id": 1,
-      "chunk_id_origen": "ID del fragmento utilizado",
-      "tipo": "multiple-choice | matching | ordering | drag-drop | multi-select | true-false | short-answer",
-      "longitud_enunciado": "corto | medio_largo",
-      "concepto_evaluado": "Subconcepto específico y granular evaluado (no repetir el tema general)",
-      "contexto_o_enunciado": "Planteamiento del escenario o premisa.",
-      "pregunta": "Enunciado completo directo en español",
-      "opciones": { "A": "...", "B": "...", "C": "...", "D": "..." },
-      "respuesta_correcta": "A",
-      "cita_textual_exacta": "Oración o pasaje textual exacto del documento que sustenta la respuesta (o principio afín de referencia si el tema es complementario).",
-      "verificacion_fidelidad": "Verificación explícita de que la respuesta marcada coincide con el documento y su polaridad (Verdadero/Falso o negativa) es coherente.",
-      "retroalimentacion": {
-        "busqueda_google": {
-          "consulta": "Consulta factual natural sobre el concepto",
-          "tres_vinetas": [
-            "Confirmación científica directa de la respuesta.",
-            "Principio causal o mecanismo que la sustenta.",
-            "Por qué fallan los distractores o errores comunes."
-          ],
-          "termino_imagen": "palabras clave diagrama web"
-        }
-      }
-    }
-  ]
-}`;
-
-  const defaultTopic = topicQuery.trim() || 'Calibración Personalizada';
-  // Una sola pasada de calidad con asignación 1-a-1 por fragmento (evita 2 llamadas secuenciales lentas)
-  const effectiveCount = hasSlotPlan ? slotPlan!.slots.length : targetTotal;
-  const collectedQuestions: Question[] = [];
-  const loopRejected: Array<{ question: Question; reason: string }> = [];
-  const accumulatedTopics: string[] = Array.from(new Set(excludedTopics || []));
-  const accumulatedStems: string[] = Array.from(new Set(options?.existingStems || []));
-
-  // Planificación determinista de tipos respetando las preferencias activas (tuerca de Smart Study)
-  const allowMC = options?.allowMultipleChoice !== false;
-  const nonMcRotation: Array<Question['type']> = [];
-  if (options?.allowTrueFalse !== false) nonMcRotation.push('true-false');
-  if (options?.allowPractical !== false) nonMcRotation.push('matching', 'ordering', 'drag-drop', 'multi-select');
-  if (options?.allowShortAnswer === true) nonMcRotation.push('short-answer');
-
-  let nonMcIndex = 0;
-  const scheduledTypes: Array<Question['type']> = [];
-  for (let i = 0; i < effectiveCount; i++) {
-    if (!allowMC && nonMcRotation.length > 0) {
-      scheduledTypes.push(nonMcRotation[nonMcIndex % nonMcRotation.length]);
-      nonMcIndex++;
-    } else if (nonMcRotation.length === 0) {
-      scheduledTypes.push('multiple-choice');
-    } else {
-      // Ciclo de 9: 4 multiple-choice (~44%) y 5 formatos interactivos (~56%)
-      const cyclePos = i % 9;
-      if (cyclePos === 0 || cyclePos === 2 || cyclePos === 5 || cyclePos === 7) {
-        scheduledTypes.push('multiple-choice');
-      } else {
-        scheduledTypes.push(nonMcRotation[nonMcIndex % nonMcRotation.length]);
-        nonMcIndex++;
-      }
-    }
-  }
-
-  for (let b = 0; b < 1 && collectedQuestions.length < effectiveCount; b++) {
-    const batchCount = effectiveCount;
-    const currentBatchTypes = scheduledTypes.slice(0, batchCount);
-    const slotPlanDirective = hasSlotPlan ? slotPlan!.promptDirective : '';
-
-    const userPrompt = `MATERIAL DE ESTUDIO DE REFERENCIA:
-${sourceRepresentation}
-
-PARÁMETROS DE GENERACIÓN:
-- Subtema concreto solicitado: ${topicQuery.trim() || 'General del documento'}
-- Nivel de dificultad: Nivel ${level} (${level === 3 ? 'MÁXIMA EXIGENCIA - OPCIONES SIMILARES' : level === 2 ? 'INTERMEDIO' : 'BÁSICO'})
-- Cantidad de preguntas a generar en este lote: ${batchCount}${slotPlanDirective}
-- TIPOS OBLIGATORIOS PARA ESTE LOTE (PROPORCIÓN ~45% OPCIÓN MÚLTIPLE / ~55% ESTILOS INTERACTIVOS VARIADOS):
-${currentBatchTypes.map((t, idx) => `  * Pregunta ${idx + 1}: DEBE ser tipo '${t}'${
-  t === 'multiple-choice'
-    ? ' (Opción múltiple clásica con exactamente 4 opciones A, B, C, D equilibradas, completas y sustantivas)'
-    : t === 'true-false'
-    ? ' (Verdadero o Falso directo. El campo "pregunta" debe ser una afirmación conceptual declarativa directa, sin redactar como selección múltiple)'
-    : t === 'matching'
-    ? ' (Emparejamiento conceptual con 3 o 4 pares en "pares_emparejamiento" con { "termino": "...", "definicion": "..." })'
-    : t === 'ordering'
-    ? ' (Ordenar secuencialmente de principio a fin entre 3 y 5 etapas en "elementos_ordenados", sin prefijos numéricos, más "pista_orden")'
-    : t === 'drag-drop'
-    ? ' (Completar espacios en blanco con "oracion_plantilla" que use {0} y {1}, "huecos_correctos" y "banco_palabras")'
-    : t === 'short-answer'
-    ? ' (Respuesta corta abierta que incluya "respuesta_modelo" de 1 a 3 frases y "puntos_clave" con 2 a 4 criterios esenciales)'
-    : ' (Selección múltiple con "opciones_multiples" de 4 alternativas e "indices_correctos" con exactamente 2 respuestas correctas)'
-}`).join('\n')}${buildCustomDirectionsDirective(options?.customDirections, options?.revisitRound)}${accumulatedTopics.length > 0 ? `\n- CONCEPTOS YA EVALUADOS (PROHIBIDO REPETIR): ${accumulatedTopics.slice(-40).join(', ')}` : ''}${accumulatedStems.length > 0 ? `\n- ENUNCIADOS RECIENTES (PROHIBIDO REFORMULAR): ${accumulatedStems.slice(-24).map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, 85)}"`).join(' | ')}` : ''}
-Genera exactamente ${batchCount} preguntas en formato JSON estricto:`;
-
-    try {
-      const targetMaxTokens = effectiveCount >= 8 ? 3000 : 2500;
-      const rawResponse = await queryAICompletion(
-        [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-        true,
-        undefined,
-        {
-          max_tokens: targetMaxTokens,
-          preferHighOutputModel: false,
-          disableStrictJsonObject: targetedMathProfile.isMathSuggested,
-        }
-      );
-
-      const parsed = safeParseAIJSON<any>(rawResponse);
-      const parsedQuestions: any[] | null = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.preguntas)
-          ? parsed.preguntas
-          : Array.isArray(parsed?.questions)
-            ? parsed.questions
-            : Array.isArray(parsed?.items)
-              ? parsed.items
-              : null;
-      if (parsedQuestions && parsedQuestions.length > 0) {
-        const inspiredExpansionAnchor =
-          !hasDirectMatch && topicQuery.trim()
-            ? `\n${topicQuery.trim()} ${options?.kitTitle || ''} ${options?.kitCategory || ''}`
-            : '';
-        const groundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}${inspiredExpansionAnchor}`;
-
-        const usedTargetedSlots = new Set<number>();
-        const resolveTargetedSlot = (rawItem: any): PerQuestionChunkPlan['slots'][number] | undefined => {
-          if (!hasSlotPlan || !slotPlan?.slots?.length) return undefined;
-          const rawCid = String(rawItem?.chunk_id_origen || '').trim();
-          if (rawCid) {
-            const exactUnused = slotPlan.slots.findIndex((s, i) => !usedTargetedSlots.has(i) && s.chunk.id === rawCid);
-            if (exactUnused !== -1) {
-              usedTargetedSlots.add(exactUnused);
-              return slotPlan.slots[exactUnused];
-            }
-            const exactAny = slotPlan.slots.find(s => s.chunk.id === rawCid);
-            if (exactAny) return exactAny;
-          }
-          const itemTokens = extractGroundingTokens(
-            `${rawItem?.concepto_evaluado || ''} ${rawItem?.pregunta || ''} ${rawItem?.oracion_plantilla || ''}`
-          );
-          if (itemTokens.size > 0) {
-            let bestIdx = -1;
-            let bestHits = 0;
-            for (let i = 0; i < slotPlan.slots.length; i++) {
-              const slotTokens = extractGroundingTokens(slotPlan.slots[i].chunk.text || '');
-              let hits = 0;
-              for (const t of itemTokens) {
-                if (slotTokens.has(t)) hits++;
-              }
-              const bonus = !usedTargetedSlots.has(i) ? 0.25 : 0;
-              if (hits >= 2 && hits + bonus > bestHits) {
-                bestHits = hits + bonus;
-                bestIdx = i;
-              }
-            }
-            if (bestIdx !== -1) {
-              usedTargetedSlots.add(bestIdx);
-              return slotPlan.slots[bestIdx];
-            }
-          }
-          return undefined;
-        };
-
-        for (let pIdx = 0; pIdx < parsedQuestions.length; pIdx++) {
-          const p = parsedQuestions[pIdx];
-          const hasExplicitTypeField = typeof (p?.tipo ?? p?.type) === 'string' && String(p?.tipo ?? p?.type).trim().length > 0;
-          const normalized = normalizeRawAIQuestionItem(p, pIdx, {
-            requestedDifficulty: difficulty,
-            assignedSlot: resolveTargetedSlot(p),
-            scheduledType: hasExplicitTypeField ? undefined : currentBatchTypes[pIdx],
-            topicFallback: defaultTopic,
-            effectiveChunks,
-            allowShortAnswer: options?.allowShortAnswer === true,
-          });
-          if (!normalized) continue;
-
-          const repairedQ: Question = {
-            ...normalized,
-            id: `q-calibrated-lvl${level}-${Date.now()}-${collectedQuestions.length}-${Math.random().toString(36).slice(2, 6)}`,
-            difficulty,
-          };
-
-          const singleAudit = auditAndFilterGeneratedQuestions([repairedQ]);
-          if (singleAudit.valid.length > 0) {
-            const candidateValid = singleAudit.valid[0];
-            if (isQuestionGroundedInSourceText(candidateValid, groundingSource)) {
-              collectedQuestions.push(candidateValid);
-              if (candidateValid.topic) accumulatedTopics.push(candidateValid.topic);
-              if (candidateValid.question) {
-                accumulatedStems.push(candidateValid.question.replace(/\s+/g, ' ').trim().slice(0, 95));
-              }
-            } else {
-              console.warn(`[generateTargetedPedagogicalQuestions] Pregunta descartada por falta de anclaje con la materia (${candidateValid.id}): ${candidateValid.question}`);
-            }
-          } else if (singleAudit.rejected.length > 0) {
-            loopRejected.push(...singleAudit.rejected);
-          }
-        }
-      }
-    } catch (batchErr) {
-      console.warn(`[generateTargetedPedagogicalQuestions] Error en micro-lote ${b + 1}:`, batchErr);
-      if (collectedQuestions.length > 0) {
-        break;
-      }
-      throw batchErr;
-    }
-  }
-
-  if (collectedQuestions.length === 0 && (loopRejected.length === 0 || getGroqQuotaGateStatus(false).allInCooldown)) {
-    throw new Error('El modelo de IA no devolvió preguntas válidas en el formato esperado.');
-  }
-
-  const effectiveTypeFilters = {
+  const effectiveTypeFilters: SmartStudyTypeFilters = {
     multipleChoice: options?.allowMultipleChoice !== false,
     trueFalse: options?.allowTrueFalse !== false,
     practical: options?.allowPractical !== false,
     shortAnswer: options?.allowShortAnswer === true,
   };
-  const targetTypes = filterQuestionsByTypeFilters(collectedQuestions, effectiveTypeFilters);
-  // Filtro estricto de tipos: nunca colar tipos desactivados por el usuario
-  const candidatesForAudit = targetTypes;
 
-  const preAudit = auditAndFilterGeneratedQuestions(candidatesForAudit);
-  const combinedRejected = [...preAudit.rejected, ...loopRejected];
-  const shouldRunSemanticAudit =
-    options?.enableSemanticAudit === true
-      ? (preAudit.valid.length > 0 || combinedRejected.length > 0) && !getGroqQuotaGateStatus(false).allInCooldown
-      : options?.enableSemanticAudit !== false &&
-        (combinedRejected.length > 0 || preAudit.valid.length < Math.min(3, Math.ceil(effectiveCount * 0.6))) &&
-        !getGroqQuotaGateStatus(false).allInCooldown;
-  const auditedBatch = shouldRunSemanticAudit
-    ? await verifyAndRefineQuestionBatchWithAI(
-        preAudit.valid,
-        combinedRejected,
-        sourceRepresentation,
-        difficultyMap[level],
-        effectiveChunks,
-        effectiveTypeFilters
-      )
-    : preAudit.valid;
-  const finalInspiredAnchor =
-    !hasDirectMatch && topicQuery.trim()
-      ? `\n${topicQuery.trim()} ${options?.kitTitle || ''} ${options?.kitCategory || ''}`
-      : '';
-  const finalGroundingSource = `${sourceRepresentation}\n${relevantChunks.map(c => c.text).join('\n')}${finalInspiredAnchor}`;
-  const finalValid = filterCompliantQuestions(
-    auditedBatch.filter(q => isQuestionGroundedInSourceText(q, finalGroundingSource))
+  const targetedMathProfile = detectMathDomain({
+    title: options?.kitTitle,
+    category: options?.kitCategory,
+    targetTopic: topicQuery,
+    customDirections: options?.customDirections,
+    sampleText: sourceRepresentation.slice(0, 4500),
+  });
+  const baseMaxTokens =
+    targetTotal >= 9
+      ? targetedMathProfile.isMathSuggested ? 5600 : 4800
+      : targetTotal >= 7
+      ? targetedMathProfile.isMathSuggested ? 4800 : 4200
+      : targetedMathProfile.isMathSuggested ? 3800 : 3400;
+
+  const kitContext = {
+    title: options?.kitTitle,
+    category: options?.kitCategory,
+  };
+
+  // Pasada principal unificada con el mismo motor de alta calidad + auditoría semántica completa de la creación inicial
+  const pass1Raw = await generateAIPedagogicalQuestions(
+    sourceRepresentation,
+    hasSlotPlan ? slotPlan!.slots.length : targetTotal,
+    difficulty,
+    effectiveChunks.length > 0 ? effectiveChunks : chunks,
+    undefined,
+    excludedTopics,
+    options?.existingStems,
+    kitContext,
+    slotPlan,
+    {
+      customDirections: options?.customDirections,
+      revisitRound: options?.revisitRound,
+      allowedTypes: effectiveTypeFilters,
+      enableSemanticAudit: options?.enableSemanticAudit !== false,
+      maxTokens: baseMaxTokens,
+      signal: options?.signal,
+      levelPrecisionDirective: `${levelPrecisionDirectives[level] || levelPrecisionDirectives[3]}${topicFocusNote}`,
+    }
   );
-  const finalTyped = filterQuestionsByTypeFilters(finalValid, effectiveTypeFilters);
-  const poolToReturn = finalTyped;
-  const maxPerChunk = computeMaxPerChunkForBatch(effectiveChunks?.length || 0, effectiveCount);
-  const deduped = deduplicateAndDiversifyQuestions(poolToReturn, [], {
+
+  const normalizeTargetedDifficulty = (items: Question[], passTag: number): Question[] =>
+    filterQuestionsByTypeFilters(filterCompliantQuestions(items), effectiveTypeFilters).map((q, idx) => ({
+      ...q,
+      id: `q-calibrated-lvl${level}-${Date.now()}-${passTag}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      difficulty,
+    }));
+
+  const pass1Filtered = normalizeTargetedDifficulty(pass1Raw, 1);
+  const maxPerChunk = computeMaxPerChunkForBatch(poolChunks.length || effectiveChunks.length, targetTotal);
+  const collected = deduplicateAndDiversifyQuestions(pass1Filtered, [], {
     kitTitle: options?.kitTitle,
     maxPerChunk,
   });
+  if (collected.length < Math.min(6, pass1Filtered.length)) {
+    const semanticPass1 = deduplicateAndDiversifyQuestions(pass1Filtered, [], {
+      kitTitle: options?.kitTitle,
+    });
+    if (semanticPass1.length > collected.length) {
+      collected.splice(0, collected.length, ...semanticPass1);
+    }
+  }
+
+  // Pasada de refuerzo automática (igual que generateInitialFastKitBatch):
+  // si tras auditoría/dedup sobrevivieron < 6 preguntas válidas y la cuota está sana, completar el lote.
+  const minHealthyTarget = Math.min(6, targetTotal);
+  if (
+    collected.length < minHealthyTarget &&
+    !options?.signal?.aborted &&
+    !getGroqQuotaGateStatus(false).allInCooldown
+  ) {
+    const missingCount = Math.min(6, Math.max(2, targetTotal - collected.length));
+    const coveredAfterPass1 = new Set<string>(coveredSet);
+    for (const q of collected) {
+      if (q.sourceChunkId) coveredAfterPass1.add(q.sourceChunkId);
+    }
+    const topUpTopics = Array.from(
+      new Set([...(excludedTopics || []), ...collected.map(q => q.topic).filter(Boolean)])
+    );
+    const topUpStems = [
+      ...(options?.existingStems || []),
+      ...collected.map(q => q.question.replace(/\s+/g, ' ').trim().slice(0, 95)).filter(Boolean),
+    ];
+    const topUpPlan = poolChunks.length > 0
+      ? buildPerQuestionChunkPlan(
+          poolChunks,
+          missingCount,
+          coveredAfterPass1,
+          Array<'easy' | 'medium' | 'hard'>(missingCount).fill(difficulty),
+          4800
+        )
+      : undefined;
+
+    try {
+      const topUpRaw = await generateAIPedagogicalQuestions(
+        topUpPlan && topUpPlan.compactSourceText
+          ? topUpPlan.compactSourceText
+          : sampleDocumentBalanced(cleanedRawText, 4800, 0.3),
+        topUpPlan && topUpPlan.slots.length > 0 ? topUpPlan.slots.length : missingCount,
+        difficulty,
+        topUpPlan && topUpPlan.selectedChunks.length > 0 ? topUpPlan.selectedChunks : effectiveChunks,
+        undefined,
+        topUpTopics,
+        topUpStems,
+        kitContext,
+        topUpPlan,
+        {
+          customDirections: options?.customDirections,
+          revisitRound: options?.revisitRound,
+          allowedTypes: effectiveTypeFilters,
+          enableSemanticAudit: options?.enableSemanticAudit !== false,
+          maxTokens: Math.min(targetedMathProfile.isMathSuggested ? 4400 : 3800, missingCount * 620 + 600),
+          signal: options?.signal,
+          levelPrecisionDirective: `${levelPrecisionDirectives[level] || levelPrecisionDirectives[3]}${topicFocusNote}`,
+        }
+      );
+
+      const topUpNormalized = normalizeTargetedDifficulty(topUpRaw, 2);
+      let freshTopUp = deduplicateAndDiversifyQuestions(topUpNormalized, collected, {
+        kitTitle: options?.kitTitle,
+        maxPerChunk: computeMaxPerChunkForBatch(poolChunks.length, Math.max(targetTotal, collected.length + missingCount)),
+      });
+      if (freshTopUp.length === 0 && topUpNormalized.length > 0) {
+        freshTopUp = deduplicateAndDiversifyQuestions(topUpNormalized, collected, {
+          kitTitle: options?.kitTitle,
+        });
+      }
+      if (freshTopUp.length > 0) {
+        collected.push(...freshTopUp);
+      }
+    } catch (topUpErr) {
+      if ((topUpErr as { name?: string })?.name === 'AbortError' || options?.signal?.aborted) {
+        throw topUpErr;
+      }
+      console.warn('[generateTargetedPedagogicalQuestions] Pasada de refuerzo omitida:', topUpErr);
+    }
+  }
+
+  if (collected.length === 0) {
+    throw new Error('El modelo de IA no devolvió preguntas válidas en el formato esperado.');
+  }
+
   return interleaveQuestionsBySectionAndChunk(
-    deduped,
+    collected,
     (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
     { randomizeBucketOrder: true }
   );

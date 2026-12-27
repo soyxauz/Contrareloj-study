@@ -852,11 +852,11 @@ run('normalizeRawAIQuestionItem discards truncated tail objects and malformed en
 });
 
 // 11. Pure prefetch decision gate (A1) & quota gate status
-run('shouldTriggerSmartStudyPrefetch enforces unseen<=2, 25s spacing, 8s exhausted floor, cooldown, manual & session cap', () => {
-  // unseen=3 -> never auto prefetch
+run('shouldTriggerSmartStudyPrefetch enforces unseen<=5, 3s spacing, 1.5s/8s(429) exhausted floor, cooldown, manual & explicit session cap', () => {
+  // unseen=6 -> never auto prefetch
   assert.equal(
     shouldTriggerSmartStudyPrefetch({
-      unseenInPoolCount: 3,
+      unseenInPoolCount: 6,
       isPoolCompletelyExhausted: false,
       msSinceLastPrefetchAttempt: 60_000,
       allRoutesInCooldown: false,
@@ -866,12 +866,12 @@ run('shouldTriggerSmartStudyPrefetch enforces unseen<=2, 25s spacing, 8s exhaust
     false
   );
 
-  // unseen=2 with <25s -> false
+  // unseen=5 with <3s -> false
   assert.equal(
     shouldTriggerSmartStudyPrefetch({
-      unseenInPoolCount: 2,
+      unseenInPoolCount: 5,
       isPoolCompletelyExhausted: false,
-      msSinceLastPrefetchAttempt: 10_000,
+      msSinceLastPrefetchAttempt: 1_500,
       allRoutesInCooldown: false,
       isManualAction: false,
       autoBlocksGeneratedThisSession: 0,
@@ -879,12 +879,12 @@ run('shouldTriggerSmartStudyPrefetch enforces unseen<=2, 25s spacing, 8s exhaust
     false
   );
 
-  // unseen=2 with >=25s -> true
+  // unseen=5 with >=3s -> true
   assert.equal(
     shouldTriggerSmartStudyPrefetch({
-      unseenInPoolCount: 2,
+      unseenInPoolCount: 5,
       isPoolCompletelyExhausted: false,
-      msSinceLastPrefetchAttempt: 25_000,
+      msSinceLastPrefetchAttempt: 3_000,
       allRoutesInCooldown: false,
       isManualAction: false,
       autoBlocksGeneratedThisSession: 0,
@@ -931,7 +931,7 @@ run('shouldTriggerSmartStudyPrefetch enforces unseen<=2, 25s spacing, 8s exhaust
     false
   );
 
-  // Exhausted retry floor (8s)
+  // Exhausted retry floor after 429 (8s)
   assert.equal(
     shouldTriggerSmartStudyPrefetch({
       unseenInPoolCount: 0,
@@ -957,7 +957,7 @@ run('shouldTriggerSmartStudyPrefetch enforces unseen<=2, 25s spacing, 8s exhaust
     true
   );
 
-  // Session cap (default 12)
+  // Explicit session cap is respected when configured
   assert.equal(
     shouldTriggerSmartStudyPrefetch({
       unseenInPoolCount: 1,
@@ -966,6 +966,7 @@ run('shouldTriggerSmartStudyPrefetch enforces unseen<=2, 25s spacing, 8s exhaust
       allRoutesInCooldown: false,
       isManualAction: false,
       autoBlocksGeneratedThisSession: 12,
+      maxAutoBlocksPerSession: 12,
     }),
     false
   );
