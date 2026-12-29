@@ -1,6 +1,6 @@
 import type { Question, SmartStudyTypeFilters } from '../types';
 import { normalizeTopicKey } from './socraticEngine';
-import { deduplicateAndDiversifyQuestions } from './topicInterleaving';
+import { areQuestionsNearIdentical, deduplicateAndDiversifyQuestions } from './topicInterleaving';
 
 export const DEFAULT_SMART_STUDY_TYPE_FILTERS: SmartStudyTypeFilters = {
   multipleChoice: true,
@@ -444,21 +444,35 @@ export function resolveAdaptiveDifficultyForMode(
 
 /**
  * Selecciona la pregunta menos recientemente vista usando un historial ordenado
- * del más reciente al más antiguo (`newestFirstHistoryIds[0]` = última respondida).
- * Evita el bucle de repetir justo la pregunta recién respondida.
+ * del más reciente al más antiguo (`newestFirstHistoryIds[0]` = última respondida),
+ * desempatando contra el anillo `recentShownIds` para no repetir preguntas recientes.
  */
 export function pickLeastRecentlySeenQuestion<T extends { id: string }>(
   candidates: T[],
   newestFirstHistoryIds: string[],
   excludeId?: string,
-  seenIds?: Set<string>
+  seenIds?: Set<string>,
+  recentShownIds?: ReadonlySet<string> | string[]
 ): T | null {
   if (!candidates || candidates.length === 0) return null;
   const filtered = excludeId ? candidates.filter(c => c.id !== excludeId) : candidates;
   const pool = filtered.length > 0 ? filtered : candidates;
 
-  const unseenPool = seenIds ? pool.filter(c => !seenIds.has(c.id)) : [];
-  const evalPool = unseenPool.length > 0 ? unseenPool : pool;
+  const recentSet =
+    recentShownIds instanceof Set
+      ? recentShownIds
+      : Array.isArray(recentShownIds)
+      ? new Set(recentShownIds)
+      : null;
+
+  const notInRecent =
+    recentSet && recentSet.size > 0
+      ? pool.filter(c => !recentSet.has(c.id))
+      : pool;
+  const afterRecent = notInRecent.length > 0 ? notInRecent : pool;
+
+  const unseenPool = seenIds ? afterRecent.filter(c => !seenIds.has(c.id)) : [];
+  const evalPool = unseenPool.length > 0 ? unseenPool : afterRecent;
 
   let best = evalPool[0];
   let maxDistance = -1;
@@ -472,6 +486,125 @@ export function pickLeastRecentlySeenQuestion<T extends { id: string }>(
     }
   }
   return best;
+}
+
+export interface QuestionPlayabilityParams {
+  targetDifficulty: 'easy' | 'medium' | 'hard';
+  requireExactDifficulty?: boolean;
+  typeFilters?: Partial<SmartStudyTypeFilters>;
+  selectedSectionIndices?: number[];
+  getQuestionSectionIndex?: (q: Question) => number;
+  isAnswered: (id: string) => boolean;
+  isCorrectlyAnswered: (id: string) => boolean;
+  isSkipped?: (id: string) => boolean;
+}
+
+/**
+ * Predicado único de elegibilidad compartido entre `countEligibleUnseenQuestions`
+ * y `resolveNextQuestion`. Jamás oculta preguntas no respondidas por `conceptMastery`.
+ */
+export function isQuestionPlayableInSession(
+  q: Question | null | undefined,
+  params: QuestionPlayabilityParams
+): boolean {
+  if (!q || !q.id || q.id === 'thea-placeholder-loading') return false;
+  if (params.requireExactDifficulty !== false && (q.difficulty || 'easy') !== params.targetDifficulty) {
+    return false;
+  }
+  if (params.typeFilters && !isQuestionAllowedByFilters(q, params.typeFilters)) return false;
+  if (
+    Array.isArray(params.selectedSectionIndices) &&
+    params.selectedSectionIndices.length > 0 &&
+    typeof params.getQuestionSectionIndex === 'function' &&
+    !params.selectedSectionIndices.includes(params.getQuestionSectionIndex(q))
+  ) {
+    return false;
+  }
+  if (params.isAnswered(q.id) || params.isCorrectlyAnswered(q.id)) return false;
+  if (params.isSkipped && params.isSkipped(q.id)) return false;
+  return true;
+}
+
+/**
+ * Degrada `conceptMastery >= 0.75` a una penalización suave de ordenamiento (+18)
+ * en vez de un bloqueo duro que escondía preguntas inéditas al 84%-96% del nivel.
+ */
+export function computeConceptMasterySoftPenalty(
+  topic: string | undefined,
+  conceptMastery: Record<string, { mastery: number; status?: string }> | undefined,
+  isRelatedFn: (a: string, b: string) => boolean
+): number {
+  if (!topic || !conceptMastery) return 0;
+  for (const [key, val] of Object.entries(conceptMastery)) {
+    if (isRelatedFn(key, topic) && (val?.status === 'mastered' || (val?.mastery ?? 0) >= 0.75)) {
+      return 18;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Invariante dura anti-bucle para reapariciones de preguntas falladas:
+ * exige estar fuera del anillo reciente y haber cumplido >= `minTurnGap` turnos.
+ */
+export function canServeFailedReviewNow(
+  questionId: string,
+  params: {
+    currentTurn: number;
+    lastShownIds: string[];
+    lastAnsweredTurnById: ReadonlyMap<string, number>;
+    minTurnGap?: number;
+  }
+): boolean {
+  if (!questionId) return false;
+  if (params.lastShownIds.includes(questionId)) return false;
+  const minTurnGap = params.minTurnGap ?? 5;
+  const lastTurn = params.lastAnsweredTurnById.get(questionId);
+  if (lastTurn === undefined) return true;
+  return params.currentTurn - lastTurn >= minTurnGap;
+}
+
+/**
+ * Impide salir automáticamente de `thea-placeholder-loading` mostrando una pregunta ya respondida o saltada.
+ */
+export function canExitLoadingPlaceholderWithQuestion(
+  candidate: Question | null | undefined,
+  params: {
+    isAnswered: (id: string) => boolean;
+    isCorrectlyAnswered: (id: string) => boolean;
+    isSkipped?: (id: string) => boolean;
+  }
+): boolean {
+  if (!candidate || !candidate.id || candidate.id === 'thea-placeholder-loading') return false;
+  if (params.isAnswered(candidate.id) || params.isCorrectlyAnswered(candidate.id)) return false;
+  if (params.isSkipped && params.isSkipped(candidate.id)) return false;
+  return true;
+}
+
+/**
+ * Evita el bucle espalda con espalda cuando `errorQueue` tiene 1 solo elemento y el usuario falla:
+ * si solo hay 1 ítem, sale del modo refuerzo y lo aplaza para reaparecer varios turnos después.
+ */
+export function rotateReinforcementQueueOnMiss(queue: Question[]): {
+  nextQueue: Question[];
+  stayInReinforcement: boolean;
+  deferredQuestion: Question | null;
+} {
+  if (!Array.isArray(queue) || queue.length === 0) {
+    return { nextQueue: [], stayInReinforcement: false, deferredQuestion: null };
+  }
+  if (queue.length === 1) {
+    return {
+      nextQueue: [],
+      stayInReinforcement: false,
+      deferredQuestion: queue[0],
+    };
+  }
+  return {
+    nextQueue: [...queue.slice(1), queue[0]],
+    stayInReinforcement: true,
+    deferredQuestion: null,
+  };
 }
 
 function hasNormalizedQuestionId(idSet: Set<string> | undefined, id: string): boolean {
@@ -527,10 +660,27 @@ export function mergeFreshGeneratedQuestions(
 ): Question[] {
   if (!Array.isArray(candidates) || candidates.length === 0) return [];
 
-  // 1. Filtro semántico estricto contra todo el banco previo (evita duplicados entre niveles)
+  // 1. Filtro semántico consciente de proposición/respuesta contra todo el banco previo
   const semanticallyUnique = deduplicateAndDiversifyQuestions(candidates, existingQuestions || [], {
     kitTitle: options.kitTitle,
   });
+  // Red de seguridad de Nivel 2 (solo bancos grandes >= 20 preguntas): evita lotes 0% vacíos
+  // cuando existen preguntas distintas de otro ángulo que no son paráfrasis ni comparten la misma respuesta.
+  if (
+    semanticallyUnique.length < Math.min(2, candidates.length) &&
+    Array.isArray(existingQuestions) &&
+    existingQuestions.length >= 20
+  ) {
+    const acceptedIds = new Set(semanticallyUnique.map(q => q.id));
+    for (const cand of candidates) {
+      if (!cand || acceptedIds.has(cand.id)) continue;
+      const poolToCheck = [...existingQuestions, ...semanticallyUnique];
+      if (!poolToCheck.some(prev => areQuestionsNearIdentical(cand, prev, options.kitTitle))) {
+        semanticallyUnique.push(cand);
+        acceptedIds.add(cand.id);
+      }
+    }
+  }
   if (semanticallyUnique.length === 0) return [];
 
   // 2. Ordenar priorizando fragmentos menos cubiertos en la dificultad objetivo (uncovered primero)
@@ -608,32 +758,25 @@ export interface CountEligibleUnseenParams {
  * que coinciden con la dificultad activa, los filtros de formato y las secciones seleccionadas.
  */
 export function countEligibleUnseenQuestions(params: CountEligibleUnseenParams): number {
-  const {
-    questions,
-    targetDifficulty,
-    typeFilters,
-    selectedSectionIndices,
-    getQuestionSectionIndex,
-    isAnswered,
-    isCorrectlyAnswered,
-    isSkipped,
-  } = params;
+  const { questions } = params;
   if (!Array.isArray(questions) || questions.length === 0) return 0;
-
-  const hasSectionFilter =
-    Array.isArray(selectedSectionIndices) &&
-    selectedSectionIndices.length > 0 &&
-    typeof getQuestionSectionIndex === 'function';
 
   let count = 0;
   for (const q of questions) {
-    if (!q || !q.id) continue;
-    if ((q.difficulty || 'easy') !== targetDifficulty) continue;
-    if (typeFilters && !isQuestionAllowedByFilters(q, typeFilters)) continue;
-    if (hasSectionFilter && !selectedSectionIndices!.includes(getQuestionSectionIndex!(q))) continue;
-    if (isAnswered(q.id) || isCorrectlyAnswered(q.id)) continue;
-    if (isSkipped && isSkipped(q.id)) continue;
-    count++;
+    if (
+      isQuestionPlayableInSession(q, {
+        targetDifficulty: params.targetDifficulty,
+        requireExactDifficulty: true,
+        typeFilters: params.typeFilters,
+        selectedSectionIndices: params.selectedSectionIndices,
+        getQuestionSectionIndex: params.getQuestionSectionIndex,
+        isAnswered: params.isAnswered,
+        isCorrectlyAnswered: params.isCorrectlyAnswered,
+        isSkipped: params.isSkipped,
+      })
+    ) {
+      count++;
+    }
   }
   return count;
 }

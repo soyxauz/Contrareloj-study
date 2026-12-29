@@ -447,27 +447,43 @@ function isConcreteMathExerciseQuestion(q: Question): boolean {
   return hasMathOp && /(?:\d|[a-z]\([a-z]\))/i.test(raw);
 }
 
-/**
- * Detecta si dos preguntas evalúan esencialmente el mismo concepto o hecho,
- * incluso cuando cambian de formato (p. ej. opción múltiple vs verdadero/falso vs completar huecos).
- */
-export function areQuestionsSemanticallyDuplicate(
-  a: Question,
-  b: Question,
-  kitTitle?: string
-): boolean {
-  if (a.id && b.id && a.id === b.id) return true;
+function extractAnswerOnlyTokens(q: Question, kitTitle?: string): Set<string> {
+  const kitStopwords = extractKitContextStopwords(kitTitle);
+  const type = q.type || 'multiple-choice';
 
-  const normStemA = normalizeTopicKey(getEffectiveQuestionTextForDedup(a));
-  const normStemB = normalizeTopicKey(getEffectiveQuestionTextForDedup(b));
-  if (normStemA.length >= 14 && normStemB.length >= 14) {
-    if (normStemA === normStemB) return true;
-    const minLen = Math.min(normStemA.length, normStemB.length);
-    const maxLen = Math.max(normStemA.length, normStemB.length);
-    if (minLen / maxLen >= 0.78 && (normStemA.includes(normStemB) || normStemB.includes(normStemA))) {
-      return true;
-    }
+  if (type === 'true-false') {
+    const out = extractCleanTokens(q.question || '', kitStopwords);
+    if (q.correctIndex === 0) out.add('pol_verdadero');
+    else if (q.correctIndex === 1) out.add('pol_falso');
+    return out;
   }
+  if (type === 'multiple-choice' && Array.isArray(q.options) && typeof q.correctIndex === 'number') {
+    return extractCleanTokens(q.options[q.correctIndex] || '', kitStopwords);
+  }
+  if (type === 'multi-select' && Array.isArray(q.options) && Array.isArray(q.correctIndices)) {
+    const chosen = q.correctIndices.map(idx => q.options?.[idx] || '').filter(Boolean).join(' ');
+    return extractCleanTokens(chosen, kitStopwords);
+  }
+  if (type === 'drag-drop' && Array.isArray(q.blanksCorrect)) {
+    return extractCleanTokens(q.blanksCorrect.join(' '), kitStopwords);
+  }
+  if (type === 'matching' && Array.isArray(q.matchingPairs)) {
+    return extractCleanTokens(
+      q.matchingPairs.map(p => `${p.term} ${p.definition}`).join(' '),
+      kitStopwords
+    );
+  }
+  if (type === 'ordering' && Array.isArray(q.orderingItems) && q.orderingItems.length > 0) {
+    const first = q.orderingItems[0] || '';
+    const last = q.orderingItems[q.orderingItems.length - 1] || '';
+    return extractCleanTokens(`${first} ${last}`, kitStopwords);
+  }
+  if (type === 'short-answer') {
+    const text = `${q.idealAnswer || ''} ${Array.isArray(q.keyPoints) ? q.keyPoints.join(' ') : ''}`.trim();
+    return extractCleanTokens(text, kitStopwords);
+  }
+  return new Set<string>();
+}
 
 function alphaCanonicalizeMathExpr(expr: string): string {
   // Reemplazar variables simbólicas de 1 letra fuera de comandos LaTeX por 'V'
@@ -491,6 +507,78 @@ function extractNonTrivialMathNumbers(q: Question): Set<string> {
   }
   return out;
 }
+
+/**
+ * Red de seguridad de Nivel 2 (bancos de >= 20 preguntas):
+ * detecta únicamente preguntas casi idénticas o paráfrasis reales con el mismo objetivo de respuesta,
+ * evitando descartar preguntas válidas de ángulos distintos sobre el mismo fragmento.
+ */
+export function areQuestionsNearIdentical(
+  a: Question,
+  b: Question,
+  kitTitle?: string
+): boolean {
+  if (a.id && b.id && a.id === b.id) return true;
+
+  const normStemA = normalizeTopicKey(getEffectiveQuestionTextForDedup(a));
+  const normStemB = normalizeTopicKey(getEffectiveQuestionTextForDedup(b));
+  if (normStemA.length >= 14 && normStemB.length >= 14) {
+    if (normStemA === normStemB) return true;
+    const minLen = Math.min(normStemA.length, normStemB.length);
+    const maxLen = Math.max(normStemA.length, normStemB.length);
+    if (minLen / maxLen >= 0.76 && (normStemA.includes(normStemB) || normStemB.includes(normStemA))) {
+      return true;
+    }
+  }
+
+  if (isConcreteMathExerciseQuestion(a) && isConcreteMathExerciseQuestion(b)) {
+    const exprsA = extractNormalizedMathExpressions(a);
+    const exprsB = extractNormalizedMathExpressions(b);
+    const ansA = normalizeMathExprForComparison(getCorrectAnswerTextForMathSig(a));
+    const ansB = normalizeMathExprForComparison(getCorrectAnswerTextForMathSig(b));
+    const sameMathAns = ansA.length >= 1 && ansA === ansB;
+    const mainExprA = exprsA.find(e => e.length >= 3);
+    const exprSetB = new Set(exprsB);
+    if (sameMathAns && ((mainExprA && exprSetB.has(mainExprA)) || exprsA.some(e => e.length >= 5 && exprSetB.has(e)))) {
+      return true;
+    }
+  }
+
+  const kitStopwords = extractKitContextStopwords(kitTitle);
+  const stemTokensA = extractCleanTokens(`${a.topic || ''} ${getEffectiveQuestionTextForDedup(a)}`, kitStopwords);
+  const stemTokensB = extractCleanTokens(`${b.topic || ''} ${getEffectiveQuestionTextForDedup(b)}`, kitStopwords);
+  const stemJaccard = computeSemanticSimilarity(stemTokensA, stemTokensB);
+  if (stemJaccard >= 0.58) return true;
+
+  const ansTokensA = extractAnswerOnlyTokens(a, kitTitle);
+  const ansTokensB = extractAnswerOnlyTokens(b, kitTitle);
+  const ansJaccard = computeSemanticSimilarity(ansTokensA, ansTokensB);
+  if (stemJaccard >= 0.42 && ansJaccard >= 0.55) return true;
+
+  return false;
+}
+
+/**
+ * Detecta si dos preguntas evalúan esencialmente el mismo concepto o hecho,
+ * incluso cuando cambian de formato (p. ej. opción múltiple vs verdadero/falso vs completar huecos).
+ */
+export function areQuestionsSemanticallyDuplicate(
+  a: Question,
+  b: Question,
+  kitTitle?: string
+): boolean {
+  if (a.id && b.id && a.id === b.id) return true;
+
+  const normStemA = normalizeTopicKey(getEffectiveQuestionTextForDedup(a));
+  const normStemB = normalizeTopicKey(getEffectiveQuestionTextForDedup(b));
+  if (normStemA.length >= 14 && normStemB.length >= 14) {
+    if (normStemA === normStemB) return true;
+    const minLen = Math.min(normStemA.length, normStemB.length);
+    const maxLen = Math.max(normStemA.length, normStemB.length);
+    if (minLen / maxLen >= 0.78 && (normStemA.includes(normStemB) || normStemB.includes(normStemA))) {
+      return true;
+    }
+  }
 
   // En ejercicios matemáticos concretos, comparar fórmulas y literales numéricos
   // antes de los tokens verbales para no descartar ejercicios distintos del mismo tema,
@@ -541,26 +629,41 @@ function extractNonTrivialMathNumbers(q: Question): Set<string> {
   const minStem = Math.min(stemTokensA.size, stemTokensB.size);
   const stemOverlapMin = minStem > 0 ? sharedStem / minStem : 0;
 
-  if (stemJaccard >= 0.50) return true;
-  if (sharedStem >= 3 && stemOverlapMin >= 0.62) return true;
+  if (stemJaccard >= 0.52) return true;
+  if (sharedStem >= 4 && stemOverlapMin >= 0.68) return true;
+
+  const ansA = extractAnswerOnlyTokens(a, kitTitle);
+  const ansB = extractAnswerOnlyTokens(b, kitTitle);
+  const sharedAns = countSharedTokens(ansA, ansB);
+  const ansJaccard = computeSemanticSimilarity(ansA, ansB);
+  const minAns = Math.min(ansA.size, ansB.size);
+  const sameTargetAnswer =
+    ansJaccard >= 0.50 ||
+    (sharedAns >= 2 && minAns > 0 && sharedAns / minAns >= 0.60);
 
   const coreA = extractCoreAndAnswerTokens(a, kitTitle);
   const coreB = extractCoreAndAnswerTokens(b, kitTitle);
-  const sharedCore = countSharedTokens(coreA, coreB);
   const coreJaccard = computeSemanticSimilarity(coreA, coreB);
-  const minCore = Math.min(coreA.size, coreB.size);
-  const coreOverlapMin = minCore > 0 ? sharedCore / minCore : 0;
 
-  if (coreJaccard >= 0.48) return true;
-  if (sharedCore >= 4 && coreOverlapMin >= 0.65) return true;
+  if (coreJaccard >= 0.54) return true;
+  if (sameTargetAnswer && (stemJaccard >= 0.36 || (sharedStem >= 3 && stemOverlapMin >= 0.55))) {
+    return true;
+  }
 
-  // Regla reforzada cuando ambas preguntas provienen del mismo fragmento (chunk)
+  // Regla consciente de proposición/respuesta en el mismo fragmento (chunk):
+  // evita la guillotina de 2 sustantivos del tema que destruía lotes enteros a las ~42 preguntas
   if (a.sourceChunkId && b.sourceChunkId && a.sourceChunkId === b.sourceChunkId) {
-    const subA = normalizeTopicKey(deriveGranularSubtopic(a, kitTitle));
-    const subB = normalizeTopicKey(deriveGranularSubtopic(b, kitTitle));
-    if (subA.length >= 4 && subA === subB && sharedCore >= 2) return true;
-    if (coreJaccard >= 0.34) return true;
-    if (sharedStem >= 2 && stemOverlapMin >= 0.50) return true;
+    if (sameTargetAnswer && (stemJaccard >= 0.30 || (sharedStem >= 2 && stemOverlapMin >= 0.50))) {
+      return true;
+    }
+    const typeA = a.type || 'multiple-choice';
+    const typeB = b.type || 'multiple-choice';
+    if (typeA === 'true-false' && typeB === 'true-false' && a.correctIndex === b.correctIndex && stemJaccard >= 0.40) {
+      return true;
+    }
+    if (coreJaccard >= 0.48 && sameTargetAnswer) {
+      return true;
+    }
   }
 
   return false;

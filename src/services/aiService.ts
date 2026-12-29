@@ -4678,7 +4678,12 @@ export function buildPerQuestionChunkPlan(
   desiredCount: number,
   coveredChunkIds: Set<string> = new Set(),
   difficultySchedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'],
-  maxTotalChars: number = 5400
+  maxTotalChars: number = 5400,
+  options?: {
+    existingQuestions?: Question[];
+    revisitRound?: number;
+    variationSeed?: number;
+  }
 ): PerQuestionChunkPlan {
   if (!sectionChunks || sectionChunks.length === 0 || desiredCount <= 0) {
     return {
@@ -4691,8 +4696,38 @@ export function buildPerQuestionChunkPlan(
 
   const academic = sectionChunks.filter(c => !isNonAcademicBoilerplateChunk(c));
   const pool = academic.length > 0 ? academic : sectionChunks;
+  const variationSeed = Math.max(0, Math.floor(options?.variationSeed || 0));
+  const revisitRound = Math.max(1, Math.floor(options?.revisitRound || 1));
+
+  // Agrupar preguntas previas por chunkId para rotación inteligente y memoria ultracompacta
+  const priorByChunk = new Map<string, Question[]>();
+  for (const q of options?.existingQuestions || []) {
+    if (!q?.sourceChunkId) continue;
+    const list = priorByChunk.get(q.sourceChunkId);
+    if (list) list.push(q);
+    else priorByChunk.set(q.sourceChunkId, [q]);
+  }
+
+  const rankCoveredChunks = (source: DocumentChunk[]): DocumentChunk[] => {
+    if (source.length <= 1) return [...source];
+    const sorted = [...source].sort((a, b) => {
+      const hitsA = priorByChunk.get(a.id)?.length || 0;
+      const hitsB = priorByChunk.get(b.id)?.length || 0;
+      if (hitsA !== hitsB) return hitsA - hitsB;
+      const densA = Math.floor((a.text?.length || 0) / 350);
+      const densB = Math.floor((b.text?.length || 0) / 350);
+      if (densA !== densB) return densB - densA;
+      return a.chunkIndex - b.chunkIndex;
+    });
+    if (variationSeed > 0) {
+      const shift = variationSeed % sorted.length;
+      return [...sorted.slice(shift), ...sorted.slice(0, shift)];
+    }
+    return sorted;
+  };
+
   const uncovered = pool.filter(c => !coveredChunkIds.has(c.id));
-  const alreadyCovered = pool.filter(c => coveredChunkIds.has(c.id));
+  const alreadyCovered = rankCoveredChunks(pool.filter(c => coveredChunkIds.has(c.id)));
 
   const sampleUniform = (source: DocumentChunk[], target: number): DocumentChunk[] => {
     if (source.length === 0 || target <= 0) return [];
@@ -4740,7 +4775,7 @@ export function buildPerQuestionChunkPlan(
       let madeProgress = true;
       while (assignedChunks.length < maxAllowedSlots && madeProgress) {
         madeProgress = false;
-        for (const c of pool) {
+        for (const c of rankCoveredChunks(pool)) {
           if (assignedChunks.length >= maxAllowedSlots) break;
           const used = counts.get(c.id) || 0;
           if (used < maxSlotsPerChunk) {
@@ -4779,11 +4814,27 @@ export function buildPerQuestionChunkPlan(
     const cleanBody = stripNonAcademicSlideNoise(c.text || '').trim();
     let body = cleanBody || (c.text || '').trim();
     if (body.length > perChunkBudget) {
-      const headLen = Math.floor(perChunkBudget * 0.65);
-      const tailLen = Math.max(0, perChunkBudget - headLen - 7);
-      body = tailLen > 70
-        ? `${body.slice(0, headLen)}\n...\n${body.slice(-tailLen)}`
-        : `${body.slice(0, perChunkBudget - 3)}...`;
+      const priorRotation =
+        (priorByChunk.get(c.id)?.length || 0) +
+        (revisitRound > 1 ? revisitRound - 1 : 0) +
+        variationSeed;
+      if (priorRotation <= 0) {
+        const headLen = Math.floor(perChunkBudget * 0.65);
+        const tailLen = Math.max(0, perChunkBudget - headLen - 7);
+        body = tailLen > 70
+          ? `${body.slice(0, headLen)}\n...\n${body.slice(-tailLen)}`
+          : `${body.slice(0, perChunkBudget - 3)}...`;
+      } else if (priorRotation === 1) {
+        const winLen = Math.max(120, perChunkBudget - 6);
+        const start = Math.max(0, Math.floor((body.length - winLen) * 0.5));
+        body = `...${body.slice(start, start + winLen)}...`;
+      } else {
+        const winLen = Math.max(120, perChunkBudget - 6);
+        const maxStart = Math.max(0, body.length - winLen);
+        const ratio = (priorRotation * 0.37) % 0.85;
+        const start = Math.max(0, Math.min(maxStart, Math.floor(maxStart * ratio)));
+        body = `...${body.slice(start, start + winLen)}...`;
+      }
     }
     const headingLabel = (c.heading || 'Contenido Académico').replace(/[\r\n]+/g, ' ').slice(0, 70);
     return `[${c.id} | ${headingLabel}]\n${body}`;
@@ -4791,16 +4842,59 @@ export function buildPerQuestionChunkPlan(
 
   const compactSourceText = formattedBlocks.join('\n\n---\n\n').slice(0, maxTotalChars);
 
-  const slotLines = slots.map(s => {
+  const buildCompactFingerprint = (q: Question): string => {
+    const concept = String(q.topic || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 22);
+    let ans = '';
+    if ((q.type || 'multiple-choice') === 'multiple-choice' && Array.isArray(q.options) && typeof q.correctIndex === 'number') {
+      ans = q.options[q.correctIndex] || '';
+    } else if (q.type === 'true-false') {
+      ans = q.correctIndex === 0 ? 'V' : 'F';
+    } else if (q.type === 'short-answer') {
+      ans = q.idealAnswer || '';
+    } else if (q.type === 'drag-drop' && Array.isArray(q.blanksCorrect)) {
+      ans = q.blanksCorrect.join('/');
+    } else if (q.type === 'matching' && Array.isArray(q.matchingPairs)) {
+      ans = q.matchingPairs.slice(0, 2).map(p => p.term).join('/');
+    }
+    const cleanAns = String(ans).replace(/\s+/g, ' ').trim().slice(0, 22);
+    const label = concept && cleanAns ? `${concept}→${cleanAns}` : (concept || cleanAns);
+    return label.slice(0, 48);
+  };
+
+  const slotLines = slots.map((s, idx) => {
     const headingLabel = (s.chunk.heading || 'Contenido').replace(/[\r\n]+/g, ' ').slice(0, 50);
-    return `  * Pregunta #${s.slotNumber} -> Extrae contenido académico del bloque [${s.chunk.id}] ("${headingLabel}") | "chunk_id_origen": "${s.chunk.id}" | "dificultad": "${s.difficulty}"`;
+    const priorForChunk = priorByChunk.get(s.chunk.id) || [];
+    const fingerprints = priorForChunk
+      .slice(-4)
+      .map(buildCompactFingerprint)
+      .filter(Boolean);
+    const memNote = fingerprints.length > 0
+      ? ` | YA EVALUADO EN ESTE BLOQUE (NO REPETIR): [${fingerprints.join(' ; ')}]`
+      : '';
+
+    let pairingNote = '';
+    const isShortRevisited = (s.chunk.text?.length || 0) < 480 && priorForChunk.length >= 1;
+    if (selectedChunks.length >= 2 && (priorForChunk.length >= 2 || revisitRound >= 2 || isShortRevisited)) {
+      const partnerIdx = selectedChunks.findIndex(
+        (_, pOffset) => selectedChunks[(idx + 1 + pOffset + variationSeed) % selectedChunks.length]?.id !== s.chunk.id
+      );
+      const partner = partnerIdx >= 0
+        ? selectedChunks[(idx + 1 + partnerIdx + variationSeed) % selectedChunks.length]
+        : selectedChunks.find(c => c.id !== s.chunk.id);
+      if (partner) {
+        pairingNote = ` | SÍNTESIS OPCIONAL CON [${partner.id}]: compara, contrasta o conecta ambos bloques`;
+      }
+    }
+
+    return `  * P#${s.slotNumber} -> [${s.chunk.id}] ("${headingLabel}") | "chunk_id_origen": "${s.chunk.id}" | "dificultad": "${s.difficulty}"${memNote}${pairingNote}`;
   });
 
-  const promptDirective = `\n- ASIGNACIÓN OBLIGATORIA 1-A-1 POR PREGUNTA (INCUMPLIRLA INVALIDA EL LOTE):
-  Debes generar EXACTAMENTE ${slots.length} preguntas siguiendo estrictamente esta tabla uno a uno:
+  const promptDirective = `\n- ASIGNACIÓN 1-A-1 POR PREGUNTA (OBLIGATORIA):
 ${slotLines.join('\n')}
-  PROHIBIDO sacar 2 preguntas del mismo bloque cuando tienen IDs asignados distintos. PROHIBIDO concentrarse en el primer bloque. Respeta exactamente el "chunk_id_origen" y la "dificultad" asignada a cada pregunta.
-  PROHIBICIÓN CRÍTICA: "chunk_id_origen" es SOLO metadato JSON interno; JAMÁS escribas "fragmento", "ID", "chk-...", "página" ni nombres de autores/editorial del documento en "pregunta", "opciones", "concepto_evaluado" ni "explicacion". Si un bloque solo tiene autores, portada o bibliografía, ignóralo y formula sobre conceptos académicos de otro bloque.`;
+  Evalúa un hecho, mecanismo, comparación o excepción DISTINTA a lo ya evaluado. "chunk_id_origen" es solo metadato JSON; jamás escribas "fragmento", "chk-...", "ID" ni autores/editorial en la pregunta.`;
 
   return {
     slots,
@@ -7305,11 +7399,14 @@ JSON ESTRICTO (sin texto fuera del JSON):
     : '';
 
   const exclusionDirective = excludedTopics && excludedTopics.length > 0
-    ? `\n- CONCEPTOS YA EVALUADOS (PROHIBIDO REPETIR): ${excludedTopics.slice(-20).join(', ')}`
+    ? `\n- CONCEPTOS YA EVALUADOS (PROHIBIDO REPETIR): ${excludedTopics.slice(hasSlotPlan ? -10 : -20).join(', ')}`
     : '';
 
   const stemsDirective = existingQuestionStems && existingQuestionStems.length > 0
-    ? `\n- ENUNCIADOS RECIENTES (PROHIBIDO REFORMULAR): ${existingQuestionStems.slice(-12).map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, 75)}"`).join(' | ')}`
+    ? `\n- ENUNCIADOS RECIENTES (PROHIBIDO REFORMULAR): ${existingQuestionStems
+        .slice(hasSlotPlan ? -6 : -12)
+        .map(s => `"${s.replace(/\s+/g, ' ').trim().slice(0, hasSlotPlan ? 60 : 75)}"`)
+        .join(' | ')}`
     : '';
 
   const slotPlanDirective = hasSlotPlan ? slotPlan!.promptDirective : '';
@@ -10315,6 +10412,8 @@ export async function generateTargetedPedagogicalQuestions(
     customDirections?: string;
     revisitRound?: number;
     existingStems?: string[];
+    existingQuestions?: Question[];
+    variationSeed?: number;
     coveredChunkIds?: string[];
     enableSemanticAudit?: boolean;
     signal?: AbortSignal;
@@ -10345,7 +10444,12 @@ export async function generateTargetedPedagogicalQuestions(
         targetTotal,
         coveredSet,
         Array<'easy' | 'medium' | 'hard'>(targetTotal).fill(difficulty),
-        targetTotal >= 8 ? 4800 : targetTotal >= 6 ? 4200 : 3600
+        targetTotal >= 8 ? 4800 : targetTotal >= 6 ? 4200 : 3600,
+        {
+          existingQuestions: options?.existingQuestions,
+          revisitRound: options?.revisitRound,
+          variationSeed: options?.variationSeed,
+        }
       )
     : undefined;
   const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
@@ -10474,7 +10578,12 @@ export async function generateTargetedPedagogicalQuestions(
           missingCount,
           coveredAfterPass1,
           Array<'easy' | 'medium' | 'hard'>(missingCount).fill(difficulty),
-          3800
+          3800,
+          {
+            existingQuestions: [...(options?.existingQuestions || []), ...collected],
+            revisitRound: (options?.revisitRound || 1) + 1,
+            variationSeed: (options?.variationSeed || 0) + 1,
+          }
         )
       : undefined;
 

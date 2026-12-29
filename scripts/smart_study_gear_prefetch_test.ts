@@ -3,6 +3,7 @@ import type { DocumentChunk, Question } from '../src/types';
 import * as planner from '../src/engine/smartStudyPlanner';
 import {
   buildCompactAuditReferenceText,
+  buildPerQuestionChunkPlan,
   fitMessagesToGroqTpmBudget,
   generateTargetedPedagogicalQuestions,
   normalizeRawAIQuestionItem,
@@ -13,6 +14,7 @@ import {
   clearGroqKeyCooldown,
   GROQ_PRIMARY_MODEL,
 } from '../src/services/aiService';
+import * as interleaving from '../src/engine/topicInterleaving';
 import { auditAndFilterGeneratedQuestions } from '../src/utils/questionValidator';
 
 const results: Array<{ name: string; pass: boolean; err?: unknown }> = [];
@@ -664,6 +666,272 @@ async function main() {
       autoBlocksGeneratedThisSession: 2,
     });
     assert.equal(delayNormalBuffer, null, 'Normal rolling prefetch must stay paused above buffer');
+  });
+
+  // 12. 42-question same-chunk scaling + Tier-2 non-identical safety net
+  await run('mergeFreshGeneratedQuestions accepts distinct propositions/answers at 42+ questions while blocking near-identical paraphrases', () => {
+    const chunks = makeAcademicChunks();
+    const academicIds = chunks.filter(c => c.id !== 'chk-0-cover').map(c => c.id);
+
+    // Build 42 existing questions across chk-1..chk-10 (~4 per chunk on distinct facts)
+    const existing42: Question[] = [];
+    const roundAngles = [
+      { suffix: 'enzima', stem: (t: typeof BIOCHEM_TOPICS[number]) => `En ${t.name}, ¿qué enzima controla la etapa principal?`, ans: (t: typeof BIOCHEM_TOPICS[number]) => t.enzyme },
+      { suffix: 'cofactor', stem: (t: typeof BIOCHEM_TOPICS[number]) => `En ${t.name}, ¿qué cofactor energético o molécula reguladora interviene?`, ans: (_t: typeof BIOCHEM_TOPICS[number], i: number) => `Cofactor alostérico R${i + 1}` },
+      { suffix: 'compartimento', stem: (t: typeof BIOCHEM_TOPICS[number]) => `¿En qué compartimento subcelular transcurre ${t.name}?`, ans: (_t: typeof BIOCHEM_TOPICS[number], i: number) => (i % 2 === 0 ? 'Matriz mitocondrial interna' : 'Citosol hepatocitario') },
+      { suffix: 'patologia', stem: (t: typeof BIOCHEM_TOPICS[number]) => `¿Qué alteración metabólica se asocia a deficiencia en ${t.name}?`, ans: (_t: typeof BIOCHEM_TOPICS[number], i: number) => `Síndrome clínico metabólico tipo ${i + 1}` },
+    ];
+    for (let i = 0; i < 42; i++) {
+      const tIdx = i % BIOCHEM_TOPICS.length;
+      const rIdx = Math.floor(i / BIOCHEM_TOPICS.length) % roundAngles.length;
+      const t = BIOCHEM_TOPICS[tIdx];
+      const ang = roundAngles[rIdx];
+      existing42.push({
+        id: `ex42-${i + 1}`,
+        type: 'multiple-choice',
+        difficulty: i < 30 ? 'easy' : 'medium',
+        topic: `${t.name} - ${ang.suffix}`,
+        question: ang.stem(t),
+        options: [ang.ans(t, tIdx), 'Piruvato quinasa renal', 'Lactato deshidrogenasa tipo 5', 'Malato deshidrogenasa'],
+        correctIndex: 0,
+        explanation: `Explicación verificada para ${t.name} (${ang.suffix}).`,
+        sourceChunkId: `chk-${tIdx + 1}`,
+        sourcePageOrSlide: tIdx + 2,
+      });
+    }
+
+    // 8 new valid candidates on chk-1..chk-8 that each share 2 topic nouns ("<name>") with prior questions
+    // on the same chunk, but ask about a DIFFERENT proposition, angle & correct answer!
+    const newStems42 = [
+      (t: typeof BIOCHEM_TOPICS[number]) => `Respecto a ${t.name}, ¿qué antagonista terapéutico frena su flujo excesivo?`,
+      (t: typeof BIOCHEM_TOPICS[number]) => `Al estudiar ${t.name}, ¿qué hormona contrarreguladora reduce la transcripción génica?`,
+      (t: typeof BIOCHEM_TOPICS[number]) => `Durante un cuadro hipóxico en ${t.name}, ¿qué metabolito intracelular se acumula primero?`,
+      (t: typeof BIOCHEM_TOPICS[number]) => `Frente a mutaciones heredadas en ${t.name}, ¿qué prueba diagnóstica confirma el defecto?`,
+      (t: typeof BIOCHEM_TOPICS[number]) => `En neonatos evaluados por ${t.name}, ¿qué vitamina hidrosoluble revierte parcialmente el bloqueo?`,
+      (t: typeof BIOCHEM_TOPICS[number]) => `Bajo restricción calórica prolongada en ${t.name}, ¿qué tejido prioriza el sustrato?`,
+      (t: typeof BIOCHEM_TOPICS[number]) => `Al combinar inhibidores en ${t.name}, ¿qué parámetro cinético aparente aumenta?`,
+      (t: typeof BIOCHEM_TOPICS[number]) => `Tras administrar insulina en ${t.name}, ¿qué modificación covalente prevalece sobre la enzima?`,
+    ];
+    const newAnswers42 = [
+      'Antagonista selectivo alostérico',
+      'Glucagón pancreático alfa',
+      'Ácido láctico citosólico',
+      'Espectrometría de masas en tándem',
+      'Tiamina pirofosfato oral',
+      'Corteza cerebral adulta',
+      'Constante aparente Km',
+      'Desfosforilación por fosfatasa',
+    ];
+    const new8Distinct: Question[] = BIOCHEM_TOPICS.slice(0, 8).map((t, i) => ({
+      id: `fresh42-${i + 1}`,
+      type: 'multiple-choice',
+      difficulty: 'easy',
+      topic: `${t.name} - aspecto ${i + 1}`,
+      question: newStems42[i](t),
+      options: [newAnswers42[i], 'Vitamina B12 parenteral', 'Solución salina isotónica', 'Albúmina sérica humana'],
+      correctIndex: 0,
+      explanation: `Fundamento fisiopatológico específico para el ángulo ${i + 1} de ${t.name}.`,
+      sourceChunkId: `chk-${i + 1}`,
+      sourcePageOrSlide: i + 2,
+    }));
+
+    const merged = planner.mergeFreshGeneratedQuestions(new8Distinct, existing42, {
+      kitTitle: 'Bioquímica Metabólica',
+      targetDifficulty: 'easy',
+      eligibleAcademicChunkIds: academicIds,
+      desiredBatchSize: 8,
+    });
+    assert.ok(merged.length >= 6, `Expected >= 6 valid distinct questions surviving at 42+ bank size, got ${merged.length}`);
+
+    // True paraphrase with SAME correct answer MUST still be rejected
+    const nearIdenticalFn = (interleaving as any).areQuestionsNearIdentical;
+    assert.equal(typeof nearIdenticalFn, 'function', 'areQuestionsNearIdentical must be exported from topicInterleaving');
+    const paraphrase: Question = {
+      id: 'para-1',
+      type: 'multiple-choice',
+      difficulty: 'easy',
+      topic: `${BIOCHEM_TOPICS[0].name} - enzima`,
+      question: `En ${BIOCHEM_TOPICS[0].name}, ¿cuál es la enzima que controla la etapa principal?`,
+      options: [BIOCHEM_TOPICS[0].enzyme, 'Glucoquinasa', 'Aldolasa', 'Enolasa'],
+      correctIndex: 0,
+      explanation: 'Misma pregunta reformulada.',
+      sourceChunkId: 'chk-1',
+    };
+    assert.equal(nearIdenticalFn(existing42[0], paraphrase, 'Bioquímica Metabólica'), true);
+    const mergedPara = planner.mergeFreshGeneratedQuestions([paraphrase], existing42, {
+      kitTitle: 'Bioquímica Metabólica',
+      targetDifficulty: 'easy',
+      eligibleAcademicChunkIds: academicIds,
+      desiredBatchSize: 4,
+    });
+    assert.equal(mergedPara.length, 0, 'True paraphrase with same answer must still be dropped');
+  });
+
+  // 13. buildPerQuestionChunkPlan rotating window, compact per-chunk memory & 2-chunk pairing
+  await run('buildPerQuestionChunkPlan rotates to hidden middle text, includes compact per-chunk memory, and suggests 2-chunk synthesis', () => {
+    const longChunks: DocumentChunk[] = Array.from({ length: 6 }, (_, i) => {
+      const head = `Introducción al tema metabólico ${i + 1}. `.repeat(18);
+      const mid = `DATO CENTRAL OCULTO DEL BLOQUE ${i + 1}: regulación por fosforilación covalente reversible. `;
+      const tail = `Conclusión y cierre clínico del tema ${i + 1}. `.repeat(18);
+      return {
+        id: `long-chk-${i + 1}`,
+        chunkIndex: i,
+        pageOrSlide: i + 1,
+        heading: `Tema Largo ${i + 1}`,
+        text: `${head}${mid}${tail}`,
+        tokenCount: 380,
+      };
+    });
+    const existingQs: Question[] = [];
+    for (let r = 0; r < 5; r++) {
+      for (let i = 0; i < longChunks.length; i++) {
+        existingQs.push({
+          id: `prev-r${r}-c${i}`,
+          type: 'multiple-choice',
+          difficulty: 'easy',
+          topic: `Concepto R${r} C${i + 1}`,
+          question: `¿Cuál es la característica R${r} del tema ${i + 1}?`,
+          options: [`Respuesta clave R${r}C${i + 1}`, 'Distractor X', 'Distractor Y', 'Distractor Z'],
+          correctIndex: 0,
+          explanation: 'Detalle.',
+          sourceChunkId: longChunks[i].id,
+        });
+      }
+    }
+
+    const plan = (buildPerQuestionChunkPlan as any)(
+      longChunks,
+      6,
+      new Set(longChunks.map(c => c.id)),
+      Array<'easy' | 'medium' | 'hard'>(6).fill('medium'),
+      4800,
+      { existingQuestions: existingQs, revisitRound: 3, variationSeed: 1 }
+    );
+
+    assert.ok(plan.compactSourceText.length <= 4800, `compactSourceText exceeded 4800 chars: ${plan.compactSourceText.length}`);
+    assert.ok(
+      plan.compactSourceText.includes('DATO CENTRAL OCULTO DEL BLOQUE'),
+      'Rotating window in revisitRound >= 2 must expose hidden middle content of long chunks'
+    );
+    assert.ok(
+      plan.promptDirective.includes('YA EVALUADO EN ESTE BLOQUE'),
+      'promptDirective must include compact per-chunk prior-question memory'
+    );
+    assert.ok(
+      plan.promptDirective.includes('SÍNTESIS OPCIONAL CON ['),
+      'promptDirective must suggest 2-chunk cross-synthesis on high revisit rounds'
+    );
+    assert.ok(
+      plan.promptDirective.length <= 3200,
+      `promptDirective must stay compact (<= 3200 chars), got ${plan.promptDirective.length}`
+    );
+  });
+
+  // 14. Unified playability & soft conceptMastery penalty at 96% level progress
+  await run('isQuestionPlayableInSession matches countEligibleUnseenQuestions and conceptMastery only applies soft penalty', () => {
+    const isPlayableFn = (planner as any).isQuestionPlayableInSession;
+    const softPenaltyFn = (planner as any).computeConceptMasterySoftPenalty;
+    assert.equal(typeof isPlayableFn, 'function', 'isQuestionPlayableInSession must be exported');
+    assert.equal(typeof softPenaltyFn, 'function', 'computeConceptMasterySoftPenalty must be exported');
+
+    const unseenQ: Question = {
+      id: 'q-unseen-mastered-topic',
+      type: 'multiple-choice',
+      difficulty: 'easy',
+      topic: 'Glucólisis anaerobia',
+      question: '¿Qué producto final genera la glucólisis anaerobia en eritrocitos?',
+      options: ['Lactato', 'Oxalacetato', 'Malonil-CoA', 'Acetoacetato'],
+      correctIndex: 0,
+      explanation: 'Los eritrocitos carecen de mitocondrias.',
+      sourceChunkId: 'chk-1',
+    };
+
+    const playable = isPlayableFn(unseenQ, {
+      targetDifficulty: 'easy',
+      requireExactDifficulty: true,
+      typeFilters: planner.DEFAULT_SMART_STUDY_TYPE_FILTERS,
+      isAnswered: () => false,
+      isCorrectlyAnswered: () => false,
+      isSkipped: () => false,
+    });
+    const counted = planner.countEligibleUnseenQuestions({
+      questions: [unseenQ],
+      targetDifficulty: 'easy',
+      typeFilters: planner.DEFAULT_SMART_STUDY_TYPE_FILTERS,
+      isAnswered: () => false,
+      isCorrectlyAnswered: () => false,
+      isSkipped: () => false,
+    });
+    assert.equal(playable, true, 'Unanswered question must stay playable even if topic was mastered earlier');
+    assert.equal(counted, 1, 'countEligibleUnseenQuestions and isQuestionPlayableInSession must agree 1-to-1');
+
+    const masteryMap = {
+      'Glucólisis anaerobia': { mastery: 0.92, status: 'mastered' },
+      'Beta oxidación': { mastery: 0.35, status: 'developing' },
+    };
+    const isRel = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    assert.equal(softPenaltyFn('Glucólisis anaerobia', masteryMap, isRel), 18);
+    assert.equal(softPenaltyFn('Beta oxidación', masteryMap, isRel), 0);
+  });
+
+  // 15. Anti-repeat ring buffer, placeholder exit guard & 1-item errorQueue miss handling
+  await run('Anti-repeat helpers block rapid repeats, prevent answered placeholder exits, and break 1-item errorQueue loops', () => {
+    const canServeFailedFn = (planner as any).canServeFailedReviewNow;
+    const canExitLoadingFn = (planner as any).canExitLoadingPlaceholderWithQuestion;
+    const rotateMissFn = (planner as any).rotateReinforcementQueueOnMiss;
+    assert.equal(typeof canServeFailedFn, 'function', 'canServeFailedReviewNow must be exported');
+    assert.equal(typeof canExitLoadingFn, 'function', 'canExitLoadingPlaceholderWithQuestion must be exported');
+    assert.equal(typeof rotateMissFn, 'function', 'rotateReinforcementQueueOnMiss must be exported');
+
+    const turnsMap = new Map<string, number>([['q-fail-1', 10]]);
+    assert.equal(
+      canServeFailedFn('q-fail-1', { currentTurn: 12, lastShownIds: ['q-other'], lastAnsweredTurnById: turnsMap, minTurnGap: 5 }),
+      false,
+      'Must block failed question within 5 turns'
+    );
+    assert.equal(
+      canServeFailedFn('q-fail-1', { currentTurn: 18, lastShownIds: ['q-fail-1'], lastAnsweredTurnById: turnsMap, minTurnGap: 5 }),
+      false,
+      'Must block failed question if still in recentShownIds ring'
+    );
+    assert.equal(
+      canServeFailedFn('q-fail-1', { currentTurn: 16, lastShownIds: ['q-a', 'q-b'], lastAnsweredTurnById: turnsMap, minTurnGap: 5 }),
+      true,
+      'Must allow failed question after >= 5 turns and outside ring'
+    );
+
+    const answeredQ: Question = {
+      id: 'q-done',
+      type: 'multiple-choice',
+      difficulty: 'easy',
+      topic: 'T',
+      question: '¿Q?',
+      options: ['A', 'B', 'C', 'D'],
+      correctIndex: 0,
+      explanation: 'E',
+    };
+    const freshQ: Question = { ...answeredQ, id: 'q-fresh' };
+    assert.equal(
+      canExitLoadingFn(answeredQ, { isAnswered: id => id === 'q-done', isCorrectlyAnswered: () => false }),
+      false,
+      'Placeholder loader must NEVER exit with an already-answered question'
+    );
+    assert.equal(
+      canExitLoadingFn(freshQ, { isAnswered: id => id === 'q-done', isCorrectlyAnswered: () => false }),
+      true
+    );
+
+    const q1 = { ...answeredQ, id: 'q-err-1' };
+    const q2 = { ...answeredQ, id: 'q-err-2' };
+    const oneItemRes = rotateMissFn([q1]);
+    assert.deepEqual(oneItemRes.nextQueue, []);
+    assert.equal(oneItemRes.stayInReinforcement, false);
+    assert.equal(oneItemRes.deferredQuestion?.id, 'q-err-1');
+
+    const twoItemRes = rotateMissFn([q1, q2]);
+    assert.deepEqual(twoItemRes.nextQueue.map((q: Question) => q.id), ['q-err-2', 'q-err-1']);
+    assert.equal(twoItemRes.stayInReinforcement, true);
+    assert.equal(twoItemRes.deferredQuestion, null);
   });
 
   const failed = results.filter(r => !r.pass);
