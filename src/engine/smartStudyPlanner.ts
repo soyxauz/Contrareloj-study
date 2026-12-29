@@ -1,6 +1,6 @@
 import type { Question, SmartStudyTypeFilters } from '../types';
 import { normalizeTopicKey } from './socraticEngine';
-import { areQuestionsNearIdentical, deduplicateAndDiversifyQuestions } from './topicInterleaving';
+import { areQuestionsNearIdentical, areQuestionsSemanticallyDuplicate, deduplicateAndDiversifyQuestions } from './topicInterleaving';
 
 export const DEFAULT_SMART_STUDY_TYPE_FILTERS: SmartStudyTypeFilters = {
   multipleChoice: true,
@@ -544,6 +544,52 @@ export function computeConceptMasterySoftPenalty(
 }
 
 /**
+ * Hidrata el anillo anti-repetición y el mapa de último turno respondido/saltado
+ * a partir del historial persistido (ordenado de más reciente a más antiguo) al recargar la app.
+ */
+export function hydrateAntiRepeatStateFromHistory(
+  history: Array<{ questionId?: string }> | null | undefined,
+  currentIndex: number,
+  currentQuestionId?: string | null
+): { lastShownIds: string[]; lastAnsweredTurnById: Map<string, number> } {
+  const lastAnsweredTurnById = new Map<string, number>();
+  const ringChrono: string[] = [];
+  const safeCurrentIdx = Math.max(0, Math.floor(Number(currentIndex) || 0));
+
+  if (Array.isArray(history) && history.length > 0) {
+    history.forEach((item, idx) => {
+      const qId = item?.questionId;
+      if (!qId || qId === 'thea-placeholder-loading') return;
+      if (!lastAnsweredTurnById.has(qId)) {
+        lastAnsweredTurnById.set(qId, Math.max(0, safeCurrentIdx - 1 - idx));
+      }
+    });
+
+    // Construir anillo cronológico (más antiguo -> más reciente) con hasta 7 previos + pregunta actual
+    const recentUnique: string[] = [];
+    for (const item of history) {
+      const qId = item?.questionId;
+      if (!qId || qId === 'thea-placeholder-loading' || qId === currentQuestionId) continue;
+      if (!recentUnique.includes(qId)) {
+        recentUnique.push(qId);
+      }
+      if (recentUnique.length >= 7) break;
+    }
+    for (let i = recentUnique.length - 1; i >= 0; i--) {
+      ringChrono.push(recentUnique[i]);
+    }
+  }
+
+  if (currentQuestionId && currentQuestionId !== 'thea-placeholder-loading') {
+    const filtered = ringChrono.filter(id => id !== currentQuestionId);
+    filtered.push(currentQuestionId);
+    return { lastShownIds: filtered.slice(-8), lastAnsweredTurnById };
+  }
+
+  return { lastShownIds: ringChrono.slice(-8), lastAnsweredTurnById };
+}
+
+/**
  * Invariante dura anti-bucle para reapariciones de preguntas falladas:
  * exige estar fuera del anillo reciente y haber cumplido >= `minTurnGap` turnos.
  */
@@ -674,8 +720,16 @@ export function mergeFreshGeneratedQuestions(
     const acceptedIds = new Set(semanticallyUnique.map(q => q.id));
     for (const cand of candidates) {
       if (!cand || acceptedIds.has(cand.id)) continue;
-      const poolToCheck = [...existingQuestions, ...semanticallyUnique];
-      if (!poolToCheck.some(prev => areQuestionsNearIdentical(cand, prev, options.kitTitle))) {
+      const duplicatesExisting = existingQuestions.some(prev =>
+        areQuestionsNearIdentical(cand, prev, options.kitTitle)
+      );
+      if (duplicatesExisting) continue;
+      const duplicatesInBatch = semanticallyUnique.some(
+        inBatch =>
+          areQuestionsSemanticallyDuplicate(cand, inBatch, options.kitTitle) ||
+          areQuestionsNearIdentical(cand, inBatch, options.kitTitle)
+      );
+      if (!duplicatesInBatch) {
         semanticallyUnique.push(cand);
         acceptedIds.add(cand.id);
       }

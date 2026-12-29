@@ -119,6 +119,7 @@ import {
   countEligibleUnseenQuestions,
   filterQuestionsByTypeFilters,
   hasDuplicateOrGenericSectionTitles,
+  hydrateAntiRepeatStateFromHistory,
   isNoisyOrGenericSectionTitle,
   isQuestionAllowedByFilters,
   mergeFreshGeneratedQuestions,
@@ -1149,12 +1150,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       ...(savedSession?.currentQuestionId ? [savedSession.currentQuestionId] : [])
     ])
   );
-  // Anillo anti-bucle: guarda las últimas 8 preguntas realmente mostradas (ignora el loader)
-  const recentShownRingRef = useRef<string[]>(
-    savedSession?.currentQuestionId && savedSession.currentQuestionId !== 'thea-placeholder-loading'
-      ? [savedSession.currentQuestionId]
-      : []
+  const initialAntiRepeat = hydrateAntiRepeatStateFromHistory(
+    savedSession?.history,
+    (savedSession?.currentIndex || 0) + (wasPreviouslyAnswered ? 1 : 0),
+    !wasPreviouslyAnswered ? (savedSession?.currentQuestion?.id || savedSession?.currentQuestionId) : undefined
   );
+  // Anillo anti-bucle: guarda las últimas 8 preguntas realmente mostradas (ignora el loader)
+  const recentShownRingRef = useRef<string[]>(initialAntiRepeat.lastShownIds);
   const recordQuestionShown = useCallback((qId?: string | null) => {
     if (!qId || qId === 'thea-placeholder-loading') return;
     const prev = recentShownRingRef.current.filter(id => id !== qId);
@@ -1162,7 +1164,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     recentShownRingRef.current = prev.slice(-8);
   }, []);
   // Mapa de último turno respondido/saltado por ID para garantizar enfriamiento >= 5 turnos en falladas
-  const lastAnsweredTurnByIdRef = useRef<Map<string, number>>(new Map());
+  const lastAnsweredTurnByIdRef = useRef<Map<string, number>>(initialAntiRepeat.lastAnsweredTurnById);
+  // Refs declaradas aquí para evitar TDZ (ReferenceError) cuando `useState<Question>` llama a `resolveNextQuestion` en kits nuevos
+  const isFirstMount = useRef(true);
+  const lastQId = useRef<string>('');
+  const currentQuestionRef = useRef<Question | null>(null);
+  const prevKitIdForResetRef = useRef<string>(kit.id);
 
   // Referencias y helpers de persistencia inmediata e hidratación segura
   const latestSessionRef = useRef<any>(null);
@@ -1440,6 +1447,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       setCurrentQuestion(instantQ);
       lastQId.current = instantQ.id;
       seenQuestionIdsRef.current.add(instantQ.id);
+      recordQuestionShown(instantQ.id);
       recentSignaturesRef.current = [
         ...recentSignaturesRef.current.slice(-12),
         {
@@ -1625,6 +1633,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             allowPractical: nextTypeFilters.practical,
             customDirections: nextCustomDirections.trim() || undefined,
             existingStems: existingStems.slice(-8),
+            existingQuestions: existingCompliant,
+            variationSeed: prefetchVariationSeedRef.current + 1,
             coveredChunkIds,
             enableSemanticAudit: false,
             signal: targetedController.signal,
@@ -1710,6 +1720,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         lastQId.current = firstTargetedQ.id;
 
         seenQuestionIdsRef.current.add(firstTargetedQ.id);
+        recordQuestionShown(firstTargetedQ.id);
         recentSignaturesRef.current = [
           ...recentSignaturesRef.current.slice(-12),
           {
@@ -1799,7 +1810,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           isCorrectlyAnswered: isQuestionCorrectlyAnswered,
           isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
         });
-        if (unseenAfterTargeted <= 5 && !getGroqQuotaGateStatus(false).allInCooldown) {
+        if (unseenAfterTargeted <= 7 && !getGroqQuotaGateStatus(false).allInCooldown) {
           if (prefetchRetryTimerRef.current !== null) {
             clearTimeout(prefetchRetryTimerRef.current);
           }
@@ -1911,8 +1922,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     prefetchStartedAtRef.current = 0;
     prefetchVariationSeedRef.current = 0;
     lastAttemptFailedWith429Ref.current = false;
-    recentShownRingRef.current = [];
-    lastAnsweredTurnByIdRef.current.clear();
+    if (prevKitIdForResetRef.current !== kit.id) {
+      prevKitIdForResetRef.current = kit.id;
+      recentShownRingRef.current = [];
+      lastAnsweredTurnByIdRef.current.clear();
+    }
     socraticAiCountRef.current = 0;
     lastSocraticAiAtRef.current = 0;
     prefetchRequestGenRef.current += 1;
@@ -2067,7 +2081,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         ? optionsOrForceLookahead
         : null;
     const isManualAction = Boolean(optsObj?.isManualAction);
-    const bypassSpacing = Boolean(optsObj?.bypassSpacing);
+    const forceImmediateSpacing = optionsOrForceLookahead === true;
+    const bypassSpacing = Boolean(optsObj?.bypassSpacing) || forceImmediateSpacing;
     const bypassBuffer = Boolean(optsObj?.bypassBuffer);
 
     // Semáforo single-flight seguro para 8,000 TPM:
@@ -2121,8 +2136,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
     });
     const isPoolCompletelyExhausted = unseenInPoolCount === 0;
-    // Si el estudiante está esperando con la cola en 0, pedir oleada rápida de 6 (~3s) y luego recargar bloques de 8 en segundo plano
-    const blockSize = isPoolCompletelyExhausted ? 6 : 8;
+    // Pedir siempre bloques completos de 8 preguntas (~2800 output tokens) para evitar volver a la pantalla de carga tras 1-2 ítems
+    const blockSize = 8;
     const sameDiffQuestions = compliantQuestions.filter(q => (q.difficulty || 'easy') === targetDiff);
     const dynamicCap = computeDynamicChunkCap(
       sameDiffQuestions,
@@ -2193,10 +2208,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     let runPromise: Promise<void> | null = null;
     runPromise = (async () => {
       try {
-        // Priorizar 100% el nivel activo si la cola está baja (<=3) o en modo dificultad fija;
-        // en modo Auto con colchón de 4-5, generar 80% nivel activo + 20% precalentamiento del siguiente nivel.
+        // Priorizar 100% el nivel activo cuando el colchón es <= 6 o en dificultad fija;
+        // en modo Auto con colchón > 6, generar 80% nivel activo + 20% precalentamiento del siguiente nivel.
         const activeRatio =
-          effectiveDifficultyMode !== 'auto' || unseenInPoolCount <= 3 || targetDiff === 'hard'
+          effectiveDifficultyMode !== 'auto' || unseenInPoolCount <= 6 || targetDiff === 'hard'
             ? 1
             : 0.8;
 
@@ -2349,27 +2364,138 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           });
         };
 
-        let fresh = prepareFreshCandidates(rawGenerated, blockSize);
+        const commitFreshQuestionsNow = (
+          freshBatch: Question[],
+          countAsAutoBlock: boolean
+        ): { nextQuestionsAll: Question[]; remainingAfterCommit: number } => {
+          const latestKit = kitRef.current;
+          const latestCompliant = compliantKitQuestionsRef.current;
+          lastAttemptFailedWith429Ref.current = false;
+          setQuotaCooldownUntilMs(0);
+          setIsDailyQuotaExhausted(false);
+          if (countAsAutoBlock && !isManualAction) {
+            autoBlocksGeneratedThisSessionRef.current += 1;
+          }
+          setPrefetchError(null);
+          const interleavedFresh = interleaveQuestionsBySectionAndChunk(
+            freshBatch,
+            (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
+            { randomizeBucketOrder: true }
+          );
+          const nextQuestionsAll = [...latestCompliant, ...interleavedFresh];
+          if (
+            prefetchController.signal.aborted ||
+            kitRef.current.id !== requestKitId ||
+            prefetchRequestGenRef.current !== requestGen
+          ) {
+            return { nextQuestionsAll: latestCompliant, remainingAfterCommit: unseenInPoolCount };
+          }
+          startTransition(() => {
+            onUpdateKit?.({
+              ...latestKit,
+              targetTopic: undefined,
+              questions: nextQuestionsAll,
+            });
+          });
 
-        // Rescate compacto automático (4 preguntas rápidas) antes de mostrar cartel de reintento manual al estudiante
+          // Hidratación directa 0ms si el usuario estaba esperando en `thea-placeholder-loading`
+          if (currentQuestionRef.current?.id === 'thea-placeholder-loading') {
+            const liveFilters = optsObj?.overrides?.typeFilters ?? typeFiltersRef.current;
+            const eligibleDirectPool = interleavedFresh.filter(
+              q =>
+                q.id !== lastQId.current &&
+                canExitLoadingPlaceholderWithQuestion(q, {
+                  isAnswered: isQuestionAnswered,
+                  isCorrectlyAnswered: isQuestionCorrectlyAnswered,
+                  isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
+                }) &&
+                isQuestionAllowedByFilters(q, liveFilters) &&
+                (effectiveSelectedSections.length === 0 ||
+                  effectiveSelectedSections.includes(getQuestionSectionIndex(q)))
+            );
+            const directCandidate =
+              eligibleDirectPool.find(q => (q.difficulty || 'easy') === targetDiff) ||
+              (effectiveDifficultyMode === 'auto' ? eligibleDirectPool[0] : undefined);
+            if (directCandidate) {
+              const sanitizedDirect = sanitizeQuestionStructure(directCandidate, nextQuestionsAll);
+              skipNextQuestionResetRef.current = true;
+              questionStartTimeRef.current = Date.now();
+              setCurrentQuestion(sanitizedDirect);
+              lastQId.current = sanitizedDirect.id;
+              seenQuestionIdsRef.current.add(sanitizedDirect.id);
+              recordQuestionShown(sanitizedDirect.id);
+              recentSignaturesRef.current = [
+                ...recentSignaturesRef.current.slice(-12),
+                {
+                  id: sanitizedDirect.id,
+                  topic: sanitizedDirect.topic || 'General',
+                  subtopic: deriveGranularSubtopic(sanitizedDirect, latestKit.title),
+                  stemTokens: extractQuestionStemTokens(sanitizedDirect, latestKit.title),
+                  allTokens: extractQuestionSemanticTokens(sanitizedDirect, latestKit.title),
+                  sourceChunkId: sanitizedDirect.sourceChunkId,
+                  sectionIndex: getQuestionSectionIndex(sanitizedDirect),
+                  pageOrSlide: sanitizedDirect.sourcePageOrSlide,
+                },
+              ];
+              resetQuestionAnswerState(sanitizedDirect);
+            }
+          }
+
+          const remainingAfterCommit = countEligibleUnseenQuestions({
+            questions: nextQuestionsAll,
+            targetDifficulty: targetDiff,
+            typeFilters: optsObj?.overrides?.typeFilters ?? typeFiltersRef.current,
+            selectedSectionIndices: effectiveSelectedSections,
+            getQuestionSectionIndex,
+            isAnswered: isQuestionAnswered,
+            isCorrectlyAnswered: isQuestionCorrectlyAnswered,
+            isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
+          });
+          return { nextQuestionsAll, remainingAfterCommit };
+        };
+
+        let fresh = prepareFreshCandidates(rawGenerated, blockSize);
+        let committedAny = false;
+        let lastRemaining = unseenInPoolCount;
+
+        // Si llegaron 1-3 preguntas y el estudiante está mirando la pantalla de carga, hidratar la 1ª de inmediato (0ms)
+        if (fresh.length > 0 && fresh.length < 4 && currentQuestionRef.current?.id === 'thea-placeholder-loading' && onUpdateKit) {
+          const earlyRes = commitFreshQuestionsNow(fresh, true);
+          committedAny = true;
+          lastRemaining = earlyRes.remainingAfterCommit;
+        }
+
+        // Completar lote automáticamente cuando llegaron < 4 preguntas (0, 1, 2 o 3) para no volver al loader tras 1-2 ítems
         if (
-          fresh.length === 0 &&
+          fresh.length < 4 &&
           !prefetchController.signal.aborted &&
           kitRef.current.id === requestKitId &&
           prefetchRequestGenRef.current === requestGen &&
           !getGroqQuotaGateStatus(false).allInCooldown
         ) {
           const rescuePool = groundingSectionChunks;
-          const rescueCount = 4;
+          const rescueCount = Math.max(4, 6 - fresh.length);
+          const rescueCoveredIds = new Set<string>(levelCoveredChunkIds);
+          for (const q of fresh) {
+            if (q.sourceChunkId) rescueCoveredIds.add(q.sourceChunkId);
+          }
+          const rescueSubtopics = [
+            ...existingSubtopics,
+            ...fresh.map(q => q.topic || deriveGranularSubtopic(q, kit.title)).filter(Boolean),
+          ].slice(-12);
+          const rescueStems = [
+            ...existingStems,
+            ...fresh.map(q => q.question).filter(Boolean),
+          ].slice(-10);
           const rescuePlan = rescuePool.length > 0
             ? buildPerQuestionChunkPlan(
                 rescuePool,
                 rescueCount,
-                levelCoveredChunkIds,
+                rescueCoveredIds,
                 Array<'easy' | 'medium' | 'hard'>(rescueCount).fill(targetDiff),
-                3400,
+                3800,
                 {
-                  existingQuestions: compliantQuestions,
+                  existingQuestions: [...compliantQuestions, ...fresh],
                   revisitRound: dynamicCap + 1,
                   variationSeed: prefetchVariationSeedRef.current + 1,
                 }
@@ -2383,8 +2509,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             targetDiff,
             rescuePool,
             sectionMeta,
-            existingSubtopics.slice(-10),
-            existingStems.slice(-10),
+            rescueSubtopics,
+            rescueStems,
             { title: kit.title, category: kit.category },
             rescuePlan,
             {
@@ -2392,87 +2518,47 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               revisitRound: dynamicCap + 1,
               allowedTypes: effectiveTypeFilters,
               enableSemanticAudit: false,
-              maxTokens: kitMathProfile.isMathSuggested ? 2200 : 1900,
+              maxTokens: kitMathProfile.isMathSuggested ? 2600 : 2300,
               signal: prefetchController.signal,
               levelPrecisionDirective: levelPrecisionHint,
             }
           ).catch(() => []);
           if (kitRef.current.id !== requestKitId || prefetchRequestGenRef.current !== requestGen) return;
-          fresh = prepareFreshCandidates(rescueRaw, rescueCount);
+          const rescueFresh = prepareFreshCandidates(rescueRaw, rescueCount);
+          if (rescueFresh.length > 0) {
+            if (committedAny && onUpdateKit) {
+              const res2 = commitFreshQuestionsNow(rescueFresh, false);
+              lastRemaining = res2.remainingAfterCommit;
+              fresh = [...fresh, ...rescueFresh];
+            } else {
+              fresh = [...fresh, ...rescueFresh];
+            }
+          }
         }
 
         if (fresh.length > 0 && onUpdateKit) {
-          const latestKit = kitRef.current;
-          const latestCompliant = compliantKitQuestionsRef.current;
-          lastAttemptFailedWith429Ref.current = false;
-          setQuotaCooldownUntilMs(0);
-          setIsDailyQuotaExhausted(false);
-          if (!isManualAction) {
-            autoBlocksGeneratedThisSessionRef.current += 1;
-          }
-          setPrefetchError(null);
-          const interleavedFresh = interleaveQuestionsBySectionAndChunk(
-            fresh,
-            (q) => q.sourceChunkId || q.sourcePageOrSlide || q.topic || 'general',
-            { randomizeBucketOrder: true }
-          );
-          const nextQuestionsAll = [...latestCompliant, ...interleavedFresh];
-          startTransition(() => {
-            onUpdateKit({
-              ...latestKit,
-              targetTopic: undefined,
-              questions: nextQuestionsAll,
-            });
-          });
-
-          // Hidratación directa 0ms si el usuario estaba esperando en `thea-placeholder-loading`
-          if (currentQuestionRef.current?.id === 'thea-placeholder-loading') {
-            const directCandidate =
-              interleavedFresh.find(
-                q =>
-                  q.id !== lastQId.current &&
-                  canExitLoadingPlaceholderWithQuestion(q, {
-                    isAnswered: isQuestionAnswered,
-                    isCorrectlyAnswered: isQuestionCorrectlyAnswered,
-                    isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
-                  }) &&
-                  isQuestionAllowedByFilters(q, effectiveTypeFilters)
-              ) || interleavedFresh[0];
-            if (directCandidate) {
-              const sanitizedDirect = sanitizeQuestionStructure(directCandidate, nextQuestionsAll);
-              skipNextQuestionResetRef.current = true;
-              setCurrentQuestion(sanitizedDirect);
-              lastQId.current = sanitizedDirect.id;
-              seenQuestionIdsRef.current.add(sanitizedDirect.id);
-              recordQuestionShown(sanitizedDirect.id);
-              resetQuestionAnswerState(sanitizedDirect);
-            }
+          if (!committedAny) {
+            const res = commitFreshQuestionsNow(fresh, true);
+            lastRemaining = res.remainingAfterCommit;
           }
 
-          // Verificar si tras este bloque el colchón sigue <= 7 para encadenar otro bloque suave
-          const remainingAfterCommit = countEligibleUnseenQuestions({
-            questions: nextQuestionsAll,
-            targetDifficulty: targetDiff,
-            typeFilters: effectiveTypeFilters,
-            selectedSectionIndices: effectiveSelectedSections,
-            getQuestionSectionIndex,
-            isAnswered: isQuestionAnswered,
-            isCorrectlyAnswered: isQuestionCorrectlyAnswered,
-            isSkipped: (id) => skippedQuestionIdsRef.current.has(id),
-          });
+          // Encadenar el siguiente bloque suave de inmediato si el colchón sigue <= 7
           if (
-            remainingAfterCommit <= 7 &&
+            lastRemaining <= 7 &&
             !getGroqQuotaGateStatus(false).allInCooldown &&
             prefetchRetryTimerRef.current === null
           ) {
             const capturedOverrides = optsObj?.overrides;
+            const chainDelayMs = lastRemaining <= 3 ? 450 : 1800;
+            const chainBypassSpacing = lastRemaining <= 3;
             prefetchRetryTimerRef.current = setTimeout(() => {
               prefetchRetryTimerRef.current = null;
               void checkAndPrefetchQuestionsRef.current(activeLevel, _activeIndex, {
                 isManualAction: false,
+                bypassSpacing: chainBypassSpacing,
                 overrides: capturedOverrides,
               });
-            }, 3200);
+            }, chainDelayMs);
           }
         } else {
           const postGate = getGroqQuotaGateStatus(false);
@@ -3010,6 +3096,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       const unmasteredAnywhere = compliantKit.filter(
         q =>
           q.id !== effectiveExcludeId &&
+          (!isFixedDifficulty || (q.difficulty || 'easy') === targetDiff) &&
+          (selectedSectionIndices.length === 0 || selectedSectionIndices.includes(getQuestionSectionIndex(q))) &&
           !skippedQuestionIdsRef.current.has(q.id) &&
           !isQuestionAnswered(q.id) &&
           !isQuestionCorrectlyAnswered(q.id) &&
@@ -3299,8 +3387,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     }
     const baseSource = compliantAll;
     const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
-    const pool = baseSource.filter(q => (q.difficulty || 'easy') === targetDiff);
-    const finalPool = pool.length > 0 ? pool : baseSource;
+    const isFixedInitDiff = difficultyMode !== 'auto';
+    const sectionFilteredBase =
+      selectedSectionIndices.length > 0
+        ? baseSource.filter(q => selectedSectionIndices.includes(getQuestionSectionIndex(q)))
+        : baseSource;
+    const pool = sectionFilteredBase.filter(q => (q.difficulty || 'easy') === targetDiff);
+    const finalPool = pool.length > 0 ? pool : (isFixedInitDiff ? [] : sectionFilteredBase);
     const activeCategories: (keyof SmartStudyTypeFilters)[] = (
       ['multipleChoice', 'shortAnswer', 'trueFalse', 'practical'] as (keyof SmartStudyTypeFilters)[]
     ).filter(cat => typeFilters[cat]);
@@ -3475,8 +3568,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         if (compliantHydratedPool.length === 0) return;
 
         const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
-        const pool = compliantHydratedPool.filter(q => (q.difficulty || 'easy') === targetDiff);
-        const finalPool = pool.length > 0 ? pool : (difficultyMode === 'auto' ? compliantHydratedPool : []);
+        const sectionHydratedPool =
+          selectedSectionIndices.length > 0
+            ? compliantHydratedPool.filter(q => selectedSectionIndices.includes(getQuestionSectionIndex(q)))
+            : compliantHydratedPool;
+        const pool = sectionHydratedPool.filter(q => (q.difficulty || 'easy') === targetDiff);
+        const finalPool = pool.length > 0 ? pool : (difficultyMode === 'auto' ? sectionHydratedPool : []);
         const excludePrevId = lastQId.current && lastQId.current !== 'thea-placeholder-loading' ? lastQId.current : undefined;
         const nonSamePool = excludePrevId ? finalPool.filter(q => q.id !== excludePrevId) : finalPool;
         const unans = nonSamePool.find(q =>
@@ -3526,12 +3623,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     }
   }, [currentQuestion?.id, currentQuestion?.type, kit.questions]);
 
-  const currentQuestionRef = useRef<Question>(currentQuestion);
   currentQuestionRef.current = currentQuestion;
 
   const currentQ: Question = useMemo(() => {
     return sanitizeQuestionStructure(currentQuestion, kit.questions);
   }, [currentQuestion]);
+  if (!lastQId.current && currentQ?.id) {
+    lastQId.current = currentQ.id;
+  }
 
   const isLoaderVisible = isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading';
   const isQuotaPaused = quotaCooldownUntilMs > Date.now() && quotaRemainingMs > 0;
@@ -3699,8 +3798,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       setCurrentQuestion(alt);
       resetQuestionAnswerState(alt);
     } else if (compliantAllowed.length > 0) {
+      const targetDiffForFilter = activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard';
+      const isFixedFilterDiff = difficultyMode !== 'auto';
       const candidate = compliantAllowed.find(
-        q => q.id !== currentQ.id && !isQuestionAnswered(q.id) && !skippedQuestionIdsRef.current.has(q.id)
+        q =>
+          q.id !== currentQ.id &&
+          (!isFixedFilterDiff || (q.difficulty || 'easy') === targetDiffForFilter) &&
+          (selectedSectionIndices.length === 0 || selectedSectionIndices.includes(getQuestionSectionIndex(q))) &&
+          !isQuestionAnswered(q.id) &&
+          !skippedQuestionIdsRef.current.has(q.id)
       );
       if (candidate) {
         const sanitized = sanitizeQuestionStructure(candidate, kit.questions);
@@ -4006,9 +4112,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     };
   }, [currentQ?.id, currentQ?.options, currentQ?.correctIndex, currentQ?.correctIndices, qType, kit?.id]);
 
-  // Guard against initial mount or placeholder/IDB hydration wiping restored question state
-  const isFirstMount = useRef(true);
-  const lastQId = useRef(currentQ?.id || '');
+  // Guard against initial mount or placeholder/IDB hydration wiping restored question state (refs hoisted above to prevent TDZ)
 
   useEffect(() => {
     if (!currentQ) return;
@@ -4236,6 +4340,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             ...(idbSession.currentQuestionId ? [idbSession.currentQuestionId] : []),
           ]);
         }
+        const idbAntiRepeat = hydrateAntiRepeatStateFromHistory(
+          idbSession.history,
+          (idbSession.currentIndex || 0) + (idbSession.isAnswered ? 1 : 0),
+          !idbSession.isAnswered ? (idbSession.currentQuestion?.id || idbSession.currentQuestionId) : undefined
+        );
+        recentShownRingRef.current = idbAntiRepeat.lastShownIds;
+        lastAnsweredTurnByIdRef.current = idbAntiRepeat.lastAnsweredTurnById;
 
         const rLevel = Math.max(1, idbSession.level || 1);
         const rActiveLevel = Math.min(3, Math.max(1, (idbSession as any).activePracticeLevel || rLevel)) as 1 | 2 | 3;
@@ -5421,6 +5532,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         isCategoryAllowed(q) &&
         !isQuestionAnswered(q.id) &&
         !skippedQuestionIdsRef.current.has(q.id) &&
+        (selectedSectionIndices.length === 0 || selectedSectionIndices.includes(getQuestionSectionIndex(q))) &&
         (q.difficulty || 'easy') === targetDiffForSkip
       );
       const alt = skipCandidates.find(q => !seenQuestionIdsRef.current.has(q.id)) || skipCandidates[0];
@@ -5698,6 +5810,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           isCategoryAllowed(q) &&
           !isQuestionAnswered(q.id) &&
           !skippedQuestionIdsRef.current.has(q.id) &&
+          (selectedSectionIndices.length === 0 || selectedSectionIndices.includes(getQuestionSectionIndex(q))) &&
           (q.difficulty || 'easy') === targetDiffForNext
       );
       const alt = altPool[0];
@@ -5756,6 +5869,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     answeredQuestionIdsRef.current.clear();
     completedSocraticIdsRef.current.clear();
+    lastAnsweredTurnByIdRef.current.clear();
+    recentShownRingRef.current = [];
+    scheduledErrorReviewsRef.current = [];
+    lastErrorReviewTriggerIndexRef.current = -999;
+    lastSocraticTriggerIndexRef.current = -999;
 
     const firstQ = resolveNextQuestion(1, 0, false, []);
     setCurrentQuestion(firstQ);
@@ -5845,6 +5963,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     answeredQuestionIdsRef.current.clear();
     completedSocraticIdsRef.current.clear();
+    lastAnsweredTurnByIdRef.current.clear();
+    recentShownRingRef.current = [];
+    scheduledErrorReviewsRef.current = [];
+    lastErrorReviewTriggerIndexRef.current = -999;
+    lastSocraticTriggerIndexRef.current = -999;
     setLevelUpBanner(`¡Nivel ${level} Completado con Éxito! Iniciando ${getLevelMeta(nextLevel).title}`);
 
     const nextQ = resolveNextQuestion(nextPracticeLvl, 0, false, []);

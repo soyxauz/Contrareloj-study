@@ -710,32 +710,17 @@ export function buildMathPromptDirective(
 
   const modeExtra =
     mode === 'exam'
-      ? '- En examen universitario, exige ejercicios con desarrollo verificable y respuestas en su forma simplificada exacta (fracción irreducible, raíz simplificada o decimal redondeado claramente indicado).'
+      ? 'Exige desarrollo verificable y forma simplificada exacta.'
       : mode === 'targeted'
-      ? '- Respeta el nivel elegido: Nivel 1 (cálculos directos de 1 paso), Nivel 2 (aplicación de 2 pasos o despeje con contexto), Nivel 3 (problemas combinados, casos límite o errores sutiles de signo/unidad/cadena).'
-      : '- Combina ejercicios prácticos de resolución con formatos interactivos (emparejar expresión ↔ resultado, ordenar pasos de resolución, completar un término clave con drag-drop fuera de `$...$`, V/F sobre una igualdad o propiedad calculada).';
+      ? 'Nivel 1: 1 paso; Nivel 2: 2 pasos/despeje; Nivel 3: casos combinados o trampas de signo/unidad.'
+      : 'Mezcla ejercicios resolubles con formatos activos (drag-drop con {0},{1} fuera de $...$).';
 
-  return `
-DIRECTIVA DE EJERCICIOS MATEMÁTICOS Y FORMATO LaTeX/KaTeX (${profile.intensity === 'pure-math' ? 'MATEMÁTICAS PURAS' : 'CIENCIAS CUANTITATIVAS'} · ${domainsLabel}):
-- PROPORCIÓN OBLIGATORIA DE EJERCICIOS PRÁCTICOS (~${pct}% DEL LOTE):
-  * Al menos el ${pct}% de las preguntas DEBEN ser **ejercicios prácticos resolubles** (cálculo numérico, despeje, simplificación, derivación, integración, conversión de unidades, balanceo o aplicación concreta de las fórmulas/métodos del documento), NO simples definiciones verbales de qué significa cada símbolo.
-  * Usa datos numéricos y coeficientes limpios que produzcan resultados exactos o redondeos inequívocos; puedes crear variantes numéricas frescas fieles a los métodos y fórmulas del material base.
-- VERIFICACIÓN INTERNA OBLIGATORIA:
-  * Antes de escribir las opciones, resuelve el problema paso a paso y regístralo brevemente en el campo \`"verificacion_calculo"\` del JSON. Comprueba signos, exponentes, unidades y sustituciones.
-- FORMATO LaTeX/KaTeX OBLIGATORIO EN TODO CAMPO:
-  * Envuelve toda fórmula, ecuación, fracción, raíz, potencia, integral, matriz, vector, letra griega o unidad compuesta en \`$...$\` (inline) o \`$$...$$\` (ecuación destacada).
-  * Escribe LaTeX estándar escapado una sola vez para JSON (\`"\\\\frac{1}{2}"\`, \`"\\\\partial z"\`, \`"\\\\delta(g\\\\circ F)"\`, \`"\\\\sqrt{16}"\`, \`"\\\\int_{0}^{2}"\`, \`"\\\\theta"\`, \`"\\\\pi"\`, \`"\\\\infty"\`); NO dupliques barras a cuádruple escape.
-  * Mantén CADA fórmula inline \`$...$\` en UNA sola línea, SIN saltos de línea ni espacios pegados tras \`$\` de apertura ni antes de \`$\` de cierre (correcto: \`"$\\\\delta(g\\\\circ F)$"\`; prohibido: \`"$\\n\\\\delta(g\\\\circ F)$"\`).
-  * Aplica formato KaTeX en: \`pregunta\`, TODAS las \`opciones\`/\`opciones_multiples\`, \`pares_emparejamiento\`, \`elementos_ordenados\`, \`banco_palabras\`, \`huecos_correctos\`, \`respuesta_modelo\` y \`retroalimentacion\`/\`explicacion\`.
-  * En \`drag-drop\`, coloca SIEMPRE los huecos \`{0}\`, \`{1}\` **FUERA** de \`$...$\` (CORRECTO: \`"Al derivar $f(x)=x^{3}$, el coeficiente principal es {0}."\`; PROHIBIDO: \`"$f'(x) = {0}$"\`).
-- DISTRACTORES SIN EQUIVALENCIAS DUPLICADAS:
-  * En \`multiple-choice\` y \`multi-select\`, queda TERMINANTEMENTE PROHIBIDO incluir dos opciones matemáticamente equivalentes (ej. \`$0.5$\` y \`"$\\\\frac{1}{2}$"\`, o \`$2x+4$\` y \`$4+2x$\`).
-  * Construye cada distractor a partir de un error típico real (error de signo, olvidar la regla de la cadena, sumar exponentes en lugar de multiplicarlos, olvidar el factor constante o equivocar la conversión de unidades).
-- EXPLICACIONES PASO A PASO (\`tres_vinetas\` / \`explicacion\`):
-  * Viñeta 1: Fórmula o teorema aplicable y sustitución de los datos dados (en KaTeX).
-  * Viñeta 2: Desarrollo algebraico/numérico paso a paso hasta llegar al resultado exacto (en KaTeX).
-  * Viñeta 3: Comprobación rápida o descripción del error típico que origina los distractores.
-${modeExtra}`;
+  return `\nMODO CUANTITATIVO (${profile.intensity === 'pure-math' ? 'MATH' : 'CUANT'} · ${domainsLabel}):
+- ~${pct}% del lote DEBE ser ejercicios prácticos resolubles (cálculo, despeje, derivada, integral o unidades), con datos limpios y resultado inequívoco.
+- Registra el desarrollo paso a paso en "verificacion_calculo" antes de redactar opciones (verifica signos, exponentes y unidades).
+- Formato KaTeX obligatorio (\`$...$\` inline en 1 sola línea sin espacios pegados tras \`$\`, \`$$...$$\` bloque, escape JSON único \`\\\\frac{1}{2}\`) en enunciado, opciones, pares, pasos, respuesta_modelo y explicación. Huecos \`{0}\`, \`{1}\` SIEMPRE fuera de \`$...$\`.
+- Cero opciones equivalentes duplicadas (ej. \`$0.5$\` y \`$\\\\frac{1}{2}$\`); usa errores típicos como distractores.
+- 3 viñetas KaTeX: (1) fórmula/sustitución, (2) desarrollo paso a paso, (3) comprobación o error típico. ${modeExtra}`;
 }
 
 // ── 5. Parser numérico/simbólico seguro (sin eval / Function) ────────────────

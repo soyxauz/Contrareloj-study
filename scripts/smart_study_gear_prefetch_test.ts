@@ -5,6 +5,7 @@ import {
   buildCompactAuditReferenceText,
   buildPerQuestionChunkPlan,
   fitMessagesToGroqTpmBudget,
+  generateAIPedagogicalQuestions,
   generateTargetedPedagogicalQuestions,
   normalizeRawAIQuestionItem,
   partitionDocumentIntoSections,
@@ -14,6 +15,7 @@ import {
   clearGroqKeyCooldown,
   GROQ_PRIMARY_MODEL,
 } from '../src/services/aiService';
+import * as aiService from '../src/services/aiService';
 import * as interleaving from '../src/engine/topicInterleaving';
 import { auditAndFilterGeneratedQuestions } from '../src/utils/questionValidator';
 
@@ -932,6 +934,279 @@ async function main() {
     assert.deepEqual(twoItemRes.nextQueue.map((q: Question) => q.id), ['q-err-2', 'q-err-1']);
     assert.equal(twoItemRes.stayInReinforcement, true);
     assert.equal(twoItemRes.deferredQuestion, null);
+  });
+
+  // 16. sliceChunkWindowCleanly preserves words/numbers, negations, and balanced LaTeX delimiters + intra-batch angle tags
+  await run('sliceChunkWindowCleanly preserves numbers, negations, and balanced math delimiters; buildPerQuestionChunkPlan tags intra-batch angles', () => {
+    const sliceFn = (aiService as any).sliceChunkWindowCleanly;
+    assert.equal(typeof sliceFn, 'function', 'sliceChunkWindowCleanly must be exported from aiService');
+
+    const richClinicalText =
+      'Introducción extensa sobre fisiopatología renal y equilibrio hidroelectrolítico en pacientes adultos hospitalizados. ' +
+      'La dosis máxima recomendada es 1500 mg cada 12 horas en insuficiencia renal leve. ' +
+      'En este contexto NO se debe administrar contraste yodado sin hidratación previa. ' +
+      'El cálculo de la brecha aniónica plasmática es $AG = [Na^+] - ([Cl^-] + [HCO_3^-])$ para diferenciar acidosis metabólica. ' +
+      'Finalmente, se monitoriza el potasio sérico y la diuresis horaria durante 48 horas continuas.';
+
+    // Target cutting right inside "1500 mg"
+    const idxNum = richClinicalText.indexOf('1500');
+    const winNum: string = sliceFn(richClinicalText, idxNum + 1, 180);
+    assert.ok(winNum.length <= 186, `Window exceeded winLen+6: ${winNum.length}`);
+    assert.ok(!/(?:^|\.\.\.)\s*500\s+mg/.test(winNum), `Must not slice "1500 mg" into "500 mg", got: ${winNum}`);
+
+    // Target cutting right after "NO "
+    const idxAfterNo = richClinicalText.indexOf('se debe administrar');
+    const winNeg: string = sliceFn(richClinicalText, idxAfterNo, 180);
+    assert.ok(winNeg.length <= 186, `Window exceeded winLen+6: ${winNeg.length}`);
+    if (winNeg.includes('se debe administrar contraste')) {
+      assert.ok(/\bNO\s+se debe administrar/i.test(winNeg), `Must not strip leading negation "NO", got: ${winNeg}`);
+    }
+
+    // Target cutting right inside "$AG = ...$"
+    const idxInsideMath = richClinicalText.indexOf('[Cl^-]');
+    const winMath: string = sliceFn(richClinicalText, idxInsideMath, 180);
+    assert.ok(winMath.length <= 186, `Window exceeded winLen+6: ${winMath.length}`);
+    const unescapedDollars = (winMath.match(/(?<!\\)\$/g) || []).length;
+    assert.equal(unescapedDollars % 2, 0, `Unbalanced "$" math delimiters in slice: ${winMath}`);
+
+    // Intra-batch distinct angle tags when 2 chunks share 6 slots
+    const twoChunks: DocumentChunk[] = [
+      { id: 'short-1', chunkIndex: 0, pageOrSlide: 1, heading: 'Tema A', text: 'Contenido académico suficientemente extenso sobre el mecanismo A y sus excepciones clínicas en fisiología.', tokenCount: 40 },
+      { id: 'short-2', chunkIndex: 1, pageOrSlide: 2, heading: 'Tema B', text: 'Contenido académico suficientemente extenso sobre el mecanismo B y su aplicación terapéutica práctica.', tokenCount: 40 },
+    ];
+    const plan = buildPerQuestionChunkPlan(twoChunks, 6, new Set(['short-1', 'short-2']), Array(6).fill('medium'), 3600, { revisitRound: 2 });
+    assert.ok(plan.promptDirective.includes('ÁNGULO INTRA-LOTE #2'), 'Must tag 2nd intra-batch slot on same chunk');
+    assert.ok(plan.promptDirective.includes('ÁNGULO INTRA-LOTE #3'), 'Must tag 3rd intra-batch slot on same chunk');
+  });
+
+  // 17. Tier-2 rescue drops intra-batch duplicates AND cross-format MC <-> V/F clones
+  await run('mergeFreshGeneratedQuestions Tier-2 drops intra-batch duplicates and cross-format MC/VF clones', () => {
+    const existing25: Question[] = [];
+    for (let i = 0; i < 25; i++) {
+      existing25.push({
+        id: `t2-ex-${i + 1}`,
+        type: 'multiple-choice',
+        difficulty: 'easy',
+        topic: `Tema único ${i + 1}`,
+        question: `¿Qué característica define específicamente al proceso biológico número ${i + 1}?`,
+        options: [`Propiedad exclusiva alfa-${i + 1}`, 'Alternativa distractor X', 'Alternativa distractor Y', 'Alternativa distractor Z'],
+        correctIndex: 0,
+        explanation: `Explicación del proceso ${i + 1}.`,
+        sourceChunkId: `chk-${(i % 10) + 1}`,
+      });
+    }
+
+    // Clone of existing25[0] switched to true-false format
+    const crossFormatClone: Question = {
+      id: 't2-vf-clone',
+      type: 'true-false',
+      difficulty: 'easy',
+      topic: 'Tema único 1',
+      question: 'El proceso biológico número 1 se define por la propiedad exclusiva alfa-1.',
+      options: ['Verdadero', 'Falso'],
+      correctIndex: 0,
+      explanation: 'Es verdadero según la definición.',
+      sourceChunkId: 'chk-1',
+    };
+    assert.equal(
+      interleaving.areQuestionsNearIdentical(existing25[0], crossFormatClone, 'Bioquímica'),
+      true,
+      'Cross-format MC->V/F clone sharing answer & stem must be detected as near-identical'
+    );
+
+    // Two identical new facts inside the same batch
+    const batchDupA: Question = {
+      id: 't2-new-a',
+      type: 'multiple-choice',
+      difficulty: 'easy',
+      topic: 'Fosforilación oxidativa',
+      question: '¿Qué enzima mitocondrial sintetiza ATP aprovechando el gradiente protónico transmembrana?',
+      options: ['ATP sintasa mitocondrial', 'Piruvato deshidrogenasa', 'Citocromo c reductasa', 'Aconitasa citosólica'],
+      correctIndex: 0,
+      explanation: 'La ATP sintasa acopla el flujo de protones.',
+      sourceChunkId: 'chk-2',
+    };
+    const batchDupB: Question = {
+      id: 't2-new-b',
+      type: 'multiple-choice',
+      difficulty: 'easy',
+      topic: 'Fosforilación oxidativa',
+      question: '¿Cuál es la enzima mitocondrial que produce ATP gracias al gradiente de protones transmembrana?',
+      options: ['ATP sintasa mitocondrial', 'Hexocinasa hepática', 'Aldolasa A', 'Fumarasa'],
+      correctIndex: 0,
+      explanation: 'La ATP sintasa genera ATP.',
+      sourceChunkId: 'chk-2',
+    };
+
+    const merged = planner.mergeFreshGeneratedQuestions(
+      [crossFormatClone, batchDupA, batchDupB],
+      existing25,
+      { kitTitle: 'Bioquímica', targetDifficulty: 'easy', desiredBatchSize: 4 }
+    );
+    assert.equal(
+      merged.some(q => q.id === 't2-vf-clone'),
+      false,
+      'Tier-2 rescue must drop cross-format MC->V/F clone'
+    );
+    const survivedBatchDups = merged.filter(q => q.id === 't2-new-a' || q.id === 't2-new-b');
+    assert.equal(
+      survivedBatchDups.length,
+      1,
+      `Tier-2 rescue must drop intra-batch duplicate and keep only 1 of 2, got ${survivedBatchDups.length}`
+    );
+  });
+
+  // 18. hydrateAntiRepeatStateFromHistory blocks recent failed review after reload while allowing older ones
+  await run('hydrateAntiRepeatStateFromHistory preserves anti-repeat gap across reload', () => {
+    const hydrateFn = (planner as any).hydrateAntiRepeatStateFromHistory;
+    assert.equal(typeof hydrateFn, 'function', 'hydrateAntiRepeatStateFromHistory must be exported from smartStudyPlanner');
+
+    const historyNewestFirst = [
+      { questionId: 'q-fail-recent' }, // turn 41 (1 turn ago)
+      { questionId: 'q-ok-40' },       // turn 40
+      { questionId: 'q-ok-39' },       // turn 39
+      { questionId: 'q-ok-38' },       // turn 38
+      { questionId: 'q-ok-37' },       // turn 37
+      { questionId: 'q-ok-36' },       // turn 36
+      { questionId: 'q-ok-35' },       // turn 35
+      { questionId: 'q-fail-old' },    // turn 34 (8 turns ago)
+      { questionId: 'q-ok-33' },       // turn 33
+    ];
+
+    const hydrated = hydrateFn(historyNewestFirst, 42, 'q-current');
+    assert.ok(hydrated.lastShownIds.includes('q-current'), 'Current question must be in ring');
+    assert.ok(hydrated.lastShownIds.includes('q-fail-recent'), 'Recent failed question must be in ring');
+    assert.ok(hydrated.lastShownIds.length <= 8, 'Ring must stay capped at <= 8 IDs');
+
+    assert.equal(
+      planner.canServeFailedReviewNow('q-fail-recent', {
+        currentTurn: 42,
+        lastShownIds: hydrated.lastShownIds,
+        lastAnsweredTurnById: hydrated.lastAnsweredTurnById,
+        minTurnGap: 5,
+      }),
+      false,
+      'Failed question answered 1 turn ago must stay blocked after reload'
+    );
+    assert.equal(
+      planner.canServeFailedReviewNow('q-fail-old', {
+        currentTurn: 42,
+        lastShownIds: hydrated.lastShownIds.slice(-6),
+        lastAnsweredTurnById: hydrated.lastAnsweredTurnById,
+        minTurnGap: 5,
+      }),
+      true,
+      'Failed question answered 8 turns ago must be eligible after reload'
+    );
+  });
+
+  // 19. No 1200-token crush on 8-question math/clinical batches in generateAIPedagogicalQuestions + fitMessagesToGroqTpmBudget
+  await run('generateAIPedagogicalQuestions and fitMessagesToGroqTpmBudget preserve >= 2400 output tokens under Groq 8K TPM', async () => {
+    const bigSys = 'Eres un evaluador académico estricto con reglas detalladas. '.repeat(155); // ~9000 chars
+    const bigUser = 'Fisiopatología renal, ácido-base y fórmulas $AG = [Na^+] - ([Cl^-] + [HCO_3^-])$. '.repeat(115); // ~9000 chars
+    const fitted = fitMessagesToGroqTpmBudget(
+      [
+        { role: 'system', content: bigSys },
+        { role: 'user', content: bigUser },
+      ],
+      GROQ_PRIMARY_MODEL,
+      2600
+    );
+    const totalFittedChars = fitted.messages.reduce((s, m) => s + m.content.length, 0);
+    const estIn = Math.ceil(totalFittedChars / 3.0);
+    assert.ok(
+      estIn + (fitted.maxTokens ?? 0) <= 7400,
+      `Expected fitted request <= 7400 TPM, got ${estIn + (fitted.maxTokens ?? 0)}`
+    );
+    assert.ok(
+      (fitted.maxTokens ?? 0) >= 2200,
+      `Expected fitMessagesToGroqTpmBudget to keep maxTokens >= 2200 by trimming user prompt, got ${fitted.maxTokens}`
+    );
+
+    const memStore = new Map<string, string>();
+    const prevLS = (globalThis as any).localStorage;
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => memStore.get(k) ?? null,
+      setItem: (k: string, v: string) => { memStore.set(k, String(v)); },
+      removeItem: (k: string) => { memStore.delete(k); },
+      clear: () => { memStore.clear(); },
+    };
+    const prevFetch = globalThis.fetch;
+    const seenWire: Array<{ estInTok: number; maxTokens: number; sysLen: number; usrLen: number }> = [];
+    clearGroqKeyCooldown();
+    saveAISettings({
+      enabled: true,
+      provider: 'openai-compatible',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk_test_wire_budget_1234567890abcdef',
+      model: GROQ_PRIMARY_MODEL,
+      timeoutMs: 30000,
+    });
+
+    const mathChunks: DocumentChunk[] = Array.from({ length: 8 }, (_, i) => ({
+      id: `mchk-${i + 1}`,
+      chunkIndex: i,
+      pageOrSlide: i + 1,
+      heading: `Fisiopatología Renal y Equilibrio Ácido-Base ${i + 1}`,
+      text: `El cálculo de la brecha aniónica plasmática $AG = [Na^+] - ([Cl^-] + [HCO_3^-])$ permite clasificar las acidosis metabólicas normoclorémicas e hiperclorémicas en pacientes críticos. `.repeat(4),
+      tokenCount: 180,
+    }));
+
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body || '{}'));
+      const msgs = Array.isArray(b.messages) ? b.messages : [];
+      const sysLen = String(msgs[0]?.content || '').length;
+      const usrLen = String(msgs[1]?.content || '').length;
+      seenWire.push({
+        sysLen,
+        usrLen,
+        estInTok: Math.ceil((sysLen + usrLen) / 3.0),
+        maxTokens: Number(b.max_tokens || 0),
+      });
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify({ preguntas: [] }) }, finish_reason: 'stop' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const plan = buildPerQuestionChunkPlan(
+        mathChunks,
+        8,
+        new Set(['mchk-1', 'mchk-2', 'mchk-3', 'mchk-4']),
+        Array(8).fill('easy'),
+        4800,
+        { revisitRound: 2, variationSeed: 1 }
+      );
+      await generateAIPedagogicalQuestions(
+        plan.compactSourceText,
+        8,
+        'easy',
+        mathChunks,
+        undefined,
+        Array.from({ length: 20 }, (_, i) => `Subtema largo previo ${i}`),
+        Array.from({ length: 12 }, (_, i) => `Enunciado previo bastante extenso de prueba número ${i}`),
+        { title: 'Fisiopatología Renal y Equilibrio Ácido-Base', category: 'Medicina Interna' },
+        plan,
+        { maxTokens: 3200 }
+      ).catch(() => {});
+
+      assert.ok(seenWire.length >= 1, 'Expected at least 1 outbound wire call');
+      for (const w of seenWire) {
+        assert.ok(
+          w.estInTok + w.maxTokens <= 7400,
+          `Wire call exceeded 7400 TPM: estIn=${w.estInTok} + maxTokens=${w.maxTokens} = ${w.estInTok + w.maxTokens} (sysLen=${w.sysLen}, usrLen=${w.usrLen})`
+        );
+        assert.ok(
+          w.maxTokens >= 2400,
+          `Wire max_tokens was crushed to ${w.maxTokens} (< 2400)! (sysLen=${w.sysLen}, usrLen=${w.usrLen}, estIn=${w.estInTok})`
+        );
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevLS === undefined) delete (globalThis as any).localStorage;
+      else (globalThis as any).localStorage = prevLS;
+    }
   });
 
   const failed = results.filter(r => !r.pass);

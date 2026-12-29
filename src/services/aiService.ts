@@ -38,6 +38,7 @@ import {
   hasBlankPlaceholderOutsideMath,
   splitTemplateByBlanksOutsideMath,
   fillTemplateBlanksOutsideMath,
+  splitTextAndMathSegments,
 } from '../utils/mathDomainDetector';
 import {
   computePodcastLengthPlan,
@@ -2472,7 +2473,7 @@ export function getCachedGroqOutputCap(cleanBase: string, model: string, apiKey:
   if (!cleanBase.includes('api.groq.com') || !model) return null;
   const cacheKey = getGroqModelCapKey(cleanBase, model, apiKey);
   const memVal = groqOutputCapMemory.get(cacheKey);
-  if (typeof memVal === 'number' && memVal > 0) return memVal;
+  if (typeof memVal === 'number' && memVal >= 1800) return memVal;
 
   try {
     if (typeof sessionStorage !== 'undefined') {
@@ -2480,7 +2481,7 @@ export function getCachedGroqOutputCap(cleanBase: string, model: string, apiKey:
       if (raw) {
         const parsed = JSON.parse(raw) as Record<string, unknown>;
         const stored = Number(parsed?.[cacheKey]);
-        if (Number.isFinite(stored) && stored > 0) {
+        if (Number.isFinite(stored) && stored >= 1800) {
           groqOutputCapMemory.set(cacheKey, stored);
           return stored;
         }
@@ -2492,10 +2493,10 @@ export function getCachedGroqOutputCap(cleanBase: string, model: string, apiKey:
   return null;
 }
 
-/** Almacena el tope seguro de max_tokens para un modelo Groq sin sobreescribir límites más bajos ya aprendidos. */
+/** Almacena el tope seguro de max_tokens para un modelo Groq sin persistir saldos transitorios < 1800 que truncarían lotes. */
 function rememberGroqOutputCap(cleanBase: string, model: string, apiKey: string, capTokens: number): void {
-  if (!cleanBase.includes('api.groq.com') || !model || !Number.isFinite(capTokens) || capTokens <= 0) return;
-  const normalizedCap = Math.max(256, Math.floor(capTokens));
+  if (!cleanBase.includes('api.groq.com') || !model || !Number.isFinite(capTokens) || capTokens < 1800) return;
+  const normalizedCap = Math.floor(capTokens);
   const cacheKey = getGroqModelCapKey(cleanBase, model, apiKey);
   const existing = getCachedGroqOutputCap(cleanBase, model, apiKey);
   const nextCap = existing !== null ? Math.min(existing, normalizedCap) : normalizedCap;
@@ -2686,13 +2687,24 @@ export function fitMessagesToGroqTpmBudget(
   const initialInputTokens = estimateInputTokens(fittedMessages);
 
   if (initialInputTokens + boundedMaxTokens > SAFE_TOTAL_TPM) {
-    const allowedInputTokens = Math.max(1800, SAFE_TOTAL_TPM - boundedMaxTokens);
-    const maxUserChars = Math.floor(allowedInputTokens * 2.8);
+    const minDesiredOutput = typeof maxTokens === 'number'
+      ? (maxTokens >= 2400 ? 2400 : Math.min(maxTokens, 1200))
+      : 2000;
+    const reserveForOutput = Math.max(minDesiredOutput, boundedMaxTokens);
+    const nonUserChars = fittedMessages
+      .filter(m => m.role !== 'user')
+      .reduce((sum, m) => sum + (m.content?.length || 0), 0);
+    const targetInputTokens = Math.max(1500, SAFE_TOTAL_TPM - reserveForOutput);
+    const maxUserChars = Math.max(1200, Math.floor(targetInputTokens * 3.0) - nonUserChars - 120);
     fittedMessages = compactMessagesForTokenCap(fittedMessages, maxUserChars);
 
     const newInputTokens = estimateInputTokens(fittedMessages);
     if (newInputTokens + boundedMaxTokens > SAFE_TOTAL_TPM) {
-      boundedMaxTokens = Math.max(1200, SAFE_TOTAL_TPM - newInputTokens);
+      if (typeof maxTokens === 'number' && maxTokens < 1200) {
+        boundedMaxTokens = Math.min(maxTokens, Math.max(256, SAFE_TOTAL_TPM - newInputTokens));
+      } else {
+        boundedMaxTokens = Math.max(1200, SAFE_TOTAL_TPM - newInputTokens);
+      }
     }
   }
 
@@ -4673,6 +4685,156 @@ export function computeSpreadSectionOrder(count: number): number[] {
  * Construye una asignación 1-a-1 de fragmentos distintos y dificultades balanceadas
  * para un lote de preguntas, manteniendo el texto compacto para proteger cuota TPM.
  */
+/**
+ * Recorta una ventana limpia de un fragmento respetando límites de oración/palabra,
+ * números completos (no parte "1500 mg" en "500 mg"), negaciones previas ("NO", "sin", "excepto")
+ * y delimitadores matemáticos balanceados (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`).
+ */
+export function sliceChunkWindowCleanly(
+  body: string,
+  targetStart: number,
+  winLen: number
+): string {
+  const source = String(body || '');
+  const safeWinLen = Math.max(40, Math.floor(winLen));
+  if (source.length <= safeWinLen) return source;
+
+  const mathSpans = splitTextAndMathSegments(source)
+    .filter(seg => seg.type === 'math')
+    .map(seg => ({ start: seg.start, end: seg.end }));
+
+  const findEnclosingMath = (pos: number) =>
+    mathSpans.find(sp => pos > sp.start && pos < sp.end) || null;
+  const isInsideMath = (pos: number): boolean => findEnclosingMath(pos) !== null;
+
+  const rawStart = Math.max(0, Math.min(source.length - safeWinLen, Math.floor(targetStart)));
+  let start = rawStart;
+
+  if (start > 0) {
+    const searchLo = Math.max(0, rawStart - 160);
+    const searchHi = Math.min(Math.max(0, source.length - 80), rawStart + 120);
+    const region = source.slice(searchLo, searchHi);
+    const boundaryRe = /[.!?;\n]\s+/g;
+    let bestBoundary: number | null = null;
+    let bestDist = Infinity;
+    let match: RegExpExecArray | null;
+    while ((match = boundaryRe.exec(region)) !== null) {
+      const bEnd = searchLo + match.index + match[0].length;
+      if (isInsideMath(bEnd)) continue;
+      if (bEnd >= source.length) continue;
+      const dist = Math.abs(bEnd - rawStart);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestBoundary = bEnd;
+      }
+    }
+
+    if (bestBoundary !== null) {
+      start = bestBoundary;
+    } else {
+      const mathStart = findEnclosingMath(start);
+      if (mathStart) {
+        start = mathStart.start;
+      }
+      // Retroceder hasta límite de espacio para no cortar palabras ni números ("1500" -> "500")
+      while (start > 0 && !/\s/.test(source[start - 1])) {
+        start--;
+      }
+    }
+
+    // Guardia de negación: nunca dejar fuera una negación inmediatamente anterior al inicio de la ventana
+    const negPrefixWindow = source.slice(Math.max(0, start - 26), start);
+    const negMatch = negPrefixWindow.match(
+      /\b(?:no|nunca|jam[aá]s|sin|excepto|salvo|ni|tampoco|carece\s+de|ausencia\s+de)\s+$/i
+    );
+    if (negMatch && negMatch.index !== undefined) {
+      start = Math.max(0, Math.max(0, start - 26) + negMatch.index);
+      while (start > 0 && !/\s/.test(source[start - 1])) {
+        start--;
+      }
+    }
+
+    while (start < source.length && /\s/.test(source[start])) {
+      start++;
+    }
+  }
+
+  const leadEllipsis = start > 0 ? '...' : '';
+  const maxInnerLen = Math.max(60, safeWinLen - leadEllipsis.length - 3);
+  let end = Math.min(source.length, start + maxInnerLen);
+
+  if (end < source.length) {
+    const mathEnd = findEnclosingMath(end);
+    if (mathEnd) {
+      if (mathEnd.end - start <= safeWinLen) {
+        end = mathEnd.end;
+      } else if (mathEnd.start > start + 24) {
+        end = mathEnd.start;
+      } else {
+        end = mathEnd.start;
+      }
+    }
+
+    const snapFloor = start + Math.floor(maxInnerLen * 0.65);
+    const endSearchLo = Math.max(snapFloor, end - 110);
+    if (endSearchLo < end) {
+      const endRegion = source.slice(endSearchLo, end);
+      let snappedSent: number | null = null;
+      const sentEndRe = /[.!?;\n]/g;
+      let em: RegExpExecArray | null;
+      while ((em = sentEndRe.exec(endRegion)) !== null) {
+        const candidate = endSearchLo + em.index + 1;
+        if (!isInsideMath(candidate) && candidate >= snapFloor) {
+          snappedSent = candidate;
+        }
+      }
+      if (snappedSent !== null) {
+        end = snappedSent;
+      }
+    }
+
+    if (end < source.length && !/\s/.test(source[end]) && end > start + 60) {
+      const prevSpace = source.lastIndexOf(' ', end);
+      if (prevSpace > start + 40 && !isInsideMath(prevSpace)) {
+        end = prevSpace;
+      }
+    }
+  }
+
+  let inner = source.slice(start, end).trim();
+
+  // Garantía dura final: nunca dejar un delimitador '$' sin pareja en la ventana recortada
+  const countUnescapedDollars = (s: string) => (s.match(/(?<!\\)\$/g) || []).length;
+  if (countUnescapedDollars(inner) % 2 !== 0) {
+    const lastDollar = inner.search(/(?<!\\)\$(?!.*(?<!\\)\$)/);
+    if (lastDollar > 20) {
+      inner = inner.slice(0, lastDollar).trim();
+    } else if (lastDollar >= 0) {
+      inner = inner.replace(/(?<!\\)\$/, '').trim();
+    }
+  }
+
+  const trailEllipsis = end < source.length ? '...' : '';
+  const maxAllowed = safeWinLen + 6;
+  if (leadEllipsis.length + inner.length + trailEllipsis.length > maxAllowed) {
+    const budget = Math.max(20, maxAllowed - leadEllipsis.length - trailEllipsis.length);
+    inner = inner.slice(0, budget);
+    const sp = inner.lastIndexOf(' ');
+    if (sp > Math.floor(budget * 0.6)) {
+      inner = inner.slice(0, sp);
+    }
+    inner = inner.trim();
+    if (countUnescapedDollars(inner) % 2 !== 0) {
+      const lastDollar = inner.search(/(?<!\\)\$(?!.*(?<!\\)\$)/);
+      if (lastDollar >= 0) {
+        inner = inner.slice(0, lastDollar).trim();
+      }
+    }
+  }
+
+  return `${leadEllipsis}${inner}${trailEllipsis}`;
+}
+
 export function buildPerQuestionChunkPlan(
   sectionChunks: DocumentChunk[],
   desiredCount: number,
@@ -4822,18 +4984,18 @@ export function buildPerQuestionChunkPlan(
         const headLen = Math.floor(perChunkBudget * 0.65);
         const tailLen = Math.max(0, perChunkBudget - headLen - 7);
         body = tailLen > 70
-          ? `${body.slice(0, headLen)}\n...\n${body.slice(-tailLen)}`
-          : `${body.slice(0, perChunkBudget - 3)}...`;
+          ? `${sliceChunkWindowCleanly(body, 0, headLen)}\n...\n${sliceChunkWindowCleanly(body, Math.max(0, body.length - tailLen), tailLen)}`
+          : sliceChunkWindowCleanly(body, 0, Math.max(120, perChunkBudget - 3));
       } else if (priorRotation === 1) {
         const winLen = Math.max(120, perChunkBudget - 6);
         const start = Math.max(0, Math.floor((body.length - winLen) * 0.5));
-        body = `...${body.slice(start, start + winLen)}...`;
+        body = sliceChunkWindowCleanly(body, start, winLen);
       } else {
         const winLen = Math.max(120, perChunkBudget - 6);
         const maxStart = Math.max(0, body.length - winLen);
         const ratio = (priorRotation * 0.37) % 0.85;
         const start = Math.max(0, Math.min(maxStart, Math.floor(maxStart * ratio)));
-        body = `...${body.slice(start, start + winLen)}...`;
+        body = sliceChunkWindowCleanly(body, start, winLen);
       }
     }
     const headingLabel = (c.heading || 'Contenido Académico').replace(/[\r\n]+/g, ' ').slice(0, 70);
@@ -4864,7 +5026,10 @@ export function buildPerQuestionChunkPlan(
     return label.slice(0, 48);
   };
 
+  const occurrenceByChunk = new Map<string, number>();
   const slotLines = slots.map((s, idx) => {
+    const occ = (occurrenceByChunk.get(s.chunk.id) || 0) + 1;
+    occurrenceByChunk.set(s.chunk.id, occ);
     const headingLabel = (s.chunk.heading || 'Contenido').replace(/[\r\n]+/g, ' ').slice(0, 50);
     const priorForChunk = priorByChunk.get(s.chunk.id) || [];
     const fingerprints = priorForChunk
@@ -4874,6 +5039,13 @@ export function buildPerQuestionChunkPlan(
     const memNote = fingerprints.length > 0
       ? ` | YA EVALUADO EN ESTE BLOQUE (NO REPETIR): [${fingerprints.join(' ; ')}]`
       : '';
+
+    const intraBatchAngleNote =
+      occ === 2
+        ? ' | ÁNGULO INTRA-LOTE #2 (DISTINTO A LA OTRA PREGUNTA DE ESTE BLOQUE): evalúa mecanismo causal, aplicación o relación distinta'
+        : occ >= 3
+        ? ` | ÁNGULO INTRA-LOTE #${occ} (PROHIBIDO REPETIR MISMO HECHO): evalúa excepción, comparación o caso práctico distinto`
+        : '';
 
     let pairingNote = '';
     const isShortRevisited = (s.chunk.text?.length || 0) < 480 && priorForChunk.length >= 1;
@@ -4889,7 +5061,7 @@ export function buildPerQuestionChunkPlan(
       }
     }
 
-    return `  * P#${s.slotNumber} -> [${s.chunk.id}] ("${headingLabel}") | "chunk_id_origen": "${s.chunk.id}" | "dificultad": "${s.difficulty}"${memNote}${pairingNote}`;
+    return `  * P#${s.slotNumber} -> [${s.chunk.id}] ("${headingLabel}") | "chunk_id_origen": "${s.chunk.id}" | "dificultad": "${s.difficulty}"${memNote}${intraBatchAngleNote}${pairingNote}`;
   });
 
   const promptDirective = `\n- ASIGNACIÓN 1-A-1 POR PREGUNTA (OBLIGATORIA):
@@ -7248,10 +7420,10 @@ export async function generateAIPedagogicalQuestions(
   }
 
   const difficultyDirectives: Record<'easy' | 'medium' | 'hard' | 'mixed', string> = {
-    easy: 'NIVEL DE EXIGENCIA FÁCIL: Evalúa núcleos conceptuales fundamentales, definiciones operativas esenciales y principios rectores del texto. Preguntas de comprensión conceptual directa, con 4 opciones pertinentes donde los 3 distractores sean conceptos afines del mismo texto.',
-    medium: 'NIVEL DE EXIGENCIA MEDIO / INTERMEDIO: Evalúa aplicación práctica, relaciones causa-efecto, supuestos de hecho concretos o deducción de consecuencias lógicas a partir del texto. Obligatorio formular contexto o escenario previo.',
-    hard: 'NIVEL DE EXIGENCIA DIFÍCIL / AVANZADO: Evalúa casos de alta complejidad, viñetas de casos clínicos si es medicina, conflictos jurídicos o doctrinarios si es derecho, o resolución de fallas/mecanismos si es ciencias o ingeniería. Distractores sutiles y técnicamente plausibles.',
-    mixed: 'NIVEL MIXTO CALIBRADO (COBERTURA INTEGRAL EN LOS 3 NIVELES): Dentro de esta misma sección debes generar una mezcla equilibrada de preguntas "easy" (definiciones, valores, fundamentos directos), "medium" (mecanismos, relaciones causa-efecto, aplicación práctica) y "hard" (casos complejos, diagnóstico diferencial, discriminación fina de excepciones o cifras), declarando "dificultad": "easy" | "medium" | "hard" en cada objeto pregunta.',
+    easy: 'FÁCIL: fundamentos, definiciones operativas y principios clave con 3 distractores afines.',
+    medium: 'MEDIO: aplicación práctica, causa-efecto o deducción con contexto breve previo.',
+    hard: 'DIFÍCIL: casos complejos, diagnóstico diferencial o excepciones finas con distractores sutiles.',
+    mixed: 'MIXTO: mezcla equilibrada de easy, medium y hard declarando "dificultad" en cada pregunta.',
   };
 
   const langDetection = detectDocumentLanguage(rawText);
@@ -7263,24 +7435,24 @@ export async function generateAIPedagogicalQuestions(
   const allowPractical = !allowed || allowed.practical !== false;
   const allowSA = Boolean(allowed?.shortAnswer); // Por defecto false salvo activación explícita
 
-  const formatSpecs: string[] = [];
+  const allowedTypeBlock: string[] = [];
   if (allowMC) {
-    formatSpecs.push('   - "multiple-choice": 4 opciones A-D paralelas (~45% del lote; ~80% comprensión/deducción y ~20% falsa/EXCEPTO).');
+    allowedTypeBlock.push('- "multiple-choice" (~45%, ~20% falsa/EXCEPTO): añade SOLO "opciones":{"A":"...","B":"...","C":"...","D":"..."} y "respuesta_correcta":"A"|"B"|"C"|"D".');
   }
   if (allowTF) {
-    formatSpecs.push('   - "true-false": afirmación declarativa directa ("opciones": {"A":"Verdadero","B":"Falso"}, "respuesta_correcta":"A"|"B").');
+    allowedTypeBlock.push('- "true-false": afirmación declarativa fiel o alteración deliberada (~50/50); añade SOLO "opciones":{"A":"Verdadero","B":"Falso"} y "respuesta_correcta":"A"|"B".');
   }
   if (allowPractical) {
-    formatSpecs.push('   - "matching": 3-4 pares {"termino": "1-4 palabras", "definicion": "frase 5-20 palabras"}.');
-    formatSpecs.push('   - "ordering": 3-5 pasos cronológicos/causales en "elementos_ordenados" (orden real inicio->fin, sin números) + "pista_orden".');
-    formatSpecs.push('   - "drag-drop": "oracion_plantilla" con {0}, {1} separados por texto real, "huecos_correctos" y "banco_palabras" con distractores.');
-    formatSpecs.push('   - "multi-select": "opciones_multiples" (4-5 afirmaciones) e "indices_correctos" (2 correctas).');
+    allowedTypeBlock.push('- "matching": añade SOLO "pares_emparejamiento":[{"termino":"1-4 palabras","definicion":"5-20 palabras"}] (3-4 pares).');
+    allowedTypeBlock.push('- "ordering": añade SOLO "elementos_ordenados":["...","...","..."] (3-5 pasos sin números) y "pista_orden":"...".');
+    allowedTypeBlock.push('- "drag-drop": añade SOLO "oracion_plantilla" (con {0},{1} fuera de $...$), "huecos_correctos":["..."] y "banco_palabras":["..."].');
+    allowedTypeBlock.push('- "multi-select": añade SOLO "opciones_multiples":["..."] (4-5 afirmaciones) e "indices_correctos":[0,2].');
   }
   if (allowSA) {
-    formatSpecs.push('   - "short-answer": respuesta abierta breve con "respuesta_modelo" (1-3 frases) y "puntos_clave" (2-4 conceptos).');
+    allowedTypeBlock.push('- "short-answer": añade SOLO "respuesta_modelo":"1-3 frases" y "puntos_clave":["..."] (2-4 conceptos).');
   }
-  if (formatSpecs.length === 0) {
-    formatSpecs.push('   - "multiple-choice": 4 opciones A-D completas y equilibradas.');
+  if (allowedTypeBlock.length === 0) {
+    allowedTypeBlock.push('- "multiple-choice": añade SOLO "opciones":{"A":"...","B":"...","C":"...","D":"..."} y "respuesta_correcta":"A"|"B"|"C"|"D".');
   }
 
   const allowedList: string[] = [];
@@ -7289,23 +7461,6 @@ export async function generateAIPedagogicalQuestions(
   if (allowPractical) allowedList.push('"matching"', '"ordering"', '"drag-drop"', '"multi-select"');
   if (allowSA) allowedList.push('"short-answer"');
   const activeTypeNames = allowedList.length > 0 ? allowedList.join(' | ').replace(/"/g, '') : 'multiple-choice';
-
-  const typeFieldSchemas: string[] = [];
-  if (allowMC) {
-    typeFieldSchemas.push('   - Si tipo="multiple-choice": añade SOLO "opciones": {"A":"...","B":"...","C":"...","D":"..."} y "respuesta_correcta": "A"|"B"|"C"|"D".');
-  }
-  if (allowTF) {
-    typeFieldSchemas.push('   - Si tipo="true-false": añade SOLO "opciones": {"A":"Verdadero","B":"Falso"} y "respuesta_correcta": "A"|"B".');
-  }
-  if (allowPractical) {
-    typeFieldSchemas.push('   - Si tipo="multi-select": añade SOLO "opciones_multiples": ["...","...","...","..."] e "indices_correctos": [0, 2].');
-    typeFieldSchemas.push('   - Si tipo="matching": añade SOLO "pares_emparejamiento": [{"termino":"...","definicion":"..."}].');
-    typeFieldSchemas.push('   - Si tipo="drag-drop": añade SOLO "oracion_plantilla" (con {0} y {1}), "huecos_correctos": ["...","..."] y "banco_palabras": ["..."].');
-    typeFieldSchemas.push('   - Si tipo="ordering": añade SOLO "elementos_ordenados": ["...","...","..."] y "pista_orden": "...".');
-  }
-  if (allowSA) {
-    typeFieldSchemas.push('   - Si tipo="short-answer": añade SOLO "respuesta_modelo": "..." y "puntos_clave": ["...","..."].');
-  }
 
   const hasSlotPlan = Boolean(slotPlan && slotPlan.slots.length > 0 && slotPlan.compactSourceText.trim().length > 0);
   const effectiveCount = hasSlotPlan ? slotPlan!.slots.length : count;
@@ -7339,57 +7494,28 @@ export async function generateAIPedagogicalQuestions(
     sampleText: sourceRepresentation,
   });
   const mathDirective = buildMathPromptDirective(mathProfile, 'smart-study');
+  if (mathProfile.isMathSuggested && sourceRepresentation.length > 4000) {
+    sourceRepresentation = sliceChunkWindowCleanly(sourceRepresentation, 0, 4000);
+  }
 
-  const systemPrompt = `Eres el motor pedagógico de ContraReloj Study. Analiza el texto fuente y genera preguntas académicas precisas, variadas y fieles al material.
-
+  const systemPrompt = `Motor pedagógico ContraReloj Study. Genera preguntas académicas precisas, variadas y fieles al material.
 ${translationDirective}
 
-REGLAS NUCLEARES:
-1. Fidelidad e integridad: ${ANTI_METADATA_TRIVIA_DIRECTIVE} Todo caso clínico o práctico debe ser autosuficiente (edad, síntomas, datos) ANTES del signo "¿?".
+REGLAS:
+1. Sin metadatos/autores/editorial/portadas/ISBN/códigos internos ("chk-...", "fragmento", "página X", "diapositiva X"). Casos clínicos/prácticos autosuficientes ANTES de "¿?".
 2. Dificultad: ${difficultyDirectives[difficulty]}
-3. Formatos activos permitidos (PROHIBIDO usar otros formatos):
-${formatSpecs.join('\n')}
-4. Diversidad: asigna un "chunk_id_origen", "concepto_evaluado" granular y "angulo_cognitivo" distinto por pregunta (definicion, mecanismo, caso_practico, comparacion, dato_exacto, excepcion, secuencia).
-5. Cero muletillas y enunciados limpios: PROHIBIDO escribir "según el texto", "en el material", "en las diapositivas", poner opciones A/B/C/D dentro de "pregunta", usar comillas «», placeholders ("Opción A") ni títulos sueltos sin verbo/interrogación.
-6. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
-7. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${mathDirective ? `\n${mathDirective}` : ''}${
+3. SOLO formatos permitidos (incluye ÚNICAMENTE los campos de su tipo):
+${allowedTypeBlock.join('\n')}
+4. Diversidad: asigna "chunk_id_origen", "concepto_evaluado" granular y "angulo_cognitivo" distinto por pregunta (definicion|mecanismo|caso_practico|comparacion|dato_exacto|excepcion|secuencia).
+5. Cero muletillas ("según el texto/material"), cero opciones A/B/C/D en "pregunta", cero placeholders, cero comillas «», cero tautologías circulares, cero "Todas/Ninguna/Ambas". En MC, 4 opciones de longitud similar (±25%).
+6. Fidelidad y polaridad: el documento manda; prohibido invertir dirección/cifras. En V/F: A solo si es fiel, B solo si introduces alteración deliberada (sin proposiciones mitad ciertas/mitad falsas). En negativas (NO/EXCEPTO/INCORRECTO): 3 verdaderas y 1 única falsa. En cocientes clínicos (Light, FEV1/FVC, SAAG), calcula antes y evita valores frontera (±0.03).${mathDirective}${
     kitContext?.title || kitContext?.category
-      ? `\n8. Contexto disciplinar: "${kitContext?.title || 'Material de Estudio'}" (${kitContext?.category || 'General'}).`
+      ? `\nContexto: "${kitContext?.title || 'Material'}" (${kitContext?.category || 'General'}).`
       : ''
   }
 
-CAMPOS POR TIPO (CRÍTICO: incluye ÚNICAMENTE los campos específicos del "tipo" elegido; PROHIBIDO rellenar "oracion_plantilla", "pares_emparejamiento", "elementos_ordenados", "opciones_multiples", etc. en preguntas de otro tipo):
-${typeFieldSchemas.join('\n')}
-
-JSON ESTRICTO (sin texto fuera del JSON):
-{
-  "analisis_del_documento": { "disciplina_detectada": "...", "tema_central": "..." },
-  "preguntas": [
-    {
-      "id": 1,
-      "chunk_id_origen": "chk-0-abc",
-      "dificultad": "easy | medium | hard",
-      "angulo_cognitivo": "definicion | mecanismo | caso_practico | comparacion | dato_exacto | excepcion | secuencia",
-      "tipo": "${activeTypeNames}",
-      "concepto_evaluado": "Subtema específico y distinto",${mathProfile.isMathSuggested ? '\n      "verificacion_calculo": "Desarrollo numérico/algebraico paso a paso antes de redactar opciones",' : ''}
-      "pregunta": "Enunciado completo directo en español",
-      "opciones": { "A": "...", "B": "...", "C": "...", "D": "..." },
-      "respuesta_correcta": "A",
-      "cita_textual_exacta": "Frase literal breve (8-20 palabras) del fragmento",
-      "retroalimentacion": {
-        "busqueda_google": {
-          "consulta": "Consulta factual breve sobre el concepto",
-          "tres_vinetas": [
-            "Confirmación directa y rigurosa (1 oración).",
-            "Mecanismo o principio causal del documento (1 oración).",
-            "Por qué se descartan los distractores (1 oración)."
-          ],
-          "termino_imagen": "palabras clave diagrama"
-        }
-      }
-    }
-  ]
-}`;
+JSON ESTRICTO (sin texto extra):
+{"analisis_del_documento":{"disciplina_detectada":"...","tema_central":"..."},"preguntas":[{"id":1,"chunk_id_origen":"chk-0","dificultad":"easy|medium|hard","angulo_cognitivo":"definicion","tipo":"${activeTypeNames}","concepto_evaluado":"Subtema distinto",${mathProfile.isMathSuggested ? '"verificacion_calculo":"Cálculo paso a paso",' : ''}"pregunta":"Enunciado directo","opciones":{"A":"...","B":"...","C":"...","D":"..."},"respuesta_correcta":"A","cita_textual_exacta":"Cita literal breve (8-18 palabras)","retroalimentacion":{"busqueda_google":{"consulta":"Consulta breve","tres_vinetas":["Confirmación directa.","Mecanismo o principio.","Por qué se descartan distractores."],"termino_imagen":"clave diagrama"}}}]}`;
 
   const sectionDirective = sectionMeta
     ? `\n- SECCIÓN TEMÁTICA ASIGNADA:
@@ -7972,7 +8098,7 @@ export async function generateInitialFastKitBatch(
 
   onProgress?.('Sintetizando y auditando primer bloque de preguntas de alta calidad...');
 
-  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'easy', 'easy', 'easy', 'easy', 'medium', 'medium', 'hard'];
+  const schedule: Array<'easy' | 'medium' | 'hard'> = ['easy', 'easy', 'easy', 'easy', 'easy', 'easy', 'medium', 'hard'];
   const slotPlan = poolChunks.length > 0
     ? buildPerQuestionChunkPlan(poolChunks, initialCount, new Set<string>(), schedule, 4800)
     : undefined;
@@ -8016,8 +8142,8 @@ export async function generateInitialFastKitBatch(
     }
   }
 
-  // Garantía de mínimo saludable: máximo 1 pasada de refuerzo cuando quedan < 6 preguntas y hay ruta Groq sana
-  for (let topUpPass = 0; topUpPass < 1 && safeInitial.length < 6 && !getGroqQuotaGateStatus(true).allInCooldown; topUpPass++) {
+  // Garantía de mínimo saludable: máximo 1 pasada de refuerzo cuando quedan < 6 preguntas o < 4 'easy' y hay ruta Groq sana
+  for (let topUpPass = 0; topUpPass < 1 && (safeInitial.length < 6 || safeInitial.filter(q => (q.difficulty || 'easy') === 'easy').length < 4) && !getGroqQuotaGateStatus(true).allInCooldown; topUpPass++) {
     const missingCount = Math.min(4, Math.max(1, initialCount - safeInitial.length));
     const countDiffNow = (d: 'easy' | 'medium' | 'hard') =>
       safeInitial.filter(q => (q.difficulty || 'easy') === d).length;

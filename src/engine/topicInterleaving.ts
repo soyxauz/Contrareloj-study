@@ -555,6 +555,15 @@ export function areQuestionsNearIdentical(
   const ansJaccard = computeSemanticSimilarity(ansTokensA, ansTokensB);
   if (stemJaccard >= 0.42 && ansJaccard >= 0.55) return true;
 
+  const typeA = a.type || 'multiple-choice';
+  const typeB = b.type || 'multiple-choice';
+  const isCrossTf = (typeA === 'true-false') !== (typeB === 'true-false');
+  const sharedAns = countSharedTokens(ansTokensA, ansTokensB);
+  const minAns = Math.min(ansTokensA.size, ansTokensB.size);
+  if (isCrossTf && minAns >= 1 && sharedAns / minAns >= 0.85 && stemJaccard >= 0.40) {
+    return true;
+  }
+
   return false;
 }
 
@@ -637,9 +646,13 @@ export function areQuestionsSemanticallyDuplicate(
   const sharedAns = countSharedTokens(ansA, ansB);
   const ansJaccard = computeSemanticSimilarity(ansA, ansB);
   const minAns = Math.min(ansA.size, ansB.size);
+  const typeA = a.type || 'multiple-choice';
+  const typeB = b.type || 'multiple-choice';
+  const isCrossTf = (typeA === 'true-false') !== (typeB === 'true-false');
   const sameTargetAnswer =
     ansJaccard >= 0.50 ||
-    (sharedAns >= 2 && minAns > 0 && sharedAns / minAns >= 0.60);
+    (sharedAns >= 2 && minAns > 0 && sharedAns / minAns >= 0.60) ||
+    (isCrossTf && minAns >= 1 && sharedAns / minAns >= 0.85);
 
   const coreA = extractCoreAndAnswerTokens(a, kitTitle);
   const coreB = extractCoreAndAnswerTokens(b, kitTitle);
