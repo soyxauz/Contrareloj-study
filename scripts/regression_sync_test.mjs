@@ -6,9 +6,11 @@ import { createServer } from 'vite';
 // Ejecutar con node scripts/regression_sync_test.mjs. Todos los datos son efímeros.
 const local = new Map();
 const writes = [];
+let quotaFull = false;
 globalThis.localStorage = {
   getItem: key => local.get(key) ?? null,
   setItem(key, value) {
+    if (quotaFull) throw new DOMException('Sin espacio para la copia rápida', 'QuotaExceededError');
     local.set(key, String(value));
     writes.push(key);
   },
@@ -54,12 +56,13 @@ function setupDatabase() {
             return req;
           },
           put(record) {
-            puts.push(record.key);
-            if (failures.has(record.key)) {
-              transaction.error = new Error('QuotaExceededError');
+            const key = record.key ?? record.id;
+            puts.push(key);
+            if (failures.has(key)) {
+              transaction.error = new DOMException('QuotaExceededError', 'QuotaExceededError');
               queueMicrotask(() => transaction.onabort());
             } else {
-              records.set(record.key, structuredClone(record));
+              records.set(key, structuredClone(record));
               queueMicrotask(() => transaction.oncomplete());
             }
           },
@@ -75,7 +78,7 @@ function setupDatabase() {
   globalThis.IDBKeyRange = { bound: (start, end) => ({ start, end }) };
   globalThis.indexedDB = { open: () => request(db) };
   globalThis.window = Object.assign(new EventTarget(), { indexedDB: globalThis.indexedDB });
-  return { records, puts, failures };
+  return { records, puts, failures, db };
 }
 
 try {
@@ -108,7 +111,23 @@ try {
   assert.equal(merge(edited, slim).previousStudyGuide, edited.previousStudyGuide);
   console.log('PASS D03: ediciones, borrado de la última tarjeta, resumen y guía anterior.');
 
-  const { records, puts, failures } = setupDatabase();
+  const { records, puts, failures, db } = setupDatabase();
+
+  const open = window.indexedDB.open;
+  window.indexedDB.open = () => { throw new DOMException('Temporalmente inaccesible', 'SecurityError'); };
+  await assert.rejects(storage.saveSessionItem('retry', 'new'), { name: 'InvalidStateError' });
+  window.indexedDB.open = () => {
+    const request = { result: db };
+    queueMicrotask(() => {
+      request.onblocked();
+      queueMicrotask(() => request.onsuccess());
+    });
+    return request;
+  };
+  await storage.saveSessionItem('retry', 'new');
+  assert.equal(await storage.getSessionItem('retry'), 'new');
+  window.indexedDB.open = open;
+  console.log('PASS: reabrir IndexedDB después de un fallo y esperar un desbloqueo breve.');
   const uploads = [];
   const remoteFile = { id: 'remote', name: 'thea_kits_u.json', version: '1' };
   const localKit = makeKit('local');
@@ -251,6 +270,54 @@ try {
   assert.deepEqual(puts, ['thea_user_kits_many::kit::id80']);
   assert.equal(records.get(puts[0]).value.title, 'Nuevo');
   console.log('PASS R02: una escritura por destino y un registro modificado entre cien.');
+
+  let warnings = 0;
+  window.addEventListener('thea_storage_warning', () => warnings++);
+  const durable = { ...makeKit('kit-quota'), sourceText: 'Marcador de biblioteca guardada' };
+  const previousMirror = JSON.stringify([makeKit('kit-anterior')]);
+  local.set('thea_user_kits_quota', previousMirror);
+  quotaFull = true;
+  await auth.saveUserKitsAsync('quota', [durable]);
+  assert.equal(records.get('thea_user_kits_quota::kit::kit-quota').value.sourceText, durable.sourceText);
+  assert.equal(local.get('thea_user_kits_quota'), previousMirror);
+  assert.equal(warnings, 0, 'Si se confirmó IndexedDB, el espejo lleno no debe acusar pérdida de datos');
+  console.log('PASS: la biblioteca se guarda con la cuota del espejo agotada.');
+
+  auth.saveSmartStudySession('quota', durable.id, {
+    level: 1, levelCorrectCount: 0, questionsAnsweredTotal: 1,
+    history: [{ id: 'attempt', questionId: 'q', isCorrect: false, userAnswer: 'Mi respuesta' }],
+  });
+  auth.saveFlashcardProgress('quota', durable.id, {
+    kitId: durable.id, masteryMap: { test: 'mastered' }, currentIdx: 0, updatedAt: 5,
+  });
+  const { flashcardProgressService } = await vite.ssrLoadModule('/src/services/flashcardProgressService.ts');
+  flashcardProgressService.flushPendingSaves();
+  await delay(15);
+  assert.equal(records.get('thea_ss_mem_quota_kit-quota').value.history[0].userAnswer, 'Mi respuesta');
+  assert.equal(records.get('thea_fc_mem_quota_kit-quota').value.masteryMap.test, 'mastered');
+  assert.equal(warnings, 0);
+  console.log('PASS: Smart Study y tarjetas se guardan con el espejo lleno.');
+
+  const asset = { id: 'asset-test', type: 'image', dataUrl: 'data:image/png;base64,AA==' };
+  failures.add(asset.id);
+  await assert.rejects(auth.saveUserKitsAsync('quota', [{ ...durable, title: 'Edición nueva', assets: [asset] }]), { name: 'QuotaExceededError' });
+  assert.equal(records.get('thea_user_kits_quota::kit::kit-quota').value.title, durable.title);
+  assert.equal(local.get('thea_user_kits_quota'), previousMirror);
+
+  let warningReason;
+  window.addEventListener('thea_storage_warning', event => { warningReason = event.detail; });
+  auth.saveUserKits('quota', [{ ...durable, title: 'Edición nueva', assets: [asset] }]);
+  await delay(15);
+  assert.equal(warnings, 1, 'El fallo de escritura sí debe activar el aviso');
+  assert.equal(warningReason, 'quota');
+
+  failures.delete(asset.id);
+  await auth.saveUserKitsAsync('quota', [{ ...durable, title: 'Edición nueva', assets: [asset], updatedAt: 200 }]);
+  assert.equal(records.get(asset.id).dataUrl, asset.dataUrl);
+  assert.equal(records.get('thea_user_kits_quota::kit::kit-quota').value.title, 'Edición nueva');
+  assert.equal(local.get('thea_user_kits_quota'), previousMirror);
+  quotaFull = false;
+  console.log('PASS: fallo real en imagen notificado, original intacto y reintento confirmado.');
 } finally {
   await vite.close();
 }

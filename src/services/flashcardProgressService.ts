@@ -6,7 +6,7 @@ import {
   getSessionItemsByPrefix,
   removeSessionItem,
   notifyQuotaExceeded,
-  safeLocalStorageSetItem,
+  writeLocalStorageMirror,
   invalidateFlashcardMasteryCache,
 } from './storageService';
 import { kitRepositoryService } from './kitRepositoryService';
@@ -90,7 +90,7 @@ export const flashcardProgressService = {
         inMemoryFlashcardCache.set(userKey, res);
         if (typeof localStorage !== 'undefined') {
           const { version, updatedAt, resetAt, masteryMap, currentIdx } = res;
-          safeLocalStorageSetItem(userKey, JSON.stringify({ kitId, version, updatedAt, resetAt, masteryMap, currentIdx }));
+          writeLocalStorageMirror(userKey, JSON.stringify({ kitId, version, updatedAt, resetAt, masteryMap, currentIdx }));
         }
         return res;
       }
@@ -162,13 +162,7 @@ export const flashcardProgressService = {
       inMemoryFlashcardCache.set(userKey, minimalStorageState);
       invalidateFlashcardMasteryCache(kitId);
 
-      if (typeof localStorage !== 'undefined') {
-        try {
-          safeLocalStorageSetItem(userKey, JSON.stringify(minimalStorageState));
-        } catch (err) {
-          notifyQuotaExceeded(err);
-        }
-      }
+      writeLocalStorageMirror(userKey, JSON.stringify(minimalStorageState));
 
       // 2. En IndexedDB: guardar la copia completa con tarjetas y archivadas
       const fullStateForIdb: FlashcardProgressState = {

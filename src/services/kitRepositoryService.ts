@@ -13,6 +13,7 @@ import {
   getDeletedKitIds,
   notifyQuotaExceeded,
   safeLocalStorageSetItem,
+  writeLocalStorageMirror,
   stripAssetDataUrlsFromKit,
   stripInternalRamMeta,
   type StudyKitIndexItem,
@@ -422,11 +423,7 @@ export const kitRepositoryService = {
       flashcardsCount: Array.isArray(k.flashcards) ? k.flashcards.length : 0,
       pendingDriveSync,
     }));
-    try {
-      safeLocalStorageSetItem(indexKey, JSON.stringify(index));
-    } catch (err) {
-      notifyQuotaExceeded(err);
-    }
+    writeLocalStorageMirror(indexKey, JSON.stringify(index));
   },
 
   /**
@@ -446,7 +443,7 @@ export const kitRepositoryService = {
         }
         return item;
       });
-      safeLocalStorageSetItem(indexKey, JSON.stringify(updatedIndex));
+      writeLocalStorageMirror(indexKey, JSON.stringify(updatedIndex));
     } catch {}
   },
 
@@ -474,10 +471,9 @@ export const kitRepositoryService = {
         k?.questions?.some(q => Boolean(q?.sourceAsset?.dataUrl)) ||
         k?.flashcards?.some(f => Boolean(f?.sourceAsset?.dataUrl))
     );
-    await Promise.all([
-      saveKitsToIndexedDB(key, cleanKits),
-      kitsWithLiveAssets.length > 0 ? saveAssetsFromKits(kitsWithLiveAssets) : Promise.resolve(),
-    ]);
+    // El registro del kit puede apuntar a imágenes que todavía no se han escrito.
+    if (kitsWithLiveAssets.length) await saveAssetsFromKits(kitsWithLiveAssets);
+    await saveKitsToIndexedDB(key, cleanKits);
   },
 
   /**
@@ -544,9 +540,9 @@ export const kitRepositoryService = {
       const snapshot = buildLocalStorageKitsSnapshot(cleanKits, activeKitId, 350000);
       // Si la biblioteca ya no cabe, conservar el último espejo recuperable.
       // La lectura lo concilia con IndexedDB por fecha de edición y bajas explícitas.
-      if (snapshot) safeLocalStorageSetItem(key, snapshot.serialized);
-    } catch (err) {
-      notifyQuotaExceeded(err);
+      if (snapshot) writeLocalStorageMirror(key, snapshot.serialized);
+    } catch (error) {
+      console.warn('[kitRepositoryService] No se pudo preparar la copia rápida de la biblioteca:', (error as Error)?.name);
     }
 
     return cleanKits;

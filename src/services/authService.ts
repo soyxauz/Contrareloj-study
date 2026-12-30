@@ -11,6 +11,7 @@ import {
   removeSessionItem,
   requestPersistentStorage,
   safeLocalStorageSetItem,
+  writeLocalStorageMirror,
   notifyQuotaExceeded,
 } from './storageService';
 import { kitRepositoryService, inMemoryKitsCache } from './kitRepositoryService';
@@ -823,7 +824,7 @@ export const authService = {
                   currentQuestion: cleanCurrentQ,
                   history: Array.isArray(sanitized.history) ? sanitized.history.slice(0, 15) : [],
                 };
-                safeLocalStorageSetItem(item.key, JSON.stringify(compact));
+                writeLocalStorageMirror(item.key, JSON.stringify(compact));
               }
               restoredCount++;
             }
@@ -835,7 +836,7 @@ export const authService = {
           const isActive = Boolean(activeKitId && item.key.endsWith(`_${activeKitId}`));
           if (isActive && typeof localStorage !== 'undefined' && !localStorage.getItem(item.key)) {
             const valStr = typeof item.value === 'string' ? item.value : JSON.stringify(item.value);
-            safeLocalStorageSetItem(item.key, valStr);
+            writeLocalStorageMirror(item.key, valStr);
           }
           restoredCount++;
         }
@@ -916,7 +917,7 @@ export const authService = {
           level: h.level,
         })) : [],
       };
-      safeLocalStorageSetItem(key, JSON.stringify(compactSession));
+      writeLocalStorageMirror(key, JSON.stringify(compactSession));
       
       saveSessionItem(key, sanitized).catch(notifyQuotaExceeded);
 
@@ -1321,7 +1322,7 @@ export const authService = {
           if (union.length > current.length) {
             const key = `thea_revealed_q_${userId || 'guest'}_${kitId}`;
             try {
-              safeLocalStorageSetItem(key, JSON.stringify(union));
+              writeLocalStorageMirror(key, JSON.stringify(union));
               saveSessionItem(key, union).catch(notifyQuotaExceeded);
               anyChanged = true;
             } catch {}
@@ -1431,7 +1432,7 @@ export const authService = {
         current.push(questionId);
       }
       const key = `thea_revealed_q_${userId || 'guest'}_${kitId}`;
-      safeLocalStorageSetItem(key, JSON.stringify(current));
+      writeLocalStorageMirror(key, JSON.stringify(current));
       saveSessionItem(key, current).catch(notifyQuotaExceeded);
 
       // Actualizar también la sesión activa para consistencia inmediata

@@ -19,6 +19,7 @@ import {
   RETIRED_TEST_KIT_IDS,
   registerDriveAssetDownloader,
   safeLocalStorageSetItem,
+  writeLocalStorageMirror,
   purgeAssetMemoryCache,
   stripAssetDataUrlsFromKit,
   unrecordDeletedKitId
@@ -243,7 +244,7 @@ async function restoreDriveStateFromIndexedDB(): Promise<void> {
       changed = true;
     }
     if (lastSync && !localStorage.getItem(STORAGE_LAST_SYNC_KEY)) {
-      safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, lastSync);
+      writeLocalStorageMirror(STORAGE_LAST_SYNC_KEY, lastSync);
       currentState.lastSyncTime = parseInt(lastSync, 10);
       changed = true;
     }
@@ -461,9 +462,7 @@ function setStoredSyncDigest(kind: 'progress' | 'kits' | 'materias', userId: str
   if (!userId || !digest) return;
   const cache = getSyncDigestCache(kind);
   cache.set(userId, digest);
-  try {
-    safeLocalStorageSetItem(getDigestStorageKey(kind, userId), digest);
-  } catch {}
+  writeLocalStorageMirror(getDigestStorageKey(kind, userId), digest);
 }
 
 function computeProgressDigest(
@@ -806,7 +805,7 @@ function getRemoteWatermark(userId: string): number {
 function setRemoteWatermark(userId: string, ms: number): void {
   if (!userId || !ms || !Number.isFinite(ms)) return;
   try {
-    safeLocalStorageSetItem(getWatermarkStorageKey(userId), String(ms));
+    writeLocalStorageMirror(getWatermarkStorageKey(userId), String(ms));
     saveSessionItem(getWatermarkStorageKey(userId), String(ms)).catch(() => {});
   } catch {}
 }
@@ -3003,10 +3002,10 @@ export const googleDriveService = {
         const now = Date.now();
         const remoteMaxMs = getMaxModifiedTimeMs(rootFiles);
         setRemoteWatermark(userId, Math.max(remoteMaxMs, latestUploadedServerModifiedMs > 0 ? latestUploadedServerModifiedMs : 0));
-        safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
+        writeLocalStorageMirror(STORAGE_LAST_SYNC_KEY, now.toString());
         saveSessionItem(STORAGE_LAST_SYNC_KEY, now.toString()).catch(() => {});
         try {
-          safeLocalStorageSetItem(`thea_last_drive_sync_${userId}`, now.toString());
+          writeLocalStorageMirror(`thea_last_drive_sync_${userId}`, now.toString());
         } catch {}
 
         updateState({
@@ -3429,7 +3428,7 @@ export const googleDriveService = {
       if (latestUploadedServerModifiedMs > 0) {
         setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs));
       }
-      safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
+      writeLocalStorageMirror(STORAGE_LAST_SYNC_KEY, now.toString());
       saveSessionItem(STORAGE_LAST_SYNC_KEY, now.toString()).catch(() => {});
       updateState({
         status: 'synced',
@@ -3671,7 +3670,7 @@ export const googleDriveService = {
       if (latestUploadedServerModifiedMs > 0) {
         setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs));
       }
-      safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
+      writeLocalStorageMirror(STORAGE_LAST_SYNC_KEY, now.toString());
       saveSessionItem(STORAGE_LAST_SYNC_KEY, now.toString()).catch(() => {});
       authService.markKitsSyncedWithDrive(userId, driveMergedKits.map(k => k.id));
       updateState({
@@ -3909,7 +3908,7 @@ export const googleDriveService = {
         if (latestUploadedServerModifiedMs > 0) {
           setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs));
         }
-        safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
+        writeLocalStorageMirror(STORAGE_LAST_SYNC_KEY, now.toString());
         updateState({
           status: 'synced',
           lastSyncTime: now,

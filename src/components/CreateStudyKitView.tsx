@@ -334,9 +334,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
 
       // Persistir inmediatamente los activos en IndexedDB sin esperar a que el usuario cambie de pantalla
       if (processed.kit.assets && processed.kit.assets.length > 0) {
-        await saveAssetsToIndexedDB(processed.kit.assets).catch((err) => {
-          console.warn('[CreateStudyKitView] Error al persistir activos en IndexedDB:', err);
-        });
+        await saveAssetsToIndexedDB(processed.kit.assets);
       }
 
       if (controller.signal.aborted || createAbortRef.current !== controller) return;

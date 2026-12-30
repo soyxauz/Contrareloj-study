@@ -17,7 +17,9 @@ import {
   stripAssetDataUrlsFromKit,
   cleanOrphanAssetsFromIndexedDB,
   safeLocalStorageSetItem,
+  writeLocalStorageMirror,
   notifyQuotaExceeded,
+  type LocalSaveFailure,
   unrecordDeletedKitId,
 } from './services/storageService';
 import { clearActiveGlobalStatsSnapshot } from './services/statsService';
@@ -208,9 +210,9 @@ export const App: React.FC = () => {
   const isImportingSharedKit = isImportingFile || Boolean((sharedFileId || sharedPayload) && isDriveLinked && importUserId);
   const [importProgressText, setImportProgressText] = useState<string>('');
   const [toastNotification, setToastNotification] = useState<string | null>(null);
-  const [storageWarning, setStorageWarning] = useState(false);
+  const [storageWarning, setStorageWarning] = useState<LocalSaveFailure | null>(null);
   useEffect(() => {
-    const warn = () => setStorageWarning(true);
+    const warn = (event: Event) => setStorageWarning((event as CustomEvent<LocalSaveFailure>).detail || 'write');
     window.addEventListener('thea_storage_warning', warn);
     return () => window.removeEventListener('thea_storage_warning', warn);
   }, []);
@@ -327,7 +329,7 @@ export const App: React.FC = () => {
     }
     const cleanFirst = kits.find(k => !isCorruptedKit(k));
     if (cleanFirst) {
-      safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, cleanFirst.id);
+      writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, cleanFirst.id);
       return stripAssetDataUrlsFromKit(cleanFirst, true);
     }
     return null;
@@ -357,7 +359,7 @@ export const App: React.FC = () => {
     setKits(prev => [strippedImported, ...prev.filter(k => k.id !== imported.id)]);
 
     setCurrentKit(strippedImported);
-    safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, imported.id);
+    writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, imported.id);
 
     // Sincronización única con lista fresca (evita duplicados y race de React 18)
     if (effectiveUserId) {
@@ -917,7 +919,7 @@ export const App: React.FC = () => {
           if (!match) return prevKits;
           const activeSlim = stripAssetDataUrlsFromKit(match, true);
           setCurrentKit(activeSlim);
-          safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, targetId);
+          writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, targetId);
           if (activeSlim._isRamSlimmed || (!activeSlim.chunks?.length && (activeSlim.sourceText?.length || 0) <= 350)) {
             const activeUserId = currentUserRef.current?.id || authService.getCurrentUser()?.id || null;
             authService.getFullKitAsync(activeUserId, targetId).then(fullMatch => {
@@ -1144,7 +1146,7 @@ export const App: React.FC = () => {
 
   const activeKitId = currentKit && !isCorruptedKit(currentKit) ? currentKit.id : null;
   useEffect(() => {
-    if (activeKitId) safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, activeKitId);
+    if (activeKitId) writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, activeKitId);
     else localStorage.removeItem(STORAGE_CURRENT_KIT_KEY);
   }, [activeKitId]);
 
@@ -1192,7 +1194,7 @@ export const App: React.FC = () => {
         const firstPulled = strippedPulled[0] || null;
         setCurrentKit(firstPulled);
         if (firstPulled) {
-          safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, firstPulled.id);
+          writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, firstPulled.id);
         }
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new Event('thea_ai_settings_changed'));
@@ -1208,7 +1210,7 @@ export const App: React.FC = () => {
     const first = clean[0] || null;
     setCurrentKit(first);
     if (first) {
-      safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, first.id);
+      writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, first.id);
     } else {
       localStorage.removeItem(STORAGE_CURRENT_KIT_KEY);
     }
@@ -1228,7 +1230,7 @@ export const App: React.FC = () => {
             const firstPulled = strippedPulled[0] || null;
             setCurrentKit(prev => prev || firstPulled);
             if (firstPulled) {
-              safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, firstPulled.id);
+              writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, firstPulled.id);
             }
           }
         }
@@ -1326,7 +1328,7 @@ export const App: React.FC = () => {
       const first = guestKits[0] || null;
       setCurrentKit(first);
       if (first) {
-        safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, first.id);
+        writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, first.id);
       } else {
         localStorage.removeItem(STORAGE_CURRENT_KIT_KEY);
       }
@@ -1353,7 +1355,7 @@ export const App: React.FC = () => {
     const strippedBest = stripAssetDataUrlsFromKit(bestKit, true);
     latestSelectedKitIdRef.current = bestKit.id;
     setCurrentKit(strippedBest);
-    safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, bestKit.id);
+    writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, bestKit.id);
 
     // Re-aligerar el kit anteriormente activo en RAM y mover el nuevo kit activo al índice 0
     setKits(prev => {
@@ -1395,7 +1397,7 @@ export const App: React.FC = () => {
     const updated = [strippedKit, ...kits.filter(k => k.id !== kitWithTime.id)];
     setKits(updated);
     setCurrentKit(strippedKit);
-    safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, kitWithTime.id);
+    writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, kitWithTime.id);
     try {
       skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(currentUser ? currentUser.id : null, updated);
@@ -1425,7 +1427,7 @@ export const App: React.FC = () => {
     const strippedKit = stripAssetDataUrlsFromKit(kitWithTime, true);
     setCurrentKit(prevCurr => (prevCurr && prevCurr.id === kitWithTime.id ? strippedKit : prevCurr));
     try {
-      safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, kitWithTime.id);
+      writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, kitWithTime.id);
     } catch {}
 
     // Actualizar kit en la colección usando la referencia más reciente para evitar sobreescrituras por cierres obsoletos
@@ -1576,7 +1578,7 @@ export const App: React.FC = () => {
         if (!sharedFileId && !sharedPayload) {
           const first = slimmed.find(k => !k._isRamSlimmed) || slimmed[0] || null;
           setCurrentKit(first);
-          if (first) safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, first.id);
+          if (first) writeLocalStorageMirror(STORAGE_CURRENT_KIT_KEY, first.id);
         }
       }
     }
@@ -1910,8 +1912,12 @@ export const App: React.FC = () => {
       {/* Notificación Toast Flotante */}
       {storageWarning && (
         <div role="alert" className="fixed inset-x-4 top-4 z-[100000] mx-auto max-w-lg rounded-xl border border-amber-400 bg-amber-50 p-4 text-sm text-amber-950 shadow-lg">
-          No se pudo confirmar el guardado local. Revisa el espacio del navegador y la sincronización antes de salir.
-          <button type="button" className="ml-3 underline" onClick={() => setStorageWarning(false)}>Entendido</button>
+          No se pudo confirmar el guardado local.{' '}
+          {storageWarning === 'quota' ? 'El navegador agotó el espacio disponible para esta página.'
+            : storageWarning === 'database' ? 'El navegador no pudo abrir la base de datos local.'
+              : 'El navegador no completó la escritura.'}{' '}
+          Comprueba el respaldo en Drive antes de recargar o cerrar.
+          <button type="button" className="ml-3 underline" onClick={() => setStorageWarning(null)}>Entendido</button>
         </div>
       )}
       {toastNotification && (

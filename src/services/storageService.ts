@@ -75,50 +75,56 @@ function getDatabase(): Promise<IDBDatabase | null> {
 
   if (dbPromise) return dbPromise;
 
-  dbPromise = new Promise((resolve) => {
+  const pending = new Promise<IDBDatabase | null>(resolve => {
+    let blockedTimer: ReturnType<typeof setTimeout> | undefined;
+    let expired = false;
     try {
-      const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-      request.onupgradeneeded = (event) => {
-        const db = (event.target as IDBOpenDBRequest).result;
-        if (!db.objectStoreNames.contains(ASSET_STORE)) {
-          db.createObjectStore(ASSET_STORE, { keyPath: 'id' });
-        }
-        if (!db.objectStoreNames.contains(SESSION_STORE)) {
-          db.createObjectStore(SESSION_STORE, { keyPath: 'key' });
-        }
-      };
-
-      request.onsuccess = () => {
+      const request = window.indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
         const db = request.result;
+        if (!db.objectStoreNames.contains(ASSET_STORE)) db.createObjectStore(ASSET_STORE, { keyPath: 'id' });
+        if (!db.objectStoreNames.contains(SESSION_STORE)) db.createObjectStore(SESSION_STORE, { keyPath: 'key' });
+      };
+      request.onsuccess = () => {
+        clearTimeout(blockedTimer);
+        const db = request.result;
+        if (expired) {
+          db.close();
+          return;
+        }
+        const release = () => {
+          if (dbPromise === pending) dbPromise = null;
+        };
         db.onversionchange = () => {
-          try { db.close(); } catch {}
-          dbPromise = null;
+          db.close();
+          release();
         };
-        db.onclose = () => {
-          dbPromise = null;
-        };
+        db.onclose = release;
         resolve(db);
       };
-
       request.onblocked = () => {
-        dbPromise = null;
+        // Otra pestaña puede cerrar su conexión al recibir el cambio de versión.
+        blockedTimer ??= setTimeout(() => {
+          expired = true;
+          resolve(null);
+        }, 1500);
+      };
+      request.onerror = () => {
+        clearTimeout(blockedTimer);
+        console.warn('[StorageService] Error al inicializar IndexedDB:', request.error?.name);
         resolve(null);
       };
-
-      request.onerror = (err) => {
-        dbPromise = null;
-        console.warn('[StorageService] Error al inicializar IndexedDB:', err);
-        resolve(null);
-      };
-    } catch (e) {
-      dbPromise = null;
-      console.warn('[StorageService] Fallo al abrir IndexedDB:', e);
+    } catch (error) {
+      console.warn('[StorageService] Fallo al abrir IndexedDB:', (error as Error)?.name);
       resolve(null);
     }
   });
 
-  return dbPromise;
+  dbPromise = pending;
+  void pending.then(db => {
+    if (!db && dbPromise === pending) dbPromise = null;
+  });
+  return pending;
 }
 
 /**
@@ -142,7 +148,7 @@ export async function requestPersistentStorage(): Promise<boolean> {
  */
 export async function saveSessionItem(key: string, value: any): Promise<void> {
   const db = await getDatabase();
-  if (!db) throw new Error('No se pudo abrir IndexedDB para guardar el registro.');
+  if (!db) throw new DOMException('No se pudo abrir IndexedDB para guardar el registro.', 'InvalidStateError');
 
   return new Promise<void>((resolve, reject) => {
     const tx = db.transaction(SESSION_STORE, 'readwrite');
@@ -261,33 +267,24 @@ export async function removeSessionItem(key: string): Promise<void> {
 export async function saveAssetsToIndexedDB(assets: DocumentAsset[]): Promise<void> {
   if (!assets || assets.length === 0) return;
 
-  const db = await getDatabase();
-  if (!db) return;
-
   const validAssets = assets.filter(a => a.id && a.dataUrl);
   if (validAssets.length === 0) return;
+  const db = await getDatabase();
+  if (!db) throw new DOMException('No se pudo abrir IndexedDB para guardar las imágenes.', 'InvalidStateError');
 
   const CHUNK_SIZE = 30;
-  for (let c = 0; c < validAssets.length; c += CHUNK_SIZE) {
-    const chunk = validAssets.slice(c, c + CHUNK_SIZE);
-    await new Promise<void>((resolve) => {
+  for (let i = 0; i < validAssets.length; i += CHUNK_SIZE) {
+    const chunk = validAssets.slice(i, i + CHUNK_SIZE);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(ASSET_STORE, 'readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error || new Error('Se interrumpió el guardado de las imágenes.'));
+      const store = tx.objectStore(ASSET_STORE);
       try {
-        const tx = db.transaction(ASSET_STORE, 'readwrite');
-        const store = tx.objectStore(ASSET_STORE);
-
-        for (let i = 0; i < chunk.length; i++) {
-          store.put(chunk[i]);
-        }
-
-        tx.oncomplete = () => resolve();
-        tx.onerror = (e) => {
-          console.warn('[StorageService] Error en transacción de guardado de activos:', e);
-          resolve();
-        };
-        tx.onabort = () => resolve();
-      } catch (e) {
-        console.warn('[StorageService] Excepción al guardar activos:', e);
-        resolve();
+        for (const asset of chunk) store.put(asset);
+      } catch (error) {
+        tx.abort();
+        reject(error);
       }
     });
   }
@@ -1274,7 +1271,7 @@ export async function getSlimmedKitsFromIndexedDB(
 export function saveKitsToIndexedDB(key: string, kits: StudyKit[]): Promise<void> {
   return queueKitWrite(key, async () => {
     const db = await getDatabase();
-    if (!db) throw new Error('No se pudo abrir IndexedDB para guardar la biblioteca.');
+    if (!db) throw new DOMException('No se pudo abrir IndexedDB para guardar la biblioteca.', 'InvalidStateError');
     await migrateLegacyKits(db, key);
     const tombstones = getDeletedKitTombstones();
     const deleted = new Set(Object.keys(tombstones));
@@ -1711,11 +1708,21 @@ export function mergeKitsByUpdatedAt(
  * 2. Si es una sesión o un kit, poda historiales largos.
  * 3. Si aún así la cuota está llena, asegura la persistencia en IndexedDB sin fallar ni interrumpir al usuario.
  */
-export function safeLocalStorageSetItem(key: string, value: string): boolean {
-  if (typeof localStorage === 'undefined') return false;
-
+// Para copias e índices recuperables desde IndexedDB o que se puedan regenerar.
+export function writeLocalStorageMirror(key: string, value: string): void {
   try {
-    localStorage.setItem(key, value);
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(key) !== value) {
+      localStorage.setItem(key, value);
+    }
+  } catch {
+    // Conservar la copia anterior. El guardado principal informa sus fallos.
+  }
+}
+
+export function safeLocalStorageSetItem(key: string, value: string): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    if (localStorage.getItem(key) !== value) localStorage.setItem(key, value);
     return true;
   } catch (err) {
     const reason = err as {name?:string; code?:number; message?:string};
@@ -1824,13 +1831,18 @@ export async function getStorageUsageEstimate(): Promise<{ usageMB: number; quot
   return { usageMB: 0, quotaMB: 0, percentUsed: 0 };
 }
 
-// Evitar avisos repetidos si fallan varias escrituras del mismo guardado.
-let lastStorageWarning = 0;
+export type LocalSaveFailure = 'quota' | 'database' | 'write';
+
+// Limitar avisos repetidos del mismo tipo sin ocultar fallos distintos.
+const lastStorageWarning = new Map<LocalSaveFailure, number>();
 export function notifyQuotaExceeded(err: unknown): void {
   if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  const error = err as Error | undefined;
+  const reason: LocalSaveFailure = error?.name === 'QuotaExceededError' ? 'quota'
+    : error?.name === 'InvalidStateError' || error?.name === 'SecurityError' ? 'database' : 'write';
   const now = Date.now();
-  if (now - lastStorageWarning < 15000) return;
-  lastStorageWarning = now;
-  console.warn('[StorageService] No se pudo confirmar el guardado local.', (err as Error)?.name);
-  window.dispatchEvent(new CustomEvent('thea_storage_warning'));
+  if (now - (lastStorageWarning.get(reason) ?? -Infinity) < 15000) return;
+  lastStorageWarning.set(reason, now);
+  console.warn('[StorageService] No se pudo confirmar el guardado local.', reason, error?.name);
+  window.dispatchEvent(new CustomEvent<LocalSaveFailure>('thea_storage_warning', { detail: reason }));
 }
