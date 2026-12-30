@@ -9,7 +9,7 @@ import {
   Cloud,
 } from 'lucide-react';
 import { googleDriveService } from '../services/googleDriveService';
-import { isAIWorking } from '../services/aiService';
+import { isAIWorking } from '../services/aiSettings';
 import { useTheme } from '../services/themeService';
 
 interface MobileBottomNavProps {

@@ -298,13 +298,18 @@ export const TermBuilderGame: React.FC<TermBuilderGameProps> = ({
       setHighlightedTileId(best.id);
 
       // Auto-clear highlight after 3 seconds
-      setTimeout(() => {
+      const hintTimer = setTimeout(() => {
         setHighlightedTileId(null);
       }, 3000);
+      roundTimersRef.current.push(hintTimer);
     }
   };
 
   const handleRestart = () => {
+    roundTimersRef.current.forEach(t => clearTimeout(t));
+    roundTimersRef.current = [];
+    completedCardIdsRef.current.clear();
+    setHighlightedTileId(null);
     gameAudio.playTap();
     setScore(0);
     setTimeLeft(60);

@@ -287,13 +287,21 @@ export const kitRepositoryService = {
       const activeKitId = typeof localStorage !== 'undefined' ? localStorage.getItem('thea_currentkit_id') : null;
 
       // 1. Leer por cursor aligerando kits inactivos en streaming (0 co-residencia de 25 kits completos en RAM)
-      const { slimmed: primarySlimmed } = await getSlimmedKitsFromIndexedDB(key, activeKitId);
-      let idbKits = primarySlimmed;
+      let primarySlimmed: StudyKit[] = [];
+      let idbKits: StudyKit[] = [];
       let usedFallbackLegacy = false;
-      if (idbKits.length === 0) {
-        const legacyFallback = await getSlimmedKitsFromIndexedDB('thea_study_kits_v2', activeKitId);
-        idbKits = legacyFallback.slimmed;
-        usedFallbackLegacy = idbKits.length > 0;
+      try {
+        const res = await getSlimmedKitsFromIndexedDB(key, activeKitId);
+        primarySlimmed = res.slimmed;
+        idbKits = primarySlimmed;
+        if (idbKits.length === 0) {
+          const legacyFallback = await getSlimmedKitsFromIndexedDB('thea_study_kits_v2', activeKitId);
+          idbKits = legacyFallback.slimmed;
+          usedFallbackLegacy = idbKits.length > 0;
+        }
+      } catch (idbErr) {
+        console.warn('[kitRepositoryService] Fallo leyendo/migrando IndexedDB; usando copia local segura:', idbErr);
+        idbKits = this.getUserKits(userId);
       }
 
       const memKits = inMemoryKitsCache.get(key) || [];
@@ -457,18 +465,17 @@ export const kitRepositoryService = {
    * Guarda los kits para el usuario actual o invitado de forma asincrona asegurando confirmacion en IndexedDB.
    */
   async saveUserKitsAsync(userId: string | null, kits: StudyKit[], skipSyncLocal = false): Promise<void> {
-    if (!skipSyncLocal) {
-      this.saveUserKits(userId, kits);
-    }
     const key = userId ? `thea_user_kits_${userId}` : 'thea_guest_kits';
-    const kitsWithLiveAssets = kits.filter(
+    const cleanKits = skipSyncLocal ? kits : this.updateLocalKits(userId, kits);
+    if (skipSyncLocal) inMemoryKitsCache.set(key, cleanKits);
+    const kitsWithLiveAssets = cleanKits.filter(
       k =>
         k?.assets?.some(a => Boolean(a?.dataUrl)) ||
         k?.questions?.some(q => Boolean(q?.sourceAsset?.dataUrl)) ||
         k?.flashcards?.some(f => Boolean(f?.sourceAsset?.dataUrl))
     );
     await Promise.all([
-      saveKitsToIndexedDB(key, kits),
+      saveKitsToIndexedDB(key, cleanKits),
       kitsWithLiveAssets.length > 0 ? saveAssetsFromKits(kitsWithLiveAssets) : Promise.resolve(),
     ]);
   },
@@ -487,6 +494,13 @@ export const kitRepositoryService = {
    * Transfiere automaticamente los activos pesados a IndexedDB y almacena un indice ligero en LocalStorage.
    */
   saveUserKits(userId: string | null, kits: StudyKit[]): void {
+    this.saveUserKitsAsync(userId, kits).catch((err) => {
+      notifyQuotaExceeded(err);
+      console.warn('[kitRepositoryService] Error al guardar kits:', err);
+    });
+  },
+
+  updateLocalKits(userId: string | null, kits: StudyKit[]): StudyKit[] {
     const deletedIds = getDeletedKitIds();
     const cleanKits = Array.isArray(kits)
       ? kits
@@ -540,23 +554,7 @@ export const kitRepositoryService = {
       } catch {}
     }
 
-    // 4. Guardar inmediatamente en IndexedDB (almacen primario completo)
-    saveKitsToIndexedDB(key, cleanKits).catch((err) => {
-      console.warn('[kitRepositoryService] Error guardando kits en IndexedDB:', err);
-    });
-
-    // 5. Extraer y persistir activos pesados en IndexedDB únicamente para kits que contengan dataUrl en RAM
-    const kitsWithLiveAssets = cleanKits.filter(
-      k =>
-        k?.assets?.some(a => Boolean(a?.dataUrl)) ||
-        k?.questions?.some(q => Boolean(q?.sourceAsset?.dataUrl)) ||
-        k?.flashcards?.some(f => Boolean(f?.sourceAsset?.dataUrl))
-    );
-    if (kitsWithLiveAssets.length > 0) {
-      saveAssetsFromKits(kitsWithLiveAssets).catch((err) => {
-        console.warn('[kitRepositoryService] Error guardando activos en IndexedDB:', err);
-      });
-    }
+    return cleanKits;
   },
 
   /**

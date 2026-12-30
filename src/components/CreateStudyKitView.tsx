@@ -41,7 +41,9 @@ import {
   sanitizeExtractedText,
 } from '../engine/contentProcessor';
 import type { ProcessedContent, FileExtractionProgress } from '../engine/contentProcessor';
-import { researchTopicAndGenerateKit, isAIWorking } from '../services/aiService';
+import { getAISettings, researchTopicAndGenerateKit, isAIWorking } from '../services/aiService';
+import { googleDriveService } from '../services/googleDriveService';
+import { isLocalHostUrl } from '../utils/urlSafety';
 
 export type InputTab = 'topic' | 'text' | 'file' | 'link' | 'youtube';
 type CreationPhase = 'input' | 'processing' | 'success' | 'error';
@@ -74,7 +76,7 @@ const DEFAULT_FOCUS_AREAS = [
 ];
 
 const TABS: { id: InputTab; label: string; icon: React.ReactNode; description: string }[] = [
-  { id: 'topic', label: 'Crear por Tema', icon: <Compass className="w-5 h-5 text-amber-400" />, description: 'Investigación con evidencia científica generada desde cero con IA' },
+  { id: 'topic', label: 'Crear por Tema', icon: <Compass className="w-5 h-5 text-amber-400" />, description: 'Síntesis con IA y consulta de Wikipedia' },
   { id: 'text', label: 'Texto / Notas', icon: <FileText className="w-5 h-5" />, description: 'Pega tus apuntes, notas o cualquier texto' },
   { id: 'file', label: `Archivos (Hasta ${MAX_UPLOADED_FILES})`, icon: <Upload className="w-5 h-5" />, description: 'Word, PowerPoint, Excel, OpenDocument, EPUB, PDF, HTML, Imágenes, TXT o CSV' },
   { id: 'link', label: 'Enlace Web', icon: <Globe className="w-5 h-5" />, description: 'Lector web inteligente sin anuncios ni restricciones CORS' },
@@ -125,10 +127,23 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
   }, [userId, materiaVersion]);
 
   const [isAIActive, setIsAIActive] = useState<boolean>(isAIWorking);
+  const [settings, setSettings] = useState(getAISettings);
+  const [driveLinked, setDriveLinked] = useState(() => googleDriveService.isLinked());
+  useEffect(() => googleDriveService.subscribe(() => setDriveLinked(googleDriveService.isLinked())), []);
+  const localAI = isLocalHostUrl(settings.baseUrl);
+  let provider = 'el proveedor configurado';
+  try {
+    provider = new URL(settings.baseUrl).hostname || provider;
+  } catch {
+    // Un endpoint en edición puede estar incompleto.
+  }
+  const groqBackup = provider === 'ollama.com' && settings.groqApiKey?.startsWith('gsk_');
 
   React.useEffect(() => {
     const handleSettingsChange = () => {
       setIsAIActive(isAIWorking());
+      setSettings(getAISettings());
+      setDriveLinked(googleDriveService.isLinked());
     };
     window.addEventListener('thea_ai_settings_changed', handleSettingsChange);
     window.addEventListener('storage', handleSettingsChange);
@@ -169,6 +184,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
   useEffect(() => {
     return () => {
       createAbortRef.current?.abort();
+      extractionAbortRef.current?.abort();
     };
   }, []);
 
@@ -212,17 +228,22 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
     try {
       let rawText = '';
       let autoTitle = title;
+      let kitDescription = description;
+      let researchReferences: StudyKit['researchReferences'];
       let assetsToUse: DocumentAsset[] = [];
 
       // Step 1: Extract / Research content based on tab
       if (activeTab === 'topic') {
         if (!topicQuery.trim()) throw new Error('Ingresa el tema que deseas investigar para generar el Study Kit.');
-        setProcessStep('Buscando literatura y evidencia científica abierta...');
+        setProcessStep('Buscando referencias en Wikipedia...');
         const researched = await researchTopicAndGenerateKit(topicQuery, topicFocus, controller.signal);
         rawText = researched.text;
         if (!autoTitle) autoTitle = researched.title;
-        if (!description) {
-          setDescription(`Dossier de estudio basado en evidencia científica sobre "${autoTitle}".`);
+        researchReferences = researched.references;
+        if (!researchReferences.length) {
+          kitDescription = ['Síntesis de IA sin fuentes externas verificadas.', description].filter(Boolean).join(' ');
+        } else if (!description) {
+          kitDescription = 'Síntesis de IA con referencias de Wikipedia sobre «' + autoTitle + '».';
         }
       } else if (activeTab === 'text') {
         setProcessStep('Procesando apuntes y notas...');
@@ -243,7 +264,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
           .map((m, idx) => `=== MATERIAL DE ESTUDIO ${idx + 1}: ${m.title} (${m.file.name}) ===\n\n${m.text}`)
           .join('\n\n\n');
         // Unificar y etiquetar exhaustivamente los activos de cada material importado
-        const allAssets = uploadedMaterials.flatMap(m =>
+        const allAssets = uploadedMaterials.flatMap((m, materialOffset) =>
           m.assets.map(a => {
             const isTagged = a.caption && a.caption.includes(m.file.name);
             const newCaption = isTagged
@@ -251,6 +272,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
               : `[${m.file.name}] ${a.caption || `Figura #${a.pageOrSlide || 1}`}`;
             return {
               ...a,
+              materialIndex: materialOffset + 1,
               caption: newCaption,
               contextNearby: a.contextNearby || `Material: ${m.file.name}`,
             };
@@ -262,7 +284,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         assetsToUse = allAssets.filter(a => {
           if (!a.dataUrl) return true;
           const len = a.dataUrl.length;
-          const sig = `${len}:${a.dataUrl.slice(Math.floor(len / 2), Math.floor(len / 2) + 40)}:${a.dataUrl.slice(-40)}`;
+          const sig = `${a.materialIndex}:${a.pageOrSlide}:${len}:${a.dataUrl.slice(Math.floor(len / 2), Math.floor(len / 2) + 40)}:${a.dataUrl.slice(-40)}`;
           if (seenSignatures.has(sig)) return false;
           seenSignatures.add(sig);
           return true;
@@ -288,7 +310,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       const processed = await processContentAsync(
         rawText,
         autoTitle,
-        description || undefined,
+        kitDescription || undefined,
         assetsToUse,
         (step) => setProcessStep(step),
         isTitleManuallyEdited,
@@ -301,6 +323,8 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         }
       );
 
+      if (controller.signal.aborted || createAbortRef.current !== controller) return;
+      if (researchReferences) processed.kit.researchReferences = researchReferences;
       if (activeTab === 'file' && uploadedMaterials.length > 0) {
         processed.kit.sourceMaterials = uploadedMaterials.map(m => ({
           id: m.id,
@@ -323,11 +347,13 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         });
       }
 
+      if (controller.signal.aborted || createAbortRef.current !== controller) return;
       setResult(processed);
       // Navegación directa e inmediata a Smart Study sin mostrar pantalla intermedia de éxito
       onKitCreated(processed.kit);
     } catch (err: unknown) {
-      if ((err as any)?.name === 'AbortError' || createAbortRef.current?.signal.aborted) {
+      if (createAbortRef.current !== controller) return;
+      if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) {
         setPhase('input');
         setProcessStep('');
         return;
@@ -344,7 +370,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
 
   const handleProcessFileSelection = async (files: FileList | File[] | File) => {
     const filesArray: File[] = files instanceof File ? [files] : Array.from(files);
-    if (filesArray.length === 0) return;
+    if (filesArray.length === 0 || extractionAbortRef.current) return;
 
     // Detectar paquetes offline .crkit de ContraReloj y enrutarlos al importador directo
     const crkitFile = filesArray.find((f) => f.name.toLowerCase().endsWith('.crkit'));
@@ -391,6 +417,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
             });
           },
         });
+        controller.signal.throwIfAborted();
         const newItem = {
           id: `mat-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
           file,
@@ -516,7 +543,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         </button>
 
         <p className="text-slate-500 text-xs mt-4">
-          Contrareloj Study analiza fuentes científicas y genera evaluaciones con sentido lógico y pedagógico
+          ContraReloj Study prepara preguntas a partir del material procesado.
         </p>
       </div>
     );
@@ -672,7 +699,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
           Crear Study Kit
         </h1>
         <p className="text-zinc-400 text-sm max-w-lg mx-auto">
-          Ingresa un tema para investigar en internet con base científica, o sube tus archivos Word, PowerPoint, PDF, XML, notas o enlaces.
+          Escribe un tema, sube archivos o agrega notas y enlaces para crear tu kit.
         </p>
       </div>
 
@@ -757,19 +784,29 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
 
             {/* Focus Area Selection */}
             <div>
-              <label className="text-xs font-semibold text-slate-400 block mb-2">
+              <label className={`text-xs font-semibold block mb-2 ${
+                theme === 'dark' ? 'text-slate-400' : theme === 'kitty' ? 'text-pink-800' : 'text-slate-600'
+              }`}>
                 Área de Enfoque Académico:
               </label>
               <div className="flex flex-wrap gap-2">
-                {focusAreas.map(area => (
+                {(topicFocus && !focusAreas.includes(topicFocus) ? [...focusAreas, topicFocus] : focusAreas).map(area => (
                   <button
                     key={area}
                     type="button"
                     onClick={() => setTopicFocus(area)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                       topicFocus === area
-                        ? 'bg-amber-500/20 border-amber-500 text-amber-300'
-                        : 'bg-thea-bg border-thea-border text-slate-400 hover:text-slate-200 hover:bg-thea-surfaceLight'
+                        ? theme === 'dark'
+                          ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                          : theme === 'kitty'
+                          ? 'bg-pink-500 border-pink-500 text-white keep-white shadow-sm'
+                          : 'bg-amber-100 border-amber-500 text-amber-950 font-semibold'
+                        : theme === 'dark'
+                        ? 'bg-thea-bg border-thea-border text-slate-400 hover:text-slate-200 hover:bg-thea-surfaceLight'
+                        : theme === 'kitty'
+                        ? 'bg-white border-pink-200 text-pink-800 hover:bg-pink-50'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                     }`}
                   >
                     {area}
@@ -781,7 +818,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
             {/* Suggested topics pills */}
             <div>
               <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-2">
-                Temas sugeridos con alta evidencia:
+                Temas sugeridos
               </span>
               <div className="flex flex-wrap gap-1.5">
                 {SUGGESTED_TOPICS.map((sug, idx) => (
@@ -810,11 +847,21 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
             </div>
 
             {/* Evidence Callout */}
-            <div className="bg-amber-950/20 border border-amber-500/30 rounded-xl p-3.5 flex items-start gap-2.5">
-              <Compass className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <p className="text-xs text-amber-200/90 leading-relaxed">
-                <strong className="text-amber-300 font-semibold">Investigación Basada en Evidencia:</strong> Contrareloj Study consulta
-                artículos y fuentes de conocimiento abierto verificadas, analiza los mecanismos reales del tema y sintetiza preguntas con sentido lógico y retroalimentación pedagógica.
+            <div className={`border rounded-xl p-3.5 flex items-start gap-2.5 ${
+              theme === 'dark'
+                ? 'bg-amber-950/20 border-amber-500/30'
+                : theme === 'kitty'
+                ? 'bg-pink-50 border-pink-200'
+                : 'bg-amber-50 border-amber-200'
+            }`}>
+              <Compass className={`w-4 h-4 shrink-0 mt-0.5 ${
+                theme === 'dark' ? 'text-amber-400' : theme === 'kitty' ? 'text-pink-600' : 'text-amber-600'
+              }`} />
+              <p className={`text-xs leading-relaxed ${
+                theme === 'dark' ? 'text-amber-200/90' : theme === 'kitty' ? 'text-pink-950' : 'text-amber-950'
+              }`}>
+                Se consulta Wikipedia en español o inglés. Puedes revisar los extractos en la guía.
+                Si la búsqueda falla, el kit quedará identificado como síntesis de IA sin fuentes verificadas.
               </p>
             </div>
           </div>
@@ -1143,6 +1190,18 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         />
       </div>
 
+      <p className="mb-3 text-xs leading-relaxed opacity-90" aria-live="polite">
+        {activeTab === 'file' && 'El navegador extrae el texto y las imágenes del archivo. '}
+        {activeTab === 'link' && 'La URL se envía a servicios externos de lectura web. '}
+        {activeTab === 'youtube' && 'El identificador del vídeo se envía a servicios externos de transcripción. '}
+        {activeTab === 'topic' && 'El tema se consulta en Wikipedia. '}
+        {localAI
+          ? 'El modelo local recibe el texto para crear el kit.'
+          : 'Para crear el kit se envía texto a ' + provider + (groqBackup ? ' y, en caso de respaldo, a Groq' : '') + '.'}
+        {driveLinked
+          ? ' El kit y sus recursos se guardan en este dispositivo y se sincronizan con Google Drive.'
+          : ' El kit se guarda en este dispositivo. Google Drive está desconectado.'}
+      </p>
       {/* Create Button */}
       <button
         onClick={handleCreate}
@@ -1157,10 +1216,6 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         {theme === 'kitty' ? 'Crear Study Kit con Kitty Study' : 'Crear Study Kit con Contrareloj Study'}
       </button>
 
-      {/* Info Footer */}
-      <p className="text-center text-xs text-zinc-500 mt-4">
-        Todo se procesa localmente en tu navegador — sin subir nada a servidores externos
-      </p>
       </div>
     </div>
   );

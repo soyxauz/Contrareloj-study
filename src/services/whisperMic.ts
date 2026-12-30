@@ -17,7 +17,7 @@ import {
   isUsableGroqApiKey,
   markGroqKeyCooldown,
   pickActiveGroqKey,
-} from './aiService';
+} from './aiSettings';
 
 const GROQ_STT_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 const STT_MODEL = 'whisper-large-v3-turbo';
@@ -43,6 +43,10 @@ export interface WhisperMicOptions {
   onTranscribing?: () => void;
   /** Se dispara tan pronto se detecta habla sostenida (para pausar audio/interrumpir) */
   onSpeechDetected?: () => void;
+  /** Señal externa para abortar transcripción en curso */
+  signal?: AbortSignal;
+  /** Tiempo máximo de espera para transcripción (ms). Por defecto 25000 */
+  timeoutMs?: number;
   /** Si true, es una escucha de interrupción mientras suena el altavoz (ignora eco/volumen bajo) */
   isInterruptionMode?: boolean;
   /** Umbral RMS mínimo manual para considerar habla y no eco de los altavoces */
@@ -169,14 +173,21 @@ export async function transcribeAudioWithGroqRotation(blob: Blob, opts: WhisperM
     throw new Error('La API key de Groq no es válida (debe empezar por gsk_).');
   }
 
+  const timeoutSig = AbortSignal.timeout(Math.max(1000, opts.timeoutMs ?? 25000));
+  const deadline = opts.signal
+    ? (typeof (AbortSignal as any).any === 'function' ? (AbortSignal as any).any([timeoutSig, opts.signal]) : opts.signal)
+    : timeoutSig;
   let lastStatus = 0;
   let lastDetail = '';
 
   for (let idx = 0; idx < candidates.length; idx++) {
+    deadline.throwIfAborted();
     const candidateKey = candidates[idx];
     const form = buildWhisperFormData(blob, opts);
 
+    if (getGroqKeyCooldownInfo(candidateKey, STT_MODEL).isInCooldown) continue;
     const res = await fetch(GROQ_STT_URL, {
+      signal: deadline,
       method: 'POST',
       headers: { Authorization: `Bearer ${candidateKey}` }, // NO fijar Content-Type: el navegador añade el boundary
       body: form,
@@ -185,6 +196,7 @@ export async function transcribeAudioWithGroqRotation(blob: Blob, opts: WhisperM
     if (res.ok) {
       clearGroqKeyCooldown(candidateKey, STT_MODEL);
       const json = await res.json();
+      deadline.throwIfAborted();
       return String(json?.text || '').trim();
     }
 

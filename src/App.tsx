@@ -12,6 +12,7 @@ import {
   getDeletedKitIds,
   purgeAssetMemoryCache,
   clearAllStoredAssets,
+  clearDeletedKitTombstones,
   clearInMemoryStorageCaches,
   stripAssetDataUrlsFromKit,
   cleanOrphanAssetsFromIndexedDB,
@@ -20,11 +21,10 @@ import {
 } from './services/storageService';
 import { clearActiveGlobalStatsSnapshot } from './services/statsService';
 import { purgeImageCleanerCache } from './utils/imageCleaner';
-import { recoverAndPurgeCorruptedKeys } from './utils/storageKeys';
 import { revokeAllAzureAudioUrls } from './services/azureEdgeTtsService';
 import { revokeAllPodcastAudioUrls, savePodcastSettings } from './services/geminiAudioService';
 import { googleDriveService } from './services/googleDriveService';
-import { resetAISettingsToDefault, saveAISettings } from './services/aiService';
+import { resetAISettingsToDefault, saveAISettings } from './services/aiSettings';
 import type { InputTab } from './components/CreateStudyKitView';
 import { restoreCustomMateriasAsync } from './services/materiaService';
 import { initUltraLightSmoothScroll, resetUltraLightSmoothScroll } from './utils/smoothScroll';
@@ -276,7 +276,6 @@ export const App: React.FC = () => {
     try {
       skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(effectiveUserId, syncList);
-      authService.saveUserKitsAsync(effectiveUserId, syncList).catch(() => {});
     } catch (e) {
       console.error('[App] Error al persistir kit importado:', e);
     }
@@ -507,9 +506,6 @@ export const App: React.FC = () => {
   // Restauración de sesión persistente triple y recuperación asíncrona de kits desde IndexedDB
   useEffect(() => {
     let isCancelled = false;
-
-    // Purga y recuperacion de claves corruptas en LocalStorage
-    recoverAndPurgeCorruptedKeys();
 
     // 1. Recuperar kits y materias inmediatamente desde IndexedDB sin esperar la sesión
     const initialUserId = currentUser ? currentUser.id : authService.getCurrentUser()?.id || null;
@@ -1044,7 +1040,7 @@ export const App: React.FC = () => {
       if (!googleDriveService.isLinked() && !googleDriveService.getValidAccessToken()) return;
       if (googleDriveService.getState().status === 'needs_reauth') return;
 
-      googleDriveService.scheduleProgressSync(currentUser.id, 0);
+      googleDriveService.scheduleProgressSync(currentUser.id, event.type === 'thea_flashcard_saved' ? 1500 : 0);
     };
 
     const handleDriveKitsUpdated = (event: any) => {
@@ -1219,7 +1215,10 @@ export const App: React.FC = () => {
           const cleanPulled = pulled.filter(k => !isCorruptedKit(k));
           if (cleanPulled.length > 0) {
             const targetActiveId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
-            const strippedPulled = cleanPulled.map((k, idx) => stripAssetDataUrlsFromKit(k, targetActiveId ? k.id === targetActiveId : idx === 0));
+            const hasTargetActive = Boolean(targetActiveId && cleanPulled.some(k => k.id === targetActiveId));
+            const strippedPulled = cleanPulled.map((k, idx) =>
+              stripAssetDataUrlsFromKit(k, hasTargetActive ? k.id === targetActiveId : idx === 0)
+            );
             setKits(prev => mergeKitsByUpdatedAt(prev, strippedPulled));
             const firstPulled = strippedPulled[0] || null;
             setCurrentKit(prev => prev || firstPulled);
@@ -1247,7 +1246,10 @@ export const App: React.FC = () => {
         if (res && res.length > 0) {
           const clean = res.filter(k => !isCorruptedKit(k));
           const targetActiveId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
-          setKits(prev => mergeKitsByUpdatedAt(prev, clean.map(k => stripAssetDataUrlsFromKit(k, k.id === targetActiveId))));
+          const hasTargetActive = Boolean(targetActiveId && clean.some(k => k.id === targetActiveId));
+          setKits(prev => mergeKitsByUpdatedAt(prev, clean.map((k, idx) =>
+            stripAssetDataUrlsFromKit(k, hasTargetActive ? k.id === targetActiveId : idx === 0)
+          )));
         }
         return;
       }
@@ -1281,6 +1283,7 @@ export const App: React.FC = () => {
       revokeAllAzureAudioUrls(true);
       revokeAllPodcastAudioUrls();
       clearInMemoryStorageCaches();
+      clearDeletedKitTombstones();
       clearAllStoredAssets().catch(() => {});
       clearActiveGlobalStatsSnapshot();
       if (typeof localStorage !== 'undefined') {
@@ -1388,7 +1391,6 @@ export const App: React.FC = () => {
     try {
       skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(currentUser ? currentUser.id : null, updated);
-      authService.saveUserKitsAsync(currentUser ? currentUser.id : null, updated).catch(() => {});
     } catch (e) {
       console.error('Error al guardar Study Kits:', e);
     }
@@ -1420,11 +1422,14 @@ export const App: React.FC = () => {
 
     // Actualizar kit en la colección usando la referencia más reciente para evitar sobreescrituras por cierres obsoletos
     let updated: StudyKit[];
+    let unstrippedUpdated: StudyKit[];
     if (prevList.length > 0 && prevList[0].id === kitWithTime.id) {
       updated = [strippedKit, ...prevList.slice(1)];
+      unstrippedUpdated = [kitWithTime, ...prevList.slice(1)];
     } else {
       const rest = prevList.filter(k => k.id !== kitWithTime.id);
       updated = [strippedKit, ...rest];
+      unstrippedUpdated = [kitWithTime, ...rest];
     }
     kitsRef.current = updated;
     skipNextKitsEffectSaveRef.current = true;
@@ -1432,7 +1437,7 @@ export const App: React.FC = () => {
 
     const userId = currentUser ? currentUser.id : null;
     try {
-      authService.saveUserKitsAsync(userId, updated, true).catch(() => {});
+      authService.saveUserKitsAsync(userId, unstrippedUpdated, false).catch(() => {});
     } catch (e) {
       console.error('Error al persistir Study Kits tras actualizar:', e);
     }
@@ -1464,7 +1469,6 @@ export const App: React.FC = () => {
     try {
       skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(currentUser ? currentUser.id : null, updated);
-      authService.saveUserKitsAsync(currentUser ? currentUser.id : null, updated).catch(() => {});
     } catch (e) {
       console.error('Error al guardar Study Kits tras eliminar:', e);
     }
@@ -1498,7 +1502,6 @@ export const App: React.FC = () => {
     try {
       skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(currentUser ? currentUser.id : null, updated);
-      authService.saveUserKitsAsync(currentUser ? currentUser.id : null, updated).catch(() => {});
     } catch (e) {
       console.error('Error al guardar Study Kits tras eliminar en lote:', e);
     }
@@ -1532,7 +1535,6 @@ export const App: React.FC = () => {
     try {
       skipNextKitsEffectSaveRef.current = true;
       authService.saveUserKits(currentUser ? currentUser.id : null, updated);
-      authService.saveUserKitsAsync(currentUser ? currentUser.id : null, updated).catch(() => {});
     } catch (e) {
       console.error('Error al guardar Study Kits tras cambiar materia en lote:', e);
     }
@@ -1554,8 +1556,9 @@ export const App: React.FC = () => {
       const clean = pulledKits.filter(k => !isCorruptedKit(k));
       if (clean.length > 0) {
         const targetActiveId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
+        const hasTargetActive = Boolean(targetActiveId && clean.some(k => k.id === targetActiveId));
         const slimmed = clean.map((k, idx) =>
-          stripAssetDataUrlsFromKit(k, targetActiveId ? k.id === targetActiveId : idx === 0)
+          stripAssetDataUrlsFromKit(k, hasTargetActive ? k.id === targetActiveId : idx === 0)
         );
         setKits(slimmed);
         // Solo sobreescribir kit activo si NO hay un kit compartido pendiente por importar
@@ -1605,16 +1608,21 @@ export const App: React.FC = () => {
 
       {/* Reconnect Google Drive Discrete Banner */}
       {currentUser && driveNeedsReauth && (
-
-        <div className="bg-amber-950/80 border-b border-amber-500/40 px-4 py-2.5 text-xs text-amber-200 flex items-center justify-between gap-3 animate-fadeIn shrink-0">
+        <div className={`border-b px-4 py-2.5 text-xs flex items-center justify-between gap-3 animate-fadeIn shrink-0 ${
+          theme === 'dark'
+            ? 'bg-amber-950/80 border-amber-500/40 text-amber-200'
+            : theme === 'kitty'
+            ? 'bg-pink-50 border-pink-300 text-pink-950'
+            : 'bg-amber-50 border-amber-300 text-amber-950'
+        }`}>
           <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+            <AlertCircle className={`w-4 h-4 shrink-0 ${theme === 'dark' ? 'text-amber-400' : theme === 'kitty' ? 'text-pink-600' : 'text-amber-600'}`} />
             <span>Tu cuenta de Google Drive requiere renovar autorización para mantener la sincronización activa.</span>
           </div>
           <button
             type="button"
             onClick={handleReconnectDrive}
-            className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shrink-0 cursor-pointer shadow-sm transition-all active:scale-95"
+            className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shrink-0 cursor-pointer shadow-sm transition-[background-color,transform] duration-150 active:scale-95"
           >
             Reconectar en 1 clic
           </button>

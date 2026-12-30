@@ -178,6 +178,9 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   const isMountedRef = useRef(true);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const mutedAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPersistRef = useRef<{ ts: number; segIdx: number }>({ ts: 0, segIdx: -1 });
   const synthesisRetryCountRef = useRef(0);
 
@@ -390,6 +393,18 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     if (mutedAdvanceTimerRef.current) {
       clearTimeout(mutedAdvanceTimerRef.current);
       mutedAdvanceTimerRef.current = null;
+    }
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (seekRestartTimerRef.current) {
+      clearTimeout(seekRestartTimerRef.current);
+      seekRestartTimerRef.current = null;
+    }
+    if (seekClearTimerRef.current) {
+      clearTimeout(seekClearTimerRef.current);
+      seekClearTimerRef.current = null;
     }
     if (audioPlayerRef.current) {
       const audio = audioPlayerRef.current;
@@ -882,13 +897,17 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
           if (synthesisRetryCountRef.current < 2) {
             synthesisRetryCountRef.current += 1;
             setSynthesisError('Reintentando conexión con Azure Neural...');
-            setTimeout(() => {
-              if (isMountedRef.current && isPlayingRef.current) {
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+            const retryGen = speechRequestGenRef.current;
+            retryTimerRef.current = setTimeout(() => {
+              retryTimerRef.current = null;
+              if (isMountedRef.current && isPlayingRef.current && speechRequestGenRef.current === retryGen) {
                 speakDialogueLine(index, safeWordIdx);
               }
             }, 800);
           } else {
             setSynthesisError('Conexión con Azure Neural inestable. Haz clic en Reproducir para reintentar.');
+            isPlayingRef.current = false;
             setIsPlaying(false);
           }
         };
@@ -966,12 +985,16 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   // Preescucha individual de una voz de Azure Neural en el catálogo
   const previewAzureVoiceSample = async (e: React.MouseEvent, voiceOption: AzureEdgeVoiceOption) => {
     e.stopPropagation();
-    setIsTestingVoice(true);
     stopCurrentAudio();
+    const previewGen = speechRequestGenRef.current;
+    setIsTestingVoice(true);
     const cleanName = voiceOption.name.replace(' Neural', '');
     const sampleText = `¡Hola! Soy ${cleanName} con la voz natural y emotiva de Microsoft Azure.`;
     try {
       const testUrl = await synthesizeAzureEdgeSpeech(sampleText, voiceOption.id);
+      if (!isMountedRef.current || speechRequestGenRef.current !== previewGen) {
+        return;
+      }
       let audio = audioPlayerRef.current;
       if (!audio) {
         audio = new Audio();
@@ -983,23 +1006,30 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       audio.src = testUrl;
       audio.playbackRate = 1;
       setActiveAzureAudioUrl(testUrl);
-      audio.onended = () => setIsTestingVoice(false);
-      audio.onerror = () => setIsTestingVoice(false);
+      audio.onended = () => {
+        if (isMountedRef.current && speechRequestGenRef.current === previewGen) setIsTestingVoice(false);
+      };
+      audio.onerror = () => {
+        if (isMountedRef.current && speechRequestGenRef.current === previewGen) setIsTestingVoice(false);
+      };
       await audio.play();
     } catch (err: unknown) {
-      setIsTestingVoice(false);
-      const isAbort = err instanceof Error && /abort|interrupted|pause/i.test(`${err.name} ${err.message}`);
-      if (!isAbort) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setSynthesisError('Error al reproducir voz Azure Neural: ' + (msg || 'Error de conexión'));
+      if (isMountedRef.current && speechRequestGenRef.current === previewGen) {
+        setIsTestingVoice(false);
+        const isAbort = err instanceof Error && /abort|interrupted|pause/i.test(`${err.name} ${err.message}`);
+        if (!isAbort) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setSynthesisError('Error al reproducir voz Azure Neural: ' + (msg || 'Error de conexión'));
+        }
       }
     }
   };
 
   // Probar la voz Azure Neural configurada activa (para Sofía o Mateo) en el modal
   const testVoiceSample = async (speaker: 'sofia' | 'mateo') => {
-    setIsTestingVoice(true);
     stopCurrentAudio();
+    const previewGen = speechRequestGenRef.current;
+    setIsTestingVoice(true);
 
     const isSofia = speaker === 'sofia';
     const text = isSofia
@@ -1009,6 +1039,9 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     try {
       const voice = isSofia ? edgeSofiaVoice : edgeMateoVoice;
       const testUrl = await synthesizeAzureEdgeSpeech(text, voice);
+      if (!isMountedRef.current || speechRequestGenRef.current !== previewGen) {
+        return;
+      }
       let audio = audioPlayerRef.current;
       if (!audio) {
         audio = new Audio();
@@ -1020,15 +1053,21 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       audio.src = testUrl;
       audio.playbackRate = 1;
       setActiveAzureAudioUrl(testUrl);
-      audio.onended = () => setIsTestingVoice(false);
-      audio.onerror = () => setIsTestingVoice(false);
+      audio.onended = () => {
+        if (isMountedRef.current && speechRequestGenRef.current === previewGen) setIsTestingVoice(false);
+      };
+      audio.onerror = () => {
+        if (isMountedRef.current && speechRequestGenRef.current === previewGen) setIsTestingVoice(false);
+      };
       await audio.play();
     } catch (err: unknown) {
-      setIsTestingVoice(false);
-      const isAbort = err instanceof Error && /abort|interrupted|pause/i.test(`${err.name} ${err.message}`);
-      if (!isAbort) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setSynthesisError('Fallo al probar la voz de Azure Neural: ' + (msg || 'Error de conexión'));
+      if (isMountedRef.current && speechRequestGenRef.current === previewGen) {
+        setIsTestingVoice(false);
+        const isAbort = err instanceof Error && /abort|interrupted|pause/i.test(`${err.name} ${err.message}`);
+        if (!isAbort) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setSynthesisError('Fallo al probar la voz de Azure Neural: ' + (msg || 'Error de conexión'));
+        }
       }
     }
   };
@@ -1168,7 +1207,11 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       const maxAudioOffset = willPlay ? Math.max(0, audio.duration - 0.15) : Math.max(0, audio.duration - 0.01);
       audio.currentTime = Math.max(0, Math.min(maxAudioOffset, offsetInSeg));
 
-      setTimeout(() => {
+      if (seekClearTimerRef.current) clearTimeout(seekClearTimerRef.current);
+      const seekClearGen = speechRequestGenRef.current;
+      seekClearTimerRef.current = setTimeout(() => {
+        seekClearTimerRef.current = null;
+        if (!isMountedRef.current || speechRequestGenRef.current !== seekClearGen) return;
         isAudioSeekingRef.current = false;
         isManualInterruptionRef.current = false;
       }, 350);
@@ -1176,7 +1219,10 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       if (willPlay) {
         setIsPlaying(true);
         isPlayingRef.current = true;
-        if (audio.paused) {
+        if (isMutedRef.current) {
+          audio.pause();
+          speakDialogueLineRef.current?.(targetSegIdx, approxWordIdx);
+        } else if (audio.paused) {
           audio.play().catch(console.warn);
         }
       } else {
@@ -1191,7 +1237,10 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     stopCurrentAudio();
     loadedAudioSegmentRef.current = -1;
 
-    setTimeout(() => {
+    const restartGen = speechRequestGenRef.current;
+    seekRestartTimerRef.current = setTimeout(() => {
+      seekRestartTimerRef.current = null;
+      if (!isMountedRef.current || speechRequestGenRef.current !== restartGen) return;
       isManualInterruptionRef.current = false;
       if (willPlay) {
         setIsPlaying(true);
@@ -1410,6 +1459,18 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     if (mutedAdvanceTimerRef.current) {
       clearTimeout(mutedAdvanceTimerRef.current);
       mutedAdvanceTimerRef.current = null;
+    }
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (seekRestartTimerRef.current) {
+      clearTimeout(seekRestartTimerRef.current);
+      seekRestartTimerRef.current = null;
+    }
+    if (seekClearTimerRef.current) {
+      clearTimeout(seekClearTimerRef.current);
+      seekClearTimerRef.current = null;
     }
     if (isPlayingRef.current) {
       if (nextMuted) {

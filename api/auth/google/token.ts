@@ -216,6 +216,10 @@ export default async function handler(req: any, res: any) {
       const cookies = [buildRefreshCookieHeader(effectiveRt, isSecure)];
       if (currentSub) {
         cookies.push(buildRefreshSubCookieHeader(currentSub, isSecure));
+      } else {
+        cookies.push(
+          `${REFRESH_SUB_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`
+        );
       }
       res.setHeader('Set-Cookie', cookies);
     } else if (existingCookieRt && currentSub && existingCookieSub && currentSub === existingCookieSub) {

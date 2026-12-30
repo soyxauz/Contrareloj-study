@@ -24,7 +24,7 @@ import {
   unrecordDeletedKitId
 } from './storageService';
 import { isSmoothScrollActive } from '../utils/smoothScroll';
-import { getAISettings, saveAISettings, resetAISettingsToDefault, GROQ_PRIMARY_MODEL, type AISettings } from './aiService';
+import { getAISettings, saveAISettings, resetAISettingsToDefault, GROQ_PRIMARY_MODEL, type AISettings } from './aiSettings';
 import { getPodcastSettings, savePodcastSettings } from './geminiAudioService';
 import { normalizePodcastSettings } from './podcastSettingsNormalizer';
 import {
@@ -375,8 +375,8 @@ function enqueueDriveKitsUpload<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-let isPushProgressInFlight = false;
-let pendingProgressPushUserId: string | null = null;
+let driveSessionGeneration = 0;
+let inFlightPullUser: string | null = null;
 
 let isPullFromDriveInFlight = false;
 let inFlightPullPromise: Promise<StudyKit[] | null> | null = null;
@@ -561,6 +561,7 @@ function computeKitsDigest(kits: StudyKit[], tombstones?: Record<string, number>
         k.category || '',
         k.questions?.length || 0,
         k.flashcards?.length || 0,
+        k.flashcardsClearedAt || 0,
         k.archivedFlashcards?.length || 0,
         fcStates,
         k.studyGuideMarkdown?.length || k._studyGuideLength || 0,
@@ -854,6 +855,55 @@ function parseRemoteMateriasPayload(raw: any): {
 }
 
 const DELETED_KITS_DRIVE_FILE = 'thea_deleted_kits.json';
+
+type DriveFile = { id: string; name: string; modifiedTime?: string; version?: string };
+
+function isActiveDriveUser(userId: string): boolean {
+  const active = authService.getCurrentUser();
+  if (active && active.id !== userId) return false;
+  const linked = googleDriveService.getLinkedGoogleUserId();
+  return !linked || linked === userId || (Boolean(active?.googleId) && linked === `usr_g_${active?.googleId}`);
+}
+
+// Una lista de Drive incompleta o una descarga fallida nunca significan "biblioteca vacía".
+async function readSyncFile<T>(token: string, file: DriveFile): Promise<T> {
+  const raw = await googleDriveService.readJsonFromDrive<unknown>(token, file.id);
+  const name = file.name;
+  let valid = raw !== null && typeof raw === 'object';
+  if (name.startsWith('thea_kits_') || name.startsWith('thea_study_kits')) {
+    valid = Array.isArray(raw) && !raw.some(isCorruptedKit);
+  } else if (name === 'thea_auth_users.json') {
+    valid = Array.isArray(raw);
+  } else if (name === DELETED_KITS_DRIVE_FILE) {
+    valid = Array.isArray(raw) || (valid && ('tombstones' in (raw as object) || 'deletedIds' in (raw as object)));
+  } else if (name.startsWith('thea_materias_') || name === 'thea_custom_materias.json') {
+    valid = Array.isArray(raw) || Array.isArray((raw as { materias?: unknown })?.materias);
+  } else if (name.startsWith('thea_progress')) {
+    valid = valid && ['sessions', 'flashcards', 'revealedQuestions', 'theme'].some(k => k in (raw as object));
+  } else if (name.startsWith('thea_podcasts_')) {
+    valid = valid && ('episodes' in (raw as object) || 'positions' in (raw as object));
+  } else {
+    valid = valid && !Array.isArray(raw);
+  }
+  if (!valid) throw new Error(`Formato inválido en ${name}. Se conserva la versión de Drive.`);
+  return raw as T;
+}
+
+async function verifyDriveSnapshot(token: string, folder: string, userId: string, before: DriveFile[]): Promise<void> {
+  const stamp = (files: DriveFile[]) => JSON.stringify(files
+    .filter(f => /^thea_(kits_|study_kits|progress|deleted_kits|materias_|custom_materias|podcasts_)/.test(f.name))
+    .map(f => [f.id, f.name, f.version, f.modifiedTime].join(':')).sort());
+  const current = await googleDriveService.listFilesInFolder(token, folder);
+  if (!isActiveDriveUser(userId) || stamp(current) !== stamp(before)) {
+    throw new Error('La cuenta o la biblioteca de Drive cambió durante la sincronización. Vuelve a sincronizar.');
+  }
+}
+
+async function finishUploads(uploads: Promise<unknown>[]): Promise<void> {
+  const results = await Promise.allSettled(uploads);
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
+}
 
 function classifyDriveError(err: any): { is401: boolean; isNetwork: boolean } {
   const msg = String(err?.message || '');
@@ -1574,6 +1624,33 @@ export const googleDriveService = {
    * Desconecta la cuenta de Google y remueve los tokens locales e IndexedDB.
    */
   disconnect(): void {
+    driveSessionGeneration++;
+    inFlightPullUser = null;
+    inFlightPullPromise = null;
+    isPullFromDriveInFlight = false;
+    pendingPushToDriveKits = null;
+    pendingPushToDriveUserId = null;
+    pendingMateriasAfterInFlightUserId = null;
+    latestUploadedServerModifiedMs = 0;
+    if (proactiveRefreshTimer) {
+      clearInterval(proactiveRefreshTimer);
+      proactiveRefreshTimer = null;
+    }
+    if (globalDriveDebounceTimer) clearTimeout(globalDriveDebounceTimer);
+    if (globalProgressDebounceTimer) clearTimeout(globalProgressDebounceTimer);
+    if (globalMateriasDebounceTimer) clearTimeout(globalMateriasDebounceTimer);
+    if (globalPodcastDebounceTimer) clearTimeout(globalPodcastDebounceTimer);
+    globalDriveDebounceTimer = null;
+    globalProgressDebounceTimer = null;
+    globalMateriasDebounceTimer = null;
+    globalPodcastDebounceTimer = null;
+    globalDrivePendingKits = null;
+    globalDrivePendingUserId = null;
+    globalProgressPendingUserId = null;
+    pendingMateriasUserId = null;
+    pendingPodcastSyncUserId = null;
+    pendingPodcastSyncKits = null;
+    hasPendingAutoSync = hasPendingProgressSync = hasPendingMateriasSync = hasPendingPodcastSync = false;
     const token = inMemoryAccessToken || (typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_TOKEN_KEY) : null);
     const refreshToken = inMemoryRefreshToken || (typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_REFRESH_TOKEN_KEY) : null);
     if ((window as any).google?.accounts?.oauth2?.revoke) {
@@ -2005,12 +2082,10 @@ export const googleDriveService = {
       headers: { Authorization: `Bearer ${token}` },
     });
 
-    if (searchRes.ok) {
-      const data = await searchRes.json();
-      if (data.files && data.files.length > 0) {
-        return data.files[0].id;
-      }
-    }
+    if (!searchRes.ok) throw new Error(`Error al buscar la carpeta en Drive (${searchRes.status}).`);
+    const search = await searchRes.json();
+    if (!Array.isArray(search.files)) throw new Error('Respuesta incompleta al buscar la carpeta de Drive.');
+    if (search.files.length > 0) return search.files[0].id;
 
     // Crear carpeta si no existe
     const createBody: { name: string; mimeType: string; parents?: string[] } = {
@@ -2058,9 +2133,10 @@ export const googleDriveService = {
       throw new Error('TOKEN_EXPIRED_401');
     }
 
-    if (!res.ok) return null;
+    if (!res.ok) throw new Error(`Error al buscar el archivo en Drive (${res.status}).`);
     const data = await res.json();
-    if (data.files && data.files.length > 0) {
+    if (!Array.isArray(data.files)) throw new Error('Respuesta incompleta al buscar el archivo de Drive.');
+    if (data.files.length > 0) {
       return data.files[0];
     }
     return null;
@@ -2151,10 +2227,12 @@ export const googleDriveService = {
    */
   async readJsonFromDrive<T = any>(token: string, fileId: string): Promise<T> {
     const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-
+    const download = () => fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    let res = await download();
+    if (res.status === 429 || res.status >= 500) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      res = await download();
+    }
     if (!res.ok) {
       if (res.status === 401) {
         this.clearAccessToken();
@@ -2422,14 +2500,14 @@ export const googleDriveService = {
    * Lista todos los archivos dentro de una carpeta en Google Drive con soporte de paginación completa
    * e incluyendo modifiedTime para detección instantánea de cambios entre dispositivos.
    */
-  async listFilesInFolder(token: string, folderId: string): Promise<Array<{ id: string; name: string; modifiedTime?: string }>> {
-    const allFiles: Array<{ id: string; name: string; modifiedTime?: string }> = [];
+  async listFilesInFolder(token: string, folderId: string): Promise<DriveFile[]> {
+    const allFiles: DriveFile[] = [];
     let pageToken: string | undefined = undefined;
     let pageCount = 0;
 
     do {
       const q = `'${folderId}' in parents and trashed = false`;
-      let url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,modifiedTime)&pageSize=1000`;
+      let url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,modifiedTime,version)&pageSize=1000`;
       if (pageToken) {
         url += `&pageToken=${encodeURIComponent(pageToken)}`;
       }
@@ -2443,16 +2521,16 @@ export const googleDriveService = {
         throw new Error('TOKEN_EXPIRED_401');
       }
 
-      if (!res.ok) break;
+      if (!res.ok) throw new Error(`Error al listar archivos de Drive (${res.status}).`);
 
       const data = await res.json();
-      if (Array.isArray(data.files)) {
-        allFiles.push(...data.files);
-      }
+      if (!Array.isArray(data.files)) throw new Error('Lista de archivos de Drive incompleta.');
+      allFiles.push(...data.files);
       pageToken = data.nextPageToken;
       pageCount++;
     } while (pageToken && pageCount < 50);
 
+    if (pageToken) throw new Error('La lista de Drive supera el máximo de páginas por sincronización.');
     return allFiles;
   },
 
@@ -2623,7 +2701,9 @@ export const googleDriveService = {
    * y tombstones de eliminaciones para kits y materias.
    */
   async pullFromDrive(userId: string, retryOn401: boolean = true): Promise<StudyKit[] | null> {
-    if (isPullFromDriveInFlight && inFlightPullPromise) {
+    if (!isActiveDriveUser(userId)) return null;
+    const generation = driveSessionGeneration;
+    if (isPullFromDriveInFlight && inFlightPullPromise && inFlightPullUser === userId) {
       return inFlightPullPromise;
     }
 
@@ -2637,6 +2717,7 @@ export const googleDriveService = {
     }
 
     isPullFromDriveInFlight = true;
+    inFlightPullUser = userId;
     updateState({ status: 'syncing', errorMessage: null });
 
     inFlightPullPromise = (async (): Promise<StudyKit[] | null> => {
@@ -2675,15 +2756,16 @@ export const googleDriveService = {
 
         // 2. Descargar todos los archivos esenciales en paralelo ultrarrápido
         const [remoteDeletedPayload, remoteUsers, pulledKitsLists, pulledProgressList, remoteAISettings, remotePodcastSettings, pulledMateriasList, remotePodcastsPayload] = await Promise.all([
-          deletedKitsFile ? this.readJsonFromDrive<any>(token!, deletedKitsFile.id).catch(() => null) : null,
-          usersFile ? this.readJsonFromDrive<any[]>(token!, usersFile.id).catch(() => null) : null,
-          Promise.all(allKitsFiles.map(f => this.readJsonFromDrive<StudyKit[]>(token!, f.id).catch(() => null))),
-          Promise.all(allProgressFiles.map(f => this.readJsonFromDrive<any>(token!, f.id).catch(() => null))),
-          aiSettingsFile ? this.readJsonFromDrive<AISettings>(token!, aiSettingsFile.id).catch(() => null) : null,
-          podcastSettingsFile ? this.readJsonFromDrive<PodcastSettings>(token!, podcastSettingsFile.id).catch(() => null) : null,
-          Promise.all(allMateriasFiles.map(f => this.readJsonFromDrive<any>(token!, f.id).catch(() => null))),
-          podcastsFile ? this.readJsonFromDrive<CloudPodcastsPayload>(token!, podcastsFile.id).catch(() => null) : null,
+          deletedKitsFile ? readSyncFile<any>(token!, deletedKitsFile) : null,
+          usersFile ? readSyncFile<any[]>(token!, usersFile) : null,
+          Promise.all(allKitsFiles.map(f => readSyncFile<StudyKit[]>(token!, f))),
+          Promise.all(allProgressFiles.map(f => readSyncFile<any>(token!, f))),
+          aiSettingsFile ? readSyncFile<AISettings>(token!, aiSettingsFile) : null,
+          podcastSettingsFile ? readSyncFile<PodcastSettings>(token!, podcastSettingsFile) : null,
+          Promise.all(allMateriasFiles.map(f => readSyncFile<any>(token!, f))),
+          podcastsFile ? readSyncFile<CloudPodcastsPayload>(token!, podcastsFile) : null,
         ]);
+        if (generation !== driveSessionGeneration || !isActiveDriveUser(userId)) return null;
 
         // 3. Procesar tombstones de kits eliminados antes de fusionar kits
         const baseTombstones = await restoreDeletedKitTombstonesAsync();
@@ -2696,48 +2778,13 @@ export const googleDriveService = {
         const mergedTombstones = mergeDeletedKitTombstones(remoteTombMap, remoteTombArr, baseTombstones);
         const deletedIds = new Set(Object.keys(mergedTombstones));
 
-        // 4. Procesar e integrar usuarios
-        if (Array.isArray(remoteUsers) && remoteUsers.length > 0) {
-          const localUsers = authService.getRawStoredUsers();
-          const mergedMap = new Map<string, any>();
-          for (const u of localUsers) mergedMap.set(u.id, u);
-          for (const u of remoteUsers) {
-            const localU = mergedMap.get(u.id);
-            const uHasAiKey = Boolean(
-              (u.aiSettings?.apiKey && u.aiSettings.apiKey.trim().length > 0) ||
-              (u.aiSettings?.geminiApiKey && u.aiSettings.geminiApiKey.trim().length > 0) ||
-              (u.aiSettings?.grokApiKey && u.aiSettings.grokApiKey.trim().length > 0) ||
-              (u.aiSettings?.groqApiKey && u.aiSettings.groqApiKey.trim().length > 0)
-            );
-            if (uHasAiKey && u.aiSettings) {
-              u.aiSettings.verified = true;
-              const existingUserAI = authService.getUserAISettings(u.id);
-              const existingUserHasKey = Boolean(
-                (existingUserAI?.apiKey && existingUserAI.apiKey.trim().length > 0) ||
-                (existingUserAI?.geminiApiKey && existingUserAI.geminiApiKey.trim().length > 0) ||
-                (existingUserAI?.grokApiKey && existingUserAI.grokApiKey.trim().length > 0) ||
-                (existingUserAI?.groqApiKey && existingUserAI.groqApiKey.trim().length > 0)
-              );
-              const remoteTs = typeof u.aiSettings.updatedAt === 'number' ? u.aiSettings.updatedAt : 0;
-              const existingTs = typeof existingUserAI?.updatedAt === 'number' ? existingUserAI.updatedAt : 0;
-              if (!existingUserHasKey || remoteTs >= existingTs) {
-                authService.saveUserAISettings(u.id, u.aiSettings);
-              }
-            }
-            const normalizedUserPodcast = u.podcastSettings
-              ? normalizePodcastSettings(u.podcastSettings)
-              : undefined;
-            if (normalizedUserPodcast) {
-              authService.saveUserPodcastSettings(u.id, normalizedUserPodcast);
-            }
-            mergedMap.set(u.id, {
-              ...localU,
-              ...u,
-              passwordHash: u.passwordHash || localU?.passwordHash || '',
-              ...(normalizedUserPodcast ? { podcastSettings: normalizedUserPodcast } : {}),
-            });
-          }
-          authService.setRawStoredUsers(Array.from(mergedMap.values()));
+        // Recuperar solo preferencias de la cuenta activa de copias antiguas. Los
+        // identificadores de acceso y demás perfiles proceden del inicio de sesión local.
+        const matchingProfile = authService.getCurrentUser()?.id === userId && Array.isArray(remoteUsers)
+          ? remoteUsers.find(user => user?.id === userId)
+          : undefined;
+        if (!remotePodcastSettings && matchingProfile?.podcastSettings) {
+          authService.saveUserPodcastSettings(userId, normalizePodcastSettings(matchingProfile.podcastSettings));
         }
 
         // 5. Procesar progreso ANTES de fusionar kits para que getSavedFlashcardMasteryInfo tenga lo último
@@ -2774,13 +2821,11 @@ export const googleDriveService = {
             stripAssetDataUrlsFromKit(k, activeKitIdForPull ? k.id === activeKitIdForPull : idx === 0)
           );
           await authService.saveUserKitsAsync(userId, mergedKits);
-          authService.markKitsSyncedWithDrive(userId, mergedKits.map(k => k.id));
-
-          // Si el dispositivo local aportó kits nuevos, cambios más recientes (>1s), o podcasts aún no respaldados en Drive, subir la consolidación
+          // Confirmar solo las versiones que constan en la copia descargada.
           const remoteById = new Map(remoteKitsAccumulated.map(r => [r.id, r]));
           const localHasExtraKits = localKits.some(k => {
             const remoteKit = remoteById.get(k.id);
-            return !remoteKit || (k.updatedAt || 0) > ((remoteKit.updatedAt || 0) + 1000);
+            return !remoteKit || (k.updatedAt || 0) > (remoteKit.updatedAt || 0);
           });
           const remotePodcastRepaired = mergedKits.some(m => {
             const remoteKit = remoteById.get(m.id);
@@ -2795,25 +2840,18 @@ export const googleDriveService = {
           );
           if (localHasExtraKits || localHasExtraTombstones || remotePodcastRepaired) {
             setTimeout(() => {
-              this.pushToDrive(userId, mergedKits, { force: true }).catch(() => {});
+              if (generation === driveSessionGeneration && isActiveDriveUser(userId)) {
+                this.pushToDrive(userId, mergedKits, { force: true }).catch(() => {});
+              }
             }, 400);
+          } else {
+            authService.markKitsSyncedWithDrive(userId, mergedKits.map(k => k.id));
           }
         }
 
-        // Consolidar progreso saneado si se integraron múltiples archivos de progreso
+        // Consolidar usando la misma cola que los cambios locales, con la versión vigente.
         if (anyProgressIntegrated && allProgressFiles.length > 1) {
-          const unifiedProgress = await readUnifiedProgressAsync(userId);
-          if (Object.keys(unifiedProgress.sessions).length > 0 || Object.keys(unifiedProgress.flashcards).length > 0) {
-            const cleanPayload = {
-              version: 1,
-              updatedAt: Date.now(),
-              userId,
-              ...unifiedProgress,
-              theme: getStoredTheme(),
-              themeUpdatedAt: getStoredThemeUpdatedAt(),
-            };
-            this.uploadOrUpdateJson(token!, rootFolderId, `thea_progress_${userId}.json`, cleanPayload).catch(() => {});
-          }
+          await this.pushProgressToDrive(userId);
         }
 
         // 7. Procesar ajustes de IA (importando ambas API keys guardadas en Drive al iniciar sesión)
@@ -2826,9 +2864,7 @@ export const googleDriveService = {
             (s?.groqApiKey && s.groqApiKey.trim().length > 0)
           );
 
-        const remoteUserMatchAI = Array.isArray(remoteUsers)
-          ? (remoteUsers.find((u: any) => u?.id === userId)?.aiSettings as AISettings | undefined)
-          : undefined;
+        const remoteUserMatchAI = matchingProfile?.aiSettings as AISettings | undefined;
         let effectiveRemoteAI: AISettings | null = null;
         if (remoteAISettings && typeof remoteAISettings === 'object' && hasAnyKeyInSettings(remoteAISettings)) {
           effectiveRemoteAI = remoteAISettings;
@@ -2871,10 +2907,6 @@ export const googleDriveService = {
             }
             if (userId) {
               authService.saveUserAISettings(userId, merged);
-            }
-            const activeUser = authService.getCurrentUser();
-            if (activeUser && activeUser.id !== userId) {
-              authService.saveUserAISettings(activeUser.id, merged);
             }
           } else if (localHasKey) {
             this.uploadOrUpdateJson(token!, rootFolderId, 'thea_ai_settings.json', localAISettings).catch(() => {});
@@ -2961,11 +2993,11 @@ export const googleDriveService = {
           getStoredTheme()
         );
         setStoredSyncDigest('progress', userId, postPullProgressDigest);
-        setStoredSyncDigest('kits', userId, computeKitsDigest(mergedKits, mergedTombstones));
+        setStoredSyncDigest('kits', userId, computeKitsDigest(remoteKitsAccumulated, remoteTombMap || {}));
 
         const now = Date.now();
         const remoteMaxMs = getMaxModifiedTimeMs(rootFiles);
-        setRemoteWatermark(userId, Math.max(remoteMaxMs, latestUploadedServerModifiedMs > 0 ? latestUploadedServerModifiedMs - 2000 : 0));
+        setRemoteWatermark(userId, Math.max(remoteMaxMs, latestUploadedServerModifiedMs > 0 ? latestUploadedServerModifiedMs : 0));
         safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
         saveSessionItem(STORAGE_LAST_SYNC_KEY, now.toString()).catch(() => {});
         try {
@@ -3004,8 +3036,11 @@ export const googleDriveService = {
         }
         return null;
       } finally {
-        isPullFromDriveInFlight = false;
-        inFlightPullPromise = null;
+        if (generation === driveSessionGeneration && inFlightPullUser === userId) {
+          isPullFromDriveInFlight = false;
+          inFlightPullUser = null;
+          inFlightPullPromise = null;
+        }
       }
     })();
 
@@ -3030,6 +3065,8 @@ export const googleDriveService = {
       return;
     }
 
+    if (!isActiveDriveUser(userId)) return;
+    const generation = driveSessionGeneration;
     const localTombstonesPre = await restoreDeletedKitTombstonesAsync();
     const hasExplicitUserDeletions = Object.keys(localTombstonesPre).some(
       id => !RETIRED_TEST_KIT_IDS.includes(id)
@@ -3102,7 +3139,12 @@ export const googleDriveService = {
       );
       const remoteMaxMs = getMaxModifiedTimeMs(relevantRemoteFiles);
       const localWatermark = getRemoteWatermark(userId);
-      const canUseIncrementalUpload = !options?.force && localWatermark > 0 && remoteMaxMs <= localWatermark;
+      // La marca global también puede avanzar por progreso u otros archivos.
+      // Releer siempre una biblioteca existente antes de reemplazarla.
+      const hasLibrary = relevantRemoteFiles.some(f =>
+        f.name.startsWith('thea_kits_') || f.name.startsWith('thea_study_kits') || f.name === DELETED_KITS_DRIVE_FILE
+      );
+      const canUseIncrementalUpload = !hasLibrary && !options?.force && localWatermark > 0 && remoteMaxMs <= localWatermark;
 
       // Hidratar SIEMPRE kits completos desde IndexedDB antes de armar el payload para Drive
       // (garantiza que un kit inactivo aligerado en RAM jamás suba campos vacíos a la nube)
@@ -3131,12 +3173,13 @@ export const googleDriveService = {
         );
 
         const [remoteDeletedPayload, remoteKitsLists, remoteProgressLists, remoteMateriasLists, remotePodcastsPayload] = await Promise.all([
-          deletedFile ? this.readJsonFromDrive<any>(token, deletedFile.id).catch(() => null) : null,
-          Promise.all(allDriveKitsFiles.map(f => this.readJsonFromDrive<StudyKit[]>(token, f.id).catch(() => null))),
-          Promise.all(allProgressFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))),
-          Promise.all(allMateriasFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))),
-          podcastsFile ? this.readJsonFromDrive<CloudPodcastsPayload>(token, podcastsFile.id).catch(() => null) : null,
+          deletedFile ? readSyncFile<any>(token, deletedFile) : null,
+          Promise.all(allDriveKitsFiles.map(f => readSyncFile<StudyKit[]>(token, f))),
+          Promise.all(allProgressFiles.map(f => readSyncFile<any>(token, f))),
+          Promise.all(allMateriasFiles.map(f => readSyncFile<any>(token, f))),
+          podcastsFile ? readSyncFile<CloudPodcastsPayload>(token, podcastsFile) : null,
         ]);
+        if (generation !== driveSessionGeneration || !isActiveDriveUser(userId)) return;
 
         const remoteTombMap = remoteDeletedPayload?.tombstones && typeof remoteDeletedPayload.tombstones === 'object'
           ? remoteDeletedPayload.tombstones
@@ -3190,16 +3233,14 @@ export const googleDriveService = {
         }
       }
 
-      const localUsers = authService.getRawStoredUsers();
+      const cloudSafeUsers = authService.getDriveProfiles(userId);
       const { sessions: userSessions, revealedQuestions: userRevealed, flashcards: userFlashcards } =
         await readUnifiedProgressAsync(userId);
       const currentTheme = getStoredTheme();
       const currentPodcastSettings = getPodcastSettings();
 
-      const cloudSafeUsers = localUsers.map(({ passwordHash: _ph, ...safeRecord }: any) => ({
-        ...safeRecord,
-        passwordHash: '',
-      }));
+      await verifyDriveSnapshot(token, rootFolderId, userId, rootFiles);
+      if (generation !== driveSessionGeneration) return;
       const usersDigest = JSON.stringify(cloudSafeUsers);
       const nextKitsDigest = computeKitsDigest(driveMergedKits, mergedTombstones);
       const nextMateriasDigest = computeMateriasDigest(mergedMatState.materias, mergedMatState.deletedMaterias);
@@ -3237,7 +3278,7 @@ export const googleDriveService = {
       const shouldUpload = (fileName: string, changed: boolean) =>
         Boolean(options?.force) || !rootFilesByName.has(fileName) || changed;
 
-      if (shouldUpload('thea_auth_users.json', usersDigest !== lastSyncedUsersDigest)) {
+      if (cloudSafeUsers.length && shouldUpload('thea_auth_users.json', usersDigest !== lastSyncedUsersDigest)) {
         uploadPromises.push(
           this.uploadOrUpdateJson(token, rootFolderId, 'thea_auth_users.json', cloudSafeUsers, rootFilesByName.get('thea_auth_users.json')?.id)
             .then(() => { lastSyncedUsersDigest = usersDigest; })
@@ -3299,7 +3340,7 @@ export const googleDriveService = {
       }
 
       if (uploadPromises.length > 0) {
-        await Promise.all(uploadPromises);
+        await finishUploads(uploadPromises);
       }
 
       authService.markKitsSyncedWithDrive(userId, driveMergedKits.map(k => k.id));
@@ -3381,7 +3422,7 @@ export const googleDriveService = {
 
       const now = Date.now();
       if (latestUploadedServerModifiedMs > 0) {
-        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs));
       }
       safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
       saveSessionItem(STORAGE_LAST_SYNC_KEY, now.toString()).catch(() => {});
@@ -3452,6 +3493,8 @@ export const googleDriveService = {
     }
     if (!token) return;
 
+    if (!isActiveDriveUser(userId)) return;
+    const generation = driveSessionGeneration;
     let shouldRetryImmediate401 = false;
     await enqueueDriveKitsUpload(async () => {
     try {
@@ -3468,18 +3511,12 @@ export const googleDriveService = {
       const existingDriveKitsFile = rootFiles.find(f => f.name === userKitsFileName);
       const progressFiles = sortProgressFilesChronologically(rootFiles, userId);
 
-      let remoteKitsReadFailed = false;
       const [remoteDeletedPayload, remoteKits, remoteProgressList] = await Promise.all([
-        deletedFile ? this.readJsonFromDrive<any>(token, deletedFile.id).catch(() => null) : null,
-        existingDriveKitsFile
-          ? this.readJsonFromDrive<StudyKit[]>(token, existingDriveKitsFile.id).catch((err) => {
-              remoteKitsReadFailed = true;
-              console.warn('[GoogleDriveService] Error leyendo kits remotos en pushKitImmediately:', err);
-              return null;
-            })
-          : null,
-        Promise.all(progressFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))),
+        deletedFile ? readSyncFile<any>(token, deletedFile) : null,
+        existingDriveKitsFile ? readSyncFile<StudyKit[]>(token, existingDriveKitsFile) : null,
+        Promise.all(progressFiles.map(f => readSyncFile<any>(token, f))),
       ]);
+      if (generation !== driveSessionGeneration || !isActiveDriveUser(userId)) return;
 
       const remoteTombMap = remoteDeletedPayload?.tombstones && typeof remoteDeletedPayload.tombstones === 'object'
         ? remoteDeletedPayload.tombstones
@@ -3495,10 +3532,6 @@ export const googleDriveService = {
         applyRemoteProgressPayloads(userId, validRemoteProg);
       }
 
-      // Nunca sobrescribir el archivo remoto si existía pero no se pudo leer (evita pérdida de datos por red)
-      if (existingDriveKitsFile && (remoteKitsReadFailed || !Array.isArray(remoteKits))) {
-        throw new Error('No se pudo leer el archivo remoto existente de kits; subida pospuesta para proteger tus datos.');
-      }
 
       const rawCleanKits: StudyKit[] = allKits
         .filter(k => !isCorruptedKit(k) && !isKitDeletedByTombstone(k, deletedIds, mergedTombstones))
@@ -3522,7 +3555,7 @@ export const googleDriveService = {
       }
 
       const lightweightKits = prepareKitsForDriveUpload(driveMergedKits);
-      const localUsers = authService.getRawStoredUsers();
+      const cloudSafeUsers = authService.getDriveProfiles(userId);
       const { sessions: userSessions, revealedQuestions: userRevealed, flashcards: userFlashcards } =
         await readUnifiedProgressAsync(userId);
 
@@ -3533,15 +3566,15 @@ export const googleDriveService = {
         deletedIds: Array.from(deletedIds),
       };
 
-      const cloudSafeUsers = localUsers.map(({ passwordHash: _ph, ...safeRecord }: any) => ({
-        ...safeRecord,
-        passwordHash: '',
-      }));
-      const jsonUploadPromises: Promise<any>[] = [
-        this.uploadOrUpdateJson(token, rootFolderId, 'thea_auth_users.json', cloudSafeUsers),
-        this.uploadOrUpdateJson(token, rootFolderId, userKitsFileName, lightweightKits),
-        this.uploadOrUpdateJson(token, rootFolderId, DELETED_KITS_DRIVE_FILE, deletedPayload),
+      await verifyDriveSnapshot(token, rootFolderId, userId, rootFiles);
+      if (generation !== driveSessionGeneration) return;
+      const jsonUploadPromises: Promise<string>[] = [
+        this.uploadOrUpdateJson(token, rootFolderId, userKitsFileName, lightweightKits, existingDriveKitsFile?.id),
+        this.uploadOrUpdateJson(token, rootFolderId, DELETED_KITS_DRIVE_FILE, deletedPayload, deletedFile?.id),
       ];
+      if (cloudSafeUsers.length) {
+        jsonUploadPromises.push(this.uploadOrUpdateJson(token, rootFolderId, 'thea_auth_users.json', cloudSafeUsers));
+      }
 
       if (
         Object.keys(userSessions).length > 0 ||
@@ -3602,7 +3635,7 @@ export const googleDriveService = {
       // 3. Consultar una sola vez los archivos ya existentes en la carpeta assets/ de Drive
       const [existingDriveAssets] = await Promise.all([
         this.listFilesInFolder(token, assetsFolderId),
-        Promise.all(jsonUploadPromises),
+        finishUploads(jsonUploadPromises),
       ]);
 
       const driveAssetNames = new Set(existingDriveAssets.map(f => f.name));
@@ -3631,7 +3664,7 @@ export const googleDriveService = {
       setStoredSyncDigest('kits', userId, computeKitsDigest(driveMergedKits, mergedTombstones));
       const now = Date.now();
       if (latestUploadedServerModifiedMs > 0) {
-        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs));
       }
       safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
       saveSessionItem(STORAGE_LAST_SYNC_KEY, now.toString()).catch(() => {});
@@ -3758,156 +3791,148 @@ export const googleDriveService = {
    * fusionando cambios remotos más recientes antes de subir.
    */
   async pushProgressToDrive(userId: string, retryOn401: boolean = true): Promise<void> {
-    if (!userId || userId === 'guest') {
-      return;
-    }
+    if (!userId || userId === 'guest' || !isActiveDriveUser(userId)) return;
 
-    // Mutex estricto: evita colisiones simultáneas en Google Drive para el mismo archivo (error 503 / 429)
-    if (isPushProgressInFlight) {
-      pendingProgressPushUserId = userId;
-      return;
-    }
+    // Reservar la cola antes de cualquier lectura. Las llamadas que esperan toman el
+    // estado más reciente al empezar y omiten una carga ya confirmada por su digest.
+    const generation = driveSessionGeneration;
+    const upload = async (retryOn401: boolean): Promise<void> => {
+      if (generation !== driveSessionGeneration || !isActiveDriveUser(userId)) return;
+      // Verificar primero localmente si realmente existe una diferencia respecto al último estado sincronizado
+      const initialUnified = await readUnifiedProgressAsync(userId);
+      const {
+        sessions: initialSessions,
+        revealedQuestions: initialRevealed,
+        flashcards: initialFlashcards,
+      } = initialUnified;
 
-    // Verificar primero localmente si realmente existe una diferencia respecto al último estado sincronizado
-    const initialUnified = await readUnifiedProgressAsync(userId);
-    const {
-      sessions: initialSessions,
-      revealedQuestions: initialRevealed,
-      flashcards: initialFlashcards,
-    } = initialUnified;
-
-    const hasThemeChange = getStoredThemeUpdatedAt() > 0;
-    if (
-      !hasThemeChange &&
-      Object.keys(initialSessions).length === 0 &&
-      Object.keys(initialFlashcards).length === 0 &&
-      Object.keys(initialRevealed).length === 0
-    ) {
-      return;
-    }
-
-    const currentTheme = getStoredTheme();
-    const initialDigest = computeProgressDigest(initialSessions, initialRevealed, initialFlashcards, currentTheme);
-    const prevSyncedDigest = getStoredSyncDigest('progress', userId);
-    if (prevSyncedDigest && initialDigest === prevSyncedDigest) {
-      return;
-    }
-
-    let token = this.getValidAccessToken();
-    if (!token && this.isLinked()) {
-      token = await this.attemptSilentTokenRefresh();
-    }
-    if (!token) return;
-
-    isPushProgressInFlight = true;
-    updateState({ status: 'syncing', errorMessage: null });
-
-    try {
-      await yieldIfScrolling();
-      const rootFolderId = await this.getOrCreateFolder(token, DRIVE_ROOT_FOLDER);
-      const localWatermark = getRemoteWatermark(userId);
-
-      // 1. Descargar y fusionar progreso remoto solo si existe un archivo más reciente que nuestra marca temporal
-      const rootFiles = await this.listFilesInFolder(token, rootFolderId);
-      const allProgressFiles = sortProgressFilesChronologically(rootFiles, userId);
-      const newerRemoteFiles = localWatermark === 0
-        ? allProgressFiles
-        : allProgressFiles.filter(f => !f.modifiedTime || Date.parse(f.modifiedTime) > localWatermark);
-
-      let userSessions = initialSessions;
-      let userRevealed = initialRevealed;
-      let userFlashcards = initialFlashcards;
-      let finalTheme = currentTheme;
-      let finalDigest = initialDigest;
-
-      if (newerRemoteFiles.length > 0) {
-        const remoteProgressLists = await Promise.all(
-          newerRemoteFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))
-        );
-        const validRemote = remoteProgressLists.filter(p => p && typeof p === 'object');
-        if (validRemote.length > 0 && applyRemoteProgressPayloads(userId, validRemote)) {
-          const refreshed = await readUnifiedProgressAsync(userId);
-          userSessions = refreshed.sessions;
-          userRevealed = refreshed.revealedQuestions;
-          userFlashcards = refreshed.flashcards;
-          finalTheme = getStoredTheme();
-          finalDigest = computeProgressDigest(userSessions, userRevealed, userFlashcards, finalTheme);
-        }
-      }
-
+      const hasThemeChange = getStoredThemeUpdatedAt() > 0;
       if (
         !hasThemeChange &&
-        Object.keys(userSessions).length === 0 &&
-        Object.keys(userFlashcards).length === 0 &&
-        Object.keys(userRevealed).length === 0
+        Object.keys(initialSessions).length === 0 &&
+        Object.keys(initialFlashcards).length === 0 &&
+        Object.keys(initialRevealed).length === 0
       ) {
-        updateState({ status: 'synced', errorMessage: null });
         return;
       }
 
-      // Evitar escritura redundante si la fusión resultó idéntica al último estado ya confirmado en Drive
-      if (prevSyncedDigest && finalDigest === prevSyncedDigest) {
-        const remoteMaxMs = getMaxModifiedTimeMs(rootFiles);
-        setRemoteWatermark(userId, Math.max(localWatermark, remoteMaxMs));
-        updateState({ status: 'synced', errorMessage: null });
+      const currentTheme = getStoredTheme();
+      const initialDigest = computeProgressDigest(initialSessions, initialRevealed, initialFlashcards, currentTheme);
+      const prevSyncedDigest = getStoredSyncDigest('progress', userId);
+      if (prevSyncedDigest && initialDigest === prevSyncedDigest) {
         return;
       }
 
-      const now = Date.now();
-      const userProgressPayload = {
-        version: 1,
-        updatedAt: now,
-        userId,
-        sessions: userSessions,
-        revealedQuestions: userRevealed,
-        flashcards: userFlashcards,
-        theme: finalTheme,
-        themeUpdatedAt: getStoredThemeUpdatedAt(),
-      };
-      const userProgressFileName = `thea_progress_${userId}.json`;
-      await this.uploadOrUpdateJson(token, rootFolderId, userProgressFileName, userProgressPayload);
-
-      setStoredSyncDigest('progress', userId, finalDigest);
-      if (latestUploadedServerModifiedMs > 0) {
-        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+      let token = this.getValidAccessToken();
+      if (!token && this.isLinked()) {
+        token = await this.attemptSilentTokenRefresh();
       }
-      safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
-      updateState({
-        status: 'synced',
-        lastSyncTime: now,
-        errorMessage: null,
-      });
-    } catch (e: any) {
-      console.warn('[GoogleDriveService] Error en pushProgressToDrive:', e?.message || e);
-      const { is401, isNetwork } = classifyDriveError(e);
-      if (is401) {
-        this.clearAccessToken();
-        if (retryOn401) {
-          const refreshedToken = await this.attemptSilentTokenRefresh();
-          if (refreshedToken) {
-            isPushProgressInFlight = false;
-            return this.pushProgressToDrive(userId, false);
+      if (!token) return;
+
+      updateState({ status: 'syncing', errorMessage: null });
+
+      try {
+        await yieldIfScrolling();
+        const rootFolderId = await this.getOrCreateFolder(token, DRIVE_ROOT_FOLDER);
+        const localWatermark = getRemoteWatermark(userId);
+
+        // 1. Descargar y fusionar progreso remoto solo si existe un archivo más reciente que nuestra marca temporal
+        const rootFiles = await this.listFilesInFolder(token, rootFolderId);
+        const allProgressFiles = sortProgressFilesChronologically(rootFiles, userId);
+        const newerRemoteFiles = allProgressFiles.filter(f =>
+          f.name === `thea_progress_${userId}.json` || !f.modifiedTime || Date.parse(f.modifiedTime) > localWatermark
+        );
+
+        let userSessions = initialSessions;
+        let userRevealed = initialRevealed;
+        let userFlashcards = initialFlashcards;
+        let finalTheme = currentTheme;
+        let finalDigest = initialDigest;
+
+        if (newerRemoteFiles.length > 0) {
+          const remoteProgressLists = await Promise.all(
+            newerRemoteFiles.map(f => readSyncFile<any>(token, f))
+          );
+          const validRemote = remoteProgressLists.filter(p => p && typeof p === 'object');
+          if (validRemote.length > 0 && applyRemoteProgressPayloads(userId, validRemote)) {
+            const refreshed = await readUnifiedProgressAsync(userId);
+            userSessions = refreshed.sessions;
+            userRevealed = refreshed.revealedQuestions;
+            userFlashcards = refreshed.flashcards;
+            finalTheme = getStoredTheme();
+            finalDigest = computeProgressDigest(userSessions, userRevealed, userFlashcards, finalTheme);
           }
         }
-        markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
-      } else {
+
+        if (
+          !hasThemeChange &&
+          Object.keys(userSessions).length === 0 &&
+          Object.keys(userFlashcards).length === 0 &&
+          Object.keys(userRevealed).length === 0
+        ) {
+          updateState({ status: 'synced', errorMessage: null });
+          return;
+        }
+
+        // Evitar escritura redundante si la fusión resultó idéntica al último estado ya confirmado en Drive
+        if (prevSyncedDigest && finalDigest === prevSyncedDigest) {
+          const remoteMaxMs = getMaxModifiedTimeMs(rootFiles);
+          setRemoteWatermark(userId, Math.max(localWatermark, remoteMaxMs));
+          updateState({ status: 'synced', errorMessage: null });
+          return;
+        }
+
+        const now = Date.now();
+        const userProgressPayload = {
+          version: 1,
+          updatedAt: now,
+          userId,
+          sessions: userSessions,
+          revealedQuestions: userRevealed,
+          flashcards: userFlashcards,
+          theme: finalTheme,
+          themeUpdatedAt: getStoredThemeUpdatedAt(),
+        };
+        const userProgressFileName = `thea_progress_${userId}.json`;
+        await verifyDriveSnapshot(token, rootFolderId, userId, rootFiles);
+        if (generation !== driveSessionGeneration) return;
+        const existing = allProgressFiles.find(file => file.name === userProgressFileName);
+        await this.uploadOrUpdateJson(token, rootFolderId, userProgressFileName, userProgressPayload, existing?.id);
+        if (generation !== driveSessionGeneration || !isActiveDriveUser(userId)) return;
+
+        setStoredSyncDigest('progress', userId, finalDigest);
+        if (latestUploadedServerModifiedMs > 0) {
+          setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs));
+        }
+        safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
         updateState({
-          status: 'error',
-          errorMessage: isNetwork
-            ? 'Sin conexión al subir progreso a Drive.'
-            : (e?.message || 'Error al sincronizar progreso con Drive.'),
+          status: 'synced',
+          lastSyncTime: now,
+          errorMessage: null,
         });
+      } catch (e: any) {
+        console.warn('[GoogleDriveService] Error en pushProgressToDrive:', e?.message || e);
+        const { is401, isNetwork } = classifyDriveError(e);
+        if (is401) {
+          this.clearAccessToken();
+          if (retryOn401) {
+            const refreshedToken = await this.attemptSilentTokenRefresh();
+            if (refreshedToken) {
+              return upload(false);
+            }
+          }
+          markNeedsReauthIfPermanent('Tu sesión de Google Drive requiere reconexión.');
+        } else {
+          updateState({
+            status: 'error',
+            errorMessage: isNetwork
+              ? 'Sin conexión al subir progreso a Drive.'
+              : (e?.message || 'Error al sincronizar progreso con Drive.'),
+          });
+        }
       }
-    } finally {
-      isPushProgressInFlight = false;
-      if (pendingProgressPushUserId) {
-        const nextUser = pendingProgressPushUserId;
-        pendingProgressPushUserId = null;
-        setTimeout(() => {
-          this.pushProgressToDrive(nextUser).catch(() => {});
-        }, 800);
-      }
-    }
+    };
+    return enqueueDriveKitsUpload(() => upload(retryOn401));
   },
 
   /**
@@ -3929,7 +3954,7 @@ export const googleDriveService = {
       if (allProgressFiles.length === 0) return false;
 
       const progressList = await Promise.all(
-        allProgressFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))
+        allProgressFiles.map(f => readSyncFile<any>(token, f))
       );
 
       const anyIntegrated = applyRemoteProgressPayloads(userId, progressList);
@@ -3985,7 +4010,7 @@ export const googleDriveService = {
 
       if (remoteFiles.length > 0) {
         const remotePayloads = await Promise.all(
-          remoteFiles.map(f => this.readJsonFromDrive<any>(token, f.id).catch(() => null))
+          remoteFiles.map(f => readSyncFile<any>(token, f))
         );
         if (remotePayloads.some(Boolean)) {
           mergedState = mergeAndPersistRemoteMaterias(userId, remotePayloads, localMaterias);
@@ -4003,7 +4028,7 @@ export const googleDriveService = {
       await this.uploadOrUpdateJson(token, rootFolderId, userMateriasFileName, uploadPayload);
       setStoredSyncDigest('materias', userId, computeMateriasDigest(mergedState.materias, mergedState.deletedMaterias));
       if (latestUploadedServerModifiedMs > 0) {
-        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs));
       }
       updateState({ status: 'synced', lastSyncTime: now, errorMessage: null });
       console.log('[GoogleDriveService] Materias y colores sincronizados con Google Drive inmediatamente.');
@@ -4164,7 +4189,7 @@ export const googleDriveService = {
       const fileName = `thea_podcasts_${userId}.json`;
       const existingFile = await this.findFileInFolder(token, rootFolderId, fileName);
       const remotePayload = existingFile
-        ? await this.readJsonFromDrive<CloudPodcastsPayload>(token, existingFile.id).catch(() => null)
+        ? await readSyncFile<CloudPodcastsPayload>(token, existingFile)
         : null;
 
       const needsFullHydrationForPodcasts =
@@ -4191,7 +4216,7 @@ export const googleDriveService = {
         window.dispatchEvent(new CustomEvent('contrareloj_podcast_position_synced', { detail: { userId } }));
       }
       if (latestUploadedServerModifiedMs > 0) {
-        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs));
       }
       return true;
     } catch (e) {
@@ -4474,7 +4499,6 @@ export const googleDriveService = {
     purgeAssetMemoryCache();
     const existingKits = authService.getUserKits(normalizedUserId);
     const nextKits = [strippedForStorage, ...existingKits.filter((k) => k.id !== importedKit.id)];
-    authService.saveUserKits(normalizedUserId, nextKits);
     await authService.saveUserKitsAsync(normalizedUserId, nextKits);
 
     return strippedForStorage;

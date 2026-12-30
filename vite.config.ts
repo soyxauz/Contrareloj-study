@@ -370,7 +370,11 @@ function googleAuthPlugin(env: Record<string, string>): Plugin {
             if (typeof resJson.refresh_token === 'string' && resJson.refresh_token.trim()) {
               effectiveRt = resJson.refresh_token.trim();
               const cookies = [buildDevRefreshCookieHeader(effectiveRt, isSecure)];
-              if (currentSub) cookies.push(buildDevRefreshSubCookieHeader(currentSub, isSecure));
+              if (currentSub) {
+                cookies.push(buildDevRefreshSubCookieHeader(currentSub, isSecure));
+              } else {
+                cookies.push(`${REFRESH_SUB_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`);
+              }
               res.setHeader('Set-Cookie', cookies);
             } else if (existingCookieRt && currentSub && existingCookieSub && currentSub === existingCookieSub) {
               effectiveRt = existingCookieRt;
@@ -1013,35 +1017,66 @@ function driveSharedPlugin(env: Record<string, string>): Plugin {
             }
           };
 
+          const isAllowedDevGoogleUrl = (rawUrl: string): boolean => {
+            try {
+              const p = new URL(rawUrl);
+              if (p.protocol !== 'https:') return false;
+              const h = p.hostname.toLowerCase();
+              return h === 'drive.google.com' || h === 'drive.usercontent.google.com' || h === 'www.googleapis.com' || h.endsWith('.googleusercontent.com');
+            } catch {
+              return false;
+            }
+          };
+
+          const fetchDevJsonCapped = async (startUrl: string) => {
+            let curr = startUrl;
+            let jar = '';
+            for (let hop = 0; hop < 3; hop++) {
+              if (!isAllowedDevGoogleUrl(curr)) return null;
+              const resp = await fetch(curr, {
+                headers: { 'User-Agent': userAgent, ...(jar ? { Cookie: jar } : {}) },
+                redirect: 'manual',
+                signal: AbortSignal.timeout(4500),
+              });
+              if (resp.status >= 300 && resp.status < 400) {
+                const loc = resp.headers.get('location');
+                if (!loc) return null;
+                const sc = resp.headers.get('set-cookie') || '';
+                if (sc) jar = jar ? `${jar}; ${sc.split(';')[0]}` : sc.split(';')[0];
+                curr = new URL(loc, curr).toString();
+                continue;
+              }
+              if (!resp.ok) return null;
+              const ab = await resp.arrayBuffer();
+              if (ab.byteLength > MAX_PROXY_BODY_BYTES) return null;
+              return tryParseValidJson(Buffer.from(ab).toString('utf8'));
+            }
+            return null;
+          };
+
           // 1. drive.usercontent.google.com
           try {
             const url1 = `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`;
-            const r1 = await fetch(url1, { headers: { 'User-Agent': userAgent }, redirect: 'follow', signal: AbortSignal.timeout(4500) });
-            if (r1.ok) {
-              const parsed = tryParseValidJson(await r1.text());
-              if (parsed) {
-                setDevDriveCache(fileId, parsed);
-                res.statusCode = 200;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: true, data: parsed }));
-                return;
-              }
+            const parsed = await fetchDevJsonCapped(url1);
+            if (parsed) {
+              setDevDriveCache(fileId, parsed);
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ success: true, data: parsed }));
+              return;
             }
           } catch {}
 
           // 2. drive.google.com/uc
           try {
             const url2 = `https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`;
-            const r2 = await fetch(url2, { headers: { 'User-Agent': userAgent }, redirect: 'follow', signal: AbortSignal.timeout(4500) });
-            if (r2.ok) {
-              const parsed = tryParseValidJson(await r2.text());
-              if (parsed) {
-                setDevDriveCache(fileId, parsed);
-                res.statusCode = 200;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: true, data: parsed }));
-                return;
-              }
+            const parsed = await fetchDevJsonCapped(url2);
+            if (parsed) {
+              setDevDriveCache(fileId, parsed);
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ success: true, data: parsed }));
+              return;
             }
           } catch {}
 
@@ -1091,9 +1126,6 @@ export default defineConfig(({ mode }) => {
             if (id.includes('node_modules')) {
               if (id.includes('katex')) {
                 return 'vendor-katex';
-              }
-              if (id.includes('pdfjs-dist')) {
-                return 'vendor-pdf';
               }
               if (id.includes('tesseract')) {
                 return 'vendor-ocr';

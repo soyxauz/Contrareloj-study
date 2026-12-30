@@ -144,6 +144,10 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
     if (!concept) return;
 
     const handleClickOutside = (e: MouseEvent | TouchEvent) => {
+      const targetEl = e.target as Element | null;
+      if (targetEl?.closest?.('[data-glossary-term]')) {
+        return;
+      }
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         onClose();
       }
@@ -276,5 +280,6 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
     </div>
   );
 
+  if (typeof document === 'undefined') return null;
   return createPortal(content, document.body);
 };

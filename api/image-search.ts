@@ -80,58 +80,62 @@ export default async function handler(req: any, res: any) {
 
   try {
     const searchParam = encodeURIComponent(query);
-    const ddgHome = await fetch(`https://duckduckgo.com/?q=${searchParam}`, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
-      signal: AbortSignal.timeout(8000),
-    });
-    const html = await ddgHome.text();
-    const vqdMatch = html.match(/vqd=['"]?([0-9-]+)/);
+    try {
+      const ddgHome = await fetch(`https://duckduckgo.com/?q=${searchParam}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
+        signal: AbortSignal.timeout(5000),
+      });
+      const html = await ddgHome.text();
+      const vqdMatch = html.match(/vqd=['"]?([0-9-]+)/);
 
-    if (vqdMatch) {
-      const vqd = vqdMatch[1];
-      const imgRes = await fetch(
-        `https://duckduckgo.com/i.js?l=es-es&o=json&q=${searchParam}&vqd=${encodeURIComponent(vqd)}`,
-        {
-          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
-          signal: AbortSignal.timeout(8000),
-        }
-      );
+      if (vqdMatch) {
+        const vqd = vqdMatch[1];
+        const imgRes = await fetch(
+          `https://duckduckgo.com/i.js?l=es-es&o=json&q=${searchParam}&vqd=${encodeURIComponent(vqd)}`,
+          {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
+            signal: AbortSignal.timeout(5000),
+          }
+        );
 
-      if (imgRes.ok) {
-        const data: any = await imgRes.json();
-        if (Array.isArray(data?.results) && data.results.length > 0) {
-          const valid = data.results.filter((r: any) =>
-            r.image &&
-            typeof r.image === 'string' &&
-            r.image.startsWith('https://') &&
-            !r.image.includes('favicon') &&
-            !r.image.includes('1x1') &&
-            !r.image.includes('pixel')
-          );
+        if (imgRes.ok) {
+          const data: any = await imgRes.json();
+          if (Array.isArray(data?.results) && data.results.length > 0) {
+            const valid = data.results.filter((r: any) =>
+              r.image &&
+              typeof r.image === 'string' &&
+              r.image.startsWith('https://') &&
+              !r.image.includes('favicon') &&
+              !r.image.includes('1x1') &&
+              !r.image.includes('pixel')
+            );
 
-          if (valid.length > 0) {
-            const results = valid.slice(0, 6).map((r: any) => {
-              const safeSrcUrl = safeWebUrl(r.url, r.image);
-              let sourceHost = '';
-              try {
-                sourceHost = new URL(safeSrcUrl).hostname.replace(/^www\./, '');
-              } catch {
-                sourceHost = 'Web';
-              }
-              return {
-                imageUrl: r.image,
-                sourceUrl: safeSrcUrl,
-                title: String(r.title || query).slice(0, 200),
-                caption: String(r.title || query).slice(0, 200),
-                sourceName: sourceHost,
-              };
-            });
+            if (valid.length > 0) {
+              const results = valid.slice(0, 6).map((r: any) => {
+                const safeSrcUrl = safeWebUrl(r.url, r.image);
+                let sourceHost = '';
+                try {
+                  sourceHost = new URL(safeSrcUrl).hostname.replace(/^www\./, '');
+                } catch {
+                  sourceHost = 'Web';
+                }
+                return {
+                  imageUrl: r.image,
+                  sourceUrl: safeSrcUrl,
+                  title: String(r.title || query).slice(0, 200),
+                  caption: String(r.title || query).slice(0, 200),
+                  sourceName: sourceHost,
+                };
+              });
 
-            res.status(200).json({ results });
-            return;
+              res.status(200).json({ results });
+              return;
+            }
           }
         }
       }
+    } catch (ddgErr) {
+      console.warn('[api/image-search] DuckDuckGo falló, continuando con Wikimedia/Wikipedia:', ddgErr);
     }
 
     // Fallback 1: Wikimedia Commons API (imágenes educativas reales, CC/dominio público, fiable desde Vercel)

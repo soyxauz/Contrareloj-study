@@ -470,12 +470,11 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
 
     if (token.userWord) {
       gameAudio.playTap();
-      // Free chip in bank
-      const newBank = [...wordBank];
-      const usedChip = newBank.find(b => b.word.toLowerCase() === token.userWord?.toLowerCase() && b.isUsed);
-      if (usedChip) {
-        usedChip.isUsed = false;
-      }
+      // Free chip in bank immutably
+      const chipIdx = wordBank.findIndex(b => b.word.toLowerCase() === token.userWord?.toLowerCase() && b.isUsed);
+      const newBank = chipIdx >= 0
+        ? wordBank.map((b, idx) => (idx === chipIdx ? { ...b, isUsed: false } : b))
+        : wordBank;
 
       const newTokens = [...tokens];
       newTokens[tokenIndex] = {

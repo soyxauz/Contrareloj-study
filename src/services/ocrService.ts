@@ -450,15 +450,37 @@ export async function recognizeImageWithOcr(
       throwIfAborted(signal);
 
       let result;
+      let onRecognizeAbort: (() => void) | null = null;
       try {
+        const recognizePromise = worker.recognize(processedCanvas);
+        const raced = signal
+          ? Promise.race([
+              recognizePromise,
+              new Promise<never>((_, reject) => {
+                if (signal.aborted) {
+                  reject(new DOMException('Operación cancelada por el usuario', 'AbortError'));
+                  return;
+                }
+                onRecognizeAbort = () => {
+                  terminateOcrWorker().catch(() => {});
+                  reject(new DOMException('Operación cancelada por el usuario', 'AbortError'));
+                };
+                signal.addEventListener('abort', onRecognizeAbort, { once: true });
+              }),
+            ])
+          : recognizePromise;
         result = await withTimeout(
-          worker.recognize(processedCanvas),
+          raced,
           OCR_OPERATION_TIMEOUT_MS,
           `Tiempo de espera agotado en reconocimiento OCR${fileName ? ` (${fileName})` : ''}.`
         );
       } catch (recErr) {
         await terminateOcrWorker();
         throw recErr;
+      } finally {
+        if (onRecognizeAbort && signal) {
+          signal.removeEventListener('abort', onRecognizeAbort);
+        }
       }
       throwIfAborted(signal);
 

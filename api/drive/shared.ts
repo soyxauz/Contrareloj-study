@@ -462,24 +462,45 @@ export default async function handler(req: any, res: any) {
     console.warn('[api/drive/shared] Intento 1 (uc redirect) falló:', e1);
   }
 
+  const fetchJsonCapped = async (startUrl: string): Promise<any | null> => {
+    let currUrl = startUrl;
+    let cookieJar = '';
+    for (let hop = 0; hop < 3; hop++) {
+      if (!isAllowedGoogleDownloadUrl(currUrl)) return null;
+      const resp = await fetch(currUrl, {
+        headers: {
+          'User-Agent': userAgent,
+          ...(cookieJar ? { Cookie: cookieJar } : {}),
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(4000),
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const nextLoc = resp.headers.get('location');
+        if (!nextLoc) return null;
+        const setCookie = extractCookiePairs(resp.headers.get('set-cookie') || '');
+        if (setCookie) cookieJar = cookieJar ? `${cookieJar}; ${setCookie}` : setCookie;
+        currUrl = new URL(nextLoc, currUrl).toString();
+        continue;
+      }
+      if (!resp.ok) return null;
+      const bytes = await readResponseBytesCapped(resp, MAX_KIT_BYTES);
+      if (!bytes) return null;
+      return tryParseSharedJson(bytes.toString('utf8'));
+    }
+    return null;
+  };
+
   // 2. Descarga directa desde drive.usercontent.google.com
   try {
     const url2 = `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`;
-    const resp2 = await fetch(url2, {
-      headers: { 'User-Agent': userAgent },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(4000),
-    });
-
-    if (resp2.ok) {
-      const json2 = tryParseSharedJson(await resp2.text());
-      if (json2) {
-        setCachedKit(fileId, json2);
-        res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Cache-Control', 'public, max-age=300');
-        res.status(200).json({ success: true, data: json2 });
-        return;
-      }
+    const json2 = await fetchJsonCapped(url2);
+    if (json2) {
+      setCachedKit(fileId, json2);
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.status(200).json({ success: true, data: json2 });
+      return;
     }
   } catch (e2) {
     console.warn('[api/drive/shared] Intento 2 falló:', e2);
@@ -490,20 +511,13 @@ export default async function handler(req: any, res: any) {
   if (apiKey) {
     try {
       const url3 = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&key=${apiKey}`;
-      const resp3 = await fetch(url3, {
-        headers: { 'User-Agent': userAgent },
-        signal: AbortSignal.timeout(4000),
-      });
-
-      if (resp3.ok) {
-        const json3 = tryParseSharedJson(await resp3.text());
-        if (json3) {
-          setCachedKit(fileId, json3);
-          res.setHeader('Content-Type', 'application/json');
-          res.setHeader('Cache-Control', 'public, max-age=300');
-          res.status(200).json({ success: true, data: json3 });
-          return;
-        }
+      const json3 = await fetchJsonCapped(url3);
+      if (json3) {
+        setCachedKit(fileId, json3);
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.status(200).json({ success: true, data: json3 });
+        return;
       }
     } catch (e3) {
       console.warn('[api/drive/shared] Intento 3 con API key falló:', e3);

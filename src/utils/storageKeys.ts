@@ -96,21 +96,9 @@ export function purgeOversizedLegacyDataFromLocalStorage(): void {
       const k = localStorage.key(i);
       if (!k) continue;
 
-      // 1. Purgar inmediatamente cualquier clave corrupta con anidamiento
-      if (isCorruptedStorageKey(k)) {
-        keysToRemove.push(k);
-        continue;
-      }
-
-      // 2. Desalojar kits completos legacy (deben residir en IndexedDB)
-      if (
-        (k.startsWith('thea_user_kits_') && !k.startsWith('thea_user_kits_index_')) ||
-        k === 'thea_guest_kits' ||
-        k === 'thea_study_kits_v2'
-      ) {
-        keysToRemove.push(k);
-        continue;
-      }
+      // La recuperación y la migración de kits eliminan su propia copia al confirmar el guardado.
+      if (isCorruptedStorageKey(k) || k.startsWith('thea_user_kits_') ||
+          k === 'thea_guest_kits' || k === 'thea_study_kits_v2') continue;
 
       // 3. Desalojar sesiones de kits no activos si contienen imágenes o exceden 6KB
       // Los datos completos están 100% preservados en IndexedDB
@@ -121,14 +109,14 @@ export function purgeOversizedLegacyDataFromLocalStorage(): void {
         if (val) {
           if (!isCurrentKit && (val.length > 6000 || val.includes('data:image/') || val.includes('data:application/pdf'))) {
             // Respaldar en IndexedDB ('TheaStorageDB' -> 'persistent_session') antes de desalojar de LocalStorage
-            backupSessionToStorageDB(k, val);
-            keysToRemove.push(k);
+            backupSessionToStorageDB(k, val, k);
             continue;
           }
         }
       }
 
-      if (isProtectedStorageKey(k)) continue;
+      if (!k.startsWith('thea_') || isProtectedStorageKey(k) ||
+          k.startsWith('thea_ss_mem_') || k.startsWith('thea_fc_mem_') || k.startsWith('thea_revealed_q_')) continue;
 
       // 4. Purgar cualquier dato no protegido que contenga imágenes base64, PDFs o cadenas masivas
       const val = localStorage.getItem(k);
@@ -165,24 +153,8 @@ export function recoverAndPurgeCorruptedKeys(): void {
     for (const badKey of keysToPurge) {
       try {
         const val = localStorage.getItem(badKey);
-        // Desalojar inmediatamente de LocalStorage para liberar cuota al 100%
-        try {
-          localStorage.removeItem(badKey);
-        } catch {}
-
-        const cleanKitId = extractCleanKitId(badKey);
-        if (!cleanKitId || !val) continue;
-
-        let prefix = 'thea_ss_mem_';
-        if (badKey.startsWith('thea_fc_mem_')) prefix = 'thea_fc_mem_';
-        else if (badKey.startsWith('thea_revealed_q_')) prefix = 'thea_revealed_q_';
-
-        const userMatch = badKey.match(/(usr_g_\d+|usr_\d+_[a-zA-Z0-9]+|usr_[a-zA-Z0-9_-]+|guest)/);
-        const targetUserId = userMatch ? userMatch[1] : 'guest';
-        const canonicalKey = `${prefix}${targetUserId}_${cleanKitId}`;
-
-        // Respaldar en IndexedDB ('TheaStorageDB') solo si no existe un progreso canónico más reciente
-        backupSessionToStorageDB(canonicalKey, val);
+        const canonicalKey = canonicalSessionKey(badKey);
+        if (canonicalKey && val) backupSessionToStorageDB(canonicalKey, val, badKey);
       } catch {}
     }
 
@@ -193,7 +165,7 @@ export function recoverAndPurgeCorruptedKeys(): void {
 
 function getSessionFreshnessRank(val: any): number {
   if (!val || typeof val !== 'object') return 0;
-  return Math.max(Number(val.lastUpdated) || 0, Number(val.resetAt) || 0);
+  return Math.max(Number(val.lastUpdated) || 0, Number(val.updatedAt) || 0, Number(val.resetAt) || 0);
 }
 
 function openTheaStorageDB(onReady: (db: IDBDatabase) => void): void {
@@ -223,62 +195,70 @@ function openTheaStorageDB(onReady: (db: IDBDatabase) => void): void {
   } catch {}
 }
 
-function backupSessionToStorageDB(targetKey: string, rawVal: string | any): void {
+function canonicalSessionKey(key: string): string | null {
+  const prefix = key.match(/^(thea_(?:ss|fc)_mem_|thea_revealed_q_)/)?.[1];
+  const id = extractCleanKitId(key);
+  if (!prefix || !id) return null;
+  const owner = key.slice(prefix.length).match(/^(usr_g_\d+|usr_\d+_[a-zA-Z0-9]+|usr_[a-zA-Z0-9_-]+?|guest)_(?=usr_|guest_|kit-)/)?.[1];
+  return owner ? prefix + owner + '_' + id : null;
+}
+
+function backupSessionToStorageDB(targetKey: string, rawVal: string, sourceKey: string): void {
   openTheaStorageDB((db) => {
     if (!db.objectStoreNames.contains('persistent_session')) return;
-    let parsedVal = rawVal;
-    if (typeof rawVal === 'string') {
-      try { parsedVal = JSON.parse(rawVal); } catch {}
-    }
+    let value;
+    try { value = JSON.parse(rawVal); } catch { return; }
+    if (!value || typeof value !== 'object') return;
     const tx = db.transaction('persistent_session', 'readwrite');
     const store = tx.objectStore('persistent_session');
-    const getReq = store.get(targetKey);
-    getReq.onsuccess = () => {
+    const request = store.get(targetKey);
+    let durable = false;
+    request.onsuccess = () => {
+      const existing = request.result?.value;
+      if (!existing || getSessionFreshnessRank(value) > getSessionFreshnessRank(existing)) {
+        store.put({ key: targetKey, value, updatedAt: Date.now() });
+        durable = true;
+      } else {
+        durable = getSessionFreshnessRank(existing) > getSessionFreshnessRank(value) ||
+          JSON.stringify(existing) === JSON.stringify(value);
+      }
+    };
+    tx.oncomplete = () => {
       try {
-        const existing = getReq.result?.value;
-        if (existing && getSessionFreshnessRank(existing) > getSessionFreshnessRank(parsedVal)) {
-          return;
-        }
-        store.put({ key: targetKey, value: parsedVal, updatedAt: Date.now() });
-      } catch {}
+        if (durable && localStorage.getItem(sourceKey) === rawVal) localStorage.removeItem(sourceKey);
+      } catch { /* Se conserva el respaldo local. */ }
     };
   });
 }
 
 function purgeCorruptedKeysFromStorageDB(): void {
-  openTheaStorageDB((db) => {
-    if (!db.objectStoreNames.contains('persistent_session')) return;
-    const tx = db.transaction('persistent_session', 'readwrite');
-    const store = tx.objectStore('persistent_session');
-    const getAllReq = store.getAll();
-    getAllReq.onsuccess = () => {
-      try {
-        const items = getAllReq.result as Array<{ key: string; value: any }>;
-        if (!Array.isArray(items)) return;
-        const validByKey = new Map<string, any>();
-        for (const item of items) {
-          if (item?.key && !isCorruptedStorageKey(item.key)) {
-            validByKey.set(item.key, item.value);
+  openTheaStorageDB(db => {
+    const name = 'persistent_session';
+    if (!db.objectStoreNames.contains(name)) return;
+    const scan = db.transaction(name, 'readonly').objectStore(name).getAllKeys();
+    scan.onsuccess = () => {
+      for (const key of scan.result) {
+        if (typeof key !== 'string' || !isCorruptedStorageKey(key)) continue;
+        const target = canonicalSessionKey(key);
+        if (!target || target===key) continue;
+        // Serializar por transacción para conservar la más reciente entre varias copias.
+        const tx = db.transaction(name, 'readwrite');
+        const store = tx.objectStore(name);
+        const bad = store.get(key);
+        const good = store.get(target);
+        good.onsuccess = () => {
+          const value = bad.result?.value;
+          if (!value) return;
+          const existing = good.result?.value;
+          if (!existing || getSessionFreshnessRank(value)>getSessionFreshnessRank(existing)) {
+            store.put({key:target, value, updatedAt:Date.now()});
+          } else if (getSessionFreshnessRank(value) === getSessionFreshnessRank(existing) &&
+              JSON.stringify(value) !== JSON.stringify(existing)) {
+            return; // Empate con contenido diferente. No descartar información.
           }
-        }
-        for (const item of items) {
-          if (!item?.key || !isCorruptedStorageKey(item.key)) continue;
-          const cleanKitId = extractCleanKitId(item.key);
-          if (cleanKitId && item.value) {
-            let prefix = 'thea_ss_mem_';
-            if (item.key.startsWith('thea_fc_mem_')) prefix = 'thea_fc_mem_';
-            else if (item.key.startsWith('thea_revealed_q_')) prefix = 'thea_revealed_q_';
-            const userMatch = item.key.match(/(usr_g_\d+|usr_\d+_[a-zA-Z0-9]+|usr_[a-zA-Z0-9_-]+|guest)/);
-            const canonicalKey = `${prefix}${userMatch ? userMatch[1] : 'guest'}_${cleanKitId}`;
-            const existingCanonical = validByKey.get(canonicalKey);
-            if (!existingCanonical || getSessionFreshnessRank(item.value) > getSessionFreshnessRank(existingCanonical)) {
-              validByKey.set(canonicalKey, item.value);
-              store.put({ key: canonicalKey, value: item.value, updatedAt: Date.now() });
-            }
-          }
-          store.delete(item.key);
-        }
-      } catch {}
+          store.delete(key);
+        };
+      }
     };
   });
 }

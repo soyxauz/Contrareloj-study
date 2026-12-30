@@ -4,7 +4,7 @@ import { calculateRealStreak, getGlobalStatsSnapshot } from '../services/statsSe
 import { authService } from '../services/authService';
 import { googleDriveService, type DriveSyncState } from '../services/googleDriveService';
 import { useTheme } from '../services/themeService';
-import { hasPersonalApiKey } from '../services/aiService';
+import { hasPersonalApiKey } from '../services/aiSettings';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { HELLO_KITTY_PNG_DATA_URL } from '../utils/kittyAsset';
 import { useDragScroll } from '../utils/useDragScroll';

@@ -46,21 +46,18 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
 
   // Estados de generación y evaluación especializada
   const [isGeneratingTest, setIsGeneratingTest] = useState(false);
-  const [isHydratingMoreExamQuestions, setIsHydratingMoreExamQuestions] = useState(false);
-  const [targetExamTotal, setTargetExamTotal] = useState<number>(10);
-  const [examBatchError, setExamBatchError] = useState<string | null>(null);
+  const [generatedCount, setGeneratedCount] = useState(0);
+  const [pendingExam, setPendingExam] = useState<{questions: Question[]; usedBank: boolean} | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
   const [isEvaluatingAnswers, setIsEvaluatingAnswers] = useState(false);
   const [shortAnswerEvals, setShortAnswerEvals] = useState<Record<number, ShortAnswerEvaluation>>({});
   const [manualOverrides, setManualOverrides] = useState<Record<number, boolean>>({});
+  const [submittedAnswers, setSubmittedAnswers] = useState<Record<number, number | string> | null>(null);
+  const userAnswersRef = useRef(userAnswers);
+  userAnswersRef.current = userAnswers;
   const examAbortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
   const isFinishingRef = useRef(false);
-
-  const isWaitingForInFlightBatch =
-    testState === 'taking' &&
-    isHydratingMoreExamQuestions &&
-    currentIdx >= activeTestQuestions.length;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -78,7 +75,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
 
   // Temporizador de cuenta regresiva (pausa automáticamente si el usuario alcanza un bloque en vuelo o está calificando)
   useEffect(() => {
-    if (testState !== 'taking' || isWaitingForInFlightBatch || isEvaluatingAnswers) return;
+    if (testState !== 'taking' || isEvaluatingAnswers) return;
     const timer = setInterval(() => {
       setSecondsRemaining(prev => {
         if (prev <= 1) {
@@ -94,186 +91,99 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [testState, isWaitingForInFlightBatch, isEvaluatingAnswers]);
+  }, [testState, isEvaluatingAnswers]);
+
+  function beginExam(questions: Question[]) {
+    if (!questions.length) return;
+    setActiveTestQuestions(questions);
+    setPendingExam(null);
+    setUserAnswers({});
+    userAnswersRef.current = {};
+    setSubmittedAnswers(null);
+    setFlagged({});
+    setShortAnswerEvals({});
+    setManualOverrides({});
+    setCurrentIdx(0);
+    setSecondsRemaining(timeLimitMinutes * 60);
+    setTestState('taking');
+  }
 
   const handleStartTest = async () => {
     examAbortRef.current?.abort();
     const controller = new AbortController();
     examAbortRef.current = controller;
-
+    const { signal } = controller;
     setIsGeneratingTest(true);
-    setIsHydratingMoreExamQuestions(false);
-    setExamBatchError(null);
     setTestError(null);
-    setTargetExamTotal(questionCount);
+    setGeneratedCount(0);
+    setPendingExam(null);
 
-    const totalBatches = Math.ceil(questionCount / 10);
-    const firstBatchSize = Math.min(10, questionCount);
+    const questions: Question[] = [];
+    const accepts = (q: Question) => {
+      if (formatPreference !== 'all' && q.type !== formatPreference) return false;
+      if (q.type === 'short-answer') return !!q.idealAnswer?.trim();
+      return (q.type === 'multiple-choice' || q.type === 'true-false') &&
+        !!q.options && q.options.length >= 2 && Number.isInteger(q.correctIndex) &&
+        q.correctIndex! >= 0 && q.correctIndex! < q.options.length;
+    };
+    const addUnique = (candidates: Question[]) => {
+      const fresh = deduplicateAndDiversifyQuestions(candidates.filter(accepts), questions, {kitTitle:kit.title});
+      questions.push(...fresh.slice(0, questionCount - questions.length));
+    };
 
+    let usedBank = false;
+    let failure = '';
     try {
-      const firstBatch = await generateSpecializedExamQuestions(
-        kit.sourceText || kit.description,
-        firstBatchSize,
-        kit.category || 'General',
-        customInstructions,
-        formatPreference,
-        kit.chunks,
-        {
-          batchIndex: 0,
-          totalBatches,
-          signal: controller.signal,
-        }
-      );
-
-      if (controller.signal.aborted) return;
-      if (!Array.isArray(firstBatch) || firstBatch.length === 0) {
-        throw new Error('La IA no devolvió preguntas válidas para este examen.');
-      }
-
-      setActiveTestQuestions(firstBatch);
-      setUserAnswers({});
-      setFlagged({});
-      setShortAnswerEvals({});
-      setManualOverrides({});
-      setCurrentIdx(0);
-      setSecondsRemaining(timeLimitMinutes * 60);
-      setTestState('taking');
-      setIsGeneratingTest(false);
-
-      // Para exámenes de 20/30/50 preguntas: hidratar bloques restantes de 10 en segundo plano (espaciado 10s)
-      if (totalBatches > 1) {
-        setIsHydratingMoreExamQuestions(true);
-        void (async () => {
-          let accumulated = [...firstBatch];
-          const excludedTopics = accumulated.map(q => q.topic).filter(Boolean);
-          const excludedStems = accumulated.map(q => q.question.slice(0, 90)).filter(Boolean);
-          const coveredChunkIds = accumulated
-            .map(q => q.sourceChunkId)
-            .filter((id): id is string => Boolean(id));
-
-          try {
-            for (let b = 1; b < totalBatches; b++) {
-              await new Promise<void>((resolve, reject) => {
-                const t = setTimeout(() => {
-                  controller.signal.removeEventListener('abort', onAbort);
-                  resolve();
-                }, 10000);
-                const onAbort = () => {
-                  clearTimeout(t);
-                  reject(new DOMException('Cancelado', 'AbortError'));
-                };
-                controller.signal.addEventListener('abort', onAbort, { once: true });
-              });
-              if (controller.signal.aborted) return;
-              const remaining = questionCount - accumulated.length;
-              if (remaining <= 0) break;
-              const batchSize = Math.min(10, remaining);
-              const nextBatch = await generateSpecializedExamQuestions(
-                kit.sourceText || kit.description,
-                batchSize,
-                kit.category || 'General',
-                customInstructions,
-                formatPreference,
-                kit.chunks,
-                {
-                  excludedTopics,
-                  excludedStems,
-                  coveredChunkIds,
-                  batchIndex: b,
-                  totalBatches,
-                  signal: controller.signal,
-                }
-              );
-              if (controller.signal.aborted) return;
-              const uniqueFresh = deduplicateAndDiversifyQuestions(nextBatch, accumulated, {
-                kitTitle: kit.title,
-              });
-              if (uniqueFresh.length > 0) {
-                accumulated = [...accumulated, ...uniqueFresh];
-                uniqueFresh.forEach(q => {
-                  if (q.topic) excludedTopics.push(q.topic);
-                  if (q.question) excludedStems.push(q.question.slice(0, 90));
-                  if (q.sourceChunkId) coveredChunkIds.push(q.sourceChunkId);
-                });
-                setActiveTestQuestions(prev => [...prev, ...uniqueFresh]);
-              }
+      const totalBatches = Math.ceil(questionCount / 10);
+      // Hasta dos reposiciones. Si el modelo repite un lote, no agotar más cuota.
+      for (let batch = 0; batch < totalBatches + 2 && questions.length < questionCount; batch++) {
+        const before = questions.length;
+        try {
+          const next = await generateSpecializedExamQuestions(
+            kit.sourceText || kit.description, Math.min(10, questionCount - before),
+            kit.category || 'General', customInstructions, formatPreference, kit.chunks, {
+              excludedTopics: questions.map(q => q.topic).filter(Boolean),
+              excludedStems: questions.map(q => q.question.slice(0, 90)),
+              coveredChunkIds: questions.flatMap(q => q.sourceChunkId ? [q.sourceChunkId] : []),
+              batchIndex: batch, totalBatches: Math.max(totalBatches, batch + 1), signal,
             }
-          } catch (bgErr: any) {
-            if (bgErr?.name !== 'AbortError' && !controller.signal.aborted) {
-              console.warn('[PracticeTestView] Error cargando bloque adicional:', bgErr);
-              setExamBatchError('Se cargaron las preguntas disponibles; no se pudieron obtener bloques adicionales por cuota temporal.');
-            }
-          } finally {
-            if (!controller.signal.aborted && isMountedRef.current) {
-              setIsHydratingMoreExamQuestions(false);
-              setCurrentIdx(prev => Math.min(prev, Math.max(0, accumulated.length - 1)));
-            }
-          }
-        })();
-      }
-    } catch (err: any) {
-      if (err?.name === 'AbortError' || controller.signal.aborted) return;
-      console.warn('[PracticeTestView] Error al generar examen especializado:', err);
-      // Fallback limpio: reutilizar exclusivamente preguntas de IA ya validadas del kit (sin inventar duplicados ni plantillas)
-      const pool = filterCompliantQuestions(kit.questions).filter(
-        q =>
-          (q.type === 'multiple-choice' && Array.isArray(q.options) && q.options.length >= 2) ||
-          (q.type === 'true-false' && Array.isArray(q.options) && q.options.length >= 2) ||
-          (q.type === 'short-answer' && Boolean(q.idealAnswer || q.explanation))
-      );
-      if (pool.length === 0) {
-        setTestError(
-          err?.message ||
-          'No hay preguntas válidas generadas con IA disponibles para iniciar el examen en este momento. Reintenta en unos segundos.'
-        );
-        return;
-      }
-      const usableCount = Math.min(questionCount, pool.length);
-      const mcDependentStemRegex = /\b(?:cu[aá]l(?:es)?\s+de\s+las\s+siguientes|cu[aá]l\s+de\s+los\s+siguientes|seleccione\s+la\s+opci[oó]n|qu[eé]\s+alternativa|cu[aá]l\s+opci[oó]n|todas\s+las\s+anteriores|ninguna\s+de\s+las\s+anteriores)\b/i;
-      const fallbackList: Question[] = [];
-      for (let i = 0; i < usableCount; i++) {
-        const base = pool[i];
-        const canBeMc = Array.isArray(base.options) && base.options.length >= 2;
-        const requiresMcStem = mcDependentStemRegex.test(base.question || '');
-        const isShort =
-          !requiresMcStem && (
-            formatPreference === 'short-answer' ||
-            !canBeMc ||
-            (formatPreference === 'all' && i % 2 === 1)
           );
-        const safeAnswerText = canBeMc
-          ? base.options![Math.min(Math.max(0, base.correctIndex ?? 0), base.options!.length - 1)]
-          : (base.idealAnswer || base.explanation || '');
-        fallbackList.push({
-          ...base,
-          id: `test-q-${i + 1}`,
-          type: isShort ? 'short-answer' : (base.type === 'true-false' ? 'true-false' : 'multiple-choice'),
-          question: base.question,
-          options: isShort ? undefined : base.options,
-          correctIndex: isShort ? undefined : Math.min(Math.max(0, base.correctIndex ?? 0), (base.options?.length || 1) - 1),
-          idealAnswer: isShort ? safeAnswerText : undefined,
-          rubric: isShort ? 'Evaluar precisión del concepto nuclear.' : undefined,
-          acceptableAnswers: isShort && safeAnswerText ? [safeAnswerText] : undefined,
-        });
+          if (signal.aborted) return;
+          addUnique(next);
+          setGeneratedCount(questions.length);
+          if (batch > 0 && before === questions.length) break;
+        } catch (err) {
+          if (signal.aborted) return;
+          failure = err instanceof Error ? err.message : 'No se pudo generar otro bloque de preguntas.';
+          break;
+        }
       }
-      setActiveTestQuestions(fallbackList);
-      setUserAnswers({});
-      setFlagged({});
-      setShortAnswerEvals({});
-      setManualOverrides({});
-      setCurrentIdx(0);
-      setSecondsRemaining(timeLimitMinutes * 60);
-      setTestState('taking');
+      if (questions.length < questionCount) {
+        const before = questions.length;
+        addUnique(filterCompliantQuestions(kit.questions || []));
+        usedBank = questions.length > before;
+      }
+      if (!questions.length) {
+        setTestError(failure || 'No se obtuvieron preguntas válidas para este formato. Prueba de nuevo o cambia el formato.');
+      } else if (questions.length < questionCount || usedBank) {
+        setPendingExam({questions, usedBank});
+      } else {
+        beginExam(questions);
+      }
+    } catch {
+      if (!signal.aborted) setTestError('No se pudo preparar el examen. Vuelve a intentarlo.');
     } finally {
-      setIsGeneratingTest(false);
+      if (examAbortRef.current === controller) setIsGeneratingTest(false);
     }
   };
 
   const handleFinishTest = async () => {
-    if (isFinishingRef.current) return;
+    if (isFinishingRef.current || testState === 'results') return;
     isFinishingRef.current = true;
     examAbortRef.current?.abort();
-    setIsHydratingMoreExamQuestions(false);
+    const submitted = { ...userAnswersRef.current };
+    setSubmittedAnswers(submitted);
+    setUserAnswers(submitted);
     setIsEvaluatingAnswers(true);
     const evals: Record<number, ShortAnswerEvaluation> = {};
 
@@ -287,7 +197,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
         const batch = shortTasks.slice(i, i + 2);
         await Promise.all(
           batch.map(async ({ q, idx }) => {
-            const studentAns = String(userAnswers[idx] || '');
+            const studentAns = String(submitted[idx] || '');
             const ideal = q.idealAnswer || q.explanation || '';
             const ev = await evaluateShortAnswer(
               studentAns,
@@ -325,8 +235,9 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
       const ev = shortAnswerEvals[idx];
       return Boolean(ev && ev.isCorrect);
     }
-    const userChoice = userAnswers[idx];
-    const targetIdx = Number(q.correctIndex ?? 0);
+    const effectiveAnswers = submittedAnswers ?? userAnswers;
+    const userChoice = effectiveAnswers[idx];
+    const targetIdx = q.correctIndex;
     return userChoice !== undefined && Number(userChoice) === targetIdx;
   };
 
@@ -366,6 +277,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
             </p>
           </div>
 
+          <fieldset className="min-w-0 space-y-6" disabled={isGeneratingTest || !!pendingExam}>
           {/* Formato de Preguntas */}
           <div>
             <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2">
@@ -502,6 +414,27 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
             </div>
           </div>
 
+          </fieldset>
+          {isGeneratingTest && (
+            <div role="status" className="text-sm flex justify-between items-center">
+              <span>Preparando preguntas válidas ({generatedCount}/{questionCount})</span>
+              <button type="button" className="underline" onClick={() => {
+                examAbortRef.current?.abort();
+                setIsGeneratingTest(false);
+              }}>Cancelar</button>
+            </div>
+          )}
+          {pendingExam && (
+            <div role="status" className="space-y-3 rounded-xl p-4 border border-amber-500/50">
+              <p>Hay {pendingExam.questions.length} de {questionCount} preguntas disponibles.
+                {pendingExam.usedBank && ' Se incluyen preguntas del banco del kit que pueden diferir de las instrucciones personalizadas.'}
+                {' '}El reloj empezará cuando aceptes.</p>
+              <button type="button" className="px-4 py-2 rounded-lg bg-violet-700 text-white" onClick={() => beginExam(pendingExam.questions)}>
+                Aceptar y empezar con {pendingExam.questions.length}
+              </button>
+              <button type="button" className="ml-3 underline" onClick={() => setPendingExam(null)}>Volver a configurar</button>
+            </div>
+          )}
           {testError && (
             <div className="p-3.5 rounded-2xl bg-rose-950/40 border border-rose-500/35 text-rose-200 text-xs leading-relaxed flex items-start gap-2.5">
               <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" strokeWidth={1.5} />
@@ -524,7 +457,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
               ) : (
                 <>
                   <Play className="w-4 h-4 fill-current text-zinc-950" />
-                  <span>Comenzar Examen ({questionCount} preguntas)</span>
+                  <span>{pendingExam ? 'Reintentar generación' : 'Comenzar Examen'} ({questionCount} preguntas)</span>
                 </>
               )}
             </button>
@@ -533,89 +466,30 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
       )}
 
       {/* ── 2. REALIZACIÓN DEL EXAMEN ─────────────────────────────────────────── */}
-      {testState === 'taking' && isWaitingForInFlightBatch && (
-        <div className="bg-white/[0.025] border border-white/[0.08] rounded-3xl p-8 text-center space-y-4">
-          <Loader2 className="w-7 h-7 animate-spin mx-auto text-violet-400" />
-          <h3 className="text-base font-bold text-white">Preparando el siguiente bloque de preguntas...</h3>
-          <p className="text-xs text-slate-400">
-            El cronómetro está pausado mientras se cargan las preguntas restantes ({activeTestQuestions.length}/{targetExamTotal}).
-          </p>
-          <button
-            type="button"
-            onClick={() => setCurrentIdx(Math.max(0, activeTestQuestions.length - 1))}
-            className="active-press inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-xs font-semibold text-white cursor-pointer"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Volver a la pregunta anterior</span>
-          </button>
-        </div>
-      )}
-      {testState === 'taking' && !currentQ && !isWaitingForInFlightBatch && activeTestQuestions.length > 0 && (
-        <div className={`border rounded-3xl p-8 text-center space-y-4 ${
-          theme === 'dark'
-            ? 'bg-white/[0.025] border-white/[0.08]'
-            : theme === 'kitty'
-            ? 'bg-[#FFF5F9] border-pink-200'
-            : 'bg-white border-slate-200'
-        }`}>
-          <h3 className={`text-base font-bold ${theme === 'dark' ? 'text-white' : 'text-zinc-900'}`}>
-            Has llegado al final de las preguntas disponibles
-          </h3>
-          <p className={`text-xs ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>
-            {examBatchError || `Respondiste o revisaste las ${activeTestQuestions.length} preguntas cargadas.`}
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => setCurrentIdx(Math.max(0, activeTestQuestions.length - 1))}
-              className={`active-press inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border text-xs font-semibold cursor-pointer ${
-                theme === 'dark'
-                  ? 'bg-white/[0.06] hover:bg-white/[0.12] border-white/[0.12] text-white'
-                  : 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-900'
-              }`}
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Ver última pregunta</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleFinishTest}
-              disabled={isEvaluatingAnswers}
-              className={`active-press inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-white text-xs font-bold shadow-md cursor-pointer disabled:opacity-50 ${
-                theme === 'kitty' ? 'bg-pink-500 hover:bg-pink-600' : 'bg-rose-600 hover:bg-rose-700'
-              }`}
-            >
-              <span>Finalizar y Calificar Examen</span>
-            </button>
-          </div>
-        </div>
-      )}
       {testState === 'taking' && currentQ && (
-        <div className="space-y-6">
-          {(isHydratingMoreExamQuestions || examBatchError) && (
-            <div className="px-4 py-2 rounded-2xl border border-white/[0.08] bg-white/[0.03] text-xs flex items-center justify-between gap-2 tabular-nums">
-              {isHydratingMoreExamQuestions ? (
-                <span className="flex items-center gap-2 text-slate-300">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-violet-400" />
-                  Cargando preguntas restantes en segundo plano ({activeTestQuestions.length}/{targetExamTotal})...
-                </span>
-              ) : (
-                <span className="text-amber-300">{examBatchError}</span>
-              )}
-            </div>
-          )}
+        <fieldset disabled={isEvaluatingAnswers} className="min-w-0 space-y-6">
           {/* Barra superior con cronómetro y progreso */}
-          <div className="bg-white/[0.025] border border-white/[0.08] rounded-2xl p-4 flex items-center justify-between shadow-lg tabular-nums">
+          <div className={`border rounded-2xl p-4 flex items-center justify-between shadow-lg tabular-nums ${
+            theme === 'dark'
+              ? 'bg-white/[0.025] border-white/[0.08]'
+              : theme === 'kitty'
+              ? 'bg-pink-50/70 border-pink-200'
+              : 'bg-slate-50 border-slate-200'
+          }`}>
             <div className="flex items-center gap-4">
-              <span className="text-sm font-semibold text-white">
-                Pregunta {currentIdx + 1} de {isHydratingMoreExamQuestions ? Math.max(targetExamTotal, activeTestQuestions.length) : activeTestQuestions.length}
+              <span className={`text-sm font-semibold ${theme === 'dark' ? 'text-white' : 'text-slate-900'}`}>
+                Pregunta {currentIdx + 1} de {activeTestQuestions.length}
               </span>
               <button
                 onClick={() => setFlagged(prev => ({ ...prev, [currentIdx]: !prev[currentIdx] }))}
                 className={`active-press flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
                   flagged[currentIdx]
-                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
-                    : 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white'
+                    ? theme === 'dark'
+                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                      : 'bg-amber-100 border-amber-400 text-amber-900'
+                    : theme === 'dark'
+                    ? 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white'
+                    : 'bg-white border-slate-200 text-slate-600 hover:text-slate-950'
                 }`}
               >
                 <Flag className="w-3.5 h-3.5" />
@@ -623,7 +497,13 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
               </button>
             </div>
 
-            <div className="flex items-center gap-2 text-sm font-semibold tabular-nums text-white bg-white/[0.04] border border-white/[0.08] px-3.5 py-1.5 rounded-xl shadow-sm">
+            <div className={`flex items-center gap-2 text-sm font-semibold tabular-nums border px-3.5 py-1.5 rounded-xl shadow-sm ${
+              theme === 'dark'
+                ? 'text-white bg-white/[0.04] border-white/[0.08]'
+                : theme === 'kitty'
+                ? 'text-pink-950 bg-white border-pink-200'
+                : 'text-slate-900 bg-white border-slate-200'
+            }`}>
               <Clock className="w-4 h-4 text-amber-400" />
               <span>
                 {Math.floor(secondsRemaining / 60)}:
@@ -658,16 +538,33 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
             {/* Renderizado condicional según el tipo de pregunta */}
             {currentQ.type === 'short-answer' ? (
               <div className="space-y-4 mb-8">
-                <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/[0.08]">
-                  <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
+                <div className={`p-4 rounded-2xl border ${
+                  theme === 'dark'
+                    ? 'bg-white/[0.02] border-white/[0.08]'
+                    : theme === 'kitty'
+                    ? 'bg-pink-50/50 border-pink-200'
+                    : 'bg-slate-50 border-slate-200'
+                }`}>
+                  <label className={`block text-xs font-semibold uppercase tracking-wider mb-2 ${
+                    theme === 'dark' ? 'text-slate-300' : theme === 'kitty' ? 'text-pink-900' : 'text-slate-700'
+                  }`}>
                     Tu Respuesta Técnica / Explicación:
                   </label>
                   <textarea
                     rows={4}
                     value={String(userAnswers[currentIdx] || '')}
-                    onChange={e => setUserAnswers(prev => ({ ...prev, [currentIdx]: e.target.value }))}
+                    onChange={e => {
+                      const value = e.currentTarget.value;
+                      if (!isFinishingRef.current) setUserAnswers(prev => ({ ...prev, [currentIdx]: value }));
+                    }}
                     placeholder="Escribe tu respuesta de forma precisa (2 a 4 oraciones o fórmula en LaTeX). La IA evaluará la similitud conceptual y equivalencia matemática..."
-                    className="w-full bg-white/[0.02] border border-white/[0.08] rounded-xl p-3.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-white/25 transition-colors resize-y"
+                    className={`w-full border rounded-xl p-3.5 text-sm focus:outline-none transition-colors resize-y ${
+                      theme === 'dark'
+                        ? 'bg-white/[0.02] border-white/[0.08] text-white placeholder-slate-500 focus:border-white/25'
+                        : theme === 'kitty'
+                        ? 'bg-white border-pink-200 text-pink-950 placeholder-pink-300 focus:border-pink-400'
+                        : 'bg-white border-slate-300 text-slate-900 placeholder-slate-400 focus:border-violet-500'
+                    }`}
                   />
                   {(() => {
                     const rawVal = String(userAnswers[currentIdx] || '').trim();
@@ -724,7 +621,9 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                   return (
                     <button
                       key={optIdx}
-                      onClick={() => setUserAnswers(prev => ({ ...prev, [currentIdx]: optIdx }))}
+                      onClick={() => {
+                        if (!isFinishingRef.current) setUserAnswers(prev => ({ ...prev, [currentIdx]: optIdx }));
+                      }}
                       className={`active-press w-full text-left p-4 rounded-2xl border transition-all flex items-center gap-4 cursor-pointer ${btnClasses}`}
                     >
                       <div
@@ -756,7 +655,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                 <span>Anterior</span>
               </button>
 
-              {currentIdx < activeTestQuestions.length - 1 || isHydratingMoreExamQuestions ? (
+              {currentIdx < activeTestQuestions.length - 1 ? (
                 <button
                   onClick={() => setCurrentIdx(prev => prev + 1)}
                   className={`active-press flex items-center gap-2 px-5 py-2.5 rounded-xl text-white text-xs font-bold shadow-md cursor-pointer ${
@@ -815,7 +714,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
               );
             })}
           </div>
-        </div>
+        </fieldset>
       )}
 
       {/* ── 3. PANTALLA DE RESULTADOS Y EVALUACIÓN DE LA IA ────────────────────── */}
@@ -852,7 +751,6 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
             <button
               onClick={() => {
                 examAbortRef.current?.abort();
-                setIsHydratingMoreExamQuestions(false);
                 setTestState('config');
               }}
               className="flex items-center gap-2 px-6 py-3 rounded-2xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-sm shadow-lg shadow-violet-900/40 cursor-pointer"
@@ -867,7 +765,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
             <h3 className="font-bold text-lg text-white">Revisión de Preguntas y Evaluación de IA:</h3>
             {activeTestQuestions.map((q, idx) => {
               const correct = isQuestionCorrect(q, idx);
-              const userChoice = userAnswers[idx];
+              const userChoice = (submittedAnswers ?? userAnswers)[idx];
               const isOverridden = manualOverrides[idx] === true;
               const shortEval = shortAnswerEvals[idx];
 
@@ -958,9 +856,17 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
 
                       {/* Retroalimentación de la IA y puntos clave */}
                       {shortEval && (
-                        <div className="text-xs p-3 rounded-xl bg-violet-950/25 border border-violet-500/30 space-y-2">
+                        <div className={`text-xs p-3 rounded-xl border space-y-2 ${
+                          theme === 'dark'
+                            ? 'bg-violet-950/25 border-violet-500/30'
+                            : theme === 'kitty'
+                            ? 'bg-pink-50 border-pink-200'
+                            : 'bg-violet-50 border-violet-200'
+                        }`}>
                           {shortEval.feedback && (
-                            <p className="text-violet-200 leading-relaxed">
+                            <p className={`leading-relaxed ${
+                              theme === 'dark' ? 'text-violet-200' : theme === 'kitty' ? 'text-pink-950' : 'text-violet-950'
+                            }`}>
                               <strong>Evaluación de la IA:</strong>{' '}
                               <FormattedText text={shortEval.feedback} inlineOnly={true} />
                             </p>

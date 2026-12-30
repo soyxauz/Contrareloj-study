@@ -136,6 +136,39 @@ export function chunkDocument(
   if (!rawText || rawText.trim().length === 0) return [];
 
   const normalizedRaw = rawText.replace(/\r\n/g, '\n');
+  // Separar archivos antes de unir párrafos. Dos archivos pueden tener la misma página 1.
+  const markers = [...normalizedRaw.matchAll(/^=== MATERIAL DE ESTUDIO (\d+): (.*?) \((.*)\) ===[ \t]*$/gm)];
+  if (markers.length === 0) {
+    return chunkMaterial(normalizedRaw, assets, targetWordCount, overlapRatio);
+  }
+  const first = markers[0].index;
+  const result = first ? chunkMaterial(normalizedRaw.slice(0, first), [], targetWordCount, overlapRatio) : [];
+  for (const [index, marker] of markers.entries()) {
+    const materialIndex = Number(marker[1]);
+    const filename = marker[3];
+    const fileAssets = assets.filter(asset => {
+      if (asset.materialIndex !== undefined) return asset.materialIndex === materialIndex;
+      if (markers.length === 1) return true;
+      // Formato anterior: la etiqueta de archivo solo es fiable si el nombre es único.
+      return asset.caption?.startsWith('[' + filename + ']') &&
+        markers.filter(entry => entry[3] === filename).length === 1;
+    });
+    const body = normalizedRaw.slice(marker.index + marker[0].length, markers[index + 1]?.index).trim();
+    const fragments = chunkMaterial(body, fileAssets, targetWordCount, overlapRatio, marker[2] || filename);
+    for (const chunk of fragments) {
+      result.push({ ...chunk, materialIndex, chunkIndex: result.length });
+    }
+  }
+  return result;
+}
+
+function chunkMaterial(
+  normalizedRaw: string,
+  assets: DocumentAsset[],
+  targetWordCount: number,
+  overlapRatio: number,
+  heading = 'Introducción y Fundamentos'
+): DocumentChunk[] {
 
   // Separar en bloques lógicos primarios respetando diapositivas, páginas numeradas, encabezados y párrafos (\n\n)
   // y reconstruir viñetas u oraciones partidas por saltos de línea del PDF.
@@ -157,7 +190,7 @@ export function chunkDocument(
   const chunks: DocumentChunk[] = [];
   let currentBlocks: string[] = [];
   let currentWordCount = 0;
-  let currentHeading = 'Introducción y Fundamentos';
+  let currentHeading = heading;
   let currentPageOrSlide = 1;
   let chunkIndex = 0;
 
@@ -169,11 +202,13 @@ export function chunkDocument(
     const chunkId = `chk-${chunkIndex}-${uid()}`;
 
     const associatedAssetIds: string[] = [];
+    const lowerText = chunkText.toLowerCase();
     for (const asset of assets) {
+      if (asset.pageOrSlide && asset.pageOrSlide !== currentPageOrSlide) continue;
       if (
-        (asset.pageOrSlide && asset.pageOrSlide === currentPageOrSlide) ||
-        (asset.caption && chunkText.toLowerCase().includes(asset.caption.toLowerCase().slice(0, 20))) ||
-        (asset.contextNearby && chunkText.toLowerCase().includes(asset.contextNearby.toLowerCase().slice(0, 30)))
+        asset.pageOrSlide === currentPageOrSlide ||
+        (asset.caption && lowerText.includes(asset.caption.toLowerCase().slice(0, 20))) ||
+        (asset.contextNearby && lowerText.includes(asset.contextNearby.toLowerCase().slice(0, 30)))
       ) {
         associatedAssetIds.push(asset.id);
       }

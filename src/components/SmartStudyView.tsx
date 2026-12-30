@@ -84,7 +84,7 @@ import {
   deriveGranularSubtopic,
   extractQuestionStemTokens,
   extractQuestionSemanticTokens,
-  calculateInterleavingPenalty,
+  rankStudyQuestions,
   isQuestionThematicallyRecent,
   interleaveQuestionsBySectionAndChunk,
   type QuestionSignature,
@@ -148,6 +148,7 @@ import {
   isQuestionCompliantWithStandard,
   repairQuestionStructure,
 } from '../utils/questionValidator';
+import { canSelfAssess, readStudyTotals, recordStudyAttempt, selfAssessAttempt, summarizeHistory } from '../engine/studyProgress';
 import { syncBrowserHierarchicalUrl } from '../utils/hierarchicalLink';
 
 // ── Indicador Minimalista de Nivel de Dominio (Apple / Linear Studio) ──
@@ -236,6 +237,7 @@ export interface StudyHistoryItem {
   score?: number;
   status?: AnswerGradeStatus;
   actionType?: 'answer' | 'give-up' | 'skip';
+  selfAssessed?: boolean;
   explanation: string;
   timestamp: string;
   timestampEpoch?: number;
@@ -652,6 +654,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   }, [showResetConfirmModal]);
 
   // Global question tracking (unlimited banner)
+  const [studyTotals, setStudyTotals] = useState(() => readStudyTotals(savedSession));
   const [questionsAnsweredTotal, setQuestionsAnsweredTotal] = useState(savedSession?.questionsAnsweredTotal || 0);
   const [totalErrorsReinforced, setTotalErrorsReinforced] = useState(savedSession?.totalErrorsReinforced || 0);
 
@@ -1042,7 +1045,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const [shortAnswerInput, setShortAnswerInput] = useState<string>(wasPreviouslyAnswered ? '' : (savedSession?.shortAnswerInput || ''));
   const [isEvaluatingShortAnswer, setIsEvaluatingShortAnswer] = useState<boolean>(false);
   const [shortAnswerEvalResult, setShortAnswerEvalResult] = useState<ShortAnswerEvaluation | null>(null);
-  const [isManuallyOverridden, setIsManuallyOverridden] = useState<boolean>(false);
 
   // ── Feedback y Navegación de Explicación ─────────────────────────────────
   const [feedbackGiven, setFeedbackGiven] = useState<'up' | 'down' | null>(null);
@@ -1081,7 +1083,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const sessionResetAt = (savedSession as any)?.resetAt || 0;
     if (Array.isArray(savedSession?.history)) {
       savedSession.history.forEach((h: any) => {
-        if (h?.questionId) {
+        if (h?.questionId && h.actionType !== 'skip') {
           const hEpoch = typeof h.timestampEpoch === 'number' ? h.timestampEpoch : 0;
           if (sessionResetAt > 0 && hEpoch > 0 && hEpoch < sessionResetAt) return;
           if (sessionResetAt > 0 && hEpoch === 0 && Array.isArray(sessionAnswered) && sessionAnswered.length === 0) return;
@@ -1428,35 +1430,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     });
 
     if (!hasCustomDirections && matchingFreshPool.length >= 2) {
-      const scoredFresh = [...matchingFreshPool].sort((a, b) => {
-        const penA = calculateInterleavingPenalty(
-          a,
-          extractQuestionStemTokens(a, kit.title),
-          extractQuestionSemanticTokens(a, kit.title),
-          deriveGranularSubtopic(a, kit.title),
-          recentSignaturesRef.current,
-          5,
-          {
-            sourceChunkId: a.sourceChunkId,
-            sectionIndex: getQuestionSectionIndex(a),
-            pageOrSlide: a.sourcePageOrSlide,
-          }
-        );
-        const penB = calculateInterleavingPenalty(
-          b,
-          extractQuestionStemTokens(b, kit.title),
-          extractQuestionSemanticTokens(b, kit.title),
-          deriveGranularSubtopic(b, kit.title),
-          recentSignaturesRef.current,
-          5,
-          {
-            sourceChunkId: b.sourceChunkId,
-            sectionIndex: getQuestionSectionIndex(b),
-            pageOrSlide: b.sourcePageOrSlide,
-          }
-        );
-        return penA - penB;
-      });
+      const scoredFresh = rankStudyQuestions(
+        matchingFreshPool, kit.title, recentSignaturesRef.current, getQuestionSectionIndex
+      );
       const instantQ = sanitizeQuestionStructure(
         scoredFresh.find(q => q.id !== currentQuestion?.id && !seenQuestionIdsRef.current.has(q.id)) ||
           scoredFresh.find(q => q.id !== currentQuestion?.id) ||
@@ -1734,7 +1710,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         setCurrentAnswerScore(null);
         setShortAnswerInput('');
         setShortAnswerEvalResult(null);
-        setIsManuallyOverridden(false);
         setIsAnswered(false);
         setIsCurrentCorrect(null);
         setFeedbackGiven(null);
@@ -2723,6 +2698,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     return sanitizeQuestionStructure(baseQ, kit.questions);
   }, [kit.questions]);
 
+  const isInitializingQuestionRef = useRef(true);
+
   // Helper determinista para resolver la siguiente pregunta al avanzar sin repeticiones inmediatas
   const resolveNextQuestion = useCallback((
     targetLevel: 1 | 2 | 3,
@@ -2731,6 +2708,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     queue: Question[],
     excludeQuestionId?: string
   ): Question => {
+    const pureInit = isInitializingQuestionRef.current;
     const effectiveExcludeId =
       excludeQuestionId ||
       (lastQId.current && lastQId.current !== 'thea-placeholder-loading' ? lastQId.current : undefined);
@@ -2747,28 +2725,30 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     // Helper interno para sellar y registrar la firma de la pregunta elegida (Intercalado Thea Engine)
     const finalizeQuestionSelection = (q: Question): Question => {
       const sanitized = sanitizeQuestionStructure(q, kit.questions);
-      seenQuestionIdsRef.current.add(sanitized.id);
-      recordQuestionShown(sanitized.id);
-      const subtopic = deriveGranularSubtopic(sanitized, kit.title);
-      const stemTokens = extractQuestionStemTokens(sanitized, kit.title);
-      const allTokens = extractQuestionSemanticTokens(sanitized, kit.title);
+      if (!pureInit) {
+        seenQuestionIdsRef.current.add(sanitized.id);
+        recordQuestionShown(sanitized.id);
+        const subtopic = deriveGranularSubtopic(sanitized, kit.title);
+        const stemTokens = extractQuestionStemTokens(sanitized, kit.title);
+        const allTokens = extractQuestionSemanticTokens(sanitized, kit.title);
 
-      recentSignaturesRef.current = [
-        ...recentSignaturesRef.current.slice(-12),
-        {
-          id: sanitized.id,
-          topic: sanitized.topic || 'General',
-          subtopic,
-          stemTokens,
-          allTokens,
-          sourceChunkId: sanitized.sourceChunkId,
-          sectionIndex: getQuestionSectionIndex(sanitized),
-          pageOrSlide: sanitized.sourcePageOrSlide,
+        recentSignaturesRef.current = [
+          ...recentSignaturesRef.current.slice(-12),
+          {
+            id: sanitized.id,
+            topic: sanitized.topic || 'General',
+            subtopic,
+            stemTokens,
+            allTokens,
+            sourceChunkId: sanitized.sourceChunkId,
+            sectionIndex: getQuestionSectionIndex(sanitized),
+            pageOrSlide: sanitized.sourcePageOrSlide,
+          }
+        ];
+
+        if (sanitized.topic) {
+          recentTopicsRef.current = [...recentTopicsRef.current.slice(-6), normalizeTopicKey(sanitized.topic)];
         }
-      ];
-
-      if (sanitized.topic) {
-        recentTopicsRef.current = [...recentTopicsRef.current.slice(-6), normalizeTopicKey(sanitized.topic)];
       }
       return sanitized;
     };
@@ -2939,11 +2919,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         targetCat = candidatesToPick[Math.floor(Math.random() * candidatesToPick.length)];
       }
     }
-    recentCategoriesRef.current = [...recentCategoriesRef.current.slice(-5), targetCat];
+    if (!pureInit) {
+      recentCategoriesRef.current = [...recentCategoriesRef.current.slice(-5), targetCat];
+    }
 
     const compliantKit = filterCompliantQuestions(kit.questions);
     if (compliantKit.length === 0) {
-      void checkAndPrefetchQuestions(targetLevel, targetIndex, false);
+      if (!pureInit) {
+        void checkAndPrefetchQuestions(targetLevel, targetIndex, false);
+      }
       return {
         id: 'thea-placeholder-loading',
         question: 'Cargando preguntas limpias y verificadas...',
@@ -2982,54 +2966,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }
 
-    // Pre-calcular metadatos conceptuales y de sección para el pool de preguntas
-    const poolSignatures = pool.map(candidate => ({
-      candidate,
-      subtopic: deriveGranularSubtopic(candidate, kit.title),
-      stemTokens: extractQuestionStemTokens(candidate, kit.title),
-      allTokens: extractQuestionSemanticTokens(candidate, kit.title),
-      sectionIdx: getQuestionSectionIndex(candidate),
-    }));
-
-    // Shuffle inicial de índices para variabilidad
-    const shuffledIndices = Array.from({ length: pool.length }, (_, i) => i).sort(() => Math.random() - 0.5);
-
-    // Intercalado estricto por huella conceptual + equilibrio por secciones (Anti-Monotonía Thea Engine)
-    shuffledIndices.sort((a, b) => {
-      const sigA = poolSignatures[a];
-      const sigB = poolSignatures[b];
-      const penaltyA = calculateInterleavingPenalty(
-        sigA.candidate,
-        sigA.stemTokens,
-        sigA.allTokens,
-        sigA.subtopic,
-        recentSignaturesRef.current,
-        5,
-        {
-          sourceChunkId: sigA.candidate.sourceChunkId,
-          sectionIndex: sigA.sectionIdx,
-          pageOrSlide: sigA.candidate.sourcePageOrSlide,
-        }
-      ) + (sigA.sectionIdx > 0 ? (sectionLoadMap.get(sigA.sectionIdx) || 0) * 4.0 : 0)
-        + computeConceptMasterySoftPenalty(sigA.candidate.topic, socraticProfile?.conceptMastery, isSameOrRelatedTopic);
-      const penaltyB = calculateInterleavingPenalty(
-        sigB.candidate,
-        sigB.stemTokens,
-        sigB.allTokens,
-        sigB.subtopic,
-        recentSignaturesRef.current,
-        5,
-        {
-          sourceChunkId: sigB.candidate.sourceChunkId,
-          sectionIndex: sigB.sectionIdx,
-          pageOrSlide: sigB.candidate.sourcePageOrSlide,
-        }
-      ) + (sigB.sectionIdx > 0 ? (sectionLoadMap.get(sigB.sectionIdx) || 0) * 4.0 : 0)
-        + computeConceptMasterySoftPenalty(sigB.candidate.topic, socraticProfile?.conceptMastery, isSameOrRelatedTopic);
-      if (Math.abs(penaltyA - penaltyB) > 0.5) {
-        return penaltyA - penaltyB;
-      }
-      return (Math.random() - 0.5);
+    const masteryPenalty = (q: Question) =>
+      computeConceptMasterySoftPenalty(q.topic, socraticProfile?.conceptMastery, isSameOrRelatedTopic);
+    const rankedQuestions = rankStudyQuestions(pool, kit.title, recentSignaturesRef.current, getQuestionSectionIndex, {
+      randomizeTies: true,
+      adjustment: (q, section) => masteryPenalty(q) + (sectionLoadMap.get(section) || 0) * 4,
     });
 
     // Elegibilidad unificada con `countEligibleUnseenQuestions`:
@@ -3039,8 +2980,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const recent6 = recentShownRingRef.current.slice(-6);
 
     if (shouldPreferFalseConcept) {
-      for (const i of shuffledIndices) {
-        const candidate = pool[i];
+      for (const candidate of rankedQuestions) {
         if (
           candidate.id !== effectiveExcludeId &&
           !recent4.includes(candidate.id) &&
@@ -3057,8 +2997,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     // Prioridad 1: Buscar una pregunta NO vista, no respondida ni acertada de este nivel que coincida con el tipo deseado
     for (const passUnseenOnly of [true, false]) {
-      for (const i of shuffledIndices) {
-        const candidate = pool[i];
+      for (const candidate of rankedQuestions) {
         if (
           candidate.id !== effectiveExcludeId &&
           (passUnseenOnly ? !recent4.includes(candidate.id) : true) &&
@@ -3076,8 +3015,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     // Prioridad 1b: Si no había afirmativa de ese tipo, aceptar cualquier pregunta no respondida ni acertada del tipo deseado
     for (const passUnseenOnly of [true, false]) {
-      for (const i of shuffledIndices) {
-        const candidate = pool[i];
+      for (const candidate of rankedQuestions) {
         if (
           candidate.id !== effectiveExcludeId &&
           (passUnseenOnly ? !recent4.includes(candidate.id) : true) &&
@@ -3100,8 +3038,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     // Prioridad 2: Buscar cualquier no respondida ni acertada del nivel que coincida con ALGUNA de las categorías activas
     for (const passUnseenOnly of [true, false]) {
-      for (const i of shuffledIndices) {
-        const candidate = pool[i];
+      for (const candidate of rankedQuestions) {
         if (
           candidate.id !== effectiveExcludeId &&
           (passUnseenOnly ? !recent4.includes(candidate.id) : true) &&
@@ -3117,8 +3054,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     }
 
     // Prioridad 2b: Buscar cualquier no respondida ni acertada del nivel que cumpla el filtro activo
-    for (const i of shuffledIndices) {
-      const candidate = pool[i];
+    for (const candidate of rankedQuestions) {
       if (
         candidate.id !== effectiveExcludeId &&
         !skippedQuestionIdsRef.current.has(candidate.id) &&
@@ -3147,39 +3083,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           isCategoryAllowed(q)
       );
       if (unmasteredAnywhere.length > 0) {
-        unmasteredAnywhere.sort((a, b) => {
-          const distA = Math.abs(diffRank(a.difficulty) - targetLevel);
-          const distB = Math.abs(diffRank(b.difficulty) - targetLevel);
-          if (distA !== distB) return distA - distB;
-          const penA = calculateInterleavingPenalty(
-            a,
-            extractQuestionStemTokens(a, kit.title),
-            extractQuestionSemanticTokens(a, kit.title),
-            deriveGranularSubtopic(a, kit.title),
-            recentSignaturesRef.current,
-            5,
-            {
-              sourceChunkId: a.sourceChunkId,
-              sectionIndex: getQuestionSectionIndex(a),
-              pageOrSlide: a.sourcePageOrSlide,
-            }
-          ) + computeConceptMasterySoftPenalty(a.topic, socraticProfile?.conceptMastery, isSameOrRelatedTopic);
-          const penB = calculateInterleavingPenalty(
-            b,
-            extractQuestionStemTokens(b, kit.title),
-            extractQuestionSemanticTokens(b, kit.title),
-            deriveGranularSubtopic(b, kit.title),
-            recentSignaturesRef.current,
-            5,
-            {
-              sourceChunkId: b.sourceChunkId,
-              sectionIndex: getQuestionSectionIndex(b),
-              pageOrSlide: b.sourcePageOrSlide,
-            }
-          ) + computeConceptMasterySoftPenalty(b.topic, socraticProfile?.conceptMastery, isSameOrRelatedTopic);
-          return penA - penB;
+        const [best] = rankStudyQuestions(unmasteredAnywhere, kit.title, recentSignaturesRef.current, getQuestionSectionIndex, {
+          priority: q => Math.abs(diffRank(q.difficulty) - targetLevel),
+          adjustment: masteryPenalty,
         });
-        return finalizeQuestionSelection(unmasteredAnywhere[0]);
+        return finalizeQuestionSelection(best);
       }
     }
 
@@ -3235,36 +3143,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         )
       : [];
     if (failedUnmastered.length > 0) {
-      failedUnmastered.sort((a, b) => {
-        const penA = calculateInterleavingPenalty(
-          a,
-          extractQuestionStemTokens(a, kit.title),
-          extractQuestionSemanticTokens(a, kit.title),
-          deriveGranularSubtopic(a, kit.title),
-          recentSignaturesRef.current,
-          4,
-          {
-            sourceChunkId: a.sourceChunkId,
-            sectionIndex: getQuestionSectionIndex(a),
-            pageOrSlide: a.sourcePageOrSlide,
-          }
-        );
-        const penB = calculateInterleavingPenalty(
-          b,
-          extractQuestionStemTokens(b, kit.title),
-          extractQuestionSemanticTokens(b, kit.title),
-          deriveGranularSubtopic(b, kit.title),
-          recentSignaturesRef.current,
-          4,
-          {
-            sourceChunkId: b.sourceChunkId,
-            sectionIndex: getQuestionSectionIndex(b),
-            pageOrSlide: b.sourcePageOrSlide,
-          }
-        );
-        return penA - penB;
-      });
-      return finalizeQuestionSelection(failedUnmastered[0]);
+      const [best] = rankStudyQuestions(
+        failedUnmastered, kit.title, recentSignaturesRef.current, getQuestionSectionIndex, { windowSize: 4 }
+      );
+      return finalizeQuestionSelection(best);
     }
 
     // 4.2. Cuando ya no quedan preguntas inéditas ni falladas elegibles tras >= 5 turnos:
@@ -3404,13 +3286,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const practiceLevel = (savedSession as any)?.activePracticeLevel || (savedSession?.level as 1 | 2 | 3) || 1;
 
     // Caso 2: Si ya estaba respondida o la pregunta en caché no cumple el estándar de calidad, avanzar a una pregunta válida
-    const nextQ = resolveNextQuestion(
-      practiceLevel,
-      (savedSession?.currentIndex || 0) + (wasAnswered ? 1 : 0),
-      false,
-      [],
-      prevQId
-    );
+    isInitializingQuestionRef.current = true;
+    let nextQ: Question;
+    try {
+      nextQ = resolveNextQuestion(
+        practiceLevel,
+        (savedSession?.currentIndex || 0) + (wasAnswered ? 1 : 0),
+        false,
+        [],
+        prevQId
+      );
+    } finally {
+      isInitializingQuestionRef.current = false;
+    }
     if (nextQ && nextQ.id !== 'thea-placeholder-loading' && isQuestionCompliantWithStandard(nextQ) && isQuestionAllowedByFilters(nextQ, typeFilters)) {
       return sanitizeQuestionStructure(nextQ, kit.questions);
     }
@@ -4211,7 +4099,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     setCurrentAnswerScore(null);
     setShortAnswerInput('');
     setShortAnswerEvalResult(null);
-    setIsManuallyOverridden(false);
 
     if (effectiveBlanksCorrect.length > 0) {
       setPlacedChips(new Array(effectiveBlanksCorrect.length).fill(null));
@@ -4314,6 +4201,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     isCurrentCorrect,
     activeTab,
     history: history.slice(0, 50),
+    studyTotals,
     historyFilter,
     historyLevelFilter,
     questionsAnsweredTotal,
@@ -4359,7 +4247,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         }
         if (Array.isArray(idbSession.history)) {
           idbSession.history.forEach((h: any) => {
-            if (h?.questionId) {
+            if (h?.questionId && h.actionType !== 'skip') {
               const hEpoch = typeof h.timestampEpoch === 'number' ? h.timestampEpoch : 0;
               if (restoredResetAt > 0 && hEpoch > 0 && hEpoch < restoredResetAt) return;
               if (restoredResetAt > 0 && hEpoch === 0 && Array.isArray(idbAns) && idbAns.length === 0) return;
@@ -4429,6 +4317,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
         setActiveTab(idbSession.activeTab || 'practice');
         setHistory((idbSession.history || []).slice(0, 50));
+        setStudyTotals(readStudyTotals(idbSession));
         setHistoryFilter((idbSession.historyFilter as 'all' | 'correct' | 'incorrect' | 'skipped') || 'all');
         setHistoryLevelFilter(idbSession.historyLevelFilter ?? 'all');
         setShuffleSeed(rSeed);
@@ -4582,6 +4471,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               errorQueue: rErrorQ,
               isReinforcementMode: rReinforce,
               history: (idbSession.history || []).slice(0, 50),
+              studyTotals: readStudyTotals(idbSession),
               questionsAnsweredTotal: idbSession.questionsAnsweredTotal || 0,
               totalErrorsReinforced: idbSession.totalErrorsReinforced || 0,
               answeredQuestionIds: Array.from(restoredAnswered),
@@ -4630,6 +4520,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
       if (Array.isArray(remoteSession.history)) {
         setHistory(remoteSession.history.slice(0, 50));
+        setStudyTotals(readStudyTotals(remoteSession));
       }
       if (typeof remoteSession.questionsAnsweredTotal === 'number') {
         setQuestionsAnsweredTotal(remoteSession.questionsAnsweredTotal);
@@ -4937,6 +4828,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       level,
       questionSnapshot: { ...currentQ, type: qType },
     };
+    const nextTotals = recordStudyAttempt(studyTotals, historyItem);
+    setStudyTotals(nextTotals);
     const nextHistory = [historyItem, ...history].slice(0, 50);
     setHistory(nextHistory);
     if (currentQ?.id) {
@@ -5122,6 +5015,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       historyFilter,
       historyLevelFilter,
       questionsAnsweredTotal: nextQuestionsAnsweredTotal,
+      studyTotals: nextTotals,
       totalErrorsReinforced: nextTotalErrorsReinforced,
       socraticProfile: updatedProfile,
       revealedQuestionIds,
@@ -5183,109 +5077,18 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     }
   };
 
-  // ── "¡Tenía razón!" (Thea iWasRight Override) ────────────────────────────
-  const handleIWasRight = () => {
-    if (!isAnswered || isCurrentCorrect) return;
-
-    setIsCurrentCorrect(true);
-    setCurrentAnswerStatus('correct');
-    setCurrentAnswerScore(1);
-    setIsManuallyOverridden(true);
-
-    // Actualizar el historial para que quede registrada como correcta
-    const nextHistory = history.map(item =>
-      item.questionId === currentQ.id && item.actionType !== 'skip'
-        ? { ...item, isCorrect: true, score: 1, status: 'correct' as const }
-        : item
-    );
-    setHistory(nextHistory);
-
-    // Remover de la cola de fallos de refuerzo y revisiones programadas (evita reaparición futura)
-    const nextErrorQueue = errorQueue.filter(q => q.id !== currentQ.id);
-    setErrorQueue(nextErrorQueue);
-    markQuestionAsCorrect(currentQ.id);
-    scheduledErrorReviewsRef.current = scheduledErrorReviewsRef.current.filter(
-      r => r.question.id !== currentQ.id
-    );
-
-    let nextCount = currentLevelCorrect;
-    let nextCounts = { ...levelCorrectCounts };
-    let nextTotalErrorsReinforced = totalErrorsReinforced;
-
-    // Si no está en refuerzo y no estaba revelada, sumar avance
-    if (!isReinforcementMode && !isCurrentQRevealed) {
-      const prevCount = levelCorrectCounts[level] ?? levelCorrectCount ?? 0;
-      nextCount = Math.min(levelTarget, prevCount + 1);
-      nextCounts = {
-        ...levelCorrectCounts,
-        [level]: nextCount,
-      };
-      setLevelCorrectCounts(nextCounts);
-      setLevelCorrectCount(nextCount);
-    } else if (isReinforcementMode) {
-      nextTotalErrorsReinforced = totalErrorsReinforced + 1;
-      setTotalErrorsReinforced(nextTotalErrorsReinforced);
-    }
-
-    hasUserInteractedRef.current = true;
-    persistSessionSnapshot({
-      currentIndex,
-      level,
-      activePracticeLevel,
-      currentQuestionId: currentQ?.id,
-      currentQuestion: currentQ,
-      isAnswered: true,
-      isCurrentCorrect: true,
-      levelCorrectCount: nextCount,
-      levelCorrectCounts: nextCounts,
-      errorQueue: nextErrorQueue,
-      totalErrorsReinforced: nextTotalErrorsReinforced,
-      history: nextHistory,
-    });
-  };
-
+  // La autoevaluación anota sólo el intento seleccionado. No altera la nota del
+  // evaluador, el nivel, el dominio verificado ni las revisiones programadas.
   const handleHistoryIWasRight = (entryId: string) => {
-    const targetItem = history.find(item => item.id === entryId);
-    if (!targetItem || targetItem.isCorrect || targetItem.actionType === 'skip') return;
-
-    const nextHistory = history.map(item =>
-      item.id === entryId
-        ? { ...item, isCorrect: true, score: 1, status: 'correct' as const }
-        : item
-    );
-    setHistory(nextHistory);
-
-    const nextErrorQueue = errorQueue.filter(q => q.id !== targetItem.questionId);
-    setErrorQueue(nextErrorQueue);
-
-    markQuestionAsCorrect(targetItem.questionId);
-    scheduledErrorReviewsRef.current = scheduledErrorReviewsRef.current.filter(
-      r => r.question.id !== targetItem.questionId
-    );
-
-    const targetLvl = Math.max(1, targetItem.level || level);
-    const prevLvlCount = levelCorrectCounts[targetLvl] ?? 0;
-    const nextLvlCount = Math.min(levelTarget, prevLvlCount + 1);
-    const nextCounts = { ...levelCorrectCounts, [targetLvl]: nextLvlCount };
-    setLevelCorrectCounts(nextCounts);
-    if (targetLvl === level) {
-      setLevelCorrectCount(nextLvlCount);
-    }
-    if (currentQ?.id === targetItem.questionId && isAnswered && !isCurrentCorrect) {
-      setIsCurrentCorrect(true);
-      setCurrentAnswerStatus('correct');
-      setCurrentAnswerScore(1);
-      setIsManuallyOverridden(true);
-    }
-
+    const nextHistory = selfAssessAttempt(history, entryId);
+    if (nextHistory === history) return;
     hasUserInteractedRef.current = true;
-    persistSessionSnapshot({
-      levelCorrectCount: targetLvl === level ? nextLvlCount : currentLevelCorrect,
-      levelCorrectCounts: nextCounts,
-      errorQueue: nextErrorQueue,
-      history: nextHistory,
-    });
+    setHistory(nextHistory);
+    persistSessionSnapshot({ history: nextHistory });
   };
+
+  const currentAttempt = isAnswered && history[0]?.questionId === currentQ.id ? history[0] : undefined;
+  const historyStats = summarizeHistory(history);
 
   // 1. Multiple Choice & True/False Selection
   const handleSelectSingleOption = (index: number) => {
@@ -5517,7 +5320,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
    * "Mostrar respuesta" (GiveUp): revela la solución, explica por qué y agenda refuerzo socrático.
    */
   const handleGiveUp = () => {
-    if (isAnswered || isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading') return;
+    if (isAnswered || isGeneratingTargeted || isEvaluatingShortAnswer || currentQ.id === 'thea-placeholder-loading') return;
     if (Date.now() - lastQuestionLoadTimeRef.current < 650 || isAdvancingRef.current) {
       return;
     }
@@ -5550,7 +5353,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
    * sin contaminar errorQueue ni motor socrático, registrándolo como saltada.
    */
   const handleSkipQuestion = () => {
-    if (isAnswered || isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading') return;
+    if (isAnswered || isGeneratingTargeted || isEvaluatingShortAnswer || currentQ.id === 'thea-placeholder-loading') return;
     if (Date.now() - lastQuestionLoadTimeRef.current < 650 || isAdvancingRef.current) {
       return;
     }
@@ -5694,7 +5497,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     }
     setShortAnswerInput('');
     setShortAnswerEvalResult(null);
-    setIsManuallyOverridden(false);
     setIsAnswered(false);
     setIsCurrentCorrect(null);
     setFeedbackGiven(null);
@@ -5703,6 +5505,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       activeReadAloudAudioRef.current.pause();
       activeReadAloudAudioRef.current = null;
     }
+    readAloudReqIdRef.current += 1;
+    setActiveAzureAudioUrl(null);
     setIsReadAloudLoading(false);
     setIsSpeaking(false);
     setReadAloudError(null);
@@ -5972,7 +5776,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     consecutiveCorrectStreakRef.current = 0;
     setShortAnswerInput('');
     setShortAnswerEvalResult(null);
-    setIsManuallyOverridden(false);
     setIsAnswered(false);
     setIsCurrentCorrect(null);
     setFeedbackGiven(null);
@@ -5981,6 +5784,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       activeReadAloudAudioRef.current.pause();
       activeReadAloudAudioRef.current = null;
     }
+    readAloudReqIdRef.current += 1;
+    setActiveAzureAudioUrl(null);
     setIsReadAloudLoading(false);
     setIsSpeaking(false);
     setReadAloudError(null);
@@ -5989,6 +5794,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     hasUserInteractedRef.current = true;
     const now = Date.now();
     resetAtRef.current = now;
+    const freshProfile = createInitialSocraticProfile(kit.id, kit.questions);
+    setStudyTotals({ answered: 0, correct: 0, questionIds: [] });
+    setSocraticProfile(freshProfile);
+    readAloudReqIdRef.current += 1;
     const currentSession = authService.getSmartStudySession(userId || null, kit.id) || latestSessionRef.current;
     if (currentSession) {
       persistSessionSnapshot({
@@ -6003,13 +5812,21 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         matchingChecked: false,
         placedChips: [],
         dragDropChecked: false,
+        orderingOrder: [],
+        orderingChecked: false,
         shortAnswerInput: '',
         levelCorrectCount: 0,
         levelCorrectCounts: { 1: 0, 2: 0, 3: 0 },
         currentIndex: 0,
         errorQueue: [],
         answeredQuestionIds: [],
+        skippedQuestionIds: [],
+        seenQuestionIds: firstQ && firstQ.id !== 'thea-placeholder-loading' ? [firstQ.id] : [],
+        scheduledErrorReviews: [],
+        lastErrorReviewTriggerIndex: -999,
         completedSocraticIds: [],
+        socraticProfile: freshProfile,
+        studyTotals: { answered: 0, correct: 0, questionIds: [] },
         isReinforcementMode: false,
         isAnswered: false,
         isCurrentCorrect: null,
@@ -6162,6 +5979,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const reqId = ++readAloudReqIdRef.current;
     const signal = questionTransitionAbortRef.current?.signal;
     const speechText = sanitizeMathForSpeech(text);
+    // Crear/reutilizar el elemento Audio dentro del gesto del usuario para iOS/Safari
+    const audio = activeReadAloudAudioRef.current || new Audio();
+    activeReadAloudAudioRef.current = audio;
     setIsReadAloudLoading(true);
     setIsSpeaking(true);
     try {
@@ -6172,8 +5992,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         return;
       }
       setActiveAzureAudioUrl(url);
-      const audio = new Audio(url);
-      activeReadAloudAudioRef.current = audio;
+      audio.src = url;
       setIsReadAloudLoading(false);
       audio.onended = () => {
         if (reqId !== readAloudReqIdRef.current) return;
@@ -6637,7 +6456,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             </button>
             <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
               <History className="w-4 h-4 text-slate-400" />
-              <span>Historial de Preguntas</span>
+              <span>Historial reciente de preguntas ({history.length})</span>
             </h3>
           </div>
           {/* Métricas del Historial */}
@@ -6645,21 +6464,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             <div className="p-4 rounded-2xl bg-white/[0.025] border border-white/[0.08]">
               <span className="text-xs text-slate-400 block mb-1 font-medium">Aciertos</span>
               <span className="text-2xl font-bold text-white tabular-nums">
-                {history.filter(h => h.isCorrect).length}
+                {historyStats.correct}
               </span>
             </div>
             <div className="p-4 rounded-2xl bg-white/[0.025] border border-white/[0.08]">
               <span className="text-xs text-slate-400 block mb-1 font-medium">Fallos / A Reforzar</span>
               <span className="text-2xl font-bold text-white tabular-nums">
-                {history.filter(h => !h.isCorrect).length}
+                {historyStats.incorrect}
               </span>
             </div>
             <div className="p-4 rounded-2xl bg-white/[0.025] border border-white/[0.08]">
               <span className="text-xs text-slate-400 block mb-1 font-medium">Tasa de Acierto</span>
               <span className="text-2xl font-bold text-white tabular-nums">
-                {history.length > 0
-                  ? Math.round((history.filter(h => h.isCorrect).length / history.length) * 100)
-                  : 0}%
+                {historyStats.answered ? Math.round(historyStats.correct / historyStats.answered * 100) + '%' : '—'}
               </span>
             </div>
           </div>
@@ -6891,7 +6708,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                             />
                           </button>
 
-                          {!item.isCorrect && item.actionType !== 'skip' && (
+                          {item.selfAssessed && <span className="text-xs font-semibold text-amber-500">Marcada como válida por ti</span>}
+                          {canSelfAssess(item) && (
                             <button
                               type="button"
                               onClick={() => handleHistoryIWasRight(item.id)}
@@ -7841,8 +7659,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                       ? 'text-amber-950'
                       : 'text-rose-950'
                   }`}>
-                    {isManuallyOverridden
-                      ? '¡Respuesta Reclasificada! (¡Tenía razón!)'
+                    {currentAttempt?.selfAssessed
+                      ? 'Marcada como válida por ti · Evaluación original'
                       : isCurrentCorrect
                       ? '¡Respuesta Correcta!'
                       : isPartial
@@ -7916,16 +7734,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 </div>
               </div>
 
-              {!isCurrentCorrect && (
+              {currentAttempt && canSelfAssess(currentAttempt) && (
                 <button
                   type="button"
-                  onClick={handleIWasRight}
+                  onClick={() => handleHistoryIWasRight(currentAttempt.id)}
                   className={`px-4 py-2 rounded-full font-bold text-xs flex items-center gap-1.5 transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] shadow-sm cursor-pointer shrink-0 active:scale-[0.97] whitespace-nowrap mt-0.5 ${
                     theme === 'dark'
                       ? 'bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-300'
                       : 'bg-amber-100 hover:bg-amber-200 border border-amber-400/80 text-amber-900 shadow-xs'
                   }`}
-                  title="Si consideras que tu respuesta era válida o la IA fue demasiado estricta, haz clic para marcarla como correcta"
+                  title="Anotar que consideras válida tu respuesta. La calificación original se conserva."
                 >
                   <CheckCheck className={`w-3.5 h-3.5 ${
                     theme === 'dark' ? 'text-amber-300' : 'text-amber-700'
@@ -7944,7 +7762,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               <button
                 type="button"
                 onClick={handleGiveUp}
-                disabled={isAdvancing || isLoaderVisible}
+                disabled={isAdvancing || isLoaderVisible || isEvaluatingShortAnswer}
                 title="Revela la respuesta correcta y agenda repaso de este concepto"
                 className={`active-press flex-1 sm:flex-none justify-center px-5 sm:px-6 py-2.5 rounded-full font-semibold text-xs sm:text-[13px] transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer ${
                   isAdvancing || isLoaderVisible ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
@@ -7962,7 +7780,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               <button
                 type="button"
                 onClick={handleSkipQuestion}
-                disabled={isAdvancing || isLoaderVisible}
+                disabled={isAdvancing || isLoaderVisible || isEvaluatingShortAnswer}
                 title="Saltar pregunta ahora sin afectar tu precisión ni estadísticas"
                 className={`active-press justify-center px-5 sm:px-6 py-2.5 rounded-full font-medium text-xs sm:text-[13px] transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer border ${
                   isAdvancing || isLoaderVisible ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
@@ -7982,7 +7800,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             <button
               type="button"
               onClick={handleNext}
-              disabled={isAdvancing || isLoaderVisible}
+              disabled={isAdvancing || isLoaderVisible || isEvaluatingShortAnswer}
               title="Avanzar a la siguiente pregunta"
               className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-full font-semibold text-sm sm:text-[15px] transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
                 isAdvancing || isLoaderVisible ? 'opacity-70 pointer-events-none cursor-not-allowed' : ''
@@ -8209,7 +8027,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                   </span>
                 </h3>
                 <p className={`text-xs ${theme === 'dark' ? 'text-slate-400' : 'text-slate-500'}`}>
-                  Evidencia documental para garantizar fidelidad académica y evitar alucinaciones
+                  Compara la explicación con los pasajes de tu material
                 </p>
               </div>
             </div>
@@ -8474,9 +8292,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 }`}>
                   <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                   <p>
-                    <strong>Garantía de Fidelidad RAG:</strong> {isMultiFragment
-                      ? 'Cada componente de la pregunta fue contrastado individualmente contra su párrafo de origen y ubicación exacta dentro del material original.'
-                      : 'La pregunta, la respuesta correcta y las retroalimentaciones de descarte fueron contrastadas rigurosamente contra este párrafo específico del documento, resaltando únicamente la parte resolutiva.'}
+                    <strong>Material relacionado.</strong> {isMultiFragment
+                      ? 'Consulta los fragmentos originales para comprobar cada parte de la respuesta.'
+                      : 'Comprueba la respuesta en este fragmento. La IA puede cometer errores.'}
                   </p>
                 </div>
               </div>

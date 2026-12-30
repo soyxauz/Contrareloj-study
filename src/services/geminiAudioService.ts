@@ -1,4 +1,4 @@
-import { getAISettings, saveAISettings } from './aiService';
+import { getAISettings, saveAISettings } from './aiSettings';
 import type { PodcastSettings } from '../types';
 import { authService } from './authService';
 import { safeLocalStorageSetItem } from './storageService';
@@ -610,7 +610,9 @@ interface AudioChunkResult {
 async function fetchGeminiAudioPcmChunk(
   chunkText: string,
   voiceName: string,
-  apiKey: string
+  apiKey: string,
+  externalSignal?: AbortSignal,
+  timeoutMs: number = 45000
 ): Promise<AudioChunkResult> {
   const modelsToTry = [
     'gemini-3.8-flash-tts',
@@ -640,13 +642,19 @@ async function fetchGeminiAudioPcmChunk(
       },
     };
 
+    const timeoutSig = AbortSignal.timeout(Math.max(1000, timeoutMs));
+    const deadline: AbortSignal = externalSignal
+      ? (typeof (AbortSignal as any).any === 'function' ? (AbortSignal as any).any([timeoutSig, externalSignal]) : externalSignal)
+      : timeoutSig;
     // Reintentar máximo 1 vez si Google responde con 429
     for (let attempt = 0; attempt < 2; attempt++) {
+      deadline.throwIfAborted();
       try {
         let response: Response;
 
         try {
           response = await fetch(endpoint, {
+            signal: deadline,
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -655,8 +663,10 @@ async function fetchGeminiAudioPcmChunk(
             body: JSON.stringify(payload),
           });
         } catch {
+          deadline.throwIfAborted();
           // Fallback proxy serverless
           response = await fetch('/api/ai-proxy', {
+            signal: deadline,
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({

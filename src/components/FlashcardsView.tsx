@@ -1,7 +1,6 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import type { StudyKit, Flashcard } from '../types';
 import { authService } from '../services/authService';
-import { googleDriveService } from '../services/googleDriveService';
 import { Loader2, CheckCircle2, Plus } from 'lucide-react';
 import { generateAIFlashcards, generateAdditionalAIFlashcards } from '../services/aiService';
 import { useTheme } from '../services/themeService';
@@ -31,6 +30,20 @@ type MainTab = 'lista' | 'mazo' | 'juegos';
 const getCardTerm = (c: Flashcard): string =>
   cleanConceptTerm(c.term || (c as any).frontText || '', c.type === 'question');
 const getCardDef = (c: Flashcard): string => cleanConceptDefinition(c.definition || (c as any).backText || '');
+
+export function appendUniqueFlashcards(current: Flashcard[], generated: Flashcard[]): Flashcard[] {
+  const normalize = (card: Flashcard) => getCardTerm(card).trim().toLowerCase().replace(/\s+/g, ' ');
+  const terms = new Set(current.map(normalize));
+  const ids = new Set(current.map(card => card.id));
+  const added = generated.filter(card => {
+    const term = normalize(card);
+    if (!term || !card.definition.trim() || terms.has(term) || ids.has(card.id)) return false;
+    terms.add(term);
+    ids.add(card.id);
+    return true;
+  });
+  return [...current, ...added];
+}
 
 export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   kit,
@@ -95,7 +108,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   }, []);
 
   const [cards, setCards] = useState<Flashcard[]>(() => {
-    const rawCards = (kit.flashcards && Array.isArray(kit.flashcards) && kit.flashcards.length > 0)
+    const rawCards = kit.flashcardsClearedAt ? [] : (kit.flashcards && Array.isArray(kit.flashcards) && kit.flashcards.length > 0)
       ? kit.flashcards
       : (savedProgress?.cards && savedProgress.cards.length > 0 ? savedProgress.cards : []);
 
@@ -134,6 +147,13 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     savedProgress?.masteryMap ? { ...savedProgress.masteryMap } : {}
   );
 
+  const mountedRef = useRef(false);
+  const clearRevisionRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   const cardsRef = useRef(cards);
   cardsRef.current = cards;
 
@@ -151,36 +171,38 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   };
 
   // Sync helper
-  const persistChanges = useCallback((nextCards: Flashcard[], nextArchived: Flashcard[] = archivedCards) => {
+  const persistChanges = useCallback((nextCards: Flashcard[], masteryOnly = false) => {
+    cardsRef.current = nextCards;
     if (isTemporaryFallbackCardsRef.current) {
       return;
     }
-    const map: Record<string, 'to-learn' | 'known' | 'mastered'> = { ...masteryMapRef.current };
+    const map: Record<string, 'to-learn' | 'known' | 'mastered'> = {};
     nextCards.forEach(c => {
       if (c.id) map[c.id] = c.mastery || 'to-learn';
-      if (c.term) map[c.term] = c.mastery || 'to-learn';
+      if (c.term) {
+        map[c.term] = c.mastery || 'to-learn';
+        map[c.term.trim().toLowerCase()] = c.mastery || 'to-learn';
+      }
     });
 
+    masteryMapRef.current = map;
     authService.saveFlashcardProgress(userId, kit.id, {
       version: 1,
       updatedAt: Date.now(),
       kitId: kit.id,
-      cards: nextCards,
-      archivedCards: nextArchived,
+      ...(masteryOnly ? {} : { cards: nextCards, archivedCards }),
       masteryMap: map,
       currentIdx: 0,
     });
 
-    if (onUpdateKitRef.current) {
+    if (!masteryOnly && onUpdateKitRef.current) {
       onUpdateKitRef.current({
         ...kitRef.current,
         flashcards: nextCards,
-        archivedFlashcards: nextArchived,
+        archivedFlashcards: archivedCards,
+        flashcardsClearedAt: nextCards.length ? undefined : Date.now(),
       });
     }
-
-    // Flush Drive sync in background
-    googleDriveService.flushAllPendingSyncs(userId || undefined);
   }, [archivedCards, kit.id, userId]);
 
   const generateInitialAIDeck = useCallback(async (forceRetry: boolean = false) => {
@@ -188,6 +210,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     if (!forceRetry && initialGenAttemptedKitIdRef.current === activeKit.id) return;
     initialGenAttemptedKitIdRef.current = activeKit.id;
     const reqKitId = activeKit.id;
+    const revision = clearRevisionRef.current;
     setIsGeneratingInitialDeck(true);
     try {
       const generated = await generateAIFlashcards(
@@ -195,7 +218,8 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
         activeKit.title,
         activeKit.category
       );
-      if (kitRef.current.id !== reqKitId) return;
+      if (!mountedRef.current || kitRef.current.id !== reqKitId || revision !== clearRevisionRef.current) return;
+      const currentCards = isTemporaryFallbackCardsRef.current ? [] : cardsRef.current;
       if (generated.length > 0) {
         const cleaned = generated.map(c => ({
           ...c,
@@ -205,10 +229,12 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
         }));
         isTemporaryFallbackCardsRef.current = false;
         setIsUsingTemporaryFallback(false);
-        setCards(cleaned);
-        persistChanges(cleaned);
-        showNotification(`Se generaron ${cleaned.length} flashcards con IA.`);
+        const nextCards = appendUniqueFlashcards(currentCards, cleaned);
+        setCards(nextCards);
+        persistChanges(nextCards);
+        showNotification(`Se añadieron ${nextCards.length - currentCards.length} tarjetas con IA.`);
       } else {
+        if (currentCards.length > 0) return;
         const tempCards = extractTemporaryFallbackCards(activeKit);
         if (tempCards.length > 0) {
           isTemporaryFallbackCardsRef.current = true;
@@ -217,7 +243,8 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
         }
       }
     } catch {
-      if (kitRef.current.id !== reqKitId) return;
+      if (!mountedRef.current || kitRef.current.id !== reqKitId || revision !== clearRevisionRef.current) return;
+      if (!isTemporaryFallbackCardsRef.current && cardsRef.current.length > 0) return;
       const tempCards = extractTemporaryFallbackCards(activeKit);
       if (tempCards.length > 0) {
         isTemporaryFallbackCardsRef.current = true;
@@ -235,7 +262,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   useEffect(() => {
     const progress = authService.getFlashcardProgress(userId, kit.id);
     masteryMapRef.current = progress?.masteryMap ? { ...progress.masteryMap } : {};
-    const rawCards = (kit.flashcards && Array.isArray(kit.flashcards) && kit.flashcards.length > 0)
+    const rawCards = kit.flashcardsClearedAt ? [] : (kit.flashcards && Array.isArray(kit.flashcards) && kit.flashcards.length > 0)
       ? kit.flashcards
       : (progress?.cards && progress.cards.length > 0 ? progress.cards : []);
     const hydrated = rawCards.map(c => ({
@@ -253,7 +280,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
         ? progress.archivedCards
         : (kit.archivedFlashcards && Array.isArray(kit.archivedFlashcards) ? kit.archivedFlashcards : [])
     );
-    if (hydrated.length === 0) {
+    if (hydrated.length === 0 && !kit.flashcardsClearedAt) {
       void generateInitialAIDeck(false);
     }
   }, [kit.id, userId]);
@@ -342,6 +369,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   // Handle Delete Card from List View
   const handleDeleteCard = (cardId: string) => {
     const nextCards = cards.filter(c => c.id !== cardId);
+    if (!nextCards.length) clearRevisionRef.current++;
     setCards(nextCards);
     persistChanges(nextCards);
     showNotification(`Tarjeta eliminada.`);
@@ -359,7 +387,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     });
 
     setCards(nextCards);
-    persistChanges(nextCards);
+    persistChanges(nextCards, true);
   };
 
   // Handle Game Victory / Mastery Bonus
@@ -385,13 +413,14 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     });
 
     setCards(nextCards);
-    persistChanges(nextCards);
+    persistChanges(nextCards, true);
     showNotification(`¡Partida finalizada! +${score} pts y ${termsMastered.length} términos dominados.`);
   };
 
   // Generate more AI Flashcards button
   const handleAddMoreFlashcards = async () => {
     const requestKitId = kitRef.current.id;
+    const revision = clearRevisionRef.current;
     setIsGeneratingMore(true);
     try {
       const currentKitSnap = kitRef.current;
@@ -405,26 +434,28 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
         10
       );
 
-      if (kitRef.current.id !== requestKitId) return;
+      if (!mountedRef.current || kitRef.current.id !== requestKitId || revision !== clearRevisionRef.current) return;
 
-      if (additional.length > 0) {
-        const wasTemp = isTemporaryFallbackCardsRef.current;
-        if (wasTemp) {
-          isTemporaryFallbackCardsRef.current = false;
-          setIsUsingTemporaryFallback(false);
-        }
-        const cleaned = additional.map(c => ({
-          ...c,
-          term: cleanConceptTerm(getCardTerm(c)),
-          definition: cleanConceptDefinition(getCardDef(c)),
-        }));
-        const nextCards = wasTemp ? cleaned : [...cardsRef.current, ...cleaned];
-        setCards(nextCards);
-        persistChanges(nextCards);
-        showNotification(`¡Éxito! Se añadieron ${cleaned.length} flashcards generadas con IA.`);
+      const currentCards = isTemporaryFallbackCardsRef.current ? [] : cardsRef.current;
+      const cleaned = additional.map(c => ({
+        ...c,
+        term: getCardTerm(c),
+        definition: getCardDef(c),
+      }));
+      const nextCards = appendUniqueFlashcards(currentCards, cleaned);
+      const added = nextCards.slice(currentCards.length);
+      if (!added.length) {
+        showNotification('No se encontraron tarjetas nuevas. Puedes volver a intentarlo.');
+        return;
       }
+      isTemporaryFallbackCardsRef.current = false;
+      setIsUsingTemporaryFallback(false);
+      setCards(nextCards);
+      persistChanges(nextCards);
+      const origin = added.some(c => c.id.startsWith('fc-fallback-')) ? 'del texto local' : 'con IA';
+      showNotification(`Se añadieron ${added.length} tarjetas ${origin}.`);
     } catch (e) {
-      if (kitRef.current.id !== requestKitId) return;
+      if (!mountedRef.current || kitRef.current.id !== requestKitId || revision !== clearRevisionRef.current) return;
       console.error(e);
       showNotification('Error al generar más flashcards con IA.');
     } finally {
@@ -518,7 +549,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
           <button
             type="button"
             onClick={handleAddMoreFlashcards}
-            disabled={isGeneratingMore}
+            disabled={isGeneratingMore || isGeneratingInitialDeck}
             className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border text-xs font-medium transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] disabled:opacity-50 ${
               theme === 'kitty'
                 ? 'bg-pink-100/90 hover:bg-pink-200/80 border-pink-300 text-pink-800 hover:text-pink-950'
@@ -554,6 +585,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
           <span>Vista temporal mientras la IA recupera cuota. Este borrador no sobrescribirá tu mazo guardado.</span>
           <button
             type="button"
+            disabled={isGeneratingMore}
             onClick={() => void generateInitialAIDeck(true)}
             className="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 font-semibold whitespace-nowrap cursor-pointer"
           >

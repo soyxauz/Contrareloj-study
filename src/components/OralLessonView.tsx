@@ -145,6 +145,8 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   const isBraveRef = useRef(false);
   const messagesRef = useRef(messages);
   const isMountedRef = useRef(true);
+  const pendingTurnRef = useRef<AbortController | null>(null);
+  const recordingGeneration = useRef(0);
 
   // Planificador de cobertura por secciones y preferencias persistentes de la sesión oral
   const documentSections = useMemo(
@@ -192,11 +194,17 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
 
   const canListen = Boolean(SR) || useWhisper;
 
-  // Reiniciar cobertura de secciones al cambiar de Study Kit
+  // Cancelar turnos e audio en vuelo al cambiar de Study Kit
   useEffect(() => {
+    pendingTurnRef.current?.abort();
+    pendingTurnRef.current = null;
+    setIsTyping(false);
+    stopSpeaking();
+    stopListening(false);
     currentSectionIdxRef.current = 0;
     coveredSectionIndicesRef.current = [0];
     turnsInSectionRef.current = 0;
+    sessionPreferencesRef.current = [];
   }, [kit.id]);
 
   // Detección de Brave Browser
@@ -217,6 +225,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
 
   // Limpieza al desmontar y al cambiar de pestaña / salir del módulo
   useEffect(() => {
+    isMountedRef.current = true;
     const handleVisibilityChange = () => {
       if (document.hidden) {
         stopSpeaking();
@@ -226,6 +235,8 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
 
     return () => {
       isMountedRef.current = false;
+      pendingTurnRef.current?.abort();
+      recordingGeneration.current++;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       stopSpeaking();
       stopBargeInListener();
@@ -249,10 +260,13 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
+        showHistoryModal ||
+        (target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable ||
+            Boolean(target.closest('button, a, select, [role="button"]'))))
       ) {
         return;
       }
@@ -293,10 +307,13 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
     const handleKeyUp = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
+        showHistoryModal ||
+        (target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable ||
+            Boolean(target.closest('button, a, select, [role="button"]'))))
       ) {
         return;
       }
@@ -418,6 +435,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
     listeningRef.current = true;
     setListening(true);
     try {
+      const generation = ++recordingGeneration.current;
       const rec = await startWhisperRecording({
         apiKey: pickActiveGroqKey('oral', undefined, GROQ_WHISPER_MODEL).apiKey,
         language: 'es',
@@ -432,7 +450,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
           setTranscribing(true);
         },
       });
-      if (!isMountedRef.current) {
+      if (!isMountedRef.current || generation !== recordingGeneration.current) {
         rec.cancel();
         return;
       }
@@ -481,6 +499,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   };
 
   const stopListening = (shouldSend = false) => {
+    if (!shouldSend) recordingGeneration.current++;
     listeningRef.current = false;
     if (useWhisperRef.current && whisperRef.current) {
       const rec = whisperRef.current;
@@ -740,6 +759,9 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
 
   const handleSend = async (displayText: string, promptText?: string) => {
     if (!displayText.trim() || isTyping || !isMountedRef.current) return;
+    pendingTurnRef.current?.abort();
+    const turn = new AbortController();
+    pendingTurnRef.current = turn;
 
     const newMsg: Message = {
       id: Date.now().toString(),
@@ -792,6 +814,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
     let replyText: string;
     try {
       replyText = await askTheaAI(queryForAI, kit, previousHistory, 'groq', {
+        signal: turn.signal,
         mode: modeRef.current === 'exam' ? 'oral-exam' : 'oral-conversation',
         activeSection: sectionDecision.section,
         coveredSections,
@@ -810,7 +833,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
           : `Es un punto interesante sobre "${kit.title}". ¿Cómo lo relacionarías con el concepto principal?`;
     }
 
-    if (!isMountedRef.current) return;
+    if (!isMountedRef.current || turn.signal.aborted || pendingTurnRef.current !== turn) return;
 
     setMessages((prev) => [
       ...prev,
@@ -821,7 +844,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
 
     if (voiceOnRef.current && isMountedRef.current) {
       const finished = await speak(replyText);
-      if (isMountedRef.current && finished && handsFreeRef.current && (SR || useWhisperRef.current)) {
+      if (!turn.signal.aborted && isMountedRef.current && finished && handsFreeRef.current && (SR || useWhisperRef.current)) {
         startListening();
       }
     }
@@ -890,6 +913,14 @@ Reglas obligatorias estrictas:
 
   const handleModeChange = (newMode: OralMode) => {
     if (newMode === mode) return;
+    pendingTurnRef.current?.abort();
+    pendingTurnRef.current = null;
+    setIsTyping(false);
+    setInput('');
+    currentSectionIdxRef.current = 0;
+    coveredSectionIndicesRef.current = [0];
+    turnsInSectionRef.current = 0;
+    sessionPreferencesRef.current = [];
     stopSpeaking();
     stopListening(false);
     setMode(newMode);
@@ -910,6 +941,10 @@ Reglas obligatorias estrictas:
   };
 
   const clearConversation = () => {
+    pendingTurnRef.current?.abort();
+    pendingTurnRef.current = null;
+    setIsTyping(false);
+    setInput('');
     stopSpeaking();
     stopListening(false);
     sessionPreferencesRef.current = [];

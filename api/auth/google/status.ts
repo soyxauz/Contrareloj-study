@@ -28,15 +28,20 @@ const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
-    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    const isProd = process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
+    const extraOrigins = String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (extraOrigins.includes(parsed.origin)) return true;
+    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || (!isProd && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')))) {
       return true;
     }
     if (parsed.protocol === 'https:') {
       if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
-      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
       if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
     }
-    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    if (!isProd && parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
       return true;
     }
   } catch {

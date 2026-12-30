@@ -290,42 +290,42 @@ export function enforcePodcastUpperBound(
   turns: DialogueTurnDraft[],
   plan: PodcastLengthPlan
 ): DialogueTurnDraft[] {
-  if (!Array.isArray(turns) || turns.length <= 2) return turns || [];
-  const maxSecs = Math.max(45, Math.round(plan.maxMinutes * 60));
-  const currentSecs = computeDialogueDurationSecs(turns);
-  if (currentSecs <= maxSecs) return turns;
+  if (!turns?.length) return [];
+  const maxSecs = Math.round(plan.maxMinutes * 60);
+  if (computeDialogueDurationSecs(turns) <= maxSecs) return turns;
 
-  const closingTurn = turns[turns.length - 1];
-  const closingSecs = estimateTurnDurationSecs(closingTurn.text);
-  const budgetWithoutClosing = Math.max(30, maxSecs - Math.min(closingSecs, 18));
-
+  // Cada intervención, incluso la primera, comparte el mismo presupuesto de voz.
   const kept: DialogueTurnDraft[] = [];
-  let acc = 0;
-  for (let i = 0; i < turns.length - 1; i++) {
-    const dur = estimateTurnDurationSecs(turns[i].text);
-    if (acc + dur <= budgetWithoutClosing || kept.length < 2) {
-      kept.push(turns[i]);
-      acc += dur;
-    } else {
-      break;
+  let remaining = maxSecs;
+  for (const [index, turn] of turns.entries()) {
+    const duration = estimateTurnDurationSecs(turn.text);
+    const budget = index === 0 && turns.length > 1 && duration > remaining * 0.7
+      ? remaining / 2
+      : remaining;
+    if (duration <= budget) {
+      kept.push(turn);
+      remaining -= duration;
+      continue;
     }
-  }
 
-  // Si el último turno original es demasiado largo o se excede el tope exacto, recortar sin superar nunca maxSecs
-  if (acc + closingSecs <= maxSecs) {
-    kept.push(closingTurn);
-  } else {
-    const closingSentences = closingTurn.text.match(/[^.!?]+[.!?]+/g);
-    let shortClosing = closingSentences?.[closingSentences.length - 1]?.trim() ||
-      'Con esto cerramos este repaso esencial.';
-    if (acc + estimateTurnDurationSecs(shortClosing) > maxSecs) {
-      shortClosing = 'Con esto cerramos este repaso.';
+    // Preferir una frase completa. Si la primera es demasiado larga, buscar un
+    // límite de palabras en tiempo logarítmico y contar también la puntuación.
+    const words = turn.text.trim().split(/\s+/);
+    let low = 0;
+    let high = words.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      const candidate = words.slice(0, mid).join(' ').replace(/[.,;:!?]+$/, '') + '.';
+      if (estimateTurnDurationSecs(candidate) <= budget) low = mid;
+      else high = mid - 1;
     }
-    while (kept.length > 2 && acc + estimateTurnDurationSecs(shortClosing) > maxSecs) {
-      const removed = kept.pop()!;
-      acc -= estimateTurnDurationSecs(removed.text);
-    }
-    kept.push({ speaker: getNextPodcastSpeaker(kept[kept.length - 1]?.speaker), text: shortClosing });
+    if (low < 3) break;
+    const prefix = words.slice(0, low).join(' ');
+    const sentence = prefix.match(/^.*[.!?](?=\s|$)/u)?.[0];
+    const text = sentence || prefix.replace(/[.,;:!?]+$/, '') + '.';
+    kept.push({ ...turn, text });
+    remaining -= estimateTurnDurationSecs(text);
+    if (remaining < 1.8) break;
   }
   return kept;
 }

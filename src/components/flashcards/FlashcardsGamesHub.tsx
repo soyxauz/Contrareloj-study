@@ -52,26 +52,45 @@ const GAMES: GameCardDef[] = [
 
 export const FlashcardsGamesHub: React.FC<FlashcardsGamesHubProps> = ({
   onSelectGame,
-  cardCount: _cardCount,
+  cardCount,
 }) => {
   const { theme } = useTheme();
+  const minCardsFor = (id: GameId) => (id === 'matching' || id === 'guess-the-term' ? 2 : 1);
 
   return (
     <div className="w-full max-w-5xl mx-auto py-2 sm:py-3 px-2 sm:px-4 flex-1 flex flex-col justify-center animate-fadeIn">
+      {cardCount === 0 && (
+        <div className={`mb-4 max-w-2xl mx-auto w-full px-4 py-3 rounded-2xl border text-xs sm:text-sm text-center ${
+          theme === 'dark'
+            ? 'bg-amber-950/35 border-amber-500/35 text-amber-200'
+            : theme === 'kitty'
+            ? 'bg-pink-50 border-pink-200 text-pink-900'
+            : 'bg-amber-50 border-amber-200 text-amber-900'
+        }`}>
+          Agrega o genera al menos una flashcard para habilitar los mini-juegos.
+        </div>
+      )}
       {/* 5-Game Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5 sm:gap-4 max-w-4xl lg:max-w-5xl mx-auto w-full">
         {GAMES.map(game => {
           const Icon = game.icon;
+          const required = minCardsFor(game.id);
+          const isDisabled = cardCount < required;
 
           return (
             <button
               key={game.id}
               type="button"
+              disabled={isDisabled}
+              title={isDisabled ? `Requiere al menos ${required} flashcards` : undefined}
               onClick={() => {
+                if (isDisabled) return;
                 gameAudio.playTap();
                 onSelectGame(game.id);
               }}
-              className={`p-5 sm:p-6 rounded-2xl flex flex-col items-center justify-center text-center transition-transform active:scale-[0.97] duration-150 cursor-pointer group min-h-[175px] sm:min-h-[190px] relative overflow-hidden ${
+              className={`p-5 sm:p-6 rounded-2xl flex flex-col items-center justify-center text-center transition-transform active:scale-[0.97] duration-150 group min-h-[175px] sm:min-h-[190px] relative overflow-hidden ${
+                isDisabled ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 theme === 'kitty'
                   ? 'bg-white hover:bg-pink-50/50 border-2 border-pink-200 hover:border-pink-300 text-pink-950 shadow-[0_8px_30px_rgba(236,72,153,0.1)]'
                   : theme === 'light'

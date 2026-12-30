@@ -1,4 +1,3 @@
-import JSZip from 'jszip';
 import type { DocumentAsset, DocumentChunk, Flashcard, StudyKit } from '../types';
 import { safeImageSrc, sanitizeImportedKit, stripPrototypePollution } from './urlSafety';
 
@@ -545,6 +544,7 @@ export async function packAssetsIntoZipParts(
 
   for (let pIdx = 0; pIdx < buckets.length; pIdx++) {
     const bucket = buckets[pIdx];
+    const {default: JSZip} = await import('jszip');
     const zip = new JSZip();
     const indexEntries: AssetZipIndexEntry[] = [];
 
@@ -609,6 +609,7 @@ export async function unpackAssetZipParts(
 
   for (const buf of partBuffers) {
     if (!buf) continue;
+    const {default: JSZip} = await import('jszip');
     const zip = await JSZip.loadAsync(buf);
     const indexFile = zip.file('index.json');
     if (!indexFile) continue;
@@ -686,6 +687,7 @@ export async function buildOfflineCrkitBlob(
   cleanBaseKit.assets = packed.manifestAssetMeta;
   const embeddedPartNames: string[] = [];
 
+  const {default: JSZip} = await import('jszip');
   const outerZip = new JSZip();
   for (let i = 0; i < packed.parts.length; i++) {
     const partName = `parts/assets_p${i + 1}.zip`;
@@ -752,6 +754,7 @@ export async function parseOfflineCrkitFile(
   input: File | Blob | Uint8Array | ArrayBuffer
 ): Promise<{ manifest: SharedKitManifestV3; unpackedAssets: DocumentAsset[] }> {
   const data = input instanceof Blob ? await input.arrayBuffer() : input;
+  const {default: JSZip} = await import('jszip');
   const outerZip = await JSZip.loadAsync(data);
   const manifestFile = outerZip.file('manifest.json');
   if (!manifestFile) {

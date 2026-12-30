@@ -20,7 +20,7 @@ import {
   RotateCcw,
   AlertCircle,
 } from 'lucide-react';
-import { safeImageSrc } from '../utils/urlSafety';
+import { safeExternalHref, safeImageSrc } from '../utils/urlSafety';
 import { exportStudyGuideToPdf } from '../utils/studyGuidePdfExporter';
 import { SegmentedControl } from './ui/SegmentedControl';
 
@@ -94,6 +94,11 @@ interface StudyGuideViewProps {
 export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit }) => {
   const { theme } = useTheme();
   const [currentKitState, setCurrentKitState] = useState<StudyKit>(kit);
+  const latestKit = useRef<StudyKit | null>(kit);
+  useEffect(() => {
+    latestKit.current = kit;
+    return () => { latestKit.current = null; };
+  }, [kit]);
   const guideContentRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const [showExportMenu, setShowExportMenu] = useState(false);
@@ -266,20 +271,58 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       })
     ).then((results) => {
       if (isCancelled) return;
+      const missingRemoteIds: string[] = [];
       setHydratedFiguresMap((prev) => {
         const next = new Map<string, string>();
         for (const [k, v] of prev.entries()) {
           if (allowedIds.has(k)) next.set(k, v);
         }
-        results.forEach((r) => {
-          if (r && allowedIds.has(r.id)) next.set(r.id, r.dataUrl);
+        results.forEach((r, idx) => {
+          if (r && allowedIds.has(r.id)) {
+            next.set(r.id, r.dataUrl);
+          } else if (missing[idx]?.id) {
+            missingRemoteIds.push(missing[idx].id);
+          }
         });
         return next;
       });
+      if (missingRemoteIds.length > 0) {
+        import('../services/googleDriveService')
+          .then(({ googleDriveService }) => {
+            googleDriveService.prioritizeAssetsDownload(missingRemoteIds);
+          })
+          .catch(() => {});
+      }
     });
+
+    const handleAssetsSynced = () => {
+      if (isCancelled) return;
+      Promise.all(
+        currentFigureSlice.map(async (a) => {
+          if (!a.id || a.dataUrl) return null;
+          try {
+            const stored = await getAssetById(a.id);
+            return stored?.dataUrl ? { id: a.id, dataUrl: stored.dataUrl } : null;
+          } catch {
+            return null;
+          }
+        })
+      ).then((results) => {
+        if (isCancelled) return;
+        setHydratedFiguresMap((prev) => {
+          const next = new Map(prev);
+          results.forEach((r) => {
+            if (r && allowedIds.has(r.id)) next.set(r.id, r.dataUrl);
+          });
+          return next;
+        });
+      });
+    };
+    window.addEventListener('thea_assets_synced', handleAssetsSynced);
 
     return () => {
       isCancelled = true;
+      window.removeEventListener('thea_assets_synced', handleAssetsSynced);
     };
   }, [currentFigureSlice, selectedAsset?.id]);
 
@@ -298,8 +341,37 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       const stored = await getAssetById(asset.id);
       if (stored?.dataUrl) {
         setSelectedAsset({ ...asset, dataUrl: stored.dataUrl });
+      } else if (asset.id) {
+        import('../services/googleDriveService')
+          .then(({ googleDriveService }) => {
+            googleDriveService.prioritizeAssetsDownload([asset.id]);
+          })
+          .catch(() => {});
       }
     } catch {}
+  };
+
+  const saveGuide = (nextMarkdown: string, depth: StudyGuideDepth, rememberPrevious: boolean) => {
+    const latest = latestKit.current;
+    if (!latest || latest.id !== kit.id) return;
+    if (latest.studyGuideMarkdown !== kit.studyGuideMarkdown) {
+      setGuideError('La guía cambió mientras se procesaba tu solicitud. Revisa la nueva versión antes de volver a editarla.');
+      return;
+    }
+    const next = {
+      ...latest,
+      studyGuideMarkdown: nextMarkdown,
+      studyGuideDepth: depth,
+      previousStudyGuide: rememberPrevious ? latest.studyGuideMarkdown : undefined,
+      updatedAt: Date.now(),
+    };
+    latestKit.current = next;
+    setCurrentKitState(next);
+    setMarkdown(nextMarkdown);
+    setSelectedDepth(depth);
+    setModalDepthChoice(depth);
+    setGuideError(null);
+    onUpdateKit?.(next);
   };
 
   const handleGenerateStudyGuide = async (depthToUse: StudyGuideDepth = selectedDepth) => {
@@ -315,9 +387,10 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
           : (kit.chunks && kit.chunks.length > 0)
           ? kit.chunks.map(c => `## ${c.heading || `Sección ${c.pageOrSlide || c.chunkIndex + 1}`}\n${c.text}`).join('\n\n')
           : (kit.sourceMaterials && kit.sourceMaterials.length > 0)
-          ? kit.sourceMaterials.map(m => m.name).join(', ')
+          ? kit.sourceMaterials.map(m => m.rawText || '').filter(Boolean).join('\n\n')
           : kit.description;
 
+      if (!fullText.trim()) throw new Error('El material original aún no está disponible. Vuelve a abrir el kit cuando se haya sincronizado.');
       const generated = await generateAIStudyGuide(
         fullText,
         kit.title,
@@ -329,14 +402,8 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       );
       if (generated) {
         const cleaned = stripExecutiveSummaryPreamble(generated);
-        setMarkdown(cleaned);
-        setSelectedDepth(depthToUse);
-        setModalDepthChoice(depthToUse);
-        const updated = { ...currentKitState, studyGuideMarkdown: cleaned, studyGuideDepth: depthToUse };
-        setCurrentKitState(updated);
-        if (onUpdateKit) {
-          onUpdateKit(updated);
-        }
+        setActiveConceptData(null);
+      saveGuide(cleaned, depthToUse, false);
       }
     } catch (e: unknown) {
       console.error(e);
@@ -354,11 +421,9 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     if (!cleanInstruction || isApplying) return;
     setIsApplying(true);
     try {
-      const updatedMd = await editAIStudyGuideWithSmartEdit(markdown, cleanInstruction, currentKitState);
-      setMarkdown(updatedMd);
-      const updatedKit: StudyKit = { ...currentKitState, studyGuideMarkdown: updatedMd, updatedAt: Date.now() };
-      setCurrentKitState(updatedKit);
-      if (onUpdateKit) onUpdateKit(updatedKit);
+      const updatedMd = await editAIStudyGuideWithSmartEdit(kit.studyGuideMarkdown, cleanInstruction, kit);
+      setActiveConceptData(null);
+      saveGuide(updatedMd, selectedDepth, true);
       setCustomPrompt('');
       setShowSmartEditModal(false);
     } catch (err: any) {
@@ -910,7 +975,10 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
           ariaLabel="Secciones de la guía de estudio"
           size="md"
           value={activeTab}
-          onChange={(tab) => setActiveTab(tab)}
+          onChange={(tab) => {
+            setActiveConceptData(null);
+            setActiveTab(tab);
+          }}
           options={[
             {
               value: 'guide',
@@ -930,6 +998,32 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       {/* ── TAB 1: GUÍA TEÓRICA ────────────────────────────────────────────── */}
       {activeTab === 'guide' && (
         <>
+          {!isGenerating && typeof kit.previousStudyGuide === 'string' && kit.previousStudyGuide && (
+            <button
+              type="button"
+              className="flex items-center gap-2 mb-3 text-sm font-medium cursor-pointer hover:underline"
+              disabled={isApplying}
+              onClick={() => saveGuide(kit.previousStudyGuide!, selectedDepth, false)}
+            >
+              <RotateCcw className="w-4 h-4" /> Deshacer última edición
+            </button>
+          )}
+          {Array.isArray(kit.researchReferences) && (
+            <div className="mb-4 text-sm leading-relaxed">
+              {kit.researchReferences.length === 0 && <p>Síntesis de IA sin fuentes externas verificadas.</p>}
+              {kit.researchReferences.map(ref => {
+                const href = safeExternalHref(ref?.url);
+                if (!href || typeof ref?.title !== 'string' || typeof ref.excerpt !== 'string') return null;
+                return (
+                  <details key={href} className="my-2">
+                    <summary className="cursor-pointer font-medium">Fuente consultada · {ref.title}</summary>
+                    <p className="my-2 whitespace-pre-wrap">{ref.excerpt}</p>
+                    <a href={href} target="_blank" rel="noopener noreferrer" className="underline">Abrir el artículo original</a>
+                  </details>
+                );
+              })}
+            </div>
+          )}
           {!isGenerating && guideError && (
             <div className={`mb-4 max-w-5xl xl:max-w-6xl mx-auto p-4 rounded-2xl border text-xs sm:text-sm leading-relaxed ${
               theme === 'dark'
@@ -1385,11 +1479,17 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               </div>
 
               <div className="flex items-center gap-2">
-                {selectedAsset.dataUrl && (
+                {selectedAsset.dataUrl && safeImageSrc(selectedAsset.dataUrl) && (
                   <a
-                    href={selectedAsset.dataUrl}
+                    href={safeImageSrc(selectedAsset.dataUrl) || '#'}
                     download={`figura-${selectedAsset.pageOrSlide || 'detalle'}.png`}
-                    className="p-2 rounded-xl border border-thea-border text-slate-300 hover:text-white hover:bg-thea-surface transition-colors flex items-center gap-1.5 text-xs font-semibold"
+                    className={`p-2 rounded-xl border transition-colors flex items-center gap-1.5 text-xs font-semibold ${
+                      theme === 'dark'
+                        ? 'border-thea-border text-slate-300 hover:text-white hover:bg-thea-surface'
+                        : theme === 'kitty'
+                        ? 'border-pink-200 text-pink-800 hover:bg-pink-50'
+                        : 'border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
                   >
                     <Download className="w-4 h-4" />
                     <span className="hidden sm:inline">Descargar</span>
@@ -1397,7 +1497,13 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                 )}
                 <button
                   onClick={() => setSelectedAsset(null)}
-                  className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-thea-surface transition-colors"
+                  className={`p-2 rounded-xl transition-colors cursor-pointer ${
+                    theme === 'dark'
+                      ? 'text-slate-400 hover:text-white hover:bg-thea-surface'
+                      : theme === 'kitty'
+                      ? 'text-pink-700 hover:bg-pink-50'
+                      : 'text-slate-500 hover:text-zinc-950 hover:bg-slate-100'
+                  }`}
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -1405,13 +1511,20 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
             </div>
 
             {/* Modal Image Area */}
-            <div className="flex-1 overflow-auto p-4 sm:p-6 bg-slate-950 flex items-center justify-center min-h-[300px] max-h-[55vh]">
-              {selectedAsset.dataUrl && (
+            <div className={`flex-1 overflow-auto p-4 sm:p-6 flex items-center justify-center min-h-[300px] max-h-[55vh] ${
+              theme === 'dark' ? 'bg-slate-950' : theme === 'kitty' ? 'bg-pink-50/40' : 'bg-slate-100'
+            }`}>
+              {selectedAsset.dataUrl && safeImageSrc(selectedAsset.dataUrl) ? (
                 <img
-                  src={selectedAsset.dataUrl}
+                  src={safeImageSrc(selectedAsset.dataUrl) || ''}
                   alt={selectedAsset.caption || 'Detalle de la figura'}
                   className="max-h-full max-w-full object-contain rounded-xl shadow-2xl"
                 />
+              ) : (
+                <div className="flex flex-col items-center gap-2 text-xs text-slate-500">
+                  <Loader2 className="w-6 h-6 animate-spin" />
+                  <span>Cargando imagen desde tu biblioteca...</span>
+                </div>
               )}
             </div>
 
@@ -1433,46 +1546,84 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
 
       {/* Smart Edit Modal */}
       {showSmartEditModal && typeof document !== 'undefined' && createPortal(
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 animate-fadeIn">
-          <div className="bg-[#0e0b16] border border-white/10 rounded-3xl p-6 sm:p-8 max-w-lg w-full shadow-2xl relative">
+        <div className={`fixed inset-0 z-50 flex items-center justify-center p-4 animate-fadeIn ${
+          theme === 'dark' ? 'bg-black/85' : 'bg-black/55 backdrop-blur-sm'
+        }`}>
+          <div className={`border rounded-3xl p-6 sm:p-8 max-w-lg w-full shadow-2xl relative ${
+            theme === 'dark'
+              ? 'bg-[#0e0b16] border-white/10 text-white'
+              : theme === 'kitty'
+              ? 'bg-[#fffafe] border-pink-200 text-pink-950'
+              : 'bg-white border-slate-200 text-slate-900'
+          }`}>
             <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 rounded-2xl bg-white/[0.04] border border-white/10 flex items-center justify-center text-zinc-100 font-bold">
-                <Wand2 className="w-5 h-5 text-zinc-200" />
+              <div className={`w-10 h-10 rounded-2xl border flex items-center justify-center font-bold ${
+                theme === 'dark'
+                  ? 'bg-white/[0.04] border-white/10 text-zinc-100'
+                  : theme === 'kitty'
+                  ? 'bg-pink-100 border-pink-200 text-pink-700'
+                  : 'bg-violet-50 border-violet-200 text-violet-700'
+              }`}>
+                <Wand2 className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="font-bold text-lg text-white tracking-tight">Smart Edit con IA</h3>
-                <p className="text-xs text-zinc-400">Reescribe, resume o personaliza tu guía de estudio en segundos.</p>
+                <h3 className={`font-bold text-lg tracking-tight ${
+                  theme === 'dark' ? 'text-white' : 'text-slate-950'
+                }`}>Smart Edit con IA</h3>
+                <p className={`text-xs ${theme === 'dark' ? 'text-zinc-400' : 'text-slate-600'}`}>
+                  Reescribe, resume o personaliza tu guía de estudio en segundos.
+                </p>
               </div>
             </div>
 
             <div className="space-y-2 mb-6">
-              <span className="text-xs font-semibold text-zinc-400 uppercase tracking-widest">Plantillas Rápidas:</span>
+              <span className={`text-xs font-semibold uppercase tracking-widest ${
+                theme === 'dark' ? 'text-zinc-400' : 'text-slate-500'
+              }`}>Plantillas Rápidas:</span>
               {smartEditPresets.map((preset, i) => (
                 <button
                   key={i}
                   disabled={isApplying}
                   onClick={preset.action}
-                  className="w-full text-left p-3.5 rounded-2xl bg-white/[0.025] border border-white/[0.08] hover:border-white/20 hover:bg-white/[0.05] transition-all flex items-center justify-between group active:scale-[0.99] cursor-pointer"
+                  className={`w-full text-left p-3.5 rounded-2xl border transition-[background-color,border-color,transform] duration-150 flex items-center justify-between group active:scale-[0.99] cursor-pointer ${
+                    theme === 'dark'
+                      ? 'bg-white/[0.025] border-white/[0.08] hover:border-white/20 hover:bg-white/[0.05]'
+                      : theme === 'kitty'
+                      ? 'bg-pink-50/60 border-pink-200 hover:border-pink-400 hover:bg-pink-50'
+                      : 'bg-slate-50 border-slate-200 hover:border-violet-300 hover:bg-violet-50/50'
+                  }`}
                 >
                   <div>
-                    <h5 className="font-bold text-sm text-white group-hover:text-zinc-200 transition-colors">{preset.title}</h5>
-                    <p className="text-xs text-zinc-400">{preset.desc}</p>
+                    <h5 className={`font-bold text-sm transition-colors ${
+                      theme === 'dark' ? 'text-white group-hover:text-zinc-200' : 'text-slate-900'
+                    }`}>{preset.title}</h5>
+                    <p className={`text-xs ${theme === 'dark' ? 'text-zinc-400' : 'text-slate-600'}`}>{preset.desc}</p>
                   </div>
-                  <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-white shrink-0" />
+                  <ChevronRight className={`w-4 h-4 shrink-0 ${
+                    theme === 'dark' ? 'text-zinc-500 group-hover:text-white' : 'text-slate-400 group-hover:text-slate-800'
+                  }`} />
                 </button>
               ))}
             </div>
 
             {/* Custom prompt */}
             <div className="mb-6">
-              <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-widest mb-2">
+              <label className={`block text-xs font-semibold uppercase tracking-widest mb-2 ${
+                theme === 'dark' ? 'text-zinc-400' : 'text-slate-500'
+              }`}>
                 O escribe tu propia instrucción:
               </label>
               <textarea
                 value={customPrompt}
                 onChange={(e) => setCustomPrompt(e.target.value)}
                 placeholder="Ej. 'Agrega una sección comparativa con la fotosíntesis'..."
-                className="w-full bg-[#090314]/90 border border-white/[0.08] rounded-2xl p-3 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-white/30 transition-colors"
+                className={`w-full border rounded-2xl p-3 text-sm focus:outline-none transition-colors ${
+                  theme === 'dark'
+                    ? 'bg-[#090314]/90 border-white/[0.08] text-white placeholder-zinc-500 focus:border-white/30'
+                    : theme === 'kitty'
+                    ? 'bg-white border-pink-200 text-pink-950 placeholder-pink-300 focus:border-pink-400'
+                    : 'bg-white border-slate-300 text-slate-900 placeholder-slate-400 focus:border-violet-500'
+                }`}
                 rows={3}
               />
             </div>
@@ -1481,14 +1632,20 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               <button
                 disabled={isApplying}
                 onClick={() => setShowSmartEditModal(false)}
-                className="px-4 py-2 rounded-xl text-zinc-400 hover:text-white text-xs font-semibold cursor-pointer active:scale-95"
+                className={`px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer active:scale-95 ${
+                  theme === 'dark' ? 'text-zinc-400 hover:text-white' : 'text-slate-600 hover:text-slate-950'
+                }`}
               >
                 Cancelar
               </button>
               <button
                 disabled={isApplying || !customPrompt.trim()}
                 onClick={handleApplyCustomPrompt}
-                className="px-5 py-2.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/35 text-violet-100 font-bold text-xs flex items-center gap-2 shadow-lg disabled:opacity-40 cursor-pointer active:scale-95 transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]"
+                className={`px-5 py-2.5 rounded-xl text-white keep-white font-bold text-xs flex items-center gap-2 shadow-lg disabled:opacity-40 cursor-pointer active:scale-95 transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                  theme === 'kitty'
+                    ? 'bg-pink-500 hover:bg-pink-600'
+                    : 'bg-violet-600 hover:bg-violet-500'
+                }`}
               >
                 {isApplying ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
                 <span>{isApplying ? 'Aplicando cambios...' : 'Aplicar Instrucción'}</span>
@@ -1501,21 +1658,41 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
 
       {/* ── MODAL: CAMBIAR EXTENSIÓN / REGENERAR GUÍA ── */}
       {showDepthModal && typeof document !== 'undefined' && createPortal(
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 animate-fadeIn">
-          <div className="bg-[#0e0b16] border border-white/10 rounded-3xl p-6 sm:p-8 max-w-2xl w-full shadow-2xl relative">
+        <div className={`fixed inset-0 z-50 flex items-center justify-center p-4 animate-fadeIn ${
+          theme === 'dark' ? 'bg-black/85' : 'bg-black/55 backdrop-blur-sm'
+        }`}>
+          <div className={`border rounded-3xl p-6 sm:p-8 max-w-2xl w-full shadow-2xl relative ${
+            theme === 'dark'
+              ? 'bg-[#0e0b16] border-white/10 text-white'
+              : theme === 'kitty'
+              ? 'bg-[#fffafe] border-pink-200 text-pink-950'
+              : 'bg-white border-slate-200 text-slate-900'
+          }`}>
             <div className="flex items-center justify-between gap-3 mb-4">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-white/[0.04] border border-white/10 flex items-center justify-center text-zinc-100 font-bold">
-                  <Wand2 className="w-5 h-5 text-zinc-200" />
+                <div className={`w-10 h-10 rounded-2xl border flex items-center justify-center font-bold ${
+                  theme === 'dark'
+                    ? 'bg-white/[0.04] border-white/10 text-zinc-100'
+                    : theme === 'kitty'
+                    ? 'bg-pink-100 border-pink-200 text-pink-700'
+                    : 'bg-violet-50 border-violet-200 text-violet-700'
+                }`}>
+                  <Wand2 className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-lg text-white tracking-tight">Rehacer Guía con Diferente Extensión</h3>
-                  <p className="text-xs text-zinc-400">Selecciona el nivel de profundidad deseado para regenerar la guía completa:</p>
+                  <h3 className={`font-bold text-lg tracking-tight ${
+                    theme === 'dark' ? 'text-white' : 'text-slate-950'
+                  }`}>Rehacer Guía con Diferente Extensión</h3>
+                  <p className={`text-xs ${theme === 'dark' ? 'text-zinc-400' : 'text-slate-600'}`}>
+                    Selecciona el nivel de profundidad deseado para regenerar la guía completa:
+                  </p>
                 </div>
               </div>
               <button
                 onClick={() => setShowDepthModal(false)}
-                className="p-1.5 rounded-xl text-zinc-400 hover:text-white hover:bg-white/[0.05] cursor-pointer active:scale-95"
+                className={`p-1.5 rounded-xl cursor-pointer active:scale-95 ${
+                  theme === 'dark' ? 'text-zinc-400 hover:text-white hover:bg-white/[0.05]' : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+                }`}
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1529,43 +1706,75 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                   <div
                     key={opt.id}
                     onClick={() => setModalDepthChoice(opt.id)}
-                    className={`p-4 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between active:scale-[0.985] ${
+                    className={`p-4 rounded-2xl border transition-[background-color,border-color,transform] duration-150 cursor-pointer flex flex-col justify-between active:scale-[0.985] ${
                       isSelected
-                        ? 'bg-white/[0.06] border-white/40 shadow-sm'
-                        : 'bg-white/[0.025] border-white/[0.08] hover:border-white/20 hover:bg-white/[0.05]'
+                        ? theme === 'dark'
+                          ? 'bg-white/[0.08] border-white/40 shadow-sm'
+                          : theme === 'kitty'
+                          ? 'bg-pink-100 border-pink-500 shadow-sm ring-1 ring-pink-300'
+                          : 'bg-violet-50 border-violet-500 shadow-sm ring-1 ring-violet-300'
+                        : theme === 'dark'
+                        ? 'bg-white/[0.025] border-white/[0.08] hover:border-white/20 hover:bg-white/[0.05]'
+                        : theme === 'kitty'
+                        ? 'bg-pink-50/50 border-pink-200 hover:border-pink-300'
+                        : 'bg-slate-50 border-slate-200 hover:border-slate-300'
                     }`}
                   >
                     <div>
                       <div className="flex items-center justify-between gap-1 mb-2">
-                        <Icon className={`w-4 h-4 ${isSelected ? 'text-white' : 'text-zinc-400'}`} />
+                        <Icon className={`w-4 h-4 ${
+                          isSelected
+                            ? theme === 'dark' ? 'text-white' : theme === 'kitty' ? 'text-pink-700' : 'text-violet-700'
+                            : theme === 'dark' ? 'text-zinc-400' : 'text-slate-500'
+                        }`} />
                         <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
-                          isSelected ? 'bg-white text-zinc-950' : 'bg-white/10 text-zinc-300'
+                          isSelected
+                            ? theme === 'dark'
+                              ? 'bg-white text-zinc-950'
+                              : theme === 'kitty'
+                              ? 'bg-pink-500 text-white keep-white'
+                              : 'bg-violet-600 text-white keep-white'
+                            : theme === 'dark'
+                            ? 'bg-white/10 text-zinc-300'
+                            : 'bg-slate-200 text-slate-700'
                         }`}>
                           {opt.multiplier}
                         </span>
                       </div>
-                      <h4 className="font-bold text-sm text-white mb-1">{opt.name}</h4>
-                      <p className="text-[11px] text-zinc-400 leading-relaxed">{opt.desc}</p>
+                      <h4 className={`font-bold text-sm mb-1 ${
+                        theme === 'dark' ? 'text-white' : 'text-slate-950'
+                      }`}>{opt.name}</h4>
+                      <p className={`text-[11px] leading-relaxed ${
+                        theme === 'dark' ? 'text-zinc-400' : 'text-slate-600'
+                      }`}>{opt.desc}</p>
                     </div>
                   </div>
                 );
               })}
             </div>
 
-            <div className="flex items-center justify-end gap-3 pt-2 border-t border-white/[0.06]">
+            <div className={`flex items-center justify-end gap-3 pt-2 border-t ${
+              theme === 'dark' ? 'border-white/[0.06]' : theme === 'kitty' ? 'border-pink-200' : 'border-slate-200'
+            }`}>
               <button
                 disabled={isGenerating}
                 onClick={() => setShowDepthModal(false)}
-                className="px-4 py-2 rounded-xl text-zinc-400 hover:text-white text-xs font-semibold cursor-pointer active:scale-95"
+                className={`px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer active:scale-95 ${
+                  theme === 'dark' ? 'text-zinc-400 hover:text-white' : 'text-slate-600 hover:text-slate-950'
+                }`}
               >
                 Cancelar
               </button>
               <button
                 disabled={isGenerating}
                 onClick={() => handleGenerateStudyGuide(modalDepthChoice)}
-                className="px-5 py-2.5 rounded-2xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/35 text-violet-100 font-bold text-xs flex items-center gap-2 shadow-lg cursor-pointer active:scale-95 transition-[transform,background-color,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]"
+                className={`px-5 py-2.5 rounded-2xl text-white keep-white font-bold text-xs flex items-center gap-2 shadow-lg cursor-pointer active:scale-95 transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                  theme === 'kitty'
+                    ? 'bg-pink-500 hover:bg-pink-600'
+                    : 'bg-violet-600 hover:bg-violet-500'
+                }`}
               >
-                <RotateCcw className="w-4 h-4 text-violet-200" />
+                <RotateCcw className="w-4 h-4" />
                 <span>Rehacer Guía ({DEPTH_OPTIONS.find(o => o.id === modalDepthChoice)?.name})</span>
               </button>
             </div>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import type { Flashcard } from '../../../types';
 import { ArrowLeft, Copy, RotateCcw, Trophy } from 'lucide-react';
 import confetti from 'canvas-confetti';
@@ -35,6 +35,13 @@ export const MatchingGame: React.FC<MatchingGameProps> = ({
   const [evaluatingPair, setEvaluatingPair] = useState<{ id1: string; id2: string; isCorrect: boolean } | null>(null);
   const [mistakes, setMistakes] = useState(0);
   const [gameWon, setGameWon] = useState(false);
+  const evalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (evalTimerRef.current) clearTimeout(evalTimerRef.current);
+    };
+  }, []);
 
   // Pool of valid flashcards (pick 6 pairs for 12 cards, optimal for focus)
   const validCards = useMemo(() => {
@@ -45,6 +52,10 @@ export const MatchingGame: React.FC<MatchingGameProps> = ({
 
   // Start new matching round
   const startNewGame = useCallback(() => {
+    if (evalTimerRef.current) {
+      clearTimeout(evalTimerRef.current);
+      evalTimerRef.current = null;
+    }
     if (validCards.length === 0) return;
 
     const list: MatchCardItem[] = [];
@@ -115,7 +126,9 @@ export const MatchingGame: React.FC<MatchingGameProps> = ({
       gameAudio.playSuccess();
       setEvaluatingPair({ id1: firstItem.id, id2: item.id, isCorrect: true });
 
-      setTimeout(() => {
+      if (evalTimerRef.current) clearTimeout(evalTimerRef.current);
+      evalTimerRef.current = setTimeout(() => {
+        evalTimerRef.current = null;
         const nextItems = items.map(i => {
           if (i.id === firstItem.id || i.id === item.id) {
             return { ...i, isMatched: true };
@@ -147,12 +160,25 @@ export const MatchingGame: React.FC<MatchingGameProps> = ({
       setMistakes(prev => prev + 1);
       setEvaluatingPair({ id1: firstItem.id, id2: item.id, isCorrect: false });
 
-      setTimeout(() => {
+      if (evalTimerRef.current) clearTimeout(evalTimerRef.current);
+      evalTimerRef.current = setTimeout(() => {
+        evalTimerRef.current = null;
         setSelectedId(null);
         setEvaluatingPair(null);
       }, 600);
     }
   };
+
+  if (validCards.length === 0) {
+    return (
+      <div className="w-full max-w-md mx-auto px-4 py-12 text-center space-y-4">
+        <p className="text-sm text-slate-400">Necesitas al menos una flashcard con término y definición para jugar Coincidencias.</p>
+        <button type="button" onClick={onBack} className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold cursor-pointer">
+          Volver
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className={`w-full max-w-5xl mx-auto px-3 sm:px-6 py-2 sm:py-3 flex-1 flex flex-col justify-center animate-fadeIn ${
@@ -253,7 +279,18 @@ export const MatchingGame: React.FC<MatchingGameProps> = ({
             }
           }
 
-          return (
+          if (validCards.length === 0) {
+    return (
+      <div className="w-full max-w-md mx-auto px-4 py-12 text-center space-y-4">
+        <p className="text-sm text-slate-400">Necesitas al menos una flashcard con término y definición para jugar Coincidencias.</p>
+        <button type="button" onClick={onBack} className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold cursor-pointer">
+          Volver
+        </button>
+      </div>
+    );
+  }
+
+  return (
             <button
               key={item.id}
               type="button"

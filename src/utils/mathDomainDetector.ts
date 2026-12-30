@@ -1142,7 +1142,7 @@ export function evaluateMathEquivalence(userRaw: string, targetRaw: string): Mat
   const numT = parseSafeNumericExpression(cmpT);
   if (numU !== null && numT !== null) {
     const diff = Math.abs(numU - numT);
-    const tol = Math.max(1e-4, Math.abs(numT) * 1e-3);
+    const tol = Math.abs(numT) * 1e-9;
     if (diff <= tol) {
       return { isEquivalent: true, method: 'numeric' };
     }
@@ -1180,7 +1180,7 @@ export function evaluateMathEquivalence(userRaw: string, targetRaw: string): Mat
       if (valU === null || valT === null) continue;
       validSamples++;
       const diff = Math.abs(valU - valT);
-      const tol = Math.max(1e-4, Math.abs(valT) * 1e-3);
+      const tol = Math.max(Number.EPSILON * 8, Math.abs(valT) * 1e-9);
       if (diff > tol) {
         return { isEquivalent: false, method: 'none' };
       }

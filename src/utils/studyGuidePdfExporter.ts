@@ -632,19 +632,36 @@ export async function exportStudyGuideToPdf(options: ExportStudyGuidePdfOptions)
           ]);
         }
 
+        const origTitle = document.title;
+        let settled = false;
+        const finishExport = () => {
+          if (settled) return;
+          settled = true;
+          document.title = origTitle;
+          resolve();
+        };
+
         document.title = pdfTitle;
         win.addEventListener('afterprint', () => {
           cleanup();
-          resolve();
+          finishExport();
+        }, { once: true });
+
+        window.addEventListener('focus', () => {
+          setTimeout(finishExport, 300);
         }, { once: true });
 
         win.focus();
         win.print();
 
-        // Fallback seguro (120s) para navegadores que no emiten afterprint al cancelar sin cortar el diálogo de impresión
+        // Liberar el botón en <= 2s sin destruir el iframe de vista previa de impresión todavía
+        setTimeout(() => {
+          finishExport();
+        }, 2000);
+
+        // Limpieza diferida del iframe (120s) para no cortar el diálogo de impresión en ningún navegador
         setTimeout(() => {
           cleanup();
-          resolve();
         }, 120000);
       } catch (err) {
         cleanup();

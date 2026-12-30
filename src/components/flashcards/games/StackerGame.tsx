@@ -98,7 +98,7 @@ export const StackerGame: React.FC<StackerGameProps> = ({
 
   // Sliding block animation loop
   useEffect(() => {
-    if (!isSliding || gameOver || gameWon) {
+    if (!isSliding || gameOver || gameWon || flashcards.length === 0) {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
       return;
     }

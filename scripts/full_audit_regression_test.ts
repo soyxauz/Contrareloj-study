@@ -1301,13 +1301,7 @@ async function runAsyncSharePackageTests() {
   console.log('PASS: async share package (.zip split + multiparte + .crkit + reconstructBaseKitForRecipient) roundtrip');
 }
 
-runAsyncSharePackageTests()
-  .then(() => {
-    if (!process.exitCode) {
-      console.log('\nALL FULL AUDIT REGRESSION TESTS PASSED');
-    }
-  })
-  .catch((err) => {
-    console.error('FAIL: async share package tests', err);
-    process.exitCode = 1;
-  });
+await runAsyncSharePackageTests();
+if (!process.exitCode) {
+  console.log('\nALL FULL AUDIT REGRESSION TESTS PASSED');
+}

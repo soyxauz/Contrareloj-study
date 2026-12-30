@@ -244,7 +244,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onImportCrkitFile,
 }) => {
   const { theme } = useTheme();
-  const actionsDragScroll = useDragScroll<HTMLDivElement>();
   const materiaDragScroll = useDragScroll<HTMLDivElement>();
   const importCrkitInputRef = React.useRef<HTMLInputElement | null>(null);
 
@@ -658,12 +657,9 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
             </span>
           </div>
 
-          {/* Barra de Acciones Globales Unificada */}
+          {/* Barra de Acciones Globales Unificada (wrap limpio sin recortes en móvil/tablet) */}
           <div
-            {...actionsDragScroll.dragProps}
-            className={`flex items-center gap-1.5 sm:gap-2 overflow-x-auto pb-1 max-w-full min-w-0 scrollbar-none touch-pan-x select-none ${
-              actionsDragScroll.isDragging ? 'cursor-grabbing [&_*]:cursor-grabbing' : 'cursor-grab'
-            }`}
+            className="flex flex-wrap items-center gap-1.5 sm:gap-2 max-w-full min-w-0"
           >
             {/* Botón importar paquete offline (.crkit) */}
             {onImportCrkitFile && (
@@ -1408,8 +1404,8 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
         document.body
       )}
 
-      {/* ── Modal de Gestión de Materias (Portal) ── */}
-      {showMateriaManagerModal && createPortal(
+      {/* ── Modal de Gestión de Materias (ya usa createPortal internamente) ── */}
+      {showMateriaManagerModal && (
         <MateriaManagerModal
           kits={kits}
           userId={userId}
@@ -1423,12 +1419,11 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               setSelectedMateria(newName);
             }
           }}
-        />,
-        document.body
+        />
       )}
 
-      {/* ── Modal de Reasignar Materia a un Kit (Portal) ── */}
-      {reassignKitModal && createPortal(
+      {/* ── Modal de Reasignar Materia a un Kit (ya usa createPortal internamente) ── */}
+      {reassignKitModal && (
         <ReassignMateriaModal
           kit={reassignKitModal}
           kits={kits}
@@ -1444,12 +1439,11 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
             setMateriaVersion(v => v + 1);
             setReassignKitModal(null);
           }}
-        />,
-        document.body
+        />
       )}
 
       {/* ── Barra Flotante de Acciones en Lote (Portal) ── */}
-      {isSelectionMode && createPortal(
+      {isSelectionMode && typeof document !== 'undefined' && createPortal(
         <div className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[95%] max-w-xl bg-thea-surface border border-thea-border rounded-2xl shadow-2xl p-3 sm:p-4 flex items-center justify-between gap-3 animate-slideUp">
           <div className="flex items-center gap-2.5 sm:gap-3">
             <div className="w-8 h-8 rounded-xl bg-violet-600/25 border border-violet-500/40 flex items-center justify-center text-violet-300 font-bold text-xs shrink-0">
@@ -1519,7 +1513,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
       )}
 
       {/* ── Modal de Cambio de Materia en Lote (Portal) ── */}
-      {showBatchMateriaModal && createPortal(
+      {showBatchMateriaModal && typeof document !== 'undefined' && createPortal(
         <div
           role="dialog"
           aria-modal="true"
@@ -1708,7 +1702,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
       )}
 
       {/* ── Modal de Confirmación de Eliminación en Lote (Portal) ── */}
-      {showBatchDeleteModal && createPortal(
+      {showBatchDeleteModal && typeof document !== 'undefined' && createPortal(
         <div
           role="dialog"
           aria-modal="true"

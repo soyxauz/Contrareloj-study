@@ -1,3 +1,4 @@
+import { attemptAction, mergeStudyTotals, readStudyTotals } from '../engine/studyProgress';
 import { extractCleanKitId, isCorruptedStorageKey } from '../utils/storageKeys';
 import type { User, StudyKit, SmartStudySessionState, PodcastSettings, FlashcardProgressState } from '../types';
 import type { AISettings } from './aiService';
@@ -218,24 +219,31 @@ export function sanitizeSmartStudySession(session: SmartStudySessionState | null
   }
 
   const rawCorrect = l1 + l2 + l3;
-  const history = Array.isArray(session.history) ? session.history : [];
-  const correctInHistory = history.filter((h: any) => h && h.isCorrect).length;
+  const history = (Array.isArray(session.history) ? session.history : [])
+    .filter(item => item && typeof item === 'object')
+    .map(item => {
+      const actionType = attemptAction(item);
+      return actionType === 'answer'
+        ? { ...item, actionType }
+        : { ...item, actionType, isCorrect: false, score: 0 };
+    });
+  const studyTotals = readStudyTotals({ ...session, history });
+  const answeredTotal = studyTotals.partial
+    ? Math.max(session.questionsAnsweredTotal || 0, studyTotals.answered)
+    : studyTotals.answered;
+  const answeredQuestionIds = Array.isArray(session.answeredQuestionIds)
+    ? session.answeredQuestionIds
+    : Array.from(new Set<string>(history.filter(h => h.actionType !== 'skip').map(h => h.questionId).filter(Boolean)));
 
-  const answeredTotal = Math.max(
-    typeof session.questionsAnsweredTotal === 'number' ? session.questionsAnsweredTotal : 0,
-    history.length,
-    correctInHistory,
-    rawCorrect
-  );
-
-  // Si no hay ninguna pregunta respondida ni aciertos en ningún lado, el nivel exacto es 1 con 0 aciertos
-  if (answeredTotal === 0 && correctInHistory === 0 && rawCorrect === 0) {
+  if (answeredTotal === 0 && rawCorrect === 0) {
     return {
       ...session,
+      history,
+      studyTotals,
+      answeredQuestionIds,
       level: 1,
       levelCorrectCount: 0,
       levelCorrectCounts: { 1: 0, 2: 0, 3: 0 },
-      currentIndex: 0,
       questionsAnsweredTotal: 0,
     };
   }
@@ -297,9 +305,9 @@ export function sanitizeSmartStudySession(session: SmartStudySessionState | null
     levelCorrectCount: Math.min(25, Math.max(0, currentCount)),
     levelCorrectCounts: countsMap,
     questionsAnsweredTotal: Math.max(answeredTotal, l1 + l2 + l3 + extraSum),
-    answeredQuestionIds: Array.isArray((session as any).answeredQuestionIds)
-      ? (session as any).answeredQuestionIds
-      : Array.from(new Set(history.map((h: any) => h.questionId).filter(Boolean))),
+    history,
+    studyTotals,
+    answeredQuestionIds,
   };
 }
 
@@ -380,7 +388,9 @@ function areSmartStudySessionsEquivalent(
   const histA = Array.isArray(a.history) ? a.history : [];
   const histB = Array.isArray(b.history) ? b.history : [];
   if (histA.length !== histB.length) return false;
-  if (histA.length > 0 && (histA[0]?.id || '') !== (histB[0]?.id || '')) return false;
+  if (histA.some((item, index) => item.id !== histB[index].id ||
+    item.selfAssessed !== histB[index].selfAssessed || item.actionType !== histB[index].actionType)) return false;
+  if (JSON.stringify(a.studyTotals) !== JSON.stringify(b.studyTotals)) return false;
 
   return true;
 }
@@ -605,6 +615,22 @@ export const authService = {
    */
   getRawStoredUsers(): StoredUserRecord[] {
     return getStoredUsers();
+  },
+
+  // La copia de perfil contiene solo campos públicos escalares. Las preferencias
+  // de IA y podcast tienen sus propios archivos y no se copian entre perfiles.
+  getDriveProfiles(userId: string): User[] {
+    const active = this.getCurrentUser();
+    if (active && active.id !== userId) return [];
+    const profile = getStoredUsers().find(user => user.id === userId);
+    if (!profile) return [];
+    return [{
+      id: userId,
+      username: typeof profile.username === 'string' ? profile.username : '',
+      displayName: typeof profile.displayName === 'string' ? profile.displayName : '',
+      createdAt: typeof profile.createdAt === 'string' ? profile.createdAt : '',
+      ...(typeof profile.avatarUrl === 'string' ? { avatarUrl: profile.avatarUrl } : {}),
+    }];
   },
 
   /**
@@ -861,7 +887,7 @@ export const authService = {
         ...sanitized,
         currentQuestion: cleanCurrentQ,
         answeredQuestionIds: Array.isArray((sanitized as any).answeredQuestionIds)
-          ? (sanitized as any).answeredQuestionIds.slice(-200)
+          ? sanitized.answeredQuestionIds
           : Array.from(new Set((sanitized.history || []).map((h: any) => h.questionId).filter(Boolean))),
         history: Array.isArray(sanitized.history) ? sanitized.history.slice(0, 15).map(h => ({
           id: h.id,
@@ -874,6 +900,10 @@ export const authService = {
           difficulty: h.difficulty,
           type: h.type,
           isCorrect: h.isCorrect,
+          actionType: h.actionType,
+          status: h.status,
+          score: h.score,
+          selfAssessed: h.selfAssessed,
           timestamp: h.timestamp,
           timestampEpoch: h.timestampEpoch,
           attemptNumber: h.attemptNumber,
@@ -1153,15 +1183,14 @@ export const authService = {
       return 0;
     };
 
-    const existingHistKeys = new Set((localSession.history || []).map((h: any) => `${h.questionId || ''}_${h.timestamp || ''}_${h.id || ''}`));
-    const mergedHistory = [...(localSession.history || [])];
-    for (const h of (sanitizedIncoming.history || [])) {
-      const key = `${h.questionId || ''}_${h.timestamp || ''}_${h.id || ''}`;
-      if (!existingHistKeys.has(key)) {
-        mergedHistory.push(h);
-        existingHistKeys.add(key);
-      }
+    const attempts = new Map<string, any>();
+    for (const item of [...localSession.history, ...sanitizedIncoming.history]) {
+      const key = item.id || [item.questionId, item.timestampEpoch || item.timestamp, item.attemptNumber].join('_');
+      const existing = attempts.get(key);
+      if (!existing || item.selfAssessed) attempts.set(key, item);
     }
+    const mergedHistory = Array.from(attempts.values());
+    const studyTotals = mergeStudyTotals(readStudyTotals(localSession), readStudyTotals(sanitizedIncoming));
     // Ordenar historial por fecha más reciente descendente (última pregunta respondida primero)
     mergedHistory.sort((a, b) => {
       const epA = getEpoch(a);
@@ -1173,10 +1202,11 @@ export const authService = {
       return 0;
     });
 
+    const latestReset = Math.max(localResetAt, incomingResetAt);
     const mergedAnsweredIds = Array.from(new Set([
-      ...((localSession as any).answeredQuestionIds || []),
-      ...((sanitizedIncoming as any).answeredQuestionIds || []),
-      ...mergedHistory.map((h: any) => h.questionId).filter(Boolean)
+      ...(localResetAt >= incomingResetAt ? ((localSession as any).answeredQuestionIds || []) : []),
+      ...(incomingResetAt >= localResetAt ? ((sanitizedIncoming as any).answeredQuestionIds || []) : []),
+      ...mergedHistory.filter(h => h.actionType !== 'skip' && (!latestReset || getEpoch(h) >= latestReset)).map(h => h.questionId).filter(Boolean)
     ]));
     const mergedAnsweredSet = new Set(mergedAnsweredIds);
 
@@ -1204,7 +1234,7 @@ export const authService = {
     }
 
     const activeContext = isIncomingMoreRecent ? sanitizedIncoming : localSession;
-    const latestResetAt = Math.max(localResetAt, incomingResetAt);
+    const latestResetAt = latestReset;
 
     const mergedSession: SmartStudySessionState = {
       ...activeContext,
@@ -1218,8 +1248,9 @@ export const authService = {
         localSession.questionsAnsweredTotal || 0,
         sanitizedIncoming.questionsAnsweredTotal || 0,
         Object.values(mergedLevelCorrectCounts).reduce((acc, v) => acc + (v || 0), 0),
-        mergedHistory.length
+        studyTotals.answered
       ),
+      studyTotals,
       lastUpdated: Math.max(localLastUpdated, incomingLastUpdated),
       ...(latestResetAt > 0 ? { resetAt: latestResetAt } : {}),
     };

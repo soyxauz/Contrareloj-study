@@ -12,7 +12,8 @@ globalThis.localStorage = {
 };
 
 const vite = await createServer({
-  server: { middlewareMode: true },
+  configFile: false, envFile: false, optimizeDeps: { noDiscovery: true },
+  server: { middlewareMode: true, watch: null, hmr: false },
   appType: 'custom',
   logLevel: 'silent',
 });
@@ -90,6 +91,27 @@ try {
   );
   assert.equal(shareHtml, '', 'ShareKitModal must safely render empty string in SSR when document is undefined');
   console.log('PASS: ShareKitModal renders safely in SSR without document ReferenceError');
+
+  // Verify all major views & ImageZoomModal render cleanly in SSR without document crashes
+  const { HomeView } = await vite.ssrLoadModule('/src/components/HomeView.tsx');
+  const { StudyGuideView } = await vite.ssrLoadModule('/src/components/StudyGuideView.tsx');
+  const { PracticeTestView } = await vite.ssrLoadModule('/src/components/PracticeTestView.tsx');
+  const { AskTheaView } = await vite.ssrLoadModule('/src/components/AskTheaView.tsx');
+  const { AnalyticsView } = await vite.ssrLoadModule('/src/components/AnalyticsView.tsx');
+  const { ImageZoomModal } = await vite.ssrLoadModule('/src/components/ImageZoomModal.tsx');
+
+  assert.ok(renderToStaticMarkup(React.createElement(HomeView, {
+    kits: [freshKit], currentKit: freshKit, onSelectKit: () => {}, onNavigate: () => {},
+    onDeleteKit: () => {}, onUpdateKit: () => {},
+  })).includes('Fisiopatología Renal'));
+  assert.ok(renderToStaticMarkup(React.createElement(StudyGuideView, { kit: freshKit })).length > 50);
+  assert.ok(renderToStaticMarkup(React.createElement(PracticeTestView, { kit: freshKit })).includes('Simulador'));
+  assert.ok(renderToStaticMarkup(React.createElement(AskTheaView, { kit: freshKit })).includes('Chat Tutor'));
+  assert.ok(renderToStaticMarkup(React.createElement(AnalyticsView, { kits: [freshKit], currentKit: freshKit, onBack: () => {} })).length > 50);
+  assert.equal(renderToStaticMarkup(React.createElement(ImageZoomModal, {
+    isOpen: true, onClose: () => {}, imageUrl: 'data:image/png;base64,iVBORw0KGgo=', title: 'Figura',
+  })), '');
+  console.log('PASS: HomeView, StudyGuideView, PracticeTestView, AskTheaView, AnalyticsView, and ImageZoomModal are SSR safe');
 
   // Verify stripEmbeddedOptionsFromStem preserves numbered premise lists and strips A-D options
   const { stripEmbeddedOptionsFromStem } = await vite.ssrLoadModule('/src/components/QuestionPrompt.tsx');

@@ -469,9 +469,9 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 animate-fadeIn">
       {/* Toast Notification */}
       {notification && (
-        <div className="fixed bottom-6 right-6 z-[99999] bg-zinc-900/95 text-white border border-white/10 px-4 py-3 rounded-2xl shadow-2xl flex items-center gap-2.5 backdrop-blur-xl animate-fadeIn">
+        <div className="fixed bottom-20 md:bottom-6 right-4 sm:right-6 z-[99999] bg-zinc-900/95 text-white keep-white border border-white/10 px-4 py-3 rounded-2xl shadow-2xl flex items-center gap-2.5 backdrop-blur-xl animate-fadeIn">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span className="text-xs font-semibold">{notification}</span>
+          <span className="text-xs font-semibold keep-white">{notification}</span>
         </div>
       )}
 
@@ -668,9 +668,9 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
                         loading="lazy"
                       />
                     ) : isAssetLoading ? (
-                      <div className="flex flex-col items-center justify-center gap-2 p-4 text-zinc-300 animate-pulse">
-                        <Loader2 className="w-6 h-6 animate-spin text-zinc-300" />
-                        <span className="text-[10px] font-medium text-zinc-400">Cargando desde Drive...</span>
+                      <div className="flex flex-col items-center justify-center gap-2 p-4 text-zinc-500 animate-pulse">
+                        <Loader2 className="w-6 h-6 animate-spin text-zinc-500" />
+                        <span className="text-[10px] font-medium text-zinc-500">Cargando desde Drive...</span>
                       </div>
                     ) : (
                       <div className="text-zinc-500 flex flex-col items-center gap-1.5 p-2 text-center">
@@ -742,7 +742,7 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
                           }
                         }}
                         title="Eliminar figura del kit"
-                        className="absolute bottom-2 right-2 z-10 p-1.5 rounded-lg bg-black/75 hover:bg-rose-600 text-zinc-300 hover:text-white border border-white/20 transition-transform duration-150 active:scale-90 cursor-pointer opacity-0 group-hover:opacity-100 shadow-md"
+                        className="absolute bottom-2 right-2 z-10 p-1.5 rounded-lg bg-black/75 hover:bg-rose-600 text-white keep-white border border-white/20 transition-transform duration-150 active:scale-90 cursor-pointer opacity-100 sm:opacity-0 sm:group-hover:opacity-100 shadow-md"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -833,8 +833,8 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
         </div>
       )}
 
-      {/* Modal de Zoom Centrado con Soporte de Eliminación */}
-      {selectedAsset && selectedAsset.dataUrl && (
+      {/* Modal de Zoom Centrado con Soporte de Eliminación (permanece montado mientras descarga de Drive) */}
+      {selectedAsset && (
         <ImageZoomModal
           isOpen={Boolean(selectedAsset)}
           onClose={() => setSelectedAsset(null)}

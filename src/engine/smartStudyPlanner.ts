@@ -291,7 +291,7 @@ export function classifyShortAnswerStatus(evalResult: {
   similarity: number;
   isCorrect: boolean;
 }): AnswerGradeStatus {
-  if (evalResult.isCorrect || evalResult.similarity >= 80) return 'correct';
+  if (evalResult.isCorrect && evalResult.similarity >= 65 && evalResult.similarity <= 100) return 'correct';
   if (evalResult.similarity >= 40) return 'partial';
   return 'incorrect';
 }

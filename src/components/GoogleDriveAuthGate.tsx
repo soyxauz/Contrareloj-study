@@ -585,7 +585,7 @@ export const GoogleDriveAuthGate: React.FC<GoogleDriveAuthGateProps> = ({
                       <strong className={headingTextClass}>Sube o pega tus apuntes:</strong> Carga PDF con texto u OCR automático mediante Tesseract, presentaciones PowerPoint (.pptx), documentos Word (.docx), enlaces web públicos o texto directo.
                     </li>
                     <li>
-                      <strong className={headingTextClass}>Generación auditada sin alucinaciones:</strong> El motor segmenta el documento por páginas o diapositivas, construye un índice local RAG y verifica cada pregunta frente a la evidencia textual exacta antes de mostrarla.
+                      <strong className={headingTextClass}>Preguntas con contexto.</strong> El motor busca fragmentos relacionados en tus documentos para que puedas contrastar las respuestas generadas por IA.
                     </li>
                     <li>
                       <strong className={headingTextClass}>Estudia a contrarreloj o comparte:</strong> Alterna entre cuestionarios multinivel, flashcards, guías KaTeX, simulacros, lección oral y podcasts neuronales sincronizados en tu Google Drive.

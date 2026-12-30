@@ -20,6 +20,7 @@ export interface ImageLabelHotspot {
 
 export interface DocumentAsset {
   id: string;
+  materialIndex?: number;
   type: 'image' | 'table';
   dataUrl?: string; // base64 data URI
   caption?: string; // e.g. "Figura 1.2: Vía metabólica"
@@ -33,6 +34,7 @@ export interface DocumentAsset {
 
 export interface DocumentChunk {
   id: string;
+  materialIndex?: number;
   chunkIndex: number;
   pageOrSlide?: number;
   heading?: string;
@@ -203,6 +205,12 @@ export interface PodcastEpisode {
   updatedAt?: number;
 }
 
+export interface StudyReference {
+  title: string;
+  url: string;
+  excerpt: string;
+}
+
 export interface StudyKit {
   id: string;
   title: string;
@@ -212,7 +220,10 @@ export interface StudyKit {
   color: string;
   questions: Question[];
   flashcards: Flashcard[];
+  flashcardsClearedAt?: number;
   studyGuideMarkdown: string;
+  previousStudyGuide?: string;
+  researchReferences?: StudyReference[];
   studyGuideDepth?: StudyGuideDepth;
   podcast: PodcastEpisode | null;
   sourceText?: string;
@@ -294,6 +305,8 @@ export interface SmartStudySessionState {
   historyFilter: 'all' | 'correct' | 'incorrect' | 'skipped';
   historyLevelFilter: number | 'all';
   questionsAnsweredTotal: number;
+  // Totales verificables, independientes del historial reciente y del nivel actual.
+  studyTotals?: StudyTotals;
   totalErrorsReinforced: number;
   revealedQuestionIds?: string[];
   levelCorrectCounts?: Record<number, number>;
@@ -311,6 +324,15 @@ export interface SmartStudySessionState {
   answeredQuestionIds?: string[];
   skippedQuestionIds?: string[];
   resetAt?: number;
+}
+
+export interface StudyTotals {
+  answered: number;
+  correct: number;
+  questionIds: string[];
+  // Contadores por instancia para fusionar incrementos sin duplicarlos.
+  sources?: Record<string, [answered: number, correct: number]>;
+  partial?: boolean;
 }
 
 export interface FlashcardProgressState {

@@ -1,4 +1,4 @@
-import type { DocumentAsset, StudyKit, Flashcard, PodcastEpisode } from '../types';
+import type { DocumentAsset, StudyKit, PodcastEpisode } from '../types';
 import { isProtectedStorageKey, isCorruptedStorageKey, purgeOversizedLegacyDataFromLocalStorage } from '../utils/storageKeys';
 
 /**
@@ -144,16 +144,11 @@ export async function saveSessionItem(key: string, value: any): Promise<void> {
   const db = await getDatabase();
   if (!db) return;
 
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(SESSION_STORE, 'readwrite');
-      const store = tx.objectStore(SESSION_STORE);
-      store.put({ key, value, updatedAt: Date.now() });
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
+  return new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(SESSION_STORE, 'readwrite');
+    tx.oncomplete = () => resolve();
+    tx.onerror = tx.onabort = () => reject(tx.error || new Error('Fallo al escribir en IndexedDB.'));
+    tx.objectStore(SESSION_STORE).put({ key, value, updatedAt: Date.now() });
   });
 }
 
@@ -251,16 +246,11 @@ export async function removeSessionItem(key: string): Promise<void> {
   const db = await getDatabase();
   if (!db) return;
 
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(SESSION_STORE, 'readwrite');
-      const store = tx.objectStore(SESSION_STORE);
-      store.delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
+  return new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(SESSION_STORE, 'readwrite');
+    tx.oncomplete = () => resolve();
+    tx.onerror = tx.onabort = () => reject(tx.error || new Error('Fallo al eliminar un registro de IndexedDB.'));
+    tx.objectStore(SESSION_STORE).delete(key);
   });
 }
 
@@ -591,10 +581,13 @@ function stripHeavyAssetsFromKit(
 ): StudyKit {
   return {
     ...kit,
+    _isIndexPlaceholder: Boolean(options?.omitQuestions || kit._isIndexPlaceholder),
+    _isRamSlimmed: Boolean(options?.omitStudyGuide || options?.omitPodcast || kit._isRamSlimmed),
     // Eliminar sourceText y chunks pesados manteniendo íntegros los diálogos de podcast y metadatos
     sourceText: undefined,
     chunks: undefined,
     studyGuideMarkdown: options?.omitStudyGuide ? '' : kit.studyGuideMarkdown,
+    previousStudyGuide: undefined,
     podcast: options?.omitPodcast
       ? null
       : (kit.podcast
@@ -703,7 +696,10 @@ export function buildLocalStorageKitsSnapshot(
     idx: number,
     options: { omitPodcast?: boolean; omitStudyGuide?: boolean; omitQuestions?: boolean }
   ) => {
-    const compacted = stripHeavyAssetsFromKit(working[idx], options);
+    const compacted = {
+      ...stripHeavyAssetsFromKit(working[idx], options),
+      _isRamSlimmed: true,
+    };
     const nextStr = JSON.stringify(compacted);
     estimatedTotal += nextStr.length - serializedItems[idx].length;
     serializedItems[idx] = nextStr;
@@ -856,6 +852,7 @@ export function stripAssetDataUrlsFromKit(kit: StudyKit, isActiveKit?: boolean |
       ? kit.sourceMaterials.map(({ rawText: _r, ...m }) => m)
       : kit.sourceMaterials,
     studyGuideMarkdown: '',
+    previousStudyGuide: undefined,
     podcast: kit.podcast ? { ...kit.podcast, dialogue: [] } : null,
     assets: strippedAssets,
     questions: strippedQuestions,
@@ -1030,6 +1027,40 @@ export function getDeletedKitIds(): Set<string> {
   }
 }
 
+function deleteMasteryCacheForKit(kitId: string): void {
+  if (!kitId) return;
+  fcMasteryCache.delete(kitId);
+  const suffix = `::${kitId}`;
+  for (const key of Array.from(fcMasteryCache.keys())) {
+    if (key.endsWith(suffix)) {
+      fcMasteryCache.delete(key);
+    }
+  }
+}
+
+/**
+ * Limpia los tombstones de kits eliminados en RAM, LocalStorage e IndexedDB al cerrar sesión
+ * para evitar que borrados de la Cuenta A contaminen a la Cuenta B en el mismo navegador.
+ */
+export function clearDeletedKitTombstones(): void {
+  const retiredOnly: Record<string, number> = {};
+  const retiredIds: string[] = [];
+  for (const id of RETIRED_TEST_KIT_IDS) {
+    retiredOnly[id] = RETIRED_TOMBSTONE_TS;
+    retiredIds.push(id);
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(DELETED_KITS_TOMBSTONES_KEY);
+      localStorage.removeItem(DELETED_KITS_KEY);
+    }
+  } catch {}
+  removeSessionItem(DELETED_KITS_TOMBSTONES_KEY).catch(() => {});
+  removeSessionItem(DELETED_KITS_KEY).catch(() => {});
+  void retiredOnly;
+  void retiredIds;
+}
+
 /**
  * Registra un identificador en la lista negra de kits eliminados para evitar resurrección en fusiones.
  * Garantiza vencer cualquier desfase de reloj tomando Math.max(Date.now(), minUpdatedAt + 1).
@@ -1039,7 +1070,7 @@ export function recordDeletedKitId(id: string, minUpdatedAt?: number): void {
   try {
     const tombstones = getDeletedKitTombstones();
     tombstones[id] = Math.max(Date.now(), (minUpdatedAt || 0) + 1);
-    fcMasteryCache.delete(id);
+    deleteMasteryCacheForKit(id);
     persistDeletedKitTombstones(tombstones);
   } catch (e) {
     console.warn('[StorageService] Error al registrar kit eliminado:', e);
@@ -1057,7 +1088,7 @@ export function recordDeletedKitIds(ids: string[], minUpdatedAt?: number): void 
     for (const id of ids) {
       if (id) {
         tombstones[id] = Math.max(tombstones[id] || 0, ts);
-        fcMasteryCache.delete(id);
+        deleteMasteryCacheForKit(id);
       }
     }
     persistDeletedKitTombstones(tombstones);
@@ -1095,6 +1126,7 @@ function computeKitPersistenceSignature(kit: StudyKit): string {
     kit.color || '',
     kit.questions?.length || 0,
     kit.flashcards?.length || 0,
+    kit.flashcardsClearedAt || 0,
     fcMastery,
     kit.archivedFlashcards?.length || 0,
     kit.studyGuideMarkdown?.length || kit._studyGuideLength || 0,
@@ -1109,38 +1141,55 @@ function getPerKitPrefix(key: string): string {
   return `${key}${KIT_RECORD_SEPARATOR}`;
 }
 
-async function getExistingPerKitKeys(db: IDBDatabase, key: string): Promise<string[]> {
-  const prefix = getPerKitPrefix(key);
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(SESSION_STORE, 'readonly');
-      const store = tx.objectStore(SESSION_STORE);
-      const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
-      const req = store.getAllKeys(range);
-      req.onsuccess = () => resolve(((req.result || []) as (string | number)[]).map(String));
-      req.onerror = () => resolve([]);
-    } catch {
-      resolve([]);
-    }
+// Serializar las operaciones de lectura/fusión/escritura de cada biblioteca.
+const kitWriteQueues = new Map<string, Promise<void>>();
+
+function queueKitWrite(key: string, write: () => Promise<void>): Promise<void> {
+  const previous = kitWriteQueues.get(key) || Promise.resolve();
+  const pending = previous.then(write, write);
+  kitWriteQueues.set(key, pending);
+  const done = () => {
+    if (kitWriteQueues.get(key) === pending) kitWriteQueues.delete(key);
+  };
+  pending.then(done, done);
+  return pending;
+}
+
+function readKitRecord<T>(db: IDBDatabase, key: string): Promise<T | null> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SESSION_STORE, 'readonly');
+    const request = tx.objectStore(SESSION_STORE).get(key);
+    request.onsuccess = () => resolve(request.result?.value ?? null);
+    request.onerror = () => reject(request.error);
+    tx.onabort = () => reject(tx.error || new Error('Lectura de biblioteca interrumpida.'));
   });
 }
 
-async function deleteSessionKeys(db: IDBDatabase, keysToDelete: string[]): Promise<void> {
-  if (!keysToDelete || keysToDelete.length === 0) return;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(SESSION_STORE, 'readwrite');
-      const store = tx.objectStore(SESSION_STORE);
-      for (const k of keysToDelete) {
-        store.delete(k);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    } catch {
-      resolve();
+async function migrateLegacyKits(db: IDBDatabase, key: string): Promise<boolean> {
+  const legacy = await readKitRecord<StudyKit[]>(db, key);
+  if (!Array.isArray(legacy) || legacy.length === 0) return false;
+  if (legacy.some(isCorruptedKit)) {
+    throw new Error('Se conserva la biblioteca anterior porque hay registros incompletos.');
+  }
+  const prefix = getPerKitPrefix(key);
+  const tombstones = getDeletedKitTombstones();
+  const deleted = new Set(Object.keys(tombstones));
+  const kits = mergeKitsByUpdatedAt([], legacy, deleted, tombstones);
+  for (const kit of kits) {
+    const existing = await readKitRecord<StudyKit>(db, prefix + kit.id);
+    const merged = existing ? mergeKitsByUpdatedAt([existing], [kit], deleted, tombstones)[0] : kit;
+    if (!merged) throw new Error('No se pudo migrar un kit de la biblioteca.');
+    const full = stripInternalRamMeta(merged);
+    await saveSessionItem(prefix + kit.id, full);
+    const saved = await readKitRecord<StudyKit>(db, prefix + kit.id);
+    if (!saved || saved.id !== kit.id || computeKitPersistenceSignature(saved) !== computeKitPersistenceSignature(full)) {
+      throw new Error('No se pudo verificar un kit migrado.');
     }
-  });
+    persistedKitSignatureMap.set(`${key}::${kit.id}`, computeKitPersistenceSignature(full));
+  }
+  // Todos los registros están confirmados. Cualquier fallo anterior deja intacto el original.
+  await removeSessionItem(key);
+  return true;
 }
 
 /**
@@ -1183,7 +1232,11 @@ export async function getSlimmedKitsFromIndexedDB(
   if (!db) return { slimmed: [], migratedLegacy: false };
 
   const prefix = getPerKitPrefix(key);
-  const perKitSlimmed: StudyKit[] = await new Promise((resolve) => {
+  let migratedLegacy = false;
+  await queueKitWrite(key, async () => {
+    migratedLegacy = await migrateLegacyKits(db, key);
+  });
+  const perKitSlimmed: StudyKit[] = await new Promise((resolve, reject) => {
     const out: StudyKit[] = [];
     try {
       const tx = db.transaction(SESSION_STORE, 'readonly');
@@ -1204,117 +1257,56 @@ export async function getSlimmedKitsFromIndexedDB(
           resolve(out);
         }
       };
-      req.onerror = () => resolve(out);
-    } catch {
-      resolve(out);
+      req.onerror = () => reject(req.error);
+      tx.onabort = () => reject(tx.error || new Error('Lectura de biblioteca interrumpida.'));
+    } catch (err) {
+      reject(err);
     }
   });
 
-  // Comprobar si aún existe un registro monolítico heredado que migrar
-  const legacyList = await getSessionItem<StudyKit[]>(key);
-  if (Array.isArray(legacyList) && legacyList.length > 0) {
-    const cleanLegacy = legacyList.filter((k) => k && !isCorruptedKit(k));
-    const tombstones = getDeletedKitTombstones();
-    const delSet = new Set(Object.keys(tombstones));
-
-    for (const legacyKit of cleanLegacy) {
-      if (isKitDeletedByTombstone(legacyKit, delSet, tombstones)) continue;
-      const perKitKey = `${prefix}${legacyKit.id}`;
-      const existingFull = await getSessionItem<StudyKit>(perKitKey);
-      const mergedFull = existingFull && !isCorruptedKit(existingFull)
-        ? mergeKitsByUpdatedAt([existingFull], [legacyKit], delSet, tombstones)[0]
-        : legacyKit;
-      if (mergedFull) {
-        const sanitizedFull = stripInternalRamMeta(mergedFull);
-        await saveSessionItem(perKitKey, sanitizedFull);
-        persistedKitSignatureMap.set(`${key}::${sanitizedFull.id}`, computeKitPersistenceSignature(sanitizedFull));
-        const slimmedItem = stripAssetDataUrlsFromKit(sanitizedFull, Boolean(activeKitId && sanitizedFull.id === activeKitId));
-        const existingIdx = perKitSlimmed.findIndex((k) => k.id === sanitizedFull.id);
-        if (existingIdx >= 0) {
-          perKitSlimmed[existingIdx] = slimmedItem;
-        } else {
-          perKitSlimmed.push(slimmedItem);
-        }
-      }
-    }
-
-    await removeSessionItem(key);
-    return { slimmed: perKitSlimmed, migratedLegacy: true };
-  }
-
-  return { slimmed: perKitSlimmed, migratedLegacy: false };
+  return { slimmed: perKitSlimmed, migratedLegacy };
 }
 
 /**
  * Guarda kits en IndexedDB como registros individuales (`${key}::kit::${id}`) sin subir DB_VERSION.
  * Omite lecturas/escrituras para kits inactivos aligerados que no cambiaron desde el último guardado.
  */
-export async function saveKitsToIndexedDB(key: string, kits: StudyKit[]): Promise<void> {
-  const db = await getDatabase();
-  if (!db) return;
+export function saveKitsToIndexedDB(key: string, kits: StudyKit[]): Promise<void> {
+  return queueKitWrite(key, async () => {
+    const db = await getDatabase();
+    if (!db) return;
+    await migrateLegacyKits(db, key);
+    const tombstones = getDeletedKitTombstones();
+    const deleted = new Set(Object.keys(tombstones));
+    const prefix = getPerKitPrefix(key);
+    const active = new Set<string>();
+    for (const kit of kits) {
+      if (isCorruptedKit(kit) || isKitDeletedByTombstone(kit, deleted, tombstones)) continue;
+      active.add(kit.id);
+      const sigKey = `${key}::${kit.id}`;
+      const signature = computeKitPersistenceSignature(kit);
+      if (kit.updatedAt && persistedKitSignatureMap.get(sigKey) === signature) continue;
 
-  const tombstones = getDeletedKitTombstones();
-  const delSet = new Set(Object.keys(tombstones));
-  const clean = Array.isArray(kits)
-    ? kits.filter(k => !isCorruptedKit(k) && !isKitDeletedByTombstone(k, delSet, tombstones))
-    : [];
-
-  const prefix = getPerKitPrefix(key);
-  const existingKeys = await getExistingPerKitKeys(db, key);
-  const existingKeysSet = new Set(existingKeys);
-
-  // Si aún había datos monolíticos heredados sin registros por kit, leerlos antes de borrar
-  let legacyMap: Map<string, StudyKit> | null = null;
-  if (existingKeys.length === 0) {
-    const legacyList = await getSessionItem<StudyKit[]>(key);
-    if (Array.isArray(legacyList) && legacyList.length > 0) {
-      legacyMap = new Map();
-      for (const lk of legacyList) {
-        if (lk && !isCorruptedKit(lk)) legacyMap.set(lk.id, lk);
-      }
-    }
-  }
-
-  const activeIds = new Set(clean.map((k) => k.id));
-  const keysToDelete: string[] = [];
-  for (const ek of existingKeys) {
-    const kitId = ek.substring(prefix.length);
-    if (!kitId || !activeIds.has(kitId) || isKitDeletedByTombstone({ id: kitId, updatedAt: 0 }, delSet, tombstones)) {
-      keysToDelete.push(ek);
-      persistedKitSignatureMap.delete(`${key}::${kitId}`);
-    }
-  }
-  if (keysToDelete.length > 0) {
-    await deleteSessionKeys(db, keysToDelete);
-  }
-
-  for (const kit of clean) {
-    const perKitKey = `${prefix}${kit.id}`;
-    const sigKey = `${key}::${kit.id}`;
-    const nextSig = computeKitPersistenceSignature(kit);
-
-    // Ahorro total de I/O: si el kit está aligerado en RAM y su firma coincide con IndexedDB, no leer ni reescribir
-    if (kit._isRamSlimmed === true && existingKeysSet.has(perKitKey) && persistedKitSignatureMap.get(sigKey) === nextSig) {
-      continue;
+      const perKitKey = prefix + kit.id;
+      const previous = await readKitRecord<StudyKit>(db, perKitKey);
+      if (!previous && kit._isIndexPlaceholder) continue;
+      const merged = previous ? mergeKitsByUpdatedAt([previous], [kit], deleted, tombstones)[0] : kit;
+      if (!merged) continue;
+      const full = stripInternalRamMeta(merged);
+      await saveSessionItem(perKitKey, full);
+      persistedKitSignatureMap.set(sigKey, computeKitPersistenceSignature(full));
     }
 
-    const existingFull = existingKeysSet.has(perKitKey)
-      ? await getSessionItem<StudyKit>(perKitKey)
-      : (legacyMap?.get(kit.id) || null);
-
-    let mergedFull: StudyKit = kit;
-    if (existingFull && !isCorruptedKit(existingFull)) {
-      mergedFull = mergeKitsByUpdatedAt([existingFull], [kit], delSet, tombstones)[0] || existingFull;
+    // La ausencia de un kit en una lista parcial nunca equivale a un borrado explícito.
+    for (const id of deleted) {
+      const sigKey = `${key}::${id}`;
+      if (active.has(id) || persistedKitSignatureMap.get(sigKey) === 'deleted') continue;
+      const stored = await readKitRecord<StudyKit>(db, prefix + id);
+      if (stored && !isKitDeletedByTombstone(stored, deleted, tombstones)) continue;
+      if (stored) await removeSessionItem(prefix + id);
+      persistedKitSignatureMap.set(sigKey, 'deleted');
     }
-
-    const sanitizedFull = stripInternalRamMeta(mergedFull);
-    await saveSessionItem(perKitKey, sanitizedFull);
-    persistedKitSignatureMap.set(sigKey, nextSig);
-  }
-
-  if (legacyMap) {
-    await removeSessionItem(key);
-  }
+  });
 }
 
 /**
@@ -1325,7 +1317,10 @@ export async function getKitsFromIndexedDB(key: string): Promise<StudyKit[] | nu
   if (!db) return null;
 
   const prefix = getPerKitPrefix(key);
-  const perKitList: StudyKit[] = await new Promise((resolve) => {
+  await queueKitWrite(key, async () => {
+    await migrateLegacyKits(db, key);
+  });
+  const perKitList: StudyKit[] = await new Promise((resolve, reject) => {
     const out: StudyKit[] = [];
     try {
       const tx = db.transaction(SESSION_STORE, 'readonly');
@@ -1345,22 +1340,14 @@ export async function getKitsFromIndexedDB(key: string): Promise<StudyKit[] | nu
           resolve(out);
         }
       };
-      req.onerror = () => resolve(out);
-    } catch {
-      resolve(out);
+      req.onerror = () => reject(req.error);
+      tx.onabort = () => reject(tx.error || new Error('Lectura de biblioteca interrumpida.'));
+    } catch (err) {
+      reject(err);
     }
   });
 
-  if (perKitList.length > 0) {
-    return perKitList;
-  }
-
-  const res = await getSessionItem<StudyKit[]>(key);
-  if (res && Array.isArray(res) && res.length > 0) {
-    const clean = res.filter(k => !isCorruptedKit(k));
-    if (clean.length > 0) return clean;
-  }
-  return null;
+  return perKitList.length ? perKitList : null;
 }
 
 /**
@@ -1420,9 +1407,14 @@ function getSavedFlashcardMasteryInfo(
     try {
       const sessionRaw = localStorage.getItem('thea_auth_session');
       if (sessionRaw) {
-        const parsedSession = JSON.parse(sessionRaw);
-        if (parsedSession && typeof parsedSession.userId === 'string' && parsedSession.userId.trim()) {
-          activeUid = parsedSession.userId.trim();
+        const trimmed = sessionRaw.trim();
+        if (trimmed.startsWith('{')) {
+          const parsedSession = JSON.parse(trimmed);
+          if (parsedSession && typeof parsedSession.userId === 'string' && parsedSession.userId.trim()) {
+            activeUid = parsedSession.userId.trim();
+          }
+        } else if (trimmed && trimmed !== 'null' && trimmed !== 'undefined') {
+          activeUid = trimmed;
         }
       }
     } catch {}
@@ -1536,22 +1528,24 @@ export function mergeKitsByUpdatedAt(
     if (!kit || isCorruptedKit(kit)) return;
     if (isKitDeletedByTombstone(kit, delSet, tombMap)) return;
 
-    const existing = map.get(kit.id);
+    let existing = map.get(kit.id);
     if (!existing) {
       map.set(kit.id, {
         ...kit,
-        updatedAt: kit.updatedAt || Date.now(),
+        updatedAt: kit.updatedAt || 0,
       });
       return;
     }
 
+    // Siempre combinar de la versión más antigua a la más reciente, sin depender del origen.
+    if ((existing.updatedAt || 0) > (kit.updatedAt || 0)) {
+      [existing, kit] = [kit, existing];
+    }
     const existingTime = existing.updatedAt || 0;
     const incomingTime = kit.updatedAt || 0;
 
-    // Preservar siempre las listas con contenido frente a esquemas vacíos o parciales
-    const rawQuestions = (kit.questions && kit.questions.length > 0)
-      ? ((existing.questions && existing.questions.length > kit.questions.length && existingTime > incomingTime) ? existing.questions : kit.questions)
-      : (existing.questions || []);
+    const completeEdit = incomingTime > existingTime && !kit._isRamSlimmed && !kit._isIndexPlaceholder;
+    const rawQuestions = kit.questions.length > 0 || completeEdit ? kit.questions : (existing.questions || []);
 
     const mergedQuestions = rawQuestions.map(q => {
       if (q.sourceAsset && q.sourceAsset.dataUrl) {
@@ -1561,9 +1555,11 @@ export function mergeKitsByUpdatedAt(
       return q;
     });
 
-    const rawFlashcards = (kit.flashcards && kit.flashcards.length > 0)
-      ? ((existing.flashcards && existing.flashcards.length > kit.flashcards.length && existingTime > incomingTime) ? existing.flashcards : kit.flashcards)
-      : (existing.flashcards || []);
+    const hasDeck = Array.isArray(kit.flashcards) && kit.flashcards.length > 0;
+    const clearedDeck = !hasDeck && Boolean(kit.flashcardsClearedAt) && !kit._isIndexPlaceholder;
+    const rawFlashcards = hasDeck || clearedDeck || (completeEdit && Array.isArray(kit.flashcards))
+      ? kit.flashcards || []
+      : existing.flashcards || [];
 
     const existingFlashcardsMap = new Map((existing.flashcards || []).map(f => [f.id || f.term, f]));
     const incomingFlashcardsMap = new Map((kit.flashcards || []).map(f => [f.id || f.term, f]));
@@ -1594,12 +1590,9 @@ export function mergeKitsByUpdatedAt(
       };
     });
 
-    const existingArchived = existing.archivedFlashcards || [];
-    const incomingArchived = kit.archivedFlashcards || [];
-    const archivedMap = new Map<string, Flashcard>();
-    existingArchived.forEach(c => archivedMap.set(c.id || c.term, c));
-    incomingArchived.forEach(c => archivedMap.set(c.id || c.term, c));
-    const mergedArchived = Array.from(archivedMap.values());
+    const mergedArchived = Array.isArray(kit.archivedFlashcards) && (kit.archivedFlashcards.length || completeEdit)
+      ? kit.archivedFlashcards
+      : existing.archivedFlashcards || [];
 
     // En activos, los binarios pesados residen exclusivamente en IndexedDB.
     // En la memoria de React solo se mantienen los metadatos ligeros (id, nombre, pie de figura).
@@ -1682,39 +1675,23 @@ export function mergeKitsByUpdatedAt(
       _isIndexPlaceholder: Boolean(existing._isIndexPlaceholder && kit._isIndexPlaceholder),
     };
 
-    if (incomingTime >= existingTime) {
-      map.set(kit.id, {
-        ...existing,
-        ...kit,
-        ...mergedMeta,
-        updatedAt: incomingTime,
-        sourceText: mergedSourceText,
-        chunks: mergedChunks,
-        sourceMaterials: mergedSourceMaterials,
-        questions: mergedQuestions,
-        flashcards: mergedFlashcards,
-        archivedFlashcards: mergedArchived,
-        assets: mergedAssets,
-        studyGuideMarkdown: mergedGuide,
-        podcast: mergedPodcast,
-      });
-    } else {
-      map.set(kit.id, {
-        ...kit,
-        ...existing,
-        ...mergedMeta,
-        updatedAt: existingTime,
-        sourceText: mergedSourceText,
-        chunks: mergedChunks,
-        sourceMaterials: mergedSourceMaterials,
-        questions: mergedQuestions,
-        flashcards: mergedFlashcards,
-        archivedFlashcards: mergedArchived,
-        assets: mergedAssets,
-        studyGuideMarkdown: mergedGuide,
-        podcast: mergedPodcast,
-      });
-    }
+    map.set(kit.id, {
+      ...existing,
+      ...kit,
+      ...mergedMeta,
+      updatedAt: incomingTime,
+      sourceText: mergedSourceText,
+      chunks: mergedChunks,
+      sourceMaterials: mergedSourceMaterials,
+      questions: mergedQuestions,
+      flashcards: mergedFlashcards,
+      flashcardsClearedAt: mergedFlashcards.length ? undefined : kit.flashcardsClearedAt || existing.flashcardsClearedAt,
+      archivedFlashcards: mergedArchived,
+      assets: mergedAssets,
+      studyGuideMarkdown: mergedGuide,
+      previousStudyGuide: kit.previousStudyGuide ?? existing.previousStudyGuide,
+      podcast: mergedPodcast,
+    });
   };
 
   if (Array.isArray(listA)) {

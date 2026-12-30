@@ -1,4 +1,5 @@
 import type { StudyKit, SmartStudySessionState } from '../types';
+import { attemptAction, coveredBankIds, readStudyTotals } from '../engine/studyProgress';
 import { authService } from './authService';
 import { safeLocalStorageSetItem } from './storageService';
 
@@ -22,6 +23,8 @@ export interface BookStats {
   totalQuestions: number;
   questionsAnswered: number;
   correctAnswers: number;
+  coveredQuestions: number;
+  hasPartialHistory: boolean;
   accuracy: number; // 0.0 to 100.0
   level: 1 | 2 | 3;
   levelName: string;
@@ -50,6 +53,7 @@ export interface GlobalStats {
   totalAnswered: number;
   totalCorrect: number;
   overallAccuracy: number;
+  hasPartialHistory?: boolean;
   totalFlashcards: number;
   totalFlashcardsMastered: number;
   totalAssets: number;
@@ -94,6 +98,7 @@ export function calculateRealStreak(sessions: (SmartStudySessionState | null)[])
   for (const s of sessions) {
     if (!s || !s.history || !Array.isArray(s.history)) continue;
     for (const h of s.history) {
+      if (!h || attemptAction(h) === 'skip') continue;
       const epoch = extractHistoryEpoch(h);
       if (epoch > 0) {
         dates.add(toLocalDateKey(new Date(epoch)));
@@ -105,7 +110,9 @@ export function calculateRealStreak(sessions: (SmartStudySessionState | null)[])
 
   const now = new Date();
   const today = toLocalDateKey(now);
-  const yesterday = toLocalDateKey(new Date(now.getTime() - 86400000));
+  const previousDay = new Date(now);
+  previousDay.setDate(previousDay.getDate() - 1);
+  const yesterday = toLocalDateKey(previousDay);
 
   // Si no hay actividad ni hoy ni ayer, la racha activa se reinició
   if (!dates.has(today) && !dates.has(yesterday)) {
@@ -113,13 +120,13 @@ export function calculateRealStreak(sessions: (SmartStudySessionState | null)[])
   }
 
   let streak = 0;
-  let checkDate = dates.has(today) ? now : new Date(now.getTime() - 86400000);
+  const checkDate = dates.has(today) ? now : previousDay;
 
   while (true) {
     const key = toLocalDateKey(checkDate);
     if (dates.has(key)) {
       streak++;
-      checkDate = new Date(checkDate.getTime() - 86400000);
+      checkDate.setDate(checkDate.getDate() - 1);
     } else {
       break;
     }
@@ -170,7 +177,7 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
   const fcMasteryCount = flashcardProgress?.masteryMap
     ? Object.values(flashcardProgress.masteryMap).filter(v => v === 'mastered').length
     : 0;
-  const cacheKey = `${userId || 'g'}_${kit.id}_${session?.level || 1}_${session?.levelCorrectCount || 0}_${session?.questionsAnsweredTotal || 0}_${session?.history?.length || 0}_${session?.lastUpdated || 0}_${(session as any)?.resetAt || 0}_${fcMasteryCount}_${flashcardProgress?.updatedAt || 0}_${flashcardProgress?.resetAt || 0}_${kit.updatedAt || 0}`;
+  const cacheKey = `${userId || 'g'}_${kit.id}_${session?.level || 1}_${session?.levelCorrectCount || 0}_${session?.questionsAnsweredTotal || 0}_${session?.history?.length || 0}_${session?.lastUpdated || 0}_${(session as any)?.resetAt || 0}_${fcMasteryCount}_${flashcardProgress?.updatedAt || 0}_${flashcardProgress?.resetAt || 0}_${kit.updatedAt || 0}_${kit.questions?.length || 0}_${session?.studyTotals?.correct || 0}`;
   const hit = bookStatsFastCache.get(cacheKey);
   if (hit && Date.now() - hit.ts < 4000) {
     return hit.stats;
@@ -180,11 +187,12 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
     ? kit.questions.length
     : (typeof (kit as any).questionsCount === 'number' ? (kit as any).questionsCount : 0);
   const history = session?.history && Array.isArray(session.history) ? session.history : [];
-  const questionsAnswered = session?.questionsAnsweredTotal || history.length;
-
-  const correctAnswers = history.filter(h => h.isCorrect).length;
+  const totals = readStudyTotals(session);
+  const questionsAnswered = totals.answered;
+  const correctAnswers = totals.correct;
+  const coveredQuestions = coveredBankIds(totals.questionIds, kit.questions || []).size;
   const accuracy = questionsAnswered > 0
-    ? Math.round((correctAnswers / (history.length || questionsAnswered)) * 1000) / 10
+    ? Math.round((correctAnswers / questionsAnswered) * 1000) / 10
     : 0;
 
   const hasHydratedQuestions = Boolean(kit.questions && kit.questions.length > 0);
@@ -212,11 +220,11 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
     : Math.min(100, Math.round((levelCorrectCount / levelTarget) * 100));
 
   const flashcardMap = flashcardProgress?.masteryMap || {};
-  const activeFlashcards = (kit.flashcards && kit.flashcards.length > 0)
+  const activeFlashcards = kit.flashcardsClearedAt ? [] : (kit.flashcards && kit.flashcards.length > 0)
     ? kit.flashcards
     : (flashcardProgress?.cards || []);
 
-  const flashcardsTotal = activeFlashcards.length > 0
+  const flashcardsTotal = kit.flashcardsClearedAt ? 0 : activeFlashcards.length > 0
     ? activeFlashcards.length
     : (typeof (kit as any).flashcardsCount === 'number' ? (kit as any).flashcardsCount : 0);
   let flashcardsMastered = 0;
@@ -236,7 +244,7 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
       else if (m === 'known') flashcardsKnown++;
       else flashcardsToLearn++;
     });
-  } else if (flashcardMap && typeof flashcardMap === 'object') {
+  } else if (flashcardsTotal > 0 && flashcardMap && typeof flashcardMap === 'object') {
     const values = Object.values(flashcardMap);
     flashcardsMastered = values.filter(v => v === 'mastered').length;
     flashcardsKnown = values.filter(v => v === 'known').length;
@@ -292,6 +300,7 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
 
   // 3. Contabilizar respuestas dadas en el historial por tema
   for (const h of history) {
+    if (attemptAction(h) === 'skip') continue;
     const topicName = (h.topic || 'General').trim();
     const curr = topicStatsMap.get(topicName) || { total: 0, attempts: 0, correct: 0 };
     curr.attempts += 1;
@@ -336,8 +345,8 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
 
   // Determinar última fecha de estudio (history está ordenado descendente: índice 0 es el más reciente)
   let lastStudiedDate: string | undefined = undefined;
-  const latestHistoryEpoch = history.length > 0 ? extractHistoryEpoch(history[0]) : 0;
-  const lastActivityEpoch = latestHistoryEpoch || session?.lastUpdated || 0;
+  const latestHistoryEpoch = extractHistoryEpoch(history.find(h => attemptAction(h) !== 'skip'));
+  const lastActivityEpoch = latestHistoryEpoch || (questionsAnswered ? session?.lastUpdated : 0) || 0;
   if (lastActivityEpoch > 0) {
     try {
       lastStudiedDate = new Date(lastActivityEpoch).toLocaleDateString('es-ES', {
@@ -373,6 +382,8 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
     totalQuestions,
     questionsAnswered,
     correctAnswers,
+    coveredQuestions,
+    hasPartialHistory: Boolean(totals.partial),
     accuracy,
     level,
     levelName: levelNames[level],
@@ -404,6 +415,9 @@ export interface BookSnapshotItem {
   levelCorrectCount: number;
   smartStudyProgressPercent: number;
   questionsAnswered: number;
+  correctAnswers?: number;
+  coveredQuestions?: number;
+  hasPartialHistory?: boolean;
   accuracy: number;
 }
 
@@ -416,6 +430,7 @@ export interface GlobalStatsSnapshot {
   totalAnswered: number;
   totalCorrect: number;
   overallAccuracy: number;
+  hasPartialHistory?: boolean;
   totalFlashcards: number;
   totalFlashcardsMastered: number;
   totalAssets: number;
@@ -461,6 +476,9 @@ export function saveGlobalStatsSnapshot(
             levelCorrectCount: b.levelCorrectCount,
             smartStudyProgressPercent: b.smartStudyProgressPercent,
             questionsAnswered: b.questionsAnswered,
+            correctAnswers: b.correctAnswers,
+            coveredQuestions: b.coveredQuestions,
+            hasPartialHistory: b.hasPartialHistory,
             accuracy: b.accuracy,
           };
         }
@@ -473,6 +491,7 @@ export function saveGlobalStatsSnapshot(
       totalAnswered: stats.totalAnswered,
       totalCorrect: stats.totalCorrect,
       overallAccuracy: stats.overallAccuracy,
+      hasPartialHistory: stats.hasPartialHistory,
       totalFlashcards: stats.totalFlashcards,
       totalFlashcardsMastered: stats.totalFlashcardsMastered,
       totalAssets: stats.totalAssets,
@@ -499,6 +518,7 @@ export function saveGlobalStatsSnapshot(
         totalAnswered: snap.totalAnswered,
         totalCorrect: snap.totalCorrect,
         overallAccuracy: snap.overallAccuracy,
+        hasPartialHistory: snap.hasPartialHistory,
         totalFlashcards: snap.totalFlashcards,
         totalFlashcardsMastered: snap.totalFlashcardsMastered,
         realStreakDays: snap.realStreakDays,
@@ -632,6 +652,9 @@ export function getGlobalRealStats(kits: StudyKit[], userId: string | null = nul
         const snapB = cachedSnap.booksMap[book.kitId];
         if (snapB && book.questionsAnswered === 0 && book.level === 1 && book.levelCorrectCount === 0) {
           book.questionsAnswered = snapB.questionsAnswered;
+          book.correctAnswers = snapB.correctAnswers ?? 0;
+          book.coveredQuestions = snapB.coveredQuestions ?? 0;
+          book.hasPartialHistory = Boolean(snapB.hasPartialHistory);
           book.level = snapB.level;
           book.levelCorrectCount = snapB.levelCorrectCount;
           book.smartStudyProgressPercent = snapB.smartStudyProgressPercent;
@@ -643,19 +666,9 @@ export function getGlobalRealStats(kits: StudyKit[], userId: string | null = nul
     }
   }
 
-  const overallAccuracy = (() => {
-    const weightedDenominator = booksSummary.reduce((acc, b, idx) => {
-      const hLen = sessions[idx]?.history?.length || 0;
-      return acc + (hLen > 0 ? hLen : b.questionsAnswered);
-    }, 0);
-    if (weightedDenominator > 0) {
-      return Math.round((totalCorrect / weightedDenominator) * 1000) / 10;
-    }
-    if (totalAnswered > 0) {
-      return Math.round((totalCorrect / totalAnswered) * 1000) / 10;
-    }
-    return isColdStart ? (cachedSnap?.overallAccuracy || 0) : 0;
-  })();
+  const overallAccuracy = totalAnswered
+    ? Math.round((totalCorrect / totalAnswered) * 1000) / 10
+    : 0;
 
   const result: GlobalStats = {
     totalBooks: isColdStart ? Math.max(totalBooks, cachedSnap?.totalBooks || 0) : totalBooks,
@@ -663,6 +676,7 @@ export function getGlobalRealStats(kits: StudyKit[], userId: string | null = nul
     totalAnswered,
     totalCorrect,
     overallAccuracy,
+    hasPartialHistory: booksSummary.some(b => b.hasPartialHistory) || (isColdStart && Boolean(cachedSnap?.hasPartialHistory)),
     totalFlashcards,
     totalFlashcardsMastered,
     totalAssets,

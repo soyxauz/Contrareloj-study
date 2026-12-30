@@ -231,6 +231,10 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
         if (user) {
           authService.saveUserAISettings(user.id, persisted);
         }
+        if (googleDriveService.isLinked() || googleDriveService.getValidAccessToken()) {
+          googleDriveService.syncAISettingsToDrive(persisted).catch(console.warn);
+        }
+        onSettingsSaved?.();
       }
     } finally {
       setIsTesting(false);

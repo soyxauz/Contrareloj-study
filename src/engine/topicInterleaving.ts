@@ -250,6 +250,40 @@ export interface CandidateInterleavingMeta {
   pageOrSlide?: number;
 }
 
+export function rankStudyQuestions(
+  candidates: Question[],
+  kitTitle: string,
+  history: QuestionSignature[],
+  getSection: (q: Question) => number,
+  options: {
+    windowSize?: number;
+    priority?: (q: Question) => number;
+    adjustment?: (q: Question, section: number) => number;
+    randomizeTies?: boolean;
+  } = {}
+): Question[] {
+  const ranked = candidates.map(question => {
+    const section = getSection(question);
+    const penalty = calculateInterleavingPenalty(
+      question, extractQuestionStemTokens(question, kitTitle),
+      extractQuestionSemanticTokens(question, kitTitle), deriveGranularSubtopic(question, kitTitle),
+      history, options.windowSize ?? 5, {
+        sourceChunkId: question.sourceChunkId,
+        sectionIndex: section,
+        pageOrSlide: question.sourcePageOrSlide,
+      }
+    );
+    return {
+      question,
+      priority: options.priority?.(question) ?? 0,
+      penalty: penalty + (options.adjustment?.(question, section) ?? 0),
+      tie: options.randomizeTies ? Math.random() : 0,
+    };
+  });
+  ranked.sort((a, b) => a.priority - b.priority || a.penalty - b.penalty || a.tie - b.tie);
+  return ranked.map(item => item.question);
+}
+
 export function calculateInterleavingPenalty(
   _candidate: Question,
   candidateStemTokens: Set<string>,
@@ -282,10 +316,18 @@ export function calculateInterleavingPenalty(
       totalPenalty += 16.0 * recencyWeight;
     }
 
+    // Un mismo mecanismo puede estar formulado como fisiopatología o patogénesis.
+    // Exigir también conceptos compartidos evita agrupar patologías distintas.
+    const sharedAllCount = countSharedTokens(candidateAllTokens, recent.allTokens);
+    const relatedMechanisms = sharedAllCount >= 3 && (
+      (candidateStemTokens.has('patogenesis') && recent.stemTokens.has('fisiopatolog')) ||
+      (candidateStemTokens.has('fisiopatolog') && recent.stemTokens.has('patogenesis'))
+    );
+
     // 1. Penalización estricta por mismo subtema derivado
     const normRecentSubtopic = normalizeTopicKey(recent.subtopic || recent.topic);
     if (normCandidateSubtopic && normRecentSubtopic) {
-      if (normCandidateSubtopic === normRecentSubtopic) {
+      if (normCandidateSubtopic === normRecentSubtopic || relatedMechanisms) {
         totalPenalty += 25.0 * recencyWeight;
       } else if (
         (normCandidateSubtopic.length >= 6 && normRecentSubtopic.includes(normCandidateSubtopic)) ||
@@ -304,7 +346,6 @@ export function calculateInterleavingPenalty(
     }
 
     // 3. Penalización secundaria por tokens globales (opciones/explicación)
-    const sharedAllCount = countSharedTokens(candidateAllTokens, recent.allTokens);
     const jaccard = computeSemanticSimilarity(candidateAllTokens, recent.allTokens);
     if (jaccard >= 0.35) {
       totalPenalty += (sharedAllCount * 1.5 + jaccard * 5.0) * recencyWeight;

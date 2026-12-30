@@ -38,7 +38,7 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
     {
       id: 'chat-init',
       sender: 'thea',
-      text: `¡Hola! Soy ${botName}, tu tutor de estudio personal. Tengo indexados todos los contenidos de "${kit.title}". ¿Qué concepto, mecanismo o duda te gustaría que te explique a fondo?`,
+      text: `¡Hola! Soy ${botName}, tu tutor de estudio personal. Puedo buscar información en "${kit.title}". ¿Qué concepto, mecanismo o duda te gustaría que te explique a fondo?`,
       timestamp: 'Ahora',
     },
   ]);
@@ -47,12 +47,14 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
 
   const endRef = useRef<HTMLDivElement>(null);
   const requestIdRef = useRef(0);
+  const pendingTurnRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      pendingTurnRef.current?.abort();
       requestIdRef.current += 1;
     };
   }, [kit.id]);
@@ -90,7 +92,10 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
     const currentReqId = ++requestIdRef.current;
     let replyText: string;
     try {
-      replyText = await askTheaAI(trimmed, kit, previousHistory, 'auto');
+      pendingTurnRef.current?.abort();
+      const controller = new AbortController();
+      pendingTurnRef.current = controller;
+      replyText = await askTheaAI(trimmed, kit, previousHistory, 'auto', {signal:controller.signal});
     } catch {
       replyText = `He analizado tu material de estudio sobre "${kit.title}". ¿Podrías reformular tu consulta o indicar qué concepto específico deseas revisar?`;
     }
@@ -110,6 +115,7 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
   };
 
   const clearConversation = () => {
+    pendingTurnRef.current?.abort();
     requestIdRef.current += 1;
     setIsTyping(false);
     setMessages([messages[0]]);
@@ -157,7 +163,7 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
                   Consultas Escritas
                 </span>
                 <span className="text-[10px] text-zinc-400">
-                  Groq Cloud · IA Engine
+                  Chat temporal · Se borra al salir o recargar
                 </span>
               </div>
               <p className={`text-[11px] truncate max-w-[240px] sm:max-w-md ${

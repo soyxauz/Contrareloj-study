@@ -272,10 +272,164 @@ await test('validateGroqApiKey rejects xai-/grok_ keys and fitMessagesToGroqTpmB
   assert.ok((fitted.maxTokens ?? 0) > 0 && (fitted.maxTokens ?? 0) <= 3200);
 });
 
+// 13. I07/I08/I09/I11/E02/E06/urlSafety regressions
+await test('I07: total Groq cooldown emits 0 fetch calls in askTheaAI and labels quota pause', async () => {
+  const ai = await import('../src/services/aiService.ts');
+  const key = 'gsk_' + 'b'.repeat(52);
+  store.set('thea_general_base_url', 'https://api.groq.com/openai/v1');
+  store.set('thea_general_api_key', key);
+  for (const model of [ai.GROQ_PRIMARY_MODEL, ai.GROQ_SECONDARY_MODEL]) {
+    ai.markGroqKeyCooldown(key, 'Daily limit reached on tokens per day (TPD). Please try again in 1h', 429, model);
+  }
+  let fetchCalls = 0;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    return new Response('should-not-be-called', { status: 429 });
+  }) as any;
+  try {
+    const reply = await ai.askTheaAI(
+      '¿Qué es la mitosis?',
+      { id: 'k-cd', title: 'Biología', category: 'Ciencias', sourceText: 'Mitosis celular.', questions: [], flashcards: [], chunks: [] } as any,
+      []
+    );
+    assert.equal(fetchCalls, 0, 'Total Groq cooldown must emit ZERO fetch calls');
+    assert.match(reply, /Consulta local sin IA/i);
+    assert.match(reply, /cuota|pausa/i);
+  } finally {
+    globalThis.fetch = prevFetch;
+    ai.clearGroqKeyCooldown();
+    store.delete('thea_general_api_key');
+    store.delete('thea_general_base_url');
+  }
+});
+
+await test('I08: fitMessagesToGroqTpmBudget enforces <= 7300 est tokens across long assistant history & length continuation keeps XZ102', async () => {
+  const ai = await import('../src/services/aiService.ts');
+  const longHistory = Array.from({ length: 8 }, (_, idx) => ({
+    role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    content: idx % 2 === 1 ? 'Los datos confirman el patrón esperado. '.repeat(245) : 'Amplía esa explicación.',
+  }));
+  const fitted = ai.fitMessagesToGroqTpmBudget(
+    [{ role: 'system', content: 'Eres un tutor.' }, ...longHistory, { role: 'user', content: 'Resume todo.' }],
+    ai.GROQ_PRIMARY_MODEL,
+    256
+  );
+  const totalChars = fitted.messages.reduce((s, m) => s + m.content.length, 0);
+  const est = Math.ceil(totalChars / 3) + (fitted.maxTokens || 0);
+  assert.ok(est <= 7300, `Estimated tokens must be <= 7300, got ${est}`);
+
+  const key = 'gsk_' + 'c'.repeat(52);
+  store.set('thea_general_base_url', 'https://api.groq.com/openai/v1');
+  store.set('thea_general_api_key', key);
+  const calls: any[] = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: any, init: any) => {
+    calls.push(JSON.parse(init.body));
+    return Response.json({
+      choices: [{
+        finish_reason: calls.length === 1 ? 'length' : 'stop',
+        message: { role: 'assistant', content: calls.length === 1 ? 'Inicio cortado' : ' continuación final.' },
+      }],
+    });
+  }) as any;
+  try {
+    await ai.queryAICompletion([
+      { role: 'system', content: 'Responde exacto.' },
+      { role: 'user', content: 'En el caso XZ102 el valor es 17. ¿Cuál es?' },
+    ]);
+    assert.equal(calls.length, 2);
+    assert.ok(JSON.stringify(calls[1].messages).includes('XZ102'), 'Length continuation must preserve original user prompt & XZ102');
+  } finally {
+    globalThis.fetch = prevFetch;
+    ai.clearGroqKeyCooldown();
+    store.delete('thea_general_api_key');
+    store.delete('thea_general_base_url');
+  }
+});
+
+await test('I09: abort during response.json() aborts transport signal and rejects with AbortError', async () => {
+  const ai = await import('../src/services/aiService.ts');
+  store.set('thea_general_base_url', 'http://localhost:11434/v1');
+  const controller = new AbortController();
+  let transportSignal: AbortSignal | undefined;
+  let releaseBody: ((val: any) => void) | null = null;
+  const started = new Promise<void>((resolve) => {
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: any, init: any) => {
+      transportSignal = init?.signal;
+      return {
+        ok: true,
+        status: 200,
+        json: () => new Promise((res) => {
+          releaseBody = res;
+          resolve();
+        }),
+      } as any;
+    }) as any;
+    (globalThis as any).__prevFetchI09 = prevFetch;
+  });
+  const pending = ai.queryAICompletion(
+    [{ role: 'user', content: 'Hola' }],
+    false,
+    undefined,
+    { signal: controller.signal, timeoutMs: 25000 }
+  );
+  await started;
+  controller.abort();
+  releaseBody?.({ choices: [{ finish_reason: 'stop', message: { content: 'Respuesta tardía' } }] });
+  try {
+    await assert.rejects(pending, (err: any) => err?.name === 'AbortError');
+    assert.equal(transportSignal?.aborted, true, 'Transport signal must be aborted during body read');
+  } finally {
+    globalThis.fetch = (globalThis as any).__prevFetchI09;
+    delete (globalThis as any).__prevFetchI09;
+    store.delete('thea_general_base_url');
+  }
+});
+
+await test('I11/E02/E06/urlSafety: no filler flashcards, exact unit equivalence, trimmed totals, and [::1] SSRF block', async () => {
+  const ai = await import('../src/services/aiService.ts');
+  const { readStudyTotals, coveredBankIds } = await import('../src/engine/studyProgress.ts');
+  const { isSafePublicFetchUrl } = await import('../src/utils/urlSafety.ts');
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { throw new Error('offline'); }) as any;
+  try {
+    const filler = await ai.generateAdditionalAIFlashcards('Un texto breve.', 'Tema', 'General', [], 10);
+    assert.deepEqual(filler, [], 'Must NOT emit filler flashcards when AI fails on short text');
+
+    const cmEq = await ai.evaluateShortAnswer('100 cm', '1 m', 'Convierte:');
+    assert.equal(cmEq.similarity, 100);
+    assert.equal(cmEq.isCorrect, true);
+
+    const ugEq = await ai.evaluateShortAnswer('1000 µg', '1 mg', 'Convierte:');
+    assert.equal(ugEq.similarity, 100);
+    assert.equal(ugEq.isCorrect, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  const bank = Array.from({ length: 20 }, (_, i) => ({ id: `q${i + 1}` }));
+  const totals = readStudyTotals({
+    studyTotals: {
+      answered: 60,
+      correct: 30,
+      questionIds: Array.from({ length: 10 }, (_, i) => `q${i + 1}`),
+    },
+    history: Array.from({ length: 15 }, (_, i) => ({
+      id: `h${i}`,
+      questionId: `q${(i % 10) + 1}`,
+      actionType: 'answer' as const,
+      isCorrect: i < 5,
+    })),
+  } as any);
+  assert.equal(Math.round((totals.correct / totals.answered) * 100), 50);
+  assert.equal(Math.round((coveredBankIds(totals.questionIds, bank).size / bank.length) * 100), 50);
+  assert.equal(isSafePublicFetchUrl('http://[::1]:8080/test'), false);
+});
+
 console.log(`\nALL ${passed} COMPREHENSIVE AUDIT REGRESSION TESTS PASSED.`);
 }
 
-main().catch((err) => {
-  console.error('TEST FAILURE:', err);
-  process.exit(1);
-});
+await main();

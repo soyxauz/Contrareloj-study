@@ -265,7 +265,7 @@ export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
     };
   }, [isOpen]);
 
-  if (!isOpen) return null;
+  if (!isOpen || typeof document === 'undefined') return null;
 
   return createPortal(
     <div
@@ -302,11 +302,19 @@ export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
           {/* Título y Subtítulo */}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <h3 className="text-sm sm:text-base font-bold truncate tracking-tight">
+              <h3 className={`text-sm sm:text-base font-bold truncate tracking-tight ${
+                theme === 'light' ? 'text-slate-900' : 'text-white keep-white'
+              }`}>
                 {title}
               </h3>
               {totalCount && totalCount > 1 && currentIndex !== undefined && (
-                <span className="shrink-0 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-white/10 text-zinc-300 border border-white/10 tabular-nums">
+                <span className={`shrink-0 px-2 py-0.5 rounded-full text-[11px] font-semibold border tabular-nums ${
+                  theme === 'light'
+                    ? 'bg-slate-200 text-slate-700 border-slate-300'
+                    : theme === 'kitty'
+                    ? 'bg-pink-800/80 text-pink-100 border-pink-500/40 keep-white'
+                    : 'bg-white/10 text-zinc-300 border-white/10'
+                }`}>
                   {currentIndex + 1} / {totalCount}
                 </span>
               )}

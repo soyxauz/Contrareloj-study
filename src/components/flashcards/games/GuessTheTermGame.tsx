@@ -59,6 +59,16 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
   const [score, setScore] = useState(0);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const roundGenRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      roundGenRef.current += 1;
+    };
+  }, []);
 
   // Pool of candidate cards (minimum 9, up to 15 cards for the 3-col grid)
   const candidateCards = useMemo(() => {
@@ -69,6 +79,7 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
 
   // Start new round
   const startNewGame = useCallback(() => {
+    roundGenRef.current += 1;
     if (candidateCards.length === 0) return;
     const target = candidateCards[Math.floor(Math.random() * candidateCards.length)];
     setTargetCard(target);
@@ -170,11 +181,13 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
       text: q,
     };
 
+    const currentGen = roundGenRef.current;
     setChatMessages(prev => [...prev, userMsg]);
     setIsAiThinking(true);
 
     try {
       const aiReply = await evaluateQuestion(q, targetCard, newCount);
+      if (!isMountedRef.current || roundGenRef.current !== currentGen) return;
       setChatMessages(prev => [
         ...prev,
         {
@@ -185,6 +198,7 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
       ]);
       gameAudio.playTap();
     } catch {
+      if (!isMountedRef.current || roundGenRef.current !== currentGen) return;
       setChatMessages(prev => [
         ...prev,
         {
@@ -194,7 +208,9 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
         },
       ]);
     } finally {
-      setIsAiThinking(false);
+      if (isMountedRef.current && roundGenRef.current === currentGen) {
+        setIsAiThinking(false);
+      }
     }
   };
 

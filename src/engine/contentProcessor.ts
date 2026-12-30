@@ -8,13 +8,12 @@ import {
 import { DEFAULT_SMART_STUDY_TYPE_FILTERS } from './smartStudyPlanner';
 import { detectDocumentLanguage } from '../services/languageService';
 import { chunkDocument } from './chunker';
-import { LocalVectorStore } from './vectorStore';
 import { resolveQuestionRagEvidences } from './ragExcerptExtractor';
 import { interleaveQuestionsBySectionAndChunk } from './topicInterleaving';
 import { analyzeCanvasContent, IMAGE_FILTER_CONFIG } from '../utils/imageClassifier';
 import { auditAndFilterGeneratedQuestions, sanitizeGeneratedQuestionDirectness } from '../utils/questionValidator';
 import { recognizeImageWithOcr } from '../services/ocrService';
-import JSZip from 'jszip';
+import type JSZip from 'jszip';
 import { serializeSafeSvgElement, isSafePublicFetchUrl } from '../utils/urlSafety';
 
 export interface FileExtractionProgress {
@@ -1018,6 +1017,8 @@ export function attachQuestionRagMetadata(
           const matchingAsset = assets.find(
             a =>
               targetChunk.assetIds!.includes(a.id) &&
+              (a.materialIndex === undefined || a.materialIndex === targetChunk.materialIndex) &&
+              (!a.pageOrSlide || a.pageOrSlide === targetChunk.pageOrSlide) &&
               (a as any).type !== 'page' &&
               !/cap[ií]tulo|p[aá]g|secci[oó]n|texto|documento/i.test(a.caption || '')
           );
@@ -1130,9 +1131,8 @@ export async function processContentAsync(
     onProgress?.(`Documento en ${langDetection.detectedLanguage} detectado. Activando traducción automática al español...`);
   }
 
-  // Generar chunks semánticos, partición inicial e indexar en el almacén vectorial local
+  // Generar los fragmentos y las secciones utilizados por la recuperación de contexto
   const chunks = chunkDocument(cleanText, assets);
-  const vectorStore = new LocalVectorStore(chunks);
   const initialSections = partitionDocumentIntoSections(chunks, cleanText);
 
   // 1) Clasificación primero (secuencial) para evitar contención TPM en Groq y dar disciplina/título exacto al 1.er bloque
@@ -1235,8 +1235,6 @@ export async function processContentAsync(
   const finalIcon = finalVisuals.icon;
   const finalColor = finalVisuals.color;
 
-  // Generar embeddings densos en segundo plano sin bloquear la UI
-  vectorStore.generateDenseEmbeddings().catch(() => {});
 
   const aiQuestions = fastBatchResult.questions;
 
@@ -2139,6 +2137,7 @@ async function loadBoundedZip(
   if (arrayBuffer.byteLength > 120 * 1024 * 1024) {
     throw new Error('El archivo comprimido excede el tamaño máximo permitido (120 MB).');
   }
+  const {default: JSZip} = await import('jszip');
   const loadedZip = await JSZip.loadAsync(arrayBuffer);
   const entries = Object.values(loadedZip.files);
   if (entries.length > maxFiles) {

@@ -21,6 +21,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
+import { coveredBankIds, readStudyTotals, summarizeHistory } from '../engine/studyProgress';
 import { getBookRealStats, getGlobalRealStats, type BookStats } from '../services/statsService';
 import { FlameIcon } from './ui/FlameIcon';
 import { authService } from '../services/authService';
@@ -66,7 +67,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [bookSubTab, setBookSubTab] = useState<'topics' | 'history' | 'questions'>('topics');
 
   // Filtro de historial
-  const [historyFilter, setHistoryFilter] = useState<'all' | 'correct' | 'incorrect'>('all');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'correct' | 'incorrect' | 'skipped'>('all');
 
   // Preguntas desbloqueadas voluntariamente en el banco de preguntas
   const [revealedIds, setRevealedIds] = useState<string[]>(() => {
@@ -140,6 +141,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return authService.getSmartStudySession(userId, activeKit.id);
   }, [activeKit, userId, statsVersion]);
 
+  const historyStats = summarizeHistory(session?.history ?? []);
+  const coveredIds = useMemo(() => coveredBankIds(
+    readStudyTotals(session).questionIds, activeKit?.questions ?? []
+  ), [activeKit, session]);
+
   const historyItems = useMemo(() => {
     if (!session || !session.history || !Array.isArray(session.history)) return [];
     const getEpoch = (h: any): number => {
@@ -161,8 +167,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       }
       return 0;
     });
-    if (historyFilter === 'correct') return items.filter(i => i.isCorrect);
-    if (historyFilter === 'incorrect') return items.filter(i => !i.isCorrect);
+    if (historyFilter === 'skipped') return items.filter(i => i.actionType === 'skip');
+    if (historyFilter === 'correct') return items.filter(i => i.actionType !== 'skip' && i.isCorrect);
+    if (historyFilter === 'incorrect') return items.filter(i => i.actionType !== 'skip' && !i.isCorrect);
     return items;
   }, [session, historyFilter]);
 
@@ -181,8 +188,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     let censored = 0;
 
     for (const q of activeKit.questions) {
-      const related = session?.history?.filter(h => h.questionId === q.id || h.questionText === q.question) || [];
-      if (related.length > 0) {
+      if (coveredIds.has(q.id)) {
         solved++;
       } else if (revealedIds.includes(q.id)) {
         unlocked++;
@@ -196,14 +202,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       censored,
       unlocked,
     };
-  }, [activeKit, session, revealedIds]);
+  }, [activeKit, coveredIds, revealedIds]);
 
   // Preguntas filtradas para el Banco de Preguntas
   const filteredBankQuestions = useMemo(() => {
     if (!activeKit) return [];
     return activeKit.questions.filter(q => {
-      const related = session?.history?.filter(h => h.questionId === q.id || h.questionText === q.question) || [];
-      const isSolved = related.length > 0;
+      const isSolved = coveredIds.has(q.id);
       const isUnlocked = revealedIds.includes(q.id);
 
       if (questionBankFilter === 'solved') return isSolved;
@@ -211,7 +216,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       if (questionBankFilter === 'unlocked') return !isSolved && isUnlocked;
       return true;
     });
-  }, [activeKit, session, revealedIds, questionBankFilter]);
+  }, [activeKit, coveredIds, revealedIds, questionBankFilter]);
 
   if (!activeKit || !bookStats) {
     return (
@@ -322,7 +327,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       <div className="max-w-[200px] truncate">
                         <span className="text-xs font-bold block truncate text-zinc-100">{k.title}</span>
                         <span className="text-[10px] text-zinc-400 block truncate tabular-nums">
-                          {k.category} • {kStats.questionsAnswered}/{kStats.totalQuestions} resp.
+                          {k.category} • {kStats.coveredQuestions}/{kStats.totalQuestions} cubiertas
                         </span>
                       </div>
                     </button>
@@ -406,24 +411,24 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             {/* KPI 1: Preguntas Respondidas */}
             <div className="p-4 sm:p-5 rounded-2xl bg-white/[0.025] border border-white/[0.08] shadow-sm">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs text-zinc-400 font-semibold">Preguntas Respondidas</span>
+                <span className="text-xs text-zinc-400 font-semibold">Cobertura del banco</span>
                 <CheckCircle2 className="w-4 h-4 text-emerald-400" />
               </div>
               <div className="text-2xl sm:text-3xl font-black text-white tabular-nums">
-                {bookStats.questionsAnswered}
+                {bookStats.coveredQuestions}
                 <span className="text-xs text-zinc-500 font-normal ml-1">/ {bookStats.totalQuestions}</span>
               </div>
               <div className="mt-2 w-full h-1.5 rounded-full bg-white/[0.05] overflow-hidden border border-white/[0.04]">
                 <div
                   style={{
-                    width: `${bookStats.totalQuestions > 0 ? Math.min(100, Math.round((bookStats.questionsAnswered / bookStats.totalQuestions) * 100)) : 0}%`
+                    width: `${bookStats.totalQuestions > 0 ? Math.min(100, Math.round((bookStats.coveredQuestions / bookStats.totalQuestions) * 100)) : 0}%`
                   }}
                   className="h-full bg-emerald-500 rounded-full"
                 />
               </div>
               <span className="text-[11px] text-zinc-400 mt-1.5 block tabular-nums">
                 {bookStats.totalQuestions > 0
-                  ? `${Math.round((bookStats.questionsAnswered / bookStats.totalQuestions) * 100)}% del banco cubierto`
+                  ? `${Math.round((bookStats.coveredQuestions / bookStats.totalQuestions) * 100)}% del banco cubierto`
                   : 'Sin preguntas'}
               </span>
             </div>
@@ -431,21 +436,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             {/* KPI 2: Precisión Promedio Real */}
             <div className="p-4 sm:p-5 rounded-2xl bg-white/[0.025] border border-white/[0.08] shadow-sm">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs text-zinc-400 font-semibold">Precisión Real</span>
+                <span className="text-xs text-zinc-400 font-semibold">{bookStats.hasPartialHistory ? 'Precisión registrada' : 'Precisión real'}</span>
                 <Award className="w-4 h-4 text-zinc-400" />
               </div>
               <div className="text-2xl sm:text-3xl font-black text-white tabular-nums">
                 {bookStats.questionsAnswered > 0 ? `${bookStats.accuracy}%` : '—'}
               </div>
-              <div className="mt-2 w-full h-1.5 rounded-full bg-white/[0.05] overflow-hidden border border-white/[0.04]">
+              <div className={`mt-2 w-full h-1.5 rounded-full overflow-hidden border ${
+                theme === 'dark' ? 'bg-white/[0.05] border-white/[0.04]' : theme === 'kitty' ? 'bg-pink-100 border-pink-200' : 'bg-slate-200 border-slate-300/60'
+              }`}>
                 <div
                   style={{ width: `${bookStats.accuracy}%` }}
-                  className="h-full bg-white rounded-full"
+                  className={`h-full rounded-full ${
+                    theme === 'dark' ? 'bg-white' : theme === 'kitty' ? 'bg-pink-500' : 'bg-rose-600'
+                  }`}
                 />
               </div>
               <span className="text-[11px] text-zinc-400 mt-1.5 block tabular-nums">
                 {bookStats.questionsAnswered > 0
-                  ? `${bookStats.correctAnswers} aciertos de ${bookStats.questionsAnswered}`
+                  ? `${bookStats.correctAnswers} aciertos en ${bookStats.questionsAnswered} intentos${bookStats.hasPartialHistory ? ' con resultado disponible' : ''}`
                   : 'Aún no evaluado'}
               </span>
             </div>
@@ -634,12 +643,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     Historial Real de Intentos
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Registro cronológico verificado de cada respuesta dada en las sesiones de Smart Study.
+                    Se muestran los intentos recientes. Los saltos se excluyen de la precisión.
                   </p>
                 </div>
 
                 {/* Filtro de aciertos / fallos */}
-                <div className="flex items-center gap-1.5 p-1 rounded-xl bg-thea-bg border border-thea-border text-xs">
+                <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-thea-bg border border-thea-border text-xs">
                   <button
                     type="button"
                     onClick={() => setHistoryFilter('all')}
@@ -656,7 +665,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       historyFilter === 'correct' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    Correctas ({session?.history?.filter(h => h.isCorrect).length || 0})
+                    Correctas ({historyStats.correct})
                   </button>
                   <button
                     type="button"
@@ -665,7 +674,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       historyFilter === 'incorrect' ? 'bg-rose-600 text-white' : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    Fallidas ({session?.history?.filter(h => !h.isCorrect).length || 0})
+                    Fallidas ({historyStats.incorrect})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryFilter('skipped')}
+                    className={`px-2.5 py-1 rounded-lg font-medium cursor-pointer ${historyFilter === 'skipped' ? 'bg-slate-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                  >
+                    Saltadas ({historyStats.skipped})
                   </button>
                 </div>
               </div>
@@ -733,13 +749,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                         <span
                           className={`text-xs px-2.5 py-1 rounded-lg shrink-0 font-bold flex items-center gap-1 ${
-                            item.isCorrect
+                            item.actionType === 'skip' ? 'bg-slate-700 text-slate-200' : item.isCorrect
                               ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-500/30'
                               : 'bg-rose-950/60 text-rose-300 border border-rose-500/30'
                           }`}
                         >
-                          {item.isCorrect ? <Check className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
-                          {item.isCorrect ? 'Correcta' : 'Fallida'}
+                          {item.actionType === 'skip' ? null : item.isCorrect ? <Check className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
+                          {item.actionType === 'skip' ? 'Saltada' : item.isCorrect ? 'Correcta' : 'Fallida'}
+                          {item.selfAssessed && ' · Marcada como válida por ti'}
                         </span>
                       </div>
 
@@ -854,10 +871,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               ) : (
                 <div className="space-y-4">
                   {filteredBankQuestions.map((q, idx) => {
-                    const relatedHistory = session?.history?.filter(h => h.questionId === q.id || h.questionText === q.question) || [];
+                    const relatedHistory = session?.history?.filter(h => h.actionType !== 'skip' && h.questionId === q.id) || [];
                     // `session.history` está ordenado más reciente primero -> índice 0 es el último intento real
                     const lastAttempt = relatedHistory.length > 0 ? relatedHistory[0] : null;
-                    const isSolved = Boolean(lastAttempt);
+                    const isSolved = coveredIds.has(q.id);
                     const isRevealed = revealedIds.includes(q.id);
                     const isUnlocked = isSolved || isRevealed;
 
@@ -886,7 +903,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
-                            {isSolved ? (
+                            {isSolved && !lastAttempt ? (
+                              <span className="text-xs text-slate-400">Respondida</span>
+                            ) : isSolved ? (
                               <span
                                 className={`text-[11px] px-2.5 py-1 rounded-lg font-bold border flex items-center gap-1 ${
                                   lastAttempt?.isCorrect
@@ -1026,11 +1045,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <div className="p-4 rounded-2xl bg-thea-surface border border-thea-border">
               <span className={`text-[11px] font-semibold block mb-1 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>Preguntas Globales</span>
               <div className={`text-2xl font-black tabular-nums ${theme === 'dark' ? 'text-white' : theme === 'kitty' ? 'text-pink-950' : 'text-slate-900'}`}>{globalStats.totalQuestions}</div>
-              <span className={`text-[10px] font-medium tabular-nums ${theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700'}`}>{globalStats.totalAnswered} respondidas</span>
+              <span className={`text-[10px] font-medium tabular-nums ${theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700'}`}>{globalStats.totalAnswered} intentos{globalStats.hasPartialHistory ? ' verificados' : ''}</span>
             </div>
 
             <div className="p-4 rounded-2xl bg-thea-surface border border-thea-border">
-              <span className={`text-[11px] font-semibold block mb-1 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>Precisión General</span>
+              <span className={`text-[11px] font-semibold block mb-1 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>{globalStats.hasPartialHistory ? 'Precisión registrada' : 'Precisión general'}</span>
               <div className={`text-2xl font-black tabular-nums ${theme === 'dark' ? 'text-amber-400' : 'text-amber-700'}`}>
                 {globalStats.totalAnswered > 0 ? `${globalStats.overallAccuracy}%` : '—'}
               </div>
@@ -1100,7 +1119,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       <div className="text-left sm:text-right">
                         <span className="text-[10px] text-slate-500 block uppercase font-bold">Resp.</span>
                         <span className="text-xs sm:text-sm font-extrabold text-white">
-                          {b.questionsAnswered}/{b.totalQuestions}
+                          {b.coveredQuestions}/{b.totalQuestions}
                         </span>
                       </div>
 

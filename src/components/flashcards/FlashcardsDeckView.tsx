@@ -86,6 +86,10 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
   }, []);
 
   const handlePrev = useCallback(() => {
+    if (autoAdvanceTimerRef.current) {
+      clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
     if (currentIdx > 0) {
       gameAudio.playTap();
       setIsFlipped(false);
@@ -94,6 +98,10 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
   }, [currentIdx]);
 
   const handleNext = useCallback(() => {
+    if (autoAdvanceTimerRef.current) {
+      clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
     if (currentIdx < deck.length - 1) {
       gameAudio.playTap();
       setIsFlipped(false);
@@ -102,6 +110,10 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
   }, [currentIdx, deck.length]);
 
   const handleShuffle = () => {
+    if (autoAdvanceTimerRef.current) {
+      clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
     gameAudio.playTap();
     const shuffled = [...deck].sort(() => Math.random() - 0.5);
     setDeck(shuffled);

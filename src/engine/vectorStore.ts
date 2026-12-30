@@ -1,9 +1,8 @@
 import type { DocumentChunk } from '../types';
-import { getAISettings } from '../services/aiService';
+import { getAISettings } from '../services/aiSettings';
 
 /**
- * Motor Vectorial Híbrido Contrareloj Study (Client-side Vector Store + Ollama Embeddings)
- * Permite Retrieval-Augmented Generation (RAG) cerrado sin alucinaciones.
+ * Índice léxico de fragmentos. La búsqueda local solo necesita TF-IDF.
  */
 
 function tokenize(text: string): string[] {
@@ -106,9 +105,10 @@ export class LocalVectorStore {
   }
 
   /**
-   * Genera embeddings densos con Ollama de forma asíncrona si está disponible
+   * Solo para consumidores que soliciten vectores explícitamente. La búsqueda local no los utiliza.
    */
-  public async generateDenseEmbeddings(): Promise<void> {
+  public async generateDenseEmbeddings(enabled = false): Promise<void> {
+    if (!enabled) return;
     const settings = getAISettings();
     if (!settings.enabled) return;
 
@@ -146,12 +146,10 @@ export class LocalVectorStore {
 
         clearTimeout(timeout);
 
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.embedding)) {
-            chunk.embedding = data.embedding;
-          }
-        }
+        if (!res.ok) break;
+        const data = await res.json();
+        if (!Array.isArray(data.embedding) || data.embedding.length === 0) break;
+        chunk.embedding = data.embedding;
       } catch {
         // Fallback a motor disperso sin bloquear
         break;
@@ -160,7 +158,7 @@ export class LocalVectorStore {
   }
 
   /**
-   * Búsqueda híbrida RAG (Dense Embeddings + BM25/TF-IDF)
+   * Búsqueda local por similitud coseno de vectores TF-IDF
    */
   public async search(query: string, topK: number = 3): Promise<DocumentChunk[]> {
     if (this.chunks.length === 0) return [];
