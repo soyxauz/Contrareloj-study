@@ -34,6 +34,26 @@ const BLOCK_COLORS = [
 const getCardTerm = (c: Flashcard): string => cleanConceptTerm(c.term || (c as any).frontText || '');
 const getCardDef = (c: Flashcard): string => cleanConceptDefinition(c.definition || (c as any).backText || '');
 
+function prepareQuestion(flashcards: Flashcard[], usedCardIds: Set<string>) {
+  if (flashcards.length === 0) return { card: null, options: [] };
+  const available = flashcards.filter(f => !usedCardIds.has(f.id));
+  const pool = available.length > 0 ? available : flashcards;
+  const target = pool[Math.floor(Math.random() * pool.length)];
+
+  // Get 3 distractors
+  const distractors = flashcards
+    .filter(f => f.id !== target.id)
+    .sort(() => Math.random() - 0.5)
+    .slice(0, 3)
+    .map(f => getCardTerm(f));
+
+  // Shuffle options
+  const targetTerm = getCardTerm(target);
+  const allOpts = Array.from(new Set([targetTerm, ...distractors])).sort(() => Math.random() - 0.5);
+
+  return { card: target, options: allOpts };
+}
+
 export const StackerGame: React.FC<StackerGameProps> = ({
   flashcards,
   onBack,
@@ -59,42 +79,23 @@ export const StackerGame: React.FC<StackerGameProps> = ({
   const animFrameRef = useRef<number | null>(null);
 
   // Question selection for current level
-  const [currentCard, setCurrentCard] = useState<Flashcard | null>(null);
-  const [options, setOptions] = useState<string[]>([]);
+  const [{ card: currentCard, options }, setQuestion] = useState(() => prepareQuestion(flashcards, new Set()));
+  const roundTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [selectedOption, setSelectedOption] = useState<string | null>(null);
   const [feedbackStatus, setFeedbackStatus] = useState<'correct' | 'wrong' | null>(null);
   const usedCardIdsRef = useRef<Set<string>>(new Set());
 
   // Prepare a turn
   const loadQuestionForLevel = useCallback((usedCardIds: Set<string>) => {
-    if (flashcards.length === 0) return;
-    const available = flashcards.filter(f => !usedCardIds.has(f.id));
-    const pool = available.length > 0 ? available : flashcards;
-    const target = pool[Math.floor(Math.random() * pool.length)];
-
-    // Get 3 distractors
-    const distractors = flashcards
-      .filter(f => f.id !== target.id)
-      .sort(() => Math.random() - 0.5)
-      .slice(0, 3)
-      .map(f => getCardTerm(f));
-
-    // Shuffle options
-    const targetTerm = getCardTerm(target);
-    const allOpts = Array.from(new Set([targetTerm, ...distractors])).sort(() => Math.random() - 0.5);
-
-    setCurrentCard(target);
-    setOptions(allOpts);
+    setQuestion(prepareQuestion(flashcards, usedCardIds));
     setSelectedOption(null);
     setFeedbackStatus(null);
     setIsSliding(true);
   }, [flashcards]);
 
-  // Start initial game
-  useEffect(() => {
-    usedCardIdsRef.current = new Set();
-    loadQuestionForLevel(usedCardIdsRef.current);
-  }, [loadQuestionForLevel]);
+  useEffect(() => () => {
+    if (roundTimer.current !== null) clearTimeout(roundTimer.current);
+  }, []);
 
   // Sliding block animation loop
   useEffect(() => {
@@ -125,7 +126,7 @@ export const StackerGame: React.FC<StackerGameProps> = ({
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
     };
-  }, [isSliding, gameOver, gameWon, slidingWidth]);
+  }, [isSliding, gameOver, gameWon, slidingWidth, flashcards.length]);
 
   // Handle term selection
   const handleOptionClick = (term: string) => {
@@ -171,7 +172,7 @@ export const StackerGame: React.FC<StackerGameProps> = ({
 
         if (newStack.length >= TOTAL_LEVELS) {
           // Won game
-          setTimeout(() => {
+          roundTimer.current = setTimeout(() => {
             gameAudio.playSuccess();
             setGameWon(true);
             confetti({
@@ -185,7 +186,7 @@ export const StackerGame: React.FC<StackerGameProps> = ({
           }, 600);
         } else {
           // Prepare next level
-          setTimeout(() => {
+          roundTimer.current = setTimeout(() => {
             usedCardIdsRef.current.add(currentCard.id);
             setSlidingWidth(overlapWidth); // New sliding block matches previous overlap
             speedRef.current = Math.min(0.9, speedRef.current + 0.06); // Accelerate slightly
@@ -203,7 +204,7 @@ export const StackerGame: React.FC<StackerGameProps> = ({
       setFeedbackStatus('wrong');
       setIsSliding(false);
 
-      setTimeout(() => {
+      roundTimer.current = setTimeout(() => {
         setGameOver(true);
       }, 700);
     }

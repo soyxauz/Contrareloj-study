@@ -46,7 +46,7 @@ if (typeof window !== 'undefined') {
   if ('scrollRestoration' in history) {
     try {
       history.scrollRestoration = 'manual';
-    } catch (_) {}
+    } catch {}
   }
   initUltraLightSmoothScroll();
 }

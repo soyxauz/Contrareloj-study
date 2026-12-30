@@ -32,6 +32,14 @@ interface ChatMessage {
   text: string;
 }
 
+const welcomeMessages: ChatMessage[] = [
+  {
+    id: 'msg-init',
+    sender: 'ai',
+    text: '¡Hola! He elegido un término secreto del tablero. Hazme preguntas de sí o no para descartar opciones y adivinar cuál es.',
+  },
+];
+
 const MAX_QUESTIONS = 8;
 
 const getCardTerm = (c: Flashcard): string => cleanConceptTerm(c.term || (c as any).frontText || '');
@@ -45,10 +53,19 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
   onGameComplete,
 }) => {
   const { theme } = useTheme();
-  const [targetCard, setTargetCard] = useState<Flashcard | null>(null);
+  // Pool of candidate cards (minimum 9, up to 15 cards for the 3-col grid)
+  const candidateCards = useMemo(() => {
+    return flashcards
+      .filter(f => getCardTerm(f).trim().length > 0)
+      .slice(0, 15);
+  }, [flashcards]);
+
+  const [targetCard, setTargetCard] = useState<Flashcard | null>(
+    () => candidateCards[Math.floor(Math.random() * candidateCards.length)] ?? null
+  );
   const [showDefinitions, setShowDefinitions] = useState(false);
   const [eliminatedIds, setEliminatedIds] = useState<Set<string>>(new Set());
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>(welcomeMessages);
   const [inputQuestion, setInputQuestion] = useState('');
   const [questionsUsed, setQuestionsUsed] = useState(0);
   const [isAiThinking, setIsAiThinking] = useState(false);
@@ -70,13 +87,6 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
     };
   }, []);
 
-  // Pool of candidate cards (minimum 9, up to 15 cards for the 3-col grid)
-  const candidateCards = useMemo(() => {
-    return flashcards
-      .filter(f => getCardTerm(f).trim().length > 0)
-      .slice(0, 15);
-  }, [flashcards]);
-
   // Start new round
   const startNewGame = useCallback(() => {
     roundGenRef.current += 1;
@@ -84,13 +94,7 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
     const target = candidateCards[Math.floor(Math.random() * candidateCards.length)];
     setTargetCard(target);
     setEliminatedIds(new Set());
-    setChatMessages([
-      {
-        id: 'msg-init',
-        sender: 'ai',
-        text: '¡Hola! He elegido un término secreto del tablero. Hazme preguntas de sí o no para descartar opciones y adivinar cuál es.',
-      },
-    ]);
+    setChatMessages(welcomeMessages);
     setInputQuestion('');
     setQuestionsUsed(0);
     setIsAiThinking(false);
@@ -100,10 +104,6 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
     setSurrendered(false);
     setScore(0);
   }, [candidateCards]);
-
-  useEffect(() => {
-    startNewGame();
-  }, [startNewGame]);
 
   // Auto scroll chat
   useEffect(() => {

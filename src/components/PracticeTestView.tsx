@@ -24,6 +24,10 @@ import { triggerThemeAwareConfetti as confetti } from '../utils/kittyConfetti';
 import { useTheme } from '../services/themeService';
 import { filterCompliantQuestions } from '../utils/questionValidator';
 
+function secondsUntil(deadline: number) {
+  return Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+}
+
 interface PracticeTestViewProps {
   kit: StudyKit;
 }
@@ -54,7 +58,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
   const [manualOverrides, setManualOverrides] = useState<Record<number, boolean>>({});
   const [submittedAnswers, setSubmittedAnswers] = useState<Record<number, number | string> | null>(null);
   const userAnswersRef = useRef(userAnswers);
-  userAnswersRef.current = userAnswers;
+  const deadlineRef = useRef(0);
   const examAbortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
   const isFinishingRef = useRef(false);
@@ -68,33 +72,10 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
     };
   }, [kit.id]);
 
-  const handleFinishTestRef = useRef<() => void | Promise<void>>(() => {});
-  useEffect(() => {
-    handleFinishTestRef.current = handleFinishTest;
-  });
-
-  // Temporizador de cuenta regresiva (pausa automáticamente si el usuario alcanza un bloque en vuelo o está calificando)
-  useEffect(() => {
-    if (testState !== 'taking' || isEvaluatingAnswers) return;
-    const timer = setInterval(() => {
-      setSecondsRemaining(prev => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          setTimeout(() => {
-            if (isMountedRef.current) {
-              handleFinishTestRef.current();
-            }
-          }, 0);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [testState, isEvaluatingAnswers]);
-
   function beginExam(questions: Question[]) {
     if (!questions.length) return;
+    isFinishingRef.current = false;
+    deadlineRef.current = Date.now() + timeLimitMinutes * 60000;
     setActiveTestQuestions(questions);
     setPendingExam(null);
     setUserAnswers({});
@@ -177,8 +158,8 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
     }
   };
 
-  const handleFinishTest = async () => {
-    if (isFinishingRef.current || testState === 'results') return;
+  async function handleFinishTest() {
+    if (isFinishingRef.current || testState !== 'taking') return;
     isFinishingRef.current = true;
     examAbortRef.current?.abort();
     const submitted = { ...userAnswersRef.current };
@@ -216,7 +197,6 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
     } catch (err) {
       console.warn('[handleFinishTest] Error evaluando respuestas abiertas:', err);
     } finally {
-      isFinishingRef.current = false;
       if (isMountedRef.current) {
         setIsEvaluatingAnswers(false);
         setTestState('results');
@@ -227,10 +207,41 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
         });
       }
     }
+  }
+
+  const handleFinishTestRef = useRef<() => void | Promise<void>>(() => {});
+  useEffect(() => {
+    handleFinishTestRef.current = handleFinishTest;
+  });
+
+  // Una pestaña en segundo plano puede pasar minutos sin ejecutar el intervalo.
+  useEffect(() => {
+    if (testState !== 'taking' || isEvaluatingAnswers) return;
+    const tick = () => {
+      const remaining = secondsUntil(deadlineRef.current);
+      setSecondsRemaining(remaining);
+      if (!remaining && isMountedRef.current) void handleFinishTestRef.current();
+    };
+    const timer = setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [testState, isEvaluatingAnswers]);
+
+  const recordAnswer = (value: string | number) => {
+    if (isFinishingRef.current) return;
+    if (!secondsUntil(deadlineRef.current)) {
+      void handleFinishTestRef.current();
+      return;
+    }
+    const updated = { ...userAnswersRef.current, [currentIdx]: value };
+    userAnswersRef.current = updated;
+    setUserAnswers(updated);
   };
 
   const isQuestionCorrect = (q: Question, idx: number): boolean => {
-    if (manualOverrides[idx] === true) return true;
     if (q.type === 'short-answer') {
       const ev = shortAnswerEvals[idx];
       return Boolean(ev && ev.isCorrect);
@@ -555,7 +566,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                     value={String(userAnswers[currentIdx] || '')}
                     onChange={e => {
                       const value = e.currentTarget.value;
-                      if (!isFinishingRef.current) setUserAnswers(prev => ({ ...prev, [currentIdx]: value }));
+                      recordAnswer(value);
                     }}
                     placeholder="Escribe tu respuesta de forma precisa (2 a 4 oraciones o fórmula en LaTeX). La IA evaluará la similitud conceptual y equivalencia matemática..."
                     className={`w-full border rounded-xl p-3.5 text-sm focus:outline-none transition-colors resize-y ${
@@ -622,7 +633,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                     <button
                       key={optIdx}
                       onClick={() => {
-                        if (!isFinishingRef.current) setUserAnswers(prev => ({ ...prev, [currentIdx]: optIdx }));
+                        recordAnswer(optIdx);
                       }}
                       className={`active-press w-full text-left p-4 rounded-2xl border transition-all flex items-center gap-4 cursor-pointer ${btnClasses}`}
                     >
@@ -731,7 +742,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
             <h2 className="text-3xl font-extrabold text-white mb-1">¡Examen Académico Completado!</h2>
             <p className="text-sm text-slate-400 mb-6">
               Has respondido correctamente <span className="text-emerald-400 font-bold">{correctCount}</span> de{' '}
-              <span className="text-white font-bold">{activeTestQuestions.length}</span> preguntas.
+              <span className="text-white font-bold">{activeTestQuestions.length}</span> {activeTestQuestions.length === 1 ? 'pregunta' : 'preguntas'}.
             </p>
 
             <div className="inline-flex items-center gap-3 px-6 py-3 rounded-2xl bg-thea-surfaceLight border border-thea-border text-2xl font-black text-amber-300">
@@ -791,7 +802,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                       {isOverridden && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 flex items-center gap-1">
                           <CheckCheck className="w-3 h-3" />
-                          ¡Tenía razón! (Aprobada por el estudiante)
+                          Autoevaluación registrada · Se conserva la nota original
                         </span>
                       )}
                     </div>
@@ -900,8 +911,8 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                         </div>
                       )}
 
-                      {/* Botón "¡Tenía razón!" estilo Thea para reclasificación manual */}
-                      {!correct && (
+                      {/* La autoevaluación se conserva separada de la nota del examen */}
+                      {!correct && !isOverridden && typeof userChoice === 'string' && !!userChoice.trim() && (
                         <div className="pt-1">
                           <button
                             type="button"
@@ -909,7 +920,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                             className="px-3.5 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
                           >
                             <CheckCheck className="w-3.5 h-3.5" />
-                            <span>¡Tenía razón! (Marcar como correcta)</span>
+                            <span>¡Tenía razón! (Registrar autoevaluación)</span>
                           </button>
                         </div>
                       )}

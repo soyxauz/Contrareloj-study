@@ -67,6 +67,7 @@ const SUGGESTED_TOPICS = [
 ];
 
 import { getStoredCustomMaterias } from '../services/materiaService';
+import { useLibrarySnapshot } from './useLibrarySnapshot';
 import { saveAssetsToIndexedDB } from '../services/storageService';
 
 const MAX_UPLOADED_FILES = 15;
@@ -82,6 +83,8 @@ const TABS: { id: InputTab; label: string; icon: React.ReactNode; description: s
   { id: 'link', label: 'Enlace Web', icon: <Globe className="w-5 h-5" />, description: 'Lector web inteligente sin anuncios ni restricciones CORS' },
   { id: 'youtube', label: 'YouTube', icon: <YoutubeIcon className="w-5 h-5 text-red-500" />, description: 'Extrae contenido de un video de YouTube' },
 ];
+
+const materiaEvents = ['thea_materias_updated'];
 
 export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
   onKitCreated,
@@ -109,22 +112,11 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
   const [isTitleManuallyEdited, setIsTitleManuallyEdited] = useState(false);
   const [description, setDescription] = useState('');
 
-  const [materiaVersion, setMateriaVersion] = useState(0);
-
-  React.useEffect(() => {
-    const handleMateriasUpdated = () => {
-      setMateriaVersion(v => v + 1);
-    };
-    window.addEventListener('thea_materias_updated', handleMateriasUpdated);
-    return () => {
-      window.removeEventListener('thea_materias_updated', handleMateriasUpdated);
-    };
-  }, []);
-
-  const focusAreas = React.useMemo(() => {
+  const readFocusAreas = React.useCallback(() => {
     const custom = getStoredCustomMaterias(userId).map(m => m.name);
     return Array.from(new Set([...DEFAULT_FOCUS_AREAS, ...custom]));
-  }, [userId, materiaVersion]);
+  }, [userId]);
+  const [focusAreas] = useLibrarySnapshot(readFocusAreas, materiaEvents);
 
   const [isAIActive, setIsAIActive] = useState<boolean>(isAIWorking);
   const [settings, setSettings] = useState(getAISettings);

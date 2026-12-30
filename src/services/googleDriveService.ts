@@ -509,6 +509,10 @@ function computeProgressDigest(
         (s as any).shuffleSeed || 1,
         s.isReinforcementMode ? 1 : 0,
         s.questionsAnsweredTotal || 0,
+        // Una autoevaluación y una fusión pueden mantener la longitud y el ID más reciente.
+        JSON.stringify(s.studyTotals ?? null),
+        (s.history || []).map(h=>[h.id,h.actionType,h.isCorrect,h.selfAssessed,h.score,h.status].join('/')).join(','),
+
         s.totalErrorsReinforced || 0,
         errIds,
         ansIds,
@@ -535,6 +539,7 @@ function computeProgressDigest(
       return [
         kitId,
         fc.currentIdx || 0,
+        fc.updatedAt || 0,
         fc.resetAt || 0,
         fc.cards?.length || 0,
         fc.archivedCards?.length || 0,
@@ -2225,9 +2230,9 @@ export const googleDriveService = {
   /**
    * Lee y parsea el contenido de un archivo JSON desde Google Drive.
    */
-  async readJsonFromDrive<T = any>(token: string, fileId: string): Promise<T> {
+  async readJsonFromDrive<T = any>(token: string, fileId: string, signal?: AbortSignal): Promise<T> {
     const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
-    const download = () => fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    const download = () => fetch(url, { signal, headers: { Authorization: `Bearer ${token}` } });
     let res = await download();
     if (res.status === 429 || res.status >= 500) {
       await new Promise(resolve => setTimeout(resolve, 500));
@@ -2344,11 +2349,11 @@ export const googleDriveService = {
   /**
    * Descarga un archivo binario desde Google Drive con el token OAuth activo.
    */
-  async downloadBinaryFromDrive(token: string, fileId: string): Promise<Uint8Array> {
+  async downloadBinaryFromDrive(token: string, fileId: string, signal?: AbortSignal): Promise<Uint8Array> {
     const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(15000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
     });
     if (!res.ok) {
       if (res.status === 401) {
@@ -4427,17 +4432,71 @@ export const googleDriveService = {
     rawKit: unknown,
     unpackedAssets: DocumentAsset[],
     currentUserId: string | null,
-    onProgress?: (statusText: string) => void
+    onProgress?: (statusText: string) => void,
+    signal?: AbortSignal
   ): Promise<StudyKit> {
+    signal?.throwIfAborted();
     const importedKit = reconstructBaseKitForRecipient(rawKit, unpackedAssets, { forceBaseOnly: true });
     const now = importedKit.updatedAt || Date.now();
-    try {
-      unrecordDeletedKitId(importedKit.id);
-    } catch {}
-
     const normalizedUserId = (!currentUserId || currentUserId === 'guest') ? null : currentUserId;
 
-    // 1. Resetear progreso de flashcards y SmartStudy a 0% limpio
+    // 1. Persistir TODAS las imágenes en IndexedDB con await antes de retornar (elimina condición de carrera)
+    if (Array.isArray(importedKit.assets) && importedKit.assets.length > 0) {
+      const assetsWithData = importedKit.assets.filter((a) => Boolean(a.dataUrl));
+      if (assetsWithData.length > 0) {
+        onProgress?.(`Guardando ${assetsWithData.length} imágenes en tu biblioteca local...`);
+        await saveAssetsToIndexedDB(assetsWithData);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('thea_assets_synced'));
+        }
+      }
+    }
+
+    signal?.throwIfAborted();
+    // 2. Generación inicial no fatal de Smart Study (si hay IA operativa y no está en pausa de cuota)
+    const hasUsableSource =
+      (importedKit.sourceText && importedKit.sourceText.trim().length >= 80) ||
+      (Array.isArray(importedKit.chunks) && importedKit.chunks.some((c) => c.text && c.text.trim().length >= 40));
+
+    if (hasUsableSource) {
+      try {
+        const aiMod = await import('./aiService');
+        signal?.throwIfAborted();
+        const quota = aiMod.getGroqQuotaGateStatus(true);
+        if (aiMod.isAIWorking() && !quota.allInCooldown) {
+          onProgress?.('Preparando tus primeras preguntas personalizadas...');
+          const batchRes = await Promise.race([
+            aiMod.generateInitialFastKitBatch(
+              importedKit.sourceText || '',
+              importedKit.chunks,
+              undefined,
+              { title: importedKit.title, category: importedKit.category },
+              undefined,
+              signal
+            ),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 22000)),
+          ]);
+          if (batchRes && Array.isArray(batchRes.questions) && batchRes.questions.length > 0) {
+            importedKit.questions = batchRes.questions;
+          }
+        }
+      } catch (aiErr) {
+        signal?.throwIfAborted();
+        console.warn('[GoogleDriveService] Aviso generando lote inicial de Smart Study (continuando con kit base):', aiErr);
+      }
+    }
+
+    signal?.throwIfAborted();
+    // 3. Guardar localmente sin dataUrl pesados (las imágenes ya residen en IndexedDB) y liberar buffers en RAM
+    const strippedForStorage = stripAssetDataUrlsFromKit(importedKit, true);
+    unpackedAssets.length = 0;
+    purgeAssetMemoryCache();
+    const existingKits = authService.getUserKits(normalizedUserId);
+    unrecordDeletedKitId(importedKit.id);
+    const nextKits = [strippedForStorage, ...existingKits.filter((k) => k.id !== importedKit.id)];
+    await authService.saveUserKitsAsync(normalizedUserId, nextKits);
+
+    // Resetear progreso de flashcards y SmartStudy a 0% limpio
     try {
       flashcardProgressService.saveFlashcardProgress(normalizedUserId, importedKit.id, {
         version: 1,
@@ -4452,55 +4511,6 @@ export const googleDriveService = {
       console.warn('[GoogleDriveService] Error reseteando progreso del kit importado:', progErr);
     }
 
-    // 2. Persistir TODAS las imágenes en IndexedDB con await antes de retornar (elimina condición de carrera)
-    if (Array.isArray(importedKit.assets) && importedKit.assets.length > 0) {
-      const assetsWithData = importedKit.assets.filter((a) => Boolean(a.dataUrl));
-      if (assetsWithData.length > 0) {
-        onProgress?.(`Guardando ${assetsWithData.length} imágenes en tu biblioteca local...`);
-        await saveAssetsToIndexedDB(assetsWithData);
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('thea_assets_synced'));
-        }
-      }
-    }
-
-    // 3. Generación inicial no fatal de Smart Study (si hay IA operativa y no está en pausa de cuota)
-    const hasUsableSource =
-      (importedKit.sourceText && importedKit.sourceText.trim().length >= 80) ||
-      (Array.isArray(importedKit.chunks) && importedKit.chunks.some((c) => c.text && c.text.trim().length >= 40));
-
-    if (hasUsableSource) {
-      try {
-        const aiMod = await import('./aiService');
-        const quota = aiMod.getGroqQuotaGateStatus(true);
-        if (aiMod.isAIWorking() && !quota.allInCooldown) {
-          onProgress?.('Preparando tus primeras preguntas personalizadas...');
-          const batchRes = await Promise.race([
-            aiMod.generateInitialFastKitBatch(
-              importedKit.sourceText || '',
-              importedKit.chunks,
-              undefined,
-              { title: importedKit.title, category: importedKit.category }
-            ),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 22000)),
-          ]);
-          if (batchRes && Array.isArray(batchRes.questions) && batchRes.questions.length > 0) {
-            importedKit.questions = batchRes.questions;
-          }
-        }
-      } catch (aiErr) {
-        console.warn('[GoogleDriveService] Aviso generando lote inicial de Smart Study (continuando con kit base):', aiErr);
-      }
-    }
-
-    // 4. Guardar localmente sin dataUrl pesados (las imágenes ya residen en IndexedDB) y liberar buffers en RAM
-    const strippedForStorage = stripAssetDataUrlsFromKit(importedKit, true);
-    unpackedAssets.length = 0;
-    purgeAssetMemoryCache();
-    const existingKits = authService.getUserKits(normalizedUserId);
-    const nextKits = [strippedForStorage, ...existingKits.filter((k) => k.id !== importedKit.id)];
-    await authService.saveUserKitsAsync(normalizedUserId, nextKits);
-
     return strippedForStorage;
   },
 
@@ -4510,11 +4520,13 @@ export const googleDriveService = {
   async importKitFromCrkitFile(
     file: File | Blob,
     currentUserId: string | null,
-    onProgress?: (statusText: string) => void
+    onProgress?: (statusText: string) => void,
+    signal?: AbortSignal
   ): Promise<StudyKit> {
+    signal?.throwIfAborted();
     onProgress?.('Leyendo paquete offline .crkit...');
     const { manifest, unpackedAssets } = await parseOfflineCrkitFile(file);
-    return this.finalizeImportedBaseKit(manifest.kit, unpackedAssets, currentUserId, onProgress);
+    return this.finalizeImportedBaseKit(manifest.kit, unpackedAssets, currentUserId, onProgress, signal);
   },
 
   /**
@@ -4525,8 +4537,10 @@ export const googleDriveService = {
     fileId: string,
     currentUserId: string | null,
     compressedPayload?: string | null,
-    onProgress?: (statusText: string) => void
+    onProgress?: (statusText: string) => void,
+    signal?: AbortSignal
   ): Promise<StudyKit> {
+    signal?.throwIfAborted();
     let rawManifest: Partial<SharedKitManifestV3> | null = null;
     let rawKit: StudyKit | null = null;
 
@@ -4569,6 +4583,7 @@ export const googleDriveService = {
           }
         }
       } catch (decompErr) {
+        signal?.throwIfAborted();
         console.warn('[GoogleDriveService] Intento de descompresión URL falló, continuando con descarga remota:', decompErr);
       }
     }
@@ -4577,12 +4592,9 @@ export const googleDriveService = {
     if (!rawKit && fileId) {
       try {
         onProgress?.('Descargando base del kit compartido...');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10000);
         const proxyRes = await fetch(`/api/drive/shared?fileId=${encodeURIComponent(fileId)}`, {
-          signal: controller.signal,
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
         });
-        clearTimeout(timeoutId);
         if (proxyRes.ok) {
           const proxyJson = await proxyRes.json();
           if (proxyJson?.success && proxyJson?.data) {
@@ -4596,10 +4608,12 @@ export const googleDriveService = {
           }
         }
       } catch (proxyErr) {
+        signal?.throwIfAborted();
         console.warn('[GoogleDriveService] Proxy /api/drive/shared falló, probando con token Drive:', proxyErr);
       }
     }
 
+    signal?.throwIfAborted();
     // Capa 3: Fallback con el token del usuario actual (sin popups en segundo plano)
     let cachedToken: string | null = null;
     if (!rawKit && fileId) {
@@ -4613,7 +4627,7 @@ export const googleDriveService = {
       if (cachedToken) {
         try {
           onProgress?.('Descargando manifiesto desde tu sesión de Google Drive...');
-          const rawData = await this.readJsonFromDrive<any>(cachedToken, fileId);
+          const rawData = await this.readJsonFromDrive<any>(cachedToken, fileId, signal);
           if (rawData?.kit) {
             rawManifest = rawData;
             rawKit = rawData.kit;
@@ -4621,6 +4635,7 @@ export const googleDriveService = {
             rawKit = rawData;
           }
         } catch (readErr: any) {
+          signal?.throwIfAborted();
           console.warn('[GoogleDriveService] Descarga directa de Drive falló:', readErr);
         }
       }
@@ -4645,11 +4660,12 @@ export const googleDriveService = {
 
       const downloadWorker = async () => {
         while (nextIdx < partIds.length) {
+          signal?.throwIfAborted();
           const i = nextIdx++;
           const partId = partIds[i];
           try {
             const proxyRes = await fetch(`/api/drive/shared?fileId=${encodeURIComponent(partId)}&binary=1`, {
-              signal: AbortSignal.timeout(15000),
+              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
             });
             if (proxyRes.ok) {
               const arr = new Uint8Array(await proxyRes.arrayBuffer());
@@ -4658,6 +4674,7 @@ export const googleDriveService = {
               }
             }
           } catch (binErr) {
+            signal?.throwIfAborted();
             console.warn(`[GoogleDriveService] Proxy binario falló para parte ${i + 1}:`, binErr);
           }
 
@@ -4667,9 +4684,10 @@ export const googleDriveService = {
                 cachedToken = this.getValidAccessToken() || (this.isLinked() ? await this.attemptSilentTokenRefresh().catch(() => null) : null);
               }
               if (cachedToken) {
-                partBuffers[i] = await this.downloadBinaryFromDrive(cachedToken, partId);
+                partBuffers[i] = await this.downloadBinaryFromDrive(cachedToken, partId, signal);
               }
             } catch (drvErr) {
+              signal?.throwIfAborted();
               console.warn(`[GoogleDriveService] Fallback Drive binario falló para parte ${i + 1}:`, drvErr);
             }
           }
@@ -4690,7 +4708,7 @@ export const googleDriveService = {
       }
     }
 
-    return this.finalizeImportedBaseKit(rawKit, unpackedAssets, currentUserId, onProgress);
+    return this.finalizeImportedBaseKit(rawKit, unpackedAssets, currentUserId, onProgress, signal);
   },
 
   /**

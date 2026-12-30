@@ -24,13 +24,43 @@ interface MatchCardItem {
 const getCardTerm = (c: Flashcard): string => cleanConceptTerm(c.term || (c as any).frontText || '');
 const getCardDef = (c: Flashcard): string => cleanConceptDefinition(c.definition || (c as any).backText || '');
 
+function createBoard(validCards: Flashcard[]) {
+  const list: MatchCardItem[] = [];
+  validCards.forEach(c => {
+    list.push({
+      id: `term-${c.id}`,
+      cardId: c.id,
+      type: 'term',
+      text: getCardTerm(c),
+      isMatched: false,
+    });
+    list.push({
+      id: `def-${c.id}`,
+      cardId: c.id,
+      type: 'definition',
+      text: maskTermInDefinition(getCardTerm(c), getCardDef(c)),
+      isMatched: false,
+    });
+  });
+
+  const shuffled = list.sort(() => Math.random() - 0.5);
+  return shuffled;
+}
+
 export const MatchingGame: React.FC<MatchingGameProps> = ({
   flashcards,
   onBack,
   onGameComplete,
 }) => {
   const { theme } = useTheme();
-  const [items, setItems] = useState<MatchCardItem[]>([]);
+  // Pool of valid flashcards (pick 6 pairs for 12 cards, optimal for focus)
+  const validCards = useMemo(() => {
+    return flashcards
+      .filter(f => getCardTerm(f).trim().length > 0 && getCardDef(f).trim().length > 0)
+      .slice(0, 6);
+  }, [flashcards]);
+
+  const [items, setItems] = useState(() => createBoard(validCards));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [evaluatingPair, setEvaluatingPair] = useState<{ id1: string; id2: string; isCorrect: boolean } | null>(null);
   const [mistakes, setMistakes] = useState(0);
@@ -43,13 +73,6 @@ export const MatchingGame: React.FC<MatchingGameProps> = ({
     };
   }, []);
 
-  // Pool of valid flashcards (pick 6 pairs for 12 cards, optimal for focus)
-  const validCards = useMemo(() => {
-    return flashcards
-      .filter(f => getCardTerm(f).trim().length > 0 && getCardDef(f).trim().length > 0)
-      .slice(0, 6);
-  }, [flashcards]);
-
   // Start new matching round
   const startNewGame = useCallback(() => {
     if (evalTimerRef.current) {
@@ -58,35 +81,12 @@ export const MatchingGame: React.FC<MatchingGameProps> = ({
     }
     if (validCards.length === 0) return;
 
-    const list: MatchCardItem[] = [];
-    validCards.forEach(c => {
-      list.push({
-        id: `term-${c.id}`,
-        cardId: c.id,
-        type: 'term',
-        text: getCardTerm(c),
-        isMatched: false,
-      });
-      list.push({
-        id: `def-${c.id}`,
-        cardId: c.id,
-        type: 'definition',
-        text: maskTermInDefinition(getCardTerm(c), getCardDef(c)),
-        isMatched: false,
-      });
-    });
-
-    const shuffled = list.sort(() => Math.random() - 0.5);
-    setItems(shuffled);
+    setItems(createBoard(validCards));
     setSelectedId(null);
     setEvaluatingPair(null);
     setMistakes(0);
     setGameWon(false);
   }, [validCards]);
-
-  useEffect(() => {
-    startNewGame();
-  }, [startNewGame]);
 
   // Puntuación en tiempo real: se maneja por equivocaciones, NUNCA por tiempo
   // Inicia en 1000 pts y se descuenta penalización únicamente al equivocarse
@@ -279,18 +279,7 @@ export const MatchingGame: React.FC<MatchingGameProps> = ({
             }
           }
 
-          if (validCards.length === 0) {
-    return (
-      <div className="w-full max-w-md mx-auto px-4 py-12 text-center space-y-4">
-        <p className="text-sm text-slate-400">Necesitas al menos una flashcard con término y definición para jugar Coincidencias.</p>
-        <button type="button" onClick={onBack} className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold cursor-pointer">
-          Volver
-        </button>
-      </div>
-    );
-  }
-
-  return (
+          return (
             <button
               key={item.id}
               type="button"

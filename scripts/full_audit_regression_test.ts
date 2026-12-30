@@ -1043,8 +1043,10 @@ run('buildCleanBaseKitPayload strips derived state, embeddings, dataUrls, and re
   assert.equal((clean as any).studyGuideDepth, undefined);
   assert.equal((clean as any).archivedFlashcards, undefined);
   assert.equal(clean.sourceText, undefined);
-  assert.equal((clean.chunks?.[0] as any).embedding, undefined);
-  assert.equal((clean.sourceMaterials?.[0] as any).rawText, undefined);
+  assert.ok(clean.chunks?.[0]);
+  assert.equal((clean.chunks[0] as any).embedding, undefined);
+  assert.ok(clean.sourceMaterials?.[0]);
+  assert.equal((clean.sourceMaterials[0] as any).rawText, undefined);
   assert.equal(clean.assets?.[0].dataUrl, undefined);
   assert.equal(clean.flashcards[0].mastery, 'to-learn');
   assert.equal(clean.flashcards[0].sourceAsset?.dataUrl, undefined);

@@ -31,7 +31,11 @@ export interface ImageZoomModalProps {
   onDelete?: () => void;
 }
 
-export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
+export const ImageZoomModal: React.FC<ImageZoomModalProps> = props => props.isOpen
+  ? <ZoomedImage key={props.imageUrl} {...props} />
+  : null;
+
+const ZoomedImage: React.FC<ImageZoomModalProps> = ({
   isOpen,
   onClose,
   imageUrl,
@@ -48,7 +52,6 @@ export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
 }) => {
   const { theme } = useTheme();
   const [zoomLevel, setZoomLevel] = useState<number>(1);
-  const [, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [sanitizedUrl, setSanitizedUrl] = useState<string>(imageUrl);
 
@@ -71,7 +74,6 @@ export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
   useEffect(() => {
     let isCurrent = true;
     if (imageUrl) {
-      setSanitizedUrl(imageUrl);
       cleanImageBlackBackground(imageUrl).then((cleaned) => {
         if (isCurrent && cleaned) {
           setSanitizedUrl(cleaned);
@@ -102,29 +104,13 @@ export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
     }
     debounceSyncTimer.current = window.setTimeout(() => {
       setZoomLevel(newZoom);
-      setPan({ x: newX, y: newY });
     }, 100);
   }, []);
 
-  // Restablecer zoom al abrir o al cambiar de imagen
-  useEffect(() => {
-    if (isOpen) {
-      panRef.current = { x: 0, y: 0 };
-      zoomRef.current = 1;
-      setZoomLevel(1);
-      setPan({ x: 0, y: 0 });
-      setIsDragging(false);
-      isDraggingRef.current = false;
-      isInteractingRef.current = false;
-      if (imgRef.current) {
-        imgRef.current.style.transition = 'none';
-        imgRef.current.style.transform = 'translate3d(0px, 0px, 0) scale(1)';
-      }
-      if (zoomBadgeRef.current) {
-        zoomBadgeRef.current.textContent = '100%';
-      }
-    }
-  }, [isOpen, imageUrl]);
+  useEffect(() => () => {
+    if (rafId.current !== null) cancelAnimationFrame(rafId.current);
+    if (debounceSyncTimer.current !== null) window.clearTimeout(debounceSyncTimer.current);
+  }, []);
 
   // Controles de zoom
   const handleZoomIn = useCallback(() => {
@@ -253,17 +239,11 @@ export const ImageZoomModal: React.FC<ImageZoomModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose, handleZoomIn, handleZoomOut, handleResetZoom, hasPrev, onPrev, hasNext, onNext]);
 
-  // Bloquear scroll de la página mientras el modal está activo
   useEffect(() => {
-    if (isOpen) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = '';
-    }
-    return () => {
-      document.body.style.overflow = '';
-    };
-  }, [isOpen]);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = previousOverflow; };
+  }, []);
 
   if (!isOpen || typeof document === 'undefined') return null;
 

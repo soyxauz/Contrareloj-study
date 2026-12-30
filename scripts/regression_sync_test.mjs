@@ -74,7 +74,7 @@ function setupDatabase() {
   };
   globalThis.IDBKeyRange = { bound: (start, end) => ({ start, end }) };
   globalThis.indexedDB = { open: () => request(db) };
-  globalThis.window = { indexedDB: globalThis.indexedDB };
+  globalThis.window = Object.assign(new EventTarget(), { indexedDB: globalThis.indexedDB });
   return { records, puts, failures };
 }
 
@@ -108,6 +108,7 @@ try {
   assert.equal(merge(edited, slim).previousStudyGuide, edited.previousStudyGuide);
   console.log('PASS D03: ediciones, borrado de la última tarjeta, resumen y guía anterior.');
 
+  const { records, puts, failures } = setupDatabase();
   const uploads = [];
   const remoteFile = { id: 'remote', name: 'thea_kits_u.json', version: '1' };
   const localKit = makeKit('local');
@@ -195,7 +196,29 @@ try {
   console.log('PASS D04: tres cambios, una subida simultánea y último dominio confirmado.');
 
   await delay(200);
-  const { records, puts, failures } = setupDatabase();
+  const annotations = [];
+  drive.uploadOrUpdateJson = async (_, folder, name, state) => {
+    annotations.push(!!state.sessions['kit-a'].history[0].selfAssessed);
+    return name;
+  };
+  for (const selfAssessed of [false, true, true]) {
+    auth.saveSmartStudySession('u', 'kit-a', {
+      level: 1, levelCorrectCount: 0, questionsAnsweredTotal: 1,
+      history: [{id:'e1',questionId:'q',isCorrect:false,userAnswer:'otro',actionType:'answer',selfAssessed}],
+    });
+    await drive.pushProgressToDrive('u');
+  }
+  assert.deepEqual(annotations, [false, true]);
+  console.log('PASS D04: sincronizar una autoevaluación una sola vez aunque no cambie el ID del intento.');
+  auth.saveFlashcardProgress('u', 'kit-pending', {
+    kitId: 'kit-pending', currentIdx: 0, updatedAt: 5, masteryMap: { c1: 'known' },
+  });
+  auth.removeFlashcardProgress('u', 'kit-pending');
+  await delay(220);
+  assert.equal(records.has('thea_fc_mem_u_kit-pending'), false);
+  assert.equal(auth.getFlashcardProgress('u', 'kit-pending'), null);
+  assert.equal(auth.getAllFlashcardProgress('u')['kit-pending'], undefined);
+  console.log('PASS D03: borrar una tarjeta pendiente no vuelve a crear su progreso.');
   const library = [makeKit('a'), makeKit('b')];
   for (const id of ['a', 'b']) {
     records.clear();
@@ -213,6 +236,8 @@ try {
   }
   console.log('PASS D02: migración interrumpida en primer y último registro, reintento sin pérdidas.');
 
+  // El almacén anterior se vació para simular la migración. Invalidar también sus firmas.
+  storage.clearInMemoryStorageCaches();
   writes.length = 0;
   puts.length = 0;
   await auth.saveUserKitsAsync('u', [localKit]);

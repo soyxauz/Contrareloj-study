@@ -22,7 +22,8 @@ import {
   X,
 } from 'lucide-react';
 import { coveredBankIds, readStudyTotals, summarizeHistory } from '../engine/studyProgress';
-import { getBookRealStats, getGlobalRealStats, type BookStats } from '../services/statsService';
+import { getBookRealStats, type BookStats } from '../services/statsService';
+import { useLibraryProgress } from './useLibrarySnapshot';
 import { FlameIcon } from './ui/FlameIcon';
 import { authService } from '../services/authService';
 import { FormattedText } from './FormattedText';
@@ -69,11 +70,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   // Filtro de historial
   const [historyFilter, setHistoryFilter] = useState<'all' | 'correct' | 'incorrect' | 'skipped'>('all');
 
-  // Preguntas desbloqueadas voluntariamente en el banco de preguntas
-  const [revealedIds, setRevealedIds] = useState<string[]>(() => {
-    return authService.getRevealedQuestionIds(userId, effectiveCurrentKit?.id || (kits[0]?.id ?? ''));
-  });
-
   // Pregunta pendiente de confirmación en el seguro
   const [questionToUnlock, setQuestionToUnlock] = useState<Question | null>(null);
 
@@ -105,41 +101,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return found || effectiveCurrentKit || kits[0];
   }, [kits, selectedKitId, effectiveCurrentKit]);
 
-  const [statsVersion, setStatsVersion] = useState(0);
-  useEffect(() => {
-    const bump = () => setStatsVersion(v => v + 1);
-    window.addEventListener('thea_session_saved', bump);
-    window.addEventListener('thea_flashcard_saved', bump);
-    window.addEventListener('thea_progress_synced', bump);
-    return () => {
-      window.removeEventListener('thea_session_saved', bump);
-      window.removeEventListener('thea_flashcard_saved', bump);
-      window.removeEventListener('thea_progress_synced', bump);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (effectiveCurrentKit?.id && effectiveCurrentKit.id !== selectedKitId && !kits.some(k => k.id === selectedKitId)) {
-      setSelectedKitId(effectiveCurrentKit.id);
-    }
-  }, [effectiveCurrentKit?.id, kits, selectedKitId]);
-
-  // Calcular estadísticas reales del libro activo
-  const bookStats: BookStats | null = useMemo(() => {
-    if (!activeKit) return null;
-    return getBookRealStats(activeKit, userId);
-  }, [activeKit, userId, statsVersion]);
-
-  // Calcular estadísticas globales de todos los libros
-  const globalStats = useMemo(() => {
-    return getGlobalRealStats(kits, userId);
-  }, [kits, userId, statsVersion]);
-
-  // Sesión en tiempo real del libro activo
-  const session = useMemo(() => {
-    if (!activeKit) return null;
-    return authService.getSmartStudySession(userId, activeKit.id);
-  }, [activeKit, userId, statsVersion]);
+  const [{ globalStats, session, revealedIds }, refreshProgress] = useLibraryProgress(kits, userId, activeKit?.id);
+  const bookStats: BookStats | null = activeKit
+    ? globalStats.booksSummary.find(book => book.kitId === activeKit.id) ?? getBookRealStats(activeKit, userId)
+    : null;
 
   const historyStats = summarizeHistory(session?.history ?? []);
   const coveredIds = useMemo(() => coveredBankIds(
@@ -172,13 +137,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     if (historyFilter === 'incorrect') return items.filter(i => i.actionType !== 'skip' && !i.isCorrect);
     return items;
   }, [session, historyFilter]);
-
-  // Sincronizar preguntas reveladas al cambiar de libro
-  useEffect(() => {
-    if (activeKit) {
-      setRevealedIds(authService.getRevealedQuestionIds(userId, activeKit.id));
-    }
-  }, [activeKit, userId]);
 
   // Conteos calculados del Banco de Preguntas
   const questionBankCounts = useMemo(() => {
@@ -299,7 +257,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </span>
               <div className="w-full max-w-full min-w-0 flex items-center gap-2.5 overflow-x-auto pb-2 scrollbar-none touch-pan-x">
                 {kits.map(k => {
-                  const isSelected = k.id === selectedKitId;
+                  const isSelected = k.id === activeKit?.id;
                   const kStats = getBookRealStats(k, userId);
                   return (
                     <button
@@ -1217,7 +1175,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   type="button"
                   onClick={() => {
                     authService.markQuestionAsRevealed(userId, activeKit.id, questionToUnlock.id);
-                    setRevealedIds(prev => [...prev, questionToUnlock.id]);
+                    refreshProgress();
                     setQuestionToUnlock(null);
                   }}
                   className="flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-black text-xs sm:text-sm shadow-lg shadow-amber-900/30 transition-all cursor-pointer"

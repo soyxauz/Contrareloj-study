@@ -59,11 +59,12 @@ function formatCooldownRemaining(ms: number): string {
   return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
 }
 
-export const AISettingsModal: React.FC<AISettingsModalProps> = ({
-  isOpen,
-  onClose,
-  onSettingsSaved,
-}) => {
+export const AISettingsModal: React.FC<AISettingsModalProps> = ({ isOpen, ...props }) => {
+  if (!isOpen || typeof document === 'undefined') return null;
+  return <AISettingsForm {...props} />;
+};
+
+function AISettingsForm({ onClose, onSettingsSaved }: Omit<AISettingsModalProps, 'isOpen'>) {
   const { theme } = useTheme();
   const isDark = theme === 'dark';
   const isKitty = theme === 'kitty';
@@ -79,33 +80,23 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
   } | null>(null);
   const [isSaved, setIsSaved] = useState(false);
   const [rotationSummary, setRotationSummary] = useState<GroqRotationSummary>(() => getGroqKeyRotationStatus());
-  const initialFormSnapshotRef = useRef<string>('');
+  const initialFormSnapshotRef = useRef(buildSnapshot(apiKey1, apiKey2));
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const isLocalHost = typeof window !== 'undefined' &&
     (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
-  useEffect(() => {
-    if (!isOpen) {
-      setApiKey1('');
-      setApiKey2('');
-      setShowKey1(false);
-      setShowKey2(false);
-      setTestResult(null);
-      setIsSaved(false);
-      return;
-    }
-    setTestResult(null);
-    setIsSaved(false);
-    setShowKey1(false);
-    setShowKey2(false);
+  const settingsVersion = useRef(0);
+  useEffect(() => () => {
+    settingsVersion.current++;
+    clearTimeout(closeTimer.current);
+  }, []);
 
-    const current = getAISettings();
-    const k1 = (current.apiKey || '').trim();
-    const k2 = (current.groqApiKey || '').trim();
-    setApiKey1(k1);
-    setApiKey2(k2);
-    initialFormSnapshotRef.current = buildSnapshot(k1, k2);
-    setRotationSummary(getGroqKeyRotationStatus());
-  }, [isOpen]);
+  function invalidateTest() {
+    settingsVersion.current++;
+    clearTimeout(closeTimer.current);
+    setIsTesting(false);
+    setIsSaved(false);
+  }
 
   const hasAnyModelCooldown =
     rotationSummary.general.isInCooldown ||
@@ -118,7 +109,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
     rotationSummary.oral.models.whisper.isInCooldown;
 
   useEffect(() => {
-    if (!isOpen || typeof window === 'undefined') return;
+    if (typeof window === 'undefined') return;
     const syncRotation = () => setRotationSummary(getGroqKeyRotationStatus());
     window.addEventListener(GROQ_KEY_ROTATION_EVENT, syncRotation);
     window.addEventListener('thea_ai_settings_changed', syncRotation);
@@ -128,7 +119,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
       window.removeEventListener('thea_ai_settings_changed', syncRotation);
       if (timer !== null) window.clearInterval(timer);
     };
-  }, [isOpen, hasAnyModelCooldown]);
+  }, [hasAnyModelCooldown]);
 
   const key1Validation = useMemo(() => validateGroqApiKey(apiKey1, true), [apiKey1]);
   const key2Validation = useMemo(() => validateGroqApiKey(apiKey2, true), [apiKey2]);
@@ -189,6 +180,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
       return;
     }
 
+    const version = ++settingsVersion.current;
     setIsTesting(true);
     setTestResult(null);
     try {
@@ -211,6 +203,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
         })
       );
 
+      if (version !== settingsVersion.current) return;
       const allOk = results.every(r => r.res.success);
       const anyOk = results.some(r => r.res.success);
       if (anyOk) {
@@ -236,12 +229,17 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
         }
         onSettingsSaved?.();
       }
+    } catch {
+      if (version === settingsVersion.current) {
+        setTestResult({ success: false, message: 'No se pudo comprobar la conexión. Vuelve a intentarlo.' });
+      }
     } finally {
-      setIsTesting(false);
+      if (version === settingsVersion.current) setIsTesting(false);
     }
   };
 
   const handleResetDefaults = () => {
+    invalidateTest();
     resetAISettingsToDefault();
     setApiKey1('');
     setApiKey2('');
@@ -272,6 +270,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
   };
 
   const handleClose = () => {
+    invalidateTest();
     const currentSnapshot = buildSnapshot(apiKey1, apiKey2);
     if (currentSnapshot === initialFormSnapshotRef.current) {
       onClose();
@@ -287,6 +286,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
 
   const handleSave = () => {
     if (!isFormValid) return;
+    invalidateTest();
 
     const saved = persistKeys(apiKey1, apiKey2);
     initialFormSnapshotRef.current = buildSnapshot(apiKey1, apiKey2);
@@ -294,13 +294,12 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
 
     setIsSaved(true);
     if (onSettingsSaved) onSettingsSaved();
-    setTimeout(() => {
+    clearTimeout(closeTimer.current);
+    closeTimer.current = setTimeout(() => {
       setIsSaved(false);
       onClose();
     }, 350);
   };
-
-  if (!isOpen || typeof document === 'undefined') return null;
 
   const strongText = isDark ? 'text-white' : 'text-zinc-950';
   const mutedText = isDark ? 'text-zinc-400' : isKitty ? 'text-pink-900/75' : 'text-slate-600';
@@ -586,6 +585,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                 type={showKey1 ? 'text' : 'password'}
                 value={apiKey1}
                 onChange={e => {
+                  invalidateTest();
                   setTestResult(null);
                   setApiKey1(e.target.value);
                 }}
@@ -668,6 +668,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                 type={showKey2 ? 'text' : 'password'}
                 value={apiKey2}
                 onChange={e => {
+                  invalidateTest();
                   setTestResult(null);
                   setApiKey2(e.target.value);
                 }}

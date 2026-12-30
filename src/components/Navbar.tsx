@@ -1,4 +1,5 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import { progressEvents, useLibrarySnapshot } from './useLibrarySnapshot';
+import React, { useState, useEffect } from 'react';
 import type { StudyKit, StudyMode, User } from '../types';
 import { calculateRealStreak, getGlobalStatsSnapshot } from '../services/statsService';
 import { authService } from '../services/authService';
@@ -61,35 +62,23 @@ export const Navbar: React.FC<NavbarProps> = ({
       setDriveState(state);
     });
   }, []);
-  const [navStatsVersion, setNavStatsVersion] = useState(0);
   const [aiConfigured, setAiConfigured] = useState<boolean>(() => hasPersonalApiKey());
 
   useEffect(() => {
-    const onSessionSaved = () => setNavStatsVersion(v => v + 1);
     const onAiChanged = () => setAiConfigured(hasPersonalApiKey());
-    window.addEventListener('thea_session_saved', onSessionSaved);
-    window.addEventListener('thea_flashcard_saved', onSessionSaved);
-    window.addEventListener('thea_progress_synced', onSessionSaved);
     window.addEventListener('thea_ai_settings_changed', onAiChanged);
     return () => {
-      window.removeEventListener('thea_session_saved', onSessionSaved);
-      window.removeEventListener('thea_flashcard_saved', onSessionSaved);
-      window.removeEventListener('thea_progress_synced', onSessionSaved);
       window.removeEventListener('thea_ai_settings_changed', onAiChanged);
     };
   }, []);
 
-  const kitIdsKey = useMemo(() => kits.map(k => k.id).join(','), [kits]);
-  const realStreak = useMemo(() => {
-    const ids = kitIdsKey ? kitIdsKey.split(',') : [];
-    const sessions = ids.map(id => authService.getSmartStudySession(currentUser?.id || null, id));
-    const streak = calculateRealStreak(sessions);
-    if (streak === 0 && ids.length === 0) {
-      const snap = getGlobalStatsSnapshot(currentUser?.id || null);
-      if (snap && snap.realStreakDays > 0) return snap.realStreakDays;
-    }
-    return streak;
-  }, [kitIdsKey, currentUser, navStatsVersion]);
+  const userId = currentUser?.id || null;
+  const readStreak = React.useCallback(() => {
+    const sessions = kits.map(kit => authService.getSmartStudySession(userId, kit.id));
+    if (!sessions.length) return getGlobalStatsSnapshot(userId)?.realStreakDays || 0;
+    return calculateRealStreak(sessions);
+  }, [kits, userId]);
+  const [realStreak] = useLibrarySnapshot(readStreak, progressEvents);
   const modes: { id: StudyMode; label: string; icon: React.ReactNode }[] = [
     { id: 'smart-study', label: 'Smart Study', icon: <Brain className="w-4 h-4" /> },
     { id: 'study-guide', label: 'Guía de Estudio', icon: <BookOpen className="w-4 h-4" /> },

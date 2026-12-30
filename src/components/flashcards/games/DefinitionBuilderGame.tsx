@@ -146,7 +146,7 @@ const isMathToken = (w: string): boolean => /^\$\$?[\s\S]+\$\$?$/.test(w.trim())
 const cleanWord = (w: string) => isMathToken(w) ? w.trim() : w.replace(/[.,;:()¿?¡!]/g, '').trim();
 
 /** Tokeniza una definición tratando cada expresión $...$ / $$...$$ como unidad atómica indivisible */
-export function tokenizeDefinitionPreservingMath(definition: string): string[] {
+function tokenizeDefinitionPreservingMath(definition: string): string[] {
   if (!definition) return [];
   const segments = splitTextAndMathSegments(definition);
   const tokens: string[] = [];
@@ -257,6 +257,118 @@ const getSmartDistractors = (
 const getCardTerm = (c: Flashcard): string => cleanConceptTerm(c.term || (c as any).frontText || '');
 const getCardDef = (c: Flashcard): string => cleanConceptDefinition(c.definition || (c as any).backText || '');
 
+function createRound(validCards: Flashcard[], roundIdx: number, usedIds: Set<string>) {
+  const pool = validCards.filter(c => !usedIds.has(c.id));
+  const target = pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : validCards[roundIdx % validCards.length];
+  if (!target) return null;
+
+  const rawDef = getCardDef(target);
+  const def = maskTermInDefinition(getCardTerm(target), rawDef);
+  const rawWords = tokenizeDefinitionPreservingMath(def);
+  const totalWords = rawWords.length;
+
+  // Determine target blank count: maximum 20-25% of words, never leaving the sentence without context
+  let targetBlankCount = 1;
+  if (totalWords >= 14) {
+    targetBlankCount = 3;
+  } else if (totalWords >= 8) {
+    targetBlankCount = 2;
+  } else {
+    targetBlankCount = 1;
+  }
+
+  // Kit vocabulary for contextual distractor matching (preserves atomic math expressions)
+  const kitVocabulary = validCards
+    .flatMap(c => tokenizeDefinitionPreservingMath(getCardDef(c)))
+    .map(cleanWord)
+    .filter(w => isMathToken(w) || (w.length >= 4 && !STOP_WORDS.has(w.toLowerCase()) && !/^\d+$/.test(w)));
+
+  // Score and rank all candidate words by clinical/conceptual relevance and confusion potential
+  const scoredCandidates = rawWords
+    .map((w, idx) => ({ idx, word: w, score: scoreCandidateWord(w) }))
+    .filter(c => c.score > 0);
+
+  // Sort descending by score, adding small random factor to vary between rounds of the same card
+  scoredCandidates.sort((a, b) => (b.score + Math.random() * 2) - (a.score + Math.random() * 2));
+
+  const chosenBlankIndices = new Set<number>();
+  for (const cand of scoredCandidates) {
+    if (chosenBlankIndices.size >= targetBlankCount) break;
+
+    // Rule 1: strictly NO consecutive blanks
+    if (chosenBlankIndices.has(cand.idx - 1) || chosenBlankIndices.has(cand.idx + 1)) {
+      continue;
+    }
+
+    // Rule 2: keep first word as visible anchor in short sentences (< 10 words) if alternatives exist
+    if (cand.idx === 0 && totalWords < 10 && chosenBlankIndices.size === 0 && scoredCandidates.some(c => c.idx > 0)) {
+      continue;
+    }
+
+    chosenBlankIndices.add(cand.idx);
+  }
+
+  // Fallback if none qualified
+  if (chosenBlankIndices.size === 0 && rawWords.length > 0) {
+    const mid = Math.floor(rawWords.length / 2);
+    chosenBlankIndices.add(mid);
+  }
+
+  const parsedTokens: BlankToken[] = rawWords.map((rawWord, idx) => {
+    const isBlank = chosenBlankIndices.has(idx);
+    return {
+      index: idx,
+      word: rawWord,
+      isBlank,
+      userWord: null,
+    };
+  });
+
+  // Gather correct words for the blanks
+  const correctWords: string[] = [];
+  parsedTokens.forEach(t => {
+    if (t.isBlank) {
+      correctWords.push(cleanWord(t.word));
+    }
+  });
+
+  // Generate high-confusion, grammatically matched distractors tailored for EACH blank
+  const alreadyUsed = new Set<string>(correctWords.map(w => w.toLowerCase()));
+  const smartDistractors: string[] = [];
+
+  correctWords.forEach(correctW => {
+    const tailored = getSmartDistractors(correctW, kitVocabulary, alreadyUsed);
+    // Seleccionar 2 competidores directos de alta confusión por cada hueco
+    tailored.slice(0, 2).forEach(d => smartDistractors.push(d));
+  });
+
+  // Asegurar un total equilibrado de 3 a 6 distractores (banco total de 6 a 9 chips)
+  const targetDistractorCount = Math.max(3, Math.min(6, correctWords.length * 2));
+  if (smartDistractors.length < targetDistractorCount) {
+    const fallbackCandidates = kitVocabulary
+      .filter(w => !alreadyUsed.has(w.toLowerCase()))
+      .sort(() => Math.random() - 0.5);
+
+    for (const cand of fallbackCandidates) {
+      if (smartDistractors.length >= targetDistractorCount) break;
+      smartDistractors.push(cand.toLowerCase());
+      alreadyUsed.add(cand.toLowerCase());
+    }
+  }
+
+  // Combined word bank of 5 to 7 chips (focused, challenging, highly plausible)
+  const bankItems = [...correctWords, ...smartDistractors]
+    .sort(() => Math.random() - 0.5)
+    .map((w, idx) => ({
+      id: `chip-${idx}-${w}`,
+      word: w,
+      isUsed: false,
+    }));
+
+  const firstBlank = parsedTokens.findIndex(t => t.isBlank);
+  return { card: target, tokens: parsedTokens, bank: bankItems, active: firstBlank < 0 ? null : firstBlank };
+}
+
 export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
   flashcards,
   onBack,
@@ -280,13 +392,6 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
     };
   }, []);
 
-  // Round specific state
-  const [currentCard, setCurrentCard] = useState<Flashcard | null>(null);
-  const [tokens, setTokens] = useState<BlankToken[]>([]);
-  const [wordBank, setWordBank] = useState<{ id: string; word: string; isUsed: boolean }[]>([]);
-  const [activeBlankIndex, setActiveBlankIndex] = useState<number | null>(null);
-  const [feedback, setFeedback] = useState<'idle' | 'correct' | 'wrong'>('idle');
-
   // Filter valid flashcards prioritizing rich, contextual definitions (>= 7 words)
   const validCards = useMemo(() => {
     const rich = flashcards.filter(f => {
@@ -301,130 +406,17 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
     });
   }, [flashcards]);
 
-  // Set up a round with pedagogical scaffolding (never consecutive blanks, rich anchor context)
+  const [round, setRound] = useState(() => createRound(validCards, 0, new Set()));
+  const currentCard = round?.card ?? null;
+  const tokens = round?.tokens ?? [];
+  const wordBank = round?.bank ?? [];
+  const activeBlankIndex = round?.active ?? null;
+  const [feedback, setFeedback] = useState<'idle' | 'correct' | 'wrong'>('idle');
+
   const setupRound = useCallback((roundIdx: number, usedIds: Set<string>) => {
-    const pool = validCards.filter(c => !usedIds.has(c.id));
-    const target = pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : validCards[roundIdx % validCards.length];
-    if (!target) return;
-
-    setCurrentCard(target);
-    const rawDef = getCardDef(target);
-    const def = maskTermInDefinition(getCardTerm(target), rawDef);
-    const rawWords = tokenizeDefinitionPreservingMath(def);
-    const totalWords = rawWords.length;
-
-    // Determine target blank count: maximum 20-25% of words, never leaving the sentence without context
-    let targetBlankCount = 1;
-    if (totalWords >= 14) {
-      targetBlankCount = 3;
-    } else if (totalWords >= 8) {
-      targetBlankCount = 2;
-    } else {
-      targetBlankCount = 1;
-    }
-
-    // Kit vocabulary for contextual distractor matching (preserves atomic math expressions)
-    const kitVocabulary = validCards
-      .flatMap(c => tokenizeDefinitionPreservingMath(getCardDef(c)))
-      .map(cleanWord)
-      .filter(w => isMathToken(w) || (w.length >= 4 && !STOP_WORDS.has(w.toLowerCase()) && !/^\d+$/.test(w)));
-
-    // Score and rank all candidate words by clinical/conceptual relevance and confusion potential
-    const scoredCandidates = rawWords
-      .map((w, idx) => ({ idx, word: w, score: scoreCandidateWord(w) }))
-      .filter(c => c.score > 0);
-
-    // Sort descending by score, adding small random factor to vary between rounds of the same card
-    scoredCandidates.sort((a, b) => (b.score + Math.random() * 2) - (a.score + Math.random() * 2));
-
-    const chosenBlankIndices = new Set<number>();
-    for (const cand of scoredCandidates) {
-      if (chosenBlankIndices.size >= targetBlankCount) break;
-
-      // Rule 1: strictly NO consecutive blanks
-      if (chosenBlankIndices.has(cand.idx - 1) || chosenBlankIndices.has(cand.idx + 1)) {
-        continue;
-      }
-
-      // Rule 2: keep first word as visible anchor in short sentences (< 10 words) if alternatives exist
-      if (cand.idx === 0 && totalWords < 10 && chosenBlankIndices.size === 0 && scoredCandidates.some(c => c.idx > 0)) {
-        continue;
-      }
-
-      chosenBlankIndices.add(cand.idx);
-    }
-
-    // Fallback if none qualified
-    if (chosenBlankIndices.size === 0 && rawWords.length > 0) {
-      const mid = Math.floor(rawWords.length / 2);
-      chosenBlankIndices.add(mid);
-    }
-
-    const parsedTokens: BlankToken[] = rawWords.map((rawWord, idx) => {
-      const isBlank = chosenBlankIndices.has(idx);
-      return {
-        index: idx,
-        word: rawWord,
-        isBlank,
-        userWord: null,
-      };
-    });
-
-    // Gather correct words for the blanks
-    const correctWords: string[] = [];
-    parsedTokens.forEach(t => {
-      if (t.isBlank) {
-        correctWords.push(cleanWord(t.word));
-      }
-    });
-
-    // Generate high-confusion, grammatically matched distractors tailored for EACH blank
-    const alreadyUsed = new Set<string>(correctWords.map(w => w.toLowerCase()));
-    const smartDistractors: string[] = [];
-
-    correctWords.forEach(correctW => {
-      const tailored = getSmartDistractors(correctW, kitVocabulary, alreadyUsed);
-      // Seleccionar 2 competidores directos de alta confusión por cada hueco
-      tailored.slice(0, 2).forEach(d => smartDistractors.push(d));
-    });
-
-    // Asegurar un total equilibrado de 3 a 6 distractores (banco total de 6 a 9 chips)
-    const targetDistractorCount = Math.max(3, Math.min(6, correctWords.length * 2));
-    if (smartDistractors.length < targetDistractorCount) {
-      const fallbackCandidates = kitVocabulary
-        .filter(w => !alreadyUsed.has(w.toLowerCase()))
-        .sort(() => Math.random() - 0.5);
-
-      for (const cand of fallbackCandidates) {
-        if (smartDistractors.length >= targetDistractorCount) break;
-        smartDistractors.push(cand.toLowerCase());
-        alreadyUsed.add(cand.toLowerCase());
-      }
-    }
-
-    // Combined word bank of 5 to 7 chips (focused, challenging, highly plausible)
-    const bankItems = [...correctWords, ...smartDistractors]
-      .sort(() => Math.random() - 0.5)
-      .map((w, idx) => ({
-        id: `chip-${idx}-${w}`,
-        word: w,
-        isUsed: false,
-      }));
-
-    setTokens(parsedTokens);
-    setWordBank(bankItems);
+    setRound(createRound(validCards, roundIdx, usedIds));
     setFeedback('idle');
-
-    // Default active blank is the first one
-    const firstBlank = parsedTokens.findIndex(t => t.isBlank);
-    setActiveBlankIndex(firstBlank !== -1 ? firstBlank : null);
   }, [validCards]);
-
-  useEffect(() => {
-    if (validCards.length > 0) {
-      setupRound(0, new Set());
-    }
-  }, [setupRound, validCards]);
 
   // Click on chip from bank
   const handleBankChipClick = (chip: { id: string; word: string; isUsed: boolean }) => {
@@ -448,13 +440,12 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
 
     const newBank = wordBank.map(b => b.id === chip.id ? { ...b, isUsed: true } : b);
 
-    setTokens(newTokens);
-    setWordBank(newBank);
-
     // Find next empty blank to auto-focus
     const nextBlank = newTokens.findIndex((t, i) => i > targetIdx! && t.isBlank && t.userWord === null);
     const anyNext = nextBlank !== -1 ? nextBlank : newTokens.findIndex(t => t.isBlank && t.userWord === null);
-    setActiveBlankIndex(anyNext !== -1 ? anyNext : null);
+    setRound(prev => prev && {
+      ...prev, tokens: newTokens, bank: newBank, active: anyNext !== -1 ? anyNext : null,
+    });
 
     // Check if all blanks filled
     const allFilled = newTokens.every(t => !t.isBlank || t.userWord !== null);
@@ -482,12 +473,10 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
         userWord: null,
       };
 
-      setTokens(newTokens);
-      setWordBank(newBank);
-      setActiveBlankIndex(tokenIndex);
+      setRound(prev => prev && { ...prev, tokens: newTokens, bank: newBank, active: tokenIndex });
       setFeedback('idle');
     } else {
-      setActiveBlankIndex(tokenIndex);
+      setRound(prev => prev && { ...prev, active: tokenIndex });
     }
   };
 

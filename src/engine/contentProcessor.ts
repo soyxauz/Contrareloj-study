@@ -91,9 +91,9 @@ export function sanitizeExtractedText(raw: string): string {
     // Solo eliminar cadenas largas sin vocales tipo ruido binario/hex (preserva títulos en MAYÚSCULAS como RESPONSABILIDAD, FARMACOCINETICA)
     .replace(/\b(?=[A-Z0-9]{24,})[BCDFGHJKLMNPQRSTVWXYZ0-9]{14,}\b/g, ' ')
     // Remove line-anchored administrative course/syllabus headers only (preserva prosa jurídica como "la facultad de sancionar")
-    .replace(/^\s*(?:universidad|facultad|carrera|asignatura|docente|profesor(?:a)?|catedr[aá]tic[oa]|tutor(?:a)?|compilador(?:a)?|cr[eé]ditos|per[ií]odo\s+acad[eé]mico|semestre|m[oó]dulo|c[oó]digo\s+de\s+asignatura)\s*[:\-]\s*[^\n]*$/gim, ' ')
+    .replace(/^\s*(?:universidad|facultad|carrera|asignatura|docente|profesor(?:a)?|catedr[aá]tic[oa]|tutor(?:a)?|compilador(?:a)?|cr[eé]ditos|per[ií]odo\s+acad[eé]mico|semestre|m[oó]dulo|c[oó]digo\s+de\s+asignatura)\s*[:-]\s*[^\n]*$/gim, ' ')
     // Remove non-printable / control characters (keep common accents & punctuation)
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, ' ')
+    .replace(/(?![\t\n\r])\p{Cc}/gu, ' ')
     // Normalize spaces and line breaks
     .replace(/[ \t]+/g, ' ')
     .replace(/\n\s*\n\s*\n+/g, '\n\n')

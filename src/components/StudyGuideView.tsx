@@ -24,7 +24,7 @@ import { safeExternalHref, safeImageSrc } from '../utils/urlSafety';
 import { exportStudyGuideToPdf } from '../utils/studyGuidePdfExporter';
 import { SegmentedControl } from './ui/SegmentedControl';
 
-export const DEPTH_OPTIONS: Array<{
+const DEPTH_OPTIONS: Array<{
   id: StudyGuideDepth;
   name: string;
   multiplier: string;
@@ -79,23 +79,57 @@ export const DEPTH_OPTIONS: Array<{
 import { generateAIStudyGuide, editAIStudyGuideWithSmartEdit, stripExecutiveSummaryPreamble } from '../services/aiService';
 import { FormattedText } from './FormattedText';
 import { synthesizeAzureEdgeSpeech, prefetchAzureEdgeSpeech, protectAzureAudioUrl, releaseAzureAudioUrl, setActiveAzureAudioUrl } from '../services/azureEdgeTtsService';
-import { getAssetById } from '../services/storageService';
+import { usePageAssets } from './usePageAssets';
 import { StudyGuideScanner } from './StudyGuideScanner';
 import { useTheme } from '../services/themeService';
 import { ConceptPopover } from './ConceptPopover';
 import { extractGlossaryConcepts, type GlossaryConcept } from '../utils/glossaryExtractor';
 import { syncBrowserHierarchicalUrl } from '../utils/hierarchicalLink';
 
+const smartEditPresets = [
+  {
+    title: 'Simplificar lenguaje',
+    desc: 'Reescribe conceptos densos en prosa clara y directa usando ejemplos reales del tema.',
+    instruction: 'Reescribe los párrafos más densos en un lenguaje claro, didáctico y accesible, conservando el rigor académico y añadiendo una analogía fiel al tema real del documento.',
+  },
+  {
+    title: 'Agregar Cuadro Resumen Clave',
+    desc: 'Añade un cuadro comparativo de síntesis rápida al inicio para repasar antes del examen.',
+    instruction: 'Agrega al inicio de la guía una tabla comparativa Markdown concisa de repaso rápido que resuma los conceptos, principios, fórmulas o distinciones esenciales del tema actual, manteniendo intacto el resto de la guía.',
+  },
+  {
+    title: 'Profundizar con Casos Prácticos',
+    desc: 'Agrega ejemplos de aplicación y preguntas de examen analítico fieles al documento.',
+    instruction: 'Añade al final una sección de casos prácticos o ejemplos aplicados y errores frecuentes basados estrictamente en el tema y material fuente de esta guía, manteniendo el formato de prosa variada.',
+  }
+];
+
+function createGuideUpdate(kit: StudyKit, markdown: string, depth: StudyGuideDepth, rememberPrevious: boolean): StudyKit {
+  return {
+    ...kit,
+    studyGuideMarkdown: markdown,
+    studyGuideDepth: depth,
+    previousStudyGuide: rememberPrevious ? kit.studyGuideMarkdown : undefined,
+    updatedAt: Date.now(),
+  };
+}
+
 interface StudyGuideViewProps {
   kit: StudyKit;
   onUpdateKit?: (updatedKit: StudyKit) => void;
 }
 
-export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit }) => {
+export const StudyGuideView: React.FC<StudyGuideViewProps> = props => (
+  <KitStudyGuide key={props.kit.id} {...props} />
+);
+
+const KitStudyGuide: React.FC<StudyGuideViewProps> = ({ kit: incomingKit, onUpdateKit }) => {
   const { theme } = useTheme();
-  const [currentKitState, setCurrentKitState] = useState<StudyKit>(kit);
+  // Conserva la edición optimista hasta que el contenedor devuelva el kit actualizado.
+  const [draft, setDraft] = useState<{ base: StudyKit; value: StudyKit } | null>(null);
+  const kit = draft?.base === incomingKit ? draft.value : incomingKit;
   const latestKit = useRef<StudyKit | null>(kit);
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     latestKit.current = kit;
     return () => { latestKit.current = null; };
   }, [kit]);
@@ -106,11 +140,11 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'guide' | 'gallery'>('guide');
-  const [selectedAsset, setSelectedAsset] = useState<DocumentAsset | null>(null);
-  const [markdown, setMarkdown] = useState(() =>
-    kit.studyGuideMarkdown ? stripExecutiveSummaryPreamble(kit.studyGuideMarkdown) : ''
-  );
-  const [selectedDepth, setSelectedDepth] = useState<StudyGuideDepth>(kit.studyGuideDepth || 'ultra');
+  const [assetForZoom, setSelectedAsset] = useState<DocumentAsset | null>(null);
+  const markdown = kit.studyGuideMarkdown || '';
+  const [depthChoice, chooseDepth] = useState<{ base: string; depth: StudyGuideDepth } | null>(null);
+  const selectedDepth = depthChoice?.base === markdown ? depthChoice.depth : (kit.studyGuideDepth || 'ultra');
+  const setSelectedDepth = (depth: StudyGuideDepth) => chooseDepth({ base: markdown, depth });
   const [showSmartEditModal, setShowSmartEditModal] = useState(false);
   const [showDepthModal, setShowDepthModal] = useState(false);
   const [modalDepthChoice, setModalDepthChoice] = useState<StudyGuideDepth>(kit.studyGuideDepth || 'ultra');
@@ -157,20 +191,20 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     setIsExportingPdf(true);
     try {
       const depthLabel =
-        currentKitState.studyGuideDepth === 'ultra'
+        kit.studyGuideDepth === 'ultra'
           ? 'Guía Ultra-Exhaustiva (3x)'
-          : currentKitState.studyGuideDepth === 'complete'
+          : kit.studyGuideDepth === 'complete'
           ? 'Guía Completa (2x)'
-          : currentKitState.studyGuideDepth === 'essential'
+          : kit.studyGuideDepth === 'essential'
           ? 'Guía Esencial (1x)'
           : 'Guía Adaptativa';
       await exportStudyGuideToPdf({
-        title: currentKitState.title,
-        category: currentKitState.category,
+        title: kit.title,
+        category: kit.category,
         depthLabel,
         contentElement: guideContentRef.current,
         includeFigures,
-        assets: includeFigures ? (currentKitState.assets || []) : [],
+        assets: includeFigures ? (kit.assets || []) : [],
       });
     } catch (err: any) {
       console.warn('[StudyGuideView] Error exportando PDF:', err);
@@ -178,12 +212,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     } finally {
       setIsExportingPdf(false);
     }
-  }, [currentKitState]);
+  }, [kit]);
 
   // Conceptos glosario interactivo para subrayado punteado y popover de definición
   const glossaryConcepts = useMemo(() => {
-    return extractGlossaryConcepts(currentKitState, cleanedMarkdown);
-  }, [currentKitState.flashcards, cleanedMarkdown]);
+    return extractGlossaryConcepts(kit, cleanedMarkdown);
+  }, [kit, cleanedMarkdown]);
 
   // Sincronizar URL jerárquica con el navegador (/study/:kitId)
   useEffect(() => {
@@ -206,149 +240,24 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     });
   }, []);
 
-  useEffect(() => {
-    setCurrentKitState(kit);
-    setGuideError(null);
-    setAudioError(null);
-    setMarkdown(kit.studyGuideMarkdown ? stripExecutiveSummaryPreamble(kit.studyGuideMarkdown) : '');
-    if (kit.studyGuideDepth) {
-      setSelectedDepth(kit.studyGuideDepth);
-      setModalDepthChoice(kit.studyGuideDepth);
-    }
-  }, [kit]);
-
   // Paginación bajo demanda de 6 figuras por página para no saturar memoria RAM
   const FIGURES_PER_PAGE = 6;
-  const [figurePage, setFigurePage] = useState(1);
-  const totalFigures = currentKitState.assets?.length || 0;
+  const [requestedFigurePage, setFigurePage] = useState(1);
+  const totalFigures = kit.assets?.length || 0;
   const totalFigurePages = Math.max(1, Math.ceil(totalFigures / FIGURES_PER_PAGE));
+  const figurePage = Math.min(requestedFigurePage, totalFigurePages);
   const currentFigureSlice = useMemo(() => {
-    return (currentKitState.assets || []).slice((figurePage - 1) * FIGURES_PER_PAGE, figurePage * FIGURES_PER_PAGE);
-  }, [currentKitState.assets, figurePage]);
+    return (kit.assets || []).slice((figurePage - 1) * FIGURES_PER_PAGE, figurePage * FIGURES_PER_PAGE);
+  }, [kit.assets, figurePage]);
 
-  // Mapa local de activos hidratados para las 6 figuras visibles en la página actual
-  const [hydratedFiguresMap, setHydratedFiguresMap] = useState<Map<string, string>>(new Map());
+  const { pageDataUrls: hydratedFiguresMap, loadSingleAsset } = usePageAssets(currentFigureSlice);
+  const selectedAsset = assetForZoom && !assetForZoom.dataUrl
+    ? { ...assetForZoom, dataUrl: hydratedFiguresMap.get(assetForZoom.id) }
+    : assetForZoom;
 
-  // Resetear página de figuras al cambiar de kit
-  useEffect(() => {
-    setFigurePage(1);
-    setHydratedFiguresMap(new Map());
-  }, [kit.id]);
-
-  // Hidratar bajo demanda exclusivamente las 6 figuras visibles desde IndexedDB y podar las fuera de página
-  useEffect(() => {
-    let isCancelled = false;
-    const allowedIds = new Set(currentFigureSlice.map(a => a.id).filter(Boolean));
-    if (selectedAsset?.id) allowedIds.add(selectedAsset.id);
-
-    setHydratedFiguresMap((prev) => {
-      let needsPrune = false;
-      for (const k of prev.keys()) {
-        if (!allowedIds.has(k)) {
-          needsPrune = true;
-          break;
-        }
-      }
-      if (!needsPrune) return prev;
-      const pruned = new Map<string, string>();
-      for (const [k, v] of prev.entries()) {
-        if (allowedIds.has(k)) pruned.set(k, v);
-      }
-      return pruned;
-    });
-
-    const missing = currentFigureSlice.filter(a => a.id && !a.dataUrl && !hydratedFiguresMap.has(a.id));
-    if (missing.length === 0) return;
-
-    Promise.all(
-      missing.map(async (a) => {
-        try {
-          const stored = await getAssetById(a.id);
-          return stored?.dataUrl ? { id: a.id, dataUrl: stored.dataUrl } : null;
-        } catch {
-          return null;
-        }
-      })
-    ).then((results) => {
-      if (isCancelled) return;
-      const missingRemoteIds: string[] = [];
-      setHydratedFiguresMap((prev) => {
-        const next = new Map<string, string>();
-        for (const [k, v] of prev.entries()) {
-          if (allowedIds.has(k)) next.set(k, v);
-        }
-        results.forEach((r, idx) => {
-          if (r && allowedIds.has(r.id)) {
-            next.set(r.id, r.dataUrl);
-          } else if (missing[idx]?.id) {
-            missingRemoteIds.push(missing[idx].id);
-          }
-        });
-        return next;
-      });
-      if (missingRemoteIds.length > 0) {
-        import('../services/googleDriveService')
-          .then(({ googleDriveService }) => {
-            googleDriveService.prioritizeAssetsDownload(missingRemoteIds);
-          })
-          .catch(() => {});
-      }
-    });
-
-    const handleAssetsSynced = () => {
-      if (isCancelled) return;
-      Promise.all(
-        currentFigureSlice.map(async (a) => {
-          if (!a.id || a.dataUrl) return null;
-          try {
-            const stored = await getAssetById(a.id);
-            return stored?.dataUrl ? { id: a.id, dataUrl: stored.dataUrl } : null;
-          } catch {
-            return null;
-          }
-        })
-      ).then((results) => {
-        if (isCancelled) return;
-        setHydratedFiguresMap((prev) => {
-          const next = new Map(prev);
-          results.forEach((r) => {
-            if (r && allowedIds.has(r.id)) next.set(r.id, r.dataUrl);
-          });
-          return next;
-        });
-      });
-    };
-    window.addEventListener('thea_assets_synced', handleAssetsSynced);
-
-    return () => {
-      isCancelled = true;
-      window.removeEventListener('thea_assets_synced', handleAssetsSynced);
-    };
-  }, [currentFigureSlice, selectedAsset?.id]);
-
-  const handleOpenAssetZoom = async (asset: DocumentAsset) => {
-    if (asset.dataUrl) {
-      setSelectedAsset(asset);
-      return;
-    }
-    const cachedUrl = hydratedFiguresMap.get(asset.id);
-    if (cachedUrl) {
-      setSelectedAsset({ ...asset, dataUrl: cachedUrl });
-      return;
-    }
+  const handleOpenAssetZoom = (asset: DocumentAsset) => {
     setSelectedAsset(asset);
-    try {
-      const stored = await getAssetById(asset.id);
-      if (stored?.dataUrl) {
-        setSelectedAsset({ ...asset, dataUrl: stored.dataUrl });
-      } else if (asset.id) {
-        import('../services/googleDriveService')
-          .then(({ googleDriveService }) => {
-            googleDriveService.prioritizeAssetsDownload([asset.id]);
-          })
-          .catch(() => {});
-      }
-    } catch {}
+    if (!asset.dataUrl && !hydratedFiguresMap.has(asset.id)) loadSingleAsset(asset.id);
   };
 
   const saveGuide = (nextMarkdown: string, depth: StudyGuideDepth, rememberPrevious: boolean) => {
@@ -358,17 +267,10 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       setGuideError('La guía cambió mientras se procesaba tu solicitud. Revisa la nueva versión antes de volver a editarla.');
       return;
     }
-    const next = {
-      ...latest,
-      studyGuideMarkdown: nextMarkdown,
-      studyGuideDepth: depth,
-      previousStudyGuide: rememberPrevious ? latest.studyGuideMarkdown : undefined,
-      updatedAt: Date.now(),
-    };
+    const next = createGuideUpdate(latest, nextMarkdown, depth, rememberPrevious);
     latestKit.current = next;
-    setCurrentKitState(next);
-    setMarkdown(nextMarkdown);
-    setSelectedDepth(depth);
+    setDraft({ base: incomingKit, value: next });
+    chooseDepth({ base: nextMarkdown, depth });
     setModalDepthChoice(depth);
     setGuideError(null);
     onUpdateKit?.(next);
@@ -403,7 +305,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       if (generated) {
         const cleaned = stripExecutiveSummaryPreamble(generated);
         setActiveConceptData(null);
-      saveGuide(cleaned, depthToUse, false);
+        saveGuide(cleaned, depthToUse, false);
       }
     } catch (e: unknown) {
       console.error(e);
@@ -433,36 +335,6 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       setIsApplying(false);
     }
   };
-
-  const smartEditPresets = [
-    {
-      title: 'Simplificar lenguaje',
-      desc: 'Reescribe conceptos densos en prosa clara y directa usando ejemplos reales del tema.',
-      action: () => {
-        void runSmartEditInstruction(
-          'Reescribe los párrafos más densos en un lenguaje claro, didáctico y accesible, conservando el rigor académico y añadiendo una analogía fiel al tema real del documento.'
-        );
-      }
-    },
-    {
-      title: 'Agregar Cuadro Resumen Clave',
-      desc: 'Añade un cuadro comparativo de síntesis rápida al inicio para repasar antes del examen.',
-      action: () => {
-        void runSmartEditInstruction(
-          'Agrega al inicio de la guía una tabla comparativa Markdown concisa de repaso rápido que resuma los conceptos, principios, fórmulas o distinciones esenciales del tema actual, manteniendo intacto el resto de la guía.'
-        );
-      }
-    },
-    {
-      title: 'Profundizar con Casos Prácticos',
-      desc: 'Agrega ejemplos de aplicación y preguntas de examen analítico fieles al documento.',
-      action: () => {
-        void runSmartEditInstruction(
-          'Añade al final una sección de casos prácticos o ejemplos aplicados y errores frecuentes basados estrictamente en el tema y material fuente de esta guía, manteniendo el formato de prosa variada.'
-        );
-      }
-    }
-  ];
 
   const handleApplyCustomPrompt = () => {
     void runSmartEditInstruction(customPrompt);
@@ -637,7 +509,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       >
         <div className="min-w-0">
           <div className="flex items-center gap-2 mb-1 flex-wrap">
-            {currentKitState.studyGuideDepth === 'ultra' ? (
+            {kit.studyGuideDepth === 'ultra' ? (
               <>
                 <span
                   className={`text-[10.5px] uppercase font-semibold px-2 py-0.5 rounded-full border tracking-wide ${
@@ -658,7 +530,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                   Sin límite de caracteres • Auto-generada
                 </span>
               </>
-            ) : currentKitState.studyGuideDepth === 'complete' ? (
+            ) : kit.studyGuideDepth === 'complete' ? (
               <>
                 <span
                   className={`text-[10.5px] uppercase font-semibold ${
@@ -675,7 +547,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                   Doble profundidad • Auto-generada
                 </span>
               </>
-            ) : currentKitState.studyGuideDepth === 'essential' ? (
+            ) : kit.studyGuideDepth === 'essential' ? (
               <>
                 <span
                   className={`text-[10.5px] uppercase font-semibold ${
@@ -737,7 +609,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                     type="button"
                     disabled={isExportingPdf || isGenerating}
                     onClick={() => {
-                      const count = currentKitState.assets?.length || 0;
+                      const count = kit.assets?.length || 0;
                       if (count > 0) {
                         if (!showExportMenu && exportMenuRef.current) {
                           const rect = exportMenuRef.current.getBoundingClientRect();
@@ -760,7 +632,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                     }`}
                     title="Exportar esta guía de estudio en formato PDF vectorial"
                     aria-expanded={showExportMenu}
-                    aria-haspopup={(currentKitState.assets?.length || 0) > 0 ? 'menu' : undefined}
+                    aria-haspopup={(kit.assets?.length || 0) > 0 ? 'menu' : undefined}
                   >
                     {isExportingPdf ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-current" strokeWidth={1.5} />
@@ -813,7 +685,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                           <span className="truncate">Guía + Figuras (PDF)</span>
                         </span>
                         <span className="text-[11px] opacity-65 tabular-nums shrink-0">
-                          {currentKitState.assets?.length || 0}
+                          {kit.assets?.length || 0}
                         </span>
                       </button>
                     </div>
@@ -824,7 +696,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               {/* Opción de Rehacer la Guía con Diferente Extensión */}
               <button
                 onClick={() => {
-                  setModalDepthChoice(currentKitState.studyGuideDepth || 'ultra');
+                  setModalDepthChoice(kit.studyGuideDepth || 'ultra');
                   setShowDepthModal(true);
                 }}
                 disabled={isGenerating}
@@ -989,7 +861,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               value: 'gallery',
               label: 'Galería Visual',
               icon: <ImageIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4" strokeWidth={1.5} />,
-              count: currentKitState.assets?.length || 0,
+              count: kit.assets?.length || 0,
             },
           ]}
         />
@@ -1196,7 +1068,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                   key={activeConceptData.concept.term}
                   concept={activeConceptData.concept}
                   targetRect={activeConceptData.rect}
-                  category={currentKitState.category}
+                  category={kit.category}
                   onClose={() => setActiveConceptData(null)}
                 />
               )}
@@ -1222,7 +1094,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                 </div>
                 <button
                   onClick={() => {
-                    setModalDepthChoice(currentKitState.studyGuideDepth || 'ultra');
+                    setModalDepthChoice(kit.studyGuideDepth || 'ultra');
                     setShowDepthModal(true);
                   }}
                   disabled={isGenerating}
@@ -1246,7 +1118,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
       {/* ── TAB 2: GALERÍA VISUAL DE FIGURAS Y ESQUEMAS ───────────────────── */}
       {activeTab === 'gallery' && (
         <div className="space-y-6 animate-fadeIn">
-          {!currentKitState.assets || currentKitState.assets.length === 0 ? (
+          {!kit.assets || kit.assets.length === 0 ? (
             <div className="text-center py-16 px-6 rounded-3xl bg-thea-surface border border-thea-border max-w-lg mx-auto shadow-xl">
               <div className="w-16 h-16 rounded-2xl bg-thea-surfaceLight border border-thea-border flex items-center justify-center mx-auto mb-4 text-slate-400">
                 <ImageIcon className="w-8 h-8" />
@@ -1271,7 +1143,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                         theme === 'light' ? 'text-[#64595e]' : theme === 'kitty' ? 'text-pink-600' : 'text-[#a89ca4]'
                       }`}
                     />
-                    <span>Diagramas, Esquemas y Figuras del Documento ({currentKitState.assets.length})</span>
+                    <span>Diagramas, Esquemas y Figuras del Documento ({kit.assets.length})</span>
                   </h3>
                   <p
                     className={`text-xs ${
@@ -1433,7 +1305,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                     <button
                       type="button"
                       disabled={figurePage <= 1}
-                      onClick={() => setFigurePage(p => Math.max(1, p - 1))}
+                      onClick={() => setFigurePage(Math.max(1, figurePage - 1))}
                       className="px-3 py-1.5 rounded-xl border border-thea-border bg-thea-surfaceLight hover:bg-thea-border/50 text-slate-300 hover:text-white text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer active:scale-[0.97] transition-transform duration-160"
                     >
                       <ChevronLeft className="w-3.5 h-3.5" />
@@ -1442,7 +1314,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                     <button
                       type="button"
                       disabled={figurePage >= totalFigurePages}
-                      onClick={() => setFigurePage(p => Math.min(totalFigurePages, p + 1))}
+                      onClick={() => setFigurePage(Math.min(totalFigurePages, figurePage + 1))}
                       className="px-3 py-1.5 rounded-xl border border-thea-border bg-thea-surfaceLight hover:bg-thea-border/50 text-slate-300 hover:text-white text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer active:scale-[0.97] transition-transform duration-160"
                     >
                       Siguiente
@@ -1584,7 +1456,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
                 <button
                   key={i}
                   disabled={isApplying}
-                  onClick={preset.action}
+                  onClick={() => void runSmartEditInstruction(preset.instruction)}
                   className={`w-full text-left p-3.5 rounded-2xl border transition-[background-color,border-color,transform] duration-150 flex items-center justify-between group active:scale-[0.99] cursor-pointer ${
                     theme === 'dark'
                       ? 'bg-white/[0.025] border-white/[0.08] hover:border-white/20 hover:bg-white/[0.05]'

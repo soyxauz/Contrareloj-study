@@ -1,9 +1,38 @@
+import { createReadStream, readFileSync } from 'node:fs'
 import { createRequire } from 'module'
 import type { IncomingMessage, ServerResponse } from 'http'
 import react from '@vitejs/plugin-react'
 import { defineConfig, loadEnv, type Plugin } from 'vite'
 
 const require = createRequire(import.meta.url)
+
+// Usar el mismo motor y worker que la versión instalada de Tesseract.
+// Las URL locales deben coincidir en desarrollo, vista previa y producción.
+function localOcrAssets(): Plugin {
+  const fromTesseract = createRequire(require.resolve('tesseract.js'))
+  const files = new Map([['/tesseract/worker.min.js', require.resolve('tesseract.js/dist/worker.min.js')]])
+  for (const variant of ['lstm', 'simd-lstm', 'relaxedsimd-lstm']) {
+    const name = 'tesseract-core-' + variant + '.wasm.js'
+    files.set('/tesseract/' + name, fromTesseract.resolve('tesseract.js-core/' + name))
+  }
+  return {
+    name: 'local-ocr-assets',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const path = files.get(req.url?.split('?')[0] || '')
+        if (!path || (req.method !== 'GET' && req.method !== 'HEAD')) return next()
+        res.setHeader('Content-Type', 'text/javascript; charset=utf-8')
+        if (req.method === 'HEAD') return res.end()
+        createReadStream(path).on('error', next).pipe(res)
+      })
+    },
+    generateBundle() {
+      for (const [url, path] of files) {
+        this.emitFile({ type: 'asset', fileName: url.slice(1), source: readFileSync(path) })
+      }
+    },
+  }
+}
 
 const getBuiltInClientId = (): string => {
   const p1 = '103271853273-fkfvub7h8glajislelbknreqendh0lmq';
@@ -1118,7 +1147,7 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   return {
     base: '/',
-    plugins: [react(), aiProxyPlugin(), edgeTtsPlugin(), imageSearchPlugin(), googleAuthPlugin(env), driveSharedPlugin(env)],
+    plugins: [react(), localOcrAssets(), aiProxyPlugin(), edgeTtsPlugin(), imageSearchPlugin(), googleAuthPlugin(env), driveSharedPlugin(env)],
     build: {
       rollupOptions: {
         output: {

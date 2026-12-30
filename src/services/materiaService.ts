@@ -751,7 +751,7 @@ export function getAllAvailableMaterias(kits: StudyKit[], userId?: string | null
 
   // Ordenar alfabéticamente para estabilidad total en los filtros
   return Array.from(countMap.entries())
-    .filter(([_, count]) => count > 0)
+    .filter(([, count]) => count > 0)
     .sort(([a], [b]) => a.localeCompare(b, 'es', { sensitivity: 'base' }))
     .map(([name, count]) => ({
       name,

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { ChevronDown, Loader2, Plus, Sparkles } from 'lucide-react';
 import { generateFollowUpLearningQuestions, type FollowUpQA } from '../../services/aiService';
 import { useTheme } from '../../services/themeService';
@@ -23,7 +23,14 @@ export interface LearnMoreAccordionProps {
   kitCategory?: string;
 }
 
-export const LearnMoreAccordion: React.FC<LearnMoreAccordionProps> = ({
+export const LearnMoreAccordion: React.FC<LearnMoreAccordionProps> = (props) => {
+  const { question, kitTitle } = props;
+  const cacheKey = JSON.stringify([kitTitle, question.id, question.question]);
+  return <FollowUpPanel {...props} key={cacheKey} cacheKey={cacheKey} />;
+};
+
+const FollowUpPanel: React.FC<LearnMoreAccordionProps & { cacheKey: string }> = ({
+  cacheKey,
   question,
   sourceContext,
   kitTitle,
@@ -32,16 +39,8 @@ export const LearnMoreAccordion: React.FC<LearnMoreAccordionProps> = ({
   const { theme } = useTheme();
   const [isOpen, setIsOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
-  const [items, setItems] = useState<FollowUpQA[]>(() => followUpCache.get(question.id) || []);
+  const [items, setItems] = useState<FollowUpQA[]>(() => followUpCache.get(cacheKey) || []);
   const [expandedIdx, setExpandedIdx] = useState<number | null>(0);
-
-  useEffect(() => {
-    const cached = followUpCache.get(question.id) || [];
-    setItems(cached);
-    setIsOpen(false);
-    setIsLoading(false);
-    setExpandedIdx(0);
-  }, [question.id]);
 
   const handleToggle = async () => {
     if (isOpen) {
@@ -51,7 +50,7 @@ export const LearnMoreAccordion: React.FC<LearnMoreAccordionProps> = ({
     setIsOpen(true);
     if (items.length > 0 || isLoading) return;
 
-    const cached = followUpCache.get(question.id);
+    const cached = followUpCache.get(cacheKey);
     if (cached && cached.length > 0) {
       setItems(cached);
       return;
@@ -65,7 +64,7 @@ export const LearnMoreAccordion: React.FC<LearnMoreAccordionProps> = ({
         kitTitle,
         kitCategory,
       });
-      cacheFollowUps(question.id, result);
+      cacheFollowUps(cacheKey, result);
       setItems(result);
       setExpandedIdx(0);
     } finally {

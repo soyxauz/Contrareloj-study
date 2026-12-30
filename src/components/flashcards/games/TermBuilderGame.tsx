@@ -64,6 +64,70 @@ const splitIntoSyllables = (term: string): string[] => {
   return chunks.filter(c => c !== ' ' && c.length > 0);
 };
 
+function createPuzzle(validCards: Flashcard[], usedIds: Set<string>) {
+  const available = validCards.filter(c => !usedIds.has(c.id));
+  const pool = available.length > 0 ? available : validCards;
+  if (pool.length === 0) return null;
+
+  const target = pool[Math.floor(Math.random() * pool.length)];
+
+  const targetTerm = getCardTerm(target);
+  const targetSyllables = splitIntoSyllables(targetTerm);
+
+  // Extract other syllables from remaining cards to fill up to 16 tiles (4x4)
+  const otherSyllables: string[] = [];
+  validCards.forEach(c => {
+    if (c.id !== target.id) {
+      otherSyllables.push(...splitIntoSyllables(getCardTerm(c)));
+    }
+  });
+
+  const fillerPool = Array.from(new Set(otherSyllables))
+    .filter(s => !targetSyllables.includes(s))
+    .sort(() => Math.random() - 0.5);
+
+  const neededFillerCount = Math.max(0, 16 - targetSyllables.length);
+  const selectedFillers = fillerPool.slice(0, neededFillerCount);
+
+  // Combine and shuffle to 16 tiles
+  const rawTiles: SyllableTile[] = [];
+
+  targetSyllables.forEach((s, idx) => {
+    rawTiles.push({
+      id: `target-${idx}-${s}`,
+      text: s,
+      isUsed: false,
+      isTargetPart: true,
+      orderIndex: idx,
+    });
+  });
+
+  selectedFillers.forEach((s, idx) => {
+    rawTiles.push({
+      id: `filler-${idx}-${s}`,
+      text: s,
+      isUsed: false,
+      isTargetPart: false,
+      orderIndex: -1,
+    });
+  });
+
+  // Fill remaining if needed
+  while (rawTiles.length < 16) {
+    const fallback = ['DE', 'BIO', 'PRO', 'TER', 'GEN', 'RE', 'AC', 'IN'][rawTiles.length % 8];
+    rawTiles.push({
+      id: `gen-${rawTiles.length}`,
+      text: fallback,
+      isUsed: false,
+      isTargetPart: false,
+      orderIndex: -1,
+    });
+  }
+
+  const shuffled = rawTiles.sort(() => Math.random() - 0.5);
+  return { card: target, tiles: shuffled };
+}
+
 export const TermBuilderGame: React.FC<TermBuilderGameProps> = ({
   flashcards,
   onBack,
@@ -85,21 +149,9 @@ export const TermBuilderGame: React.FC<TermBuilderGameProps> = ({
     };
   }, []);
 
-  // Referencias para evitar cierres obsoletos (stale closures) en el temporizador
-  const scoreRef = useRef(0);
-  scoreRef.current = score;
-  const termsCompletedRef = useRef<string[]>([]);
-  termsCompletedRef.current = termsCompleted;
-  const onGameCompleteRef = useRef(onGameComplete);
-  onGameCompleteRef.current = onGameComplete;
-
-  // Current term state
-  const [currentCard, setCurrentCard] = useState<Flashcard | null>(null);
-  const [tiles, setTiles] = useState<SyllableTile[]>([]);
   const [assembledTokens, setAssembledTokens] = useState<{ id: string; text: string }[]>([]);
   const [highlightedTileId, setHighlightedTileId] = useState<string | null>(null);
   const [shakeBuilder, setShakeBuilder] = useState(false);
-  const timerIntervalRef = useRef<any>(null);
 
   // Pool of valid terms (prefer non-LaTeX terms; fallback to atomic math tiles if all terms contain LaTeX)
   const validCards = useMemo(() => {
@@ -111,110 +163,39 @@ export const TermBuilderGame: React.FC<TermBuilderGameProps> = ({
     return plainOnly.length > 0 ? plainOnly : base;
   }, [flashcards]);
 
-  // Load a new term puzzle
+  const [puzzle, setPuzzle] = useState(() => createPuzzle(validCards, new Set()));
+  const currentCard = puzzle?.card ?? null;
+  const tiles = puzzle?.tiles ?? [];
+  const setTiles = (update: (tiles: SyllableTile[]) => SyllableTile[]) => {
+    setPuzzle(prev => prev && { ...prev, tiles: update(prev.tiles) });
+  };
   const loadNewTerm = useCallback((usedIds: Set<string>) => {
-    const available = validCards.filter(c => !usedIds.has(c.id));
-    const pool = available.length > 0 ? available : validCards;
-    if (pool.length === 0) return;
-
-    const target = pool[Math.floor(Math.random() * pool.length)];
-    setCurrentCard(target);
+    setPuzzle(createPuzzle(validCards, usedIds));
     setAssembledTokens([]);
     setHighlightedTileId(null);
-
-    const targetTerm = getCardTerm(target);
-    const targetSyllables = splitIntoSyllables(targetTerm);
-
-    // Extract other syllables from remaining cards to fill up to 16 tiles (4x4)
-    const otherSyllables: string[] = [];
-    validCards.forEach(c => {
-      if (c.id !== target.id) {
-        otherSyllables.push(...splitIntoSyllables(getCardTerm(c)));
-      }
-    });
-
-    const fillerPool = Array.from(new Set(otherSyllables))
-      .filter(s => !targetSyllables.includes(s))
-      .sort(() => Math.random() - 0.5);
-
-    const neededFillerCount = Math.max(0, 16 - targetSyllables.length);
-    const selectedFillers = fillerPool.slice(0, neededFillerCount);
-
-    // Combine and shuffle to 16 tiles
-    const rawTiles: SyllableTile[] = [];
-
-    targetSyllables.forEach((s, idx) => {
-      rawTiles.push({
-        id: `target-${idx}-${s}`,
-        text: s,
-        isUsed: false,
-        isTargetPart: true,
-        orderIndex: idx,
-      });
-    });
-
-    selectedFillers.forEach((s, idx) => {
-      rawTiles.push({
-        id: `filler-${idx}-${s}`,
-        text: s,
-        isUsed: false,
-        isTargetPart: false,
-        orderIndex: -1,
-      });
-    });
-
-    // Fill remaining if needed
-    while (rawTiles.length < 16) {
-      const fallback = ['DE', 'BIO', 'PRO', 'TER', 'GEN', 'RE', 'AC', 'IN'][rawTiles.length % 8];
-      rawTiles.push({
-        id: `gen-${rawTiles.length}`,
-        text: fallback,
-        isUsed: false,
-        isTargetPart: false,
-        orderIndex: -1,
-      });
-    }
-
-    const shuffled = rawTiles.sort(() => Math.random() - 0.5);
-    setTiles(shuffled);
   }, [validCards]);
 
-  // Initialize game
-  useEffect(() => {
-    if (validCards.length > 0) {
-      loadNewTerm(new Set());
-    }
-  }, [loadNewTerm, validCards]);
+  const finishGame = React.useEffectEvent(() => {
+    roundTimersRef.current.forEach(timer => clearTimeout(timer));
+    roundTimersRef.current = [];
+    setGameOver(true);
+    if (score > 100) confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
+    onGameComplete?.(score, termsCompleted);
+  });
 
-  // 60s countdown timer
   useEffect(() => {
-    if (gameOver) return;
-
-    timerIntervalRef.current = setInterval(() => {
-      setTimeLeft(prev => {
-        if (prev <= 1) {
-          clearInterval(timerIntervalRef.current);
-          setGameOver(true);
-          if (scoreRef.current > 100) {
-            confetti({
-              particleCount: 100,
-              spread: 70,
-              origin: { y: 0.6 },
-            });
-          }
-          if (onGameCompleteRef.current) {
-            onGameCompleteRef.current(scoreRef.current, termsCompletedRef.current);
-          }
-          return 0;
-        }
-        return prev - 1;
-      });
+    if (gameOver || !validCards.length) return;
+    const deadline = Date.now() + 60000;
+    const timer = setInterval(() => {
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setTimeLeft(remaining);
+      if (remaining === 0) {
+        clearInterval(timer);
+        finishGame();
+      }
     }, 1000);
-
-    return () => {
-      if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
-    };
-  }, [gameOver]);
+    return () => clearInterval(timer);
+  }, [gameOver, validCards.length]);
 
   // Handle tile click
   const handleTileClick = (tile: SyllableTile) => {

@@ -22,7 +22,8 @@ import {
   rememberGroqOutputCap,
 } from './aiSettings';
 export * from './aiSettings';
-import { normalizeSymbols, compareQuantities, hasDirectAnswerEvidence } from '../utils/answerEvidence';
+import { stripEmbeddedOptionsFromStem } from '../utils/questionText';
+import { normalizeSymbols, compareQuantities, hasDirectAnswerEvidence, quantityFitsQuestion, unitConflict } from '../utils/answerEvidence';
 import type { StudyKit, Question, Flashcard, PodcastEpisode, DocumentChunk, ShortAnswerEvaluation, PodcastFormat, PodcastDuration, PodcastGenerationOptions, GuessWhoCase, StudyGuideDepth, GoogleOverview, SmartStudyTypeFilters } from '../types';
 import { detectDocumentLanguage, getSpanishTranslationDirective } from './languageService';
 import { isLocalHostUrl } from '../utils/urlSafety';
@@ -85,7 +86,7 @@ import { maskTermInDefinition } from '../components/flashcards/flashcardSanitize
  * y asteriscos rotos de formato Markdown.
  */
 export function cleanExplanationBullet(text: string): string {
-  if (!text) return '';
+  if (!text || typeof text !== 'string') return '';
   const repaired = repairJsonMangledLatex(text);
   const isDocReference = /^(?:referencia en el texto|referencia textual)[:\s*-]*/i.test(repaired.trim());
   let cleaned = repaired
@@ -2115,8 +2116,8 @@ function normalizeOptionMatchText(text: string): string {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/^(?:literal|opcion|alternativa|inciso|respuesta)\s+[a-e1-5]\s*[:.\-\)\/]\s*/i, '')
-    .replace(/^(?:\([a-e1-5]\)|\[[a-e1-5]\]|[a-e1-5][\).:\-])\s*/i, '')
+    .replace(/^(?:literal|opcion|alternativa|inciso|respuesta)\s+[a-e1-5]\s*[:.\-)/]\s*/i, '')
+    .replace(/^(?:\([a-e1-5]\)|\[[a-e1-5]\]|[a-e1-5][).:-])\s*/i, '')
     .replace(/[«»“”"'`]/g, '')
     .replace(/[.,;:!?()[\]{}]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -2146,7 +2147,7 @@ function extractAnswerLetterOrDigitToken(raw: string): {
 
   // 1) Spanish explicit prefix: "Literal B", "Opción A", "Inciso C", "Alternativa D", "Respuesta B", "Opción 2"
   const prefixMatch = cleaned.match(
-    /^(?:literal|opci[oó]n|alternativa|inciso|respuesta)\s+([a-e1-5])(?:\s*[:.\-\)\/]\s*(.*)|\s+(.*)|$)/i
+    /^(?:literal|opci[oó]n|alternativa|inciso|respuesta)\s+([a-e1-5])(?:\s*[:.\-)/]\s*(.*)|\s+(.*)|$)/i
   );
   if (prefixMatch) {
     const tok = prefixMatch[1].toUpperCase();
@@ -2159,7 +2160,7 @@ function extractAnswerLetterOrDigitToken(raw: string): {
   }
 
   // 2) Wrapped token: "(C)", "[B]", "(2)"
-  const wrappedMatch = cleaned.match(/^[\(\[]\s*([a-e1-5])\s*[\)\]](?:\s*[:.\-\)\/]\s*(.*)|\s+(.*)|$)/i);
+  const wrappedMatch = cleaned.match(/^[([]\s*([a-e1-5])\s*[)\]](?:\s*[:.\-)/]\s*(.*)|\s+(.*)|$)/i);
   if (wrappedMatch) {
     const tok = wrappedMatch[1].toUpperCase();
     const remainder = String(wrappedMatch[2] ?? wrappedMatch[3] ?? '').trim();
@@ -2171,7 +2172,7 @@ function extractAnswerLetterOrDigitToken(raw: string): {
   }
 
   // 3) Bare single letter or letter + delimiter: "A", "B.", "C)", "D:", "B: texto", "A - texto"
-  const letterMatch = cleaned.match(/^([a-e])(?:\s*[\).:\-\/]\s*(.*)|$)/i);
+  const letterMatch = cleaned.match(/^([a-e])(?:\s*[).:\-/]\s*(.*)|$)/i);
   if (letterMatch) {
     const tok = letterMatch[1].toUpperCase();
     return {
@@ -2188,7 +2189,7 @@ function extractAnswerLetterOrDigitToken(raw: string): {
   if (bareDigitMatch) {
     return { kind: 'digit', rawIndex: parseInt(bareDigitMatch[1], 10), isOneBased: false, remainder: '' };
   }
-  const delimitedDigitMatch = cleaned.match(/^([1-5])\s*[\).:\-\/]\s*(.*)$/);
+  const delimitedDigitMatch = cleaned.match(/^([1-5])\s*[).:\-/]\s*(.*)$/);
   if (delimitedDigitMatch) {
     return {
       kind: 'digit',
@@ -2457,19 +2458,7 @@ export function shuffleOptionsWithEqualProbability(
  * que haya sido concatenada al final del enunciado de la pregunta por el modelo o la fuente,
  * garantizando que el tallo de la pregunta no contenga duplicación con las opciones interactivas.
  */
-export function stripEmbeddedOptionsFromStem(stem: string): string {
-  if (!stem) return '';
-  const optStartPattern = /(?:(?:\r?\n)+|(?<=[?.!])\s+)(?:\*\*)?(?:\([Aa1]\)|\[[Aa1]\]|[Aa1][\).:\-])(?:\*\*)?\s+/;
-  const optMatch = stem.search(optStartPattern);
-  if (optMatch !== -1) {
-    const candidateTail = stem.slice(optMatch);
-    const hasSecondOption = /(?:(?:\r?\n)+|\s+)(?:\*\*)?(?:\([Bb2]\)|\[[Bb2]\]|[Bb2][\).:\-])(?:\*\*)?\s+/.test(candidateTail);
-    if (hasSecondOption) {
-      return stem.slice(0, optMatch).trim();
-    }
-  }
-  return stem.trim();
-}
+export { stripEmbeddedOptionsFromStem } from '../utils/questionText';
 
 /** Normaliza contexto y pregunta preservando íntegramente cualquier caso clínico o supuesto fáctico */
 function combineCaseContextAndQuestion(contexto: string, pregunta: string, _isCase?: boolean): string {
@@ -3950,7 +3939,7 @@ function sanitizeRawOrderingItems(rawItems: unknown): string[] | undefined {
       String(raw ?? '')
         .replace(/«/g, '"')
         .replace(/»/g, '"')
-        .replace(/^\s*(?:paso\s*)?\d+[\.\)\-:]\s*/i, '')
+        .replace(/^\s*(?:paso\s*)?\d+[.)\-:]\s*/i, '')
         .replace(/\s+/g, ' ')
         .trim()
     );
@@ -4952,7 +4941,8 @@ export function isQuestionGroundedInSourceText(q: Question, sourceText: string):
   // passage, except for derived calculations and translations that need semantic review.
   const directAnswers = q.type === 'short-answer' && q.idealAnswer ? [q.idealAnswer] : optionParts;
   if (directAnswers.length && !isNegativeStem &&
-      !directAnswers.every(answer => hasDirectAnswerEvidence(answer, sourceText))) {
+      !directAnswers.every(answer => hasDirectAnswerEvidence(answer, sourceText) &&
+        quantityFitsQuestion(q.question, answer, sourceText))) {
     const calculation = /(?:calcula|resuelve|simplifica|deriva|integra|resultado|valor de|[=^√∫∑πθ])/i.test(q.question);
     const translated = detectDocumentLanguage(sourceText.slice(0, 5000)).detectedLanguage === 'en';
     if (!translated && !(calculation && detectMathDomain({sampleText:sourceText.slice(0,5000)}).isMathSuggested)) return false;
@@ -5140,7 +5130,7 @@ function isTrueFalseOptionPair(opts: string[]): boolean {
 function isTruncatedOrDummyStem(rawStem: string): boolean {
   const trimmed = rawStem.trim();
   if (!trimmed || trimmed.length < 8) return true;
-  if (/^[.\s…¿?¡!:\-,;()\[\]{}"']+$/.test(trimmed)) return true;
+  if (/^[.\s…¿?¡!:\-,;()[\]{}"']+$/.test(trimmed)) return true;
   const norm = trimmed
     .toLowerCase()
     .normalize('NFD')
@@ -7598,7 +7588,7 @@ export function stripExecutiveSummaryPreamble(markdownText: string): string {
   });
 
   // 2. Quitar párrafos o encabezados directos de 'Resumen Ejecutivo' o 'Visión Epistémica'
-  cleaned = cleaned.replace(/(?:^|\n)(?:#{1,4}\s*)?\*{0,2}(?:Resumen\s+Ejecutivo|Visi[oó]n\s+Epist[eé]mica)[^\n]*\*{0,2}[:\-]?\s*(?:\n+(?:(?!#{1,3}\s)[^\n]+\n*)*)?/gi, () => {
+  cleaned = cleaned.replace(/(?:^|\n)(?:#{1,4}\s*)?\*{0,2}(?:Resumen\s+Ejecutivo|Visi[oó]n\s+Epist[eé]mica)[^\n]*\*{0,2}[:-]?\s*(?:\n+(?:(?!#{1,3}\s)[^\n]+\n*)*)?/gi, () => {
     return '\n';
   });
 
@@ -7615,8 +7605,8 @@ export function stripExecutiveSummaryPreamble(markdownText: string): string {
   cleaned = cleaned
     .replace(/\bdiapositiva\s+por\s+diapositiva\b/gi, 'sección por sección')
     .replace(/\bsecci[oó]n\s+por\s+secci[oó]n\s*\/\s*diapositiva\s+por\s+diapositiva\b/gi, 'sección por sección')
-    .replace(/\bdiapositiva\s*[\/\-]\s*secci[oó]n\b/gi, 'sección')
-    .replace(/\bsecci[oó]n\s*[\/\-]\s*diapositiva\b/gi, 'sección')
+    .replace(/\bdiapositiva\s*[/-]\s*secci[oó]n\b/gi, 'sección')
+    .replace(/\bsecci[oó]n\s*[/-]\s*diapositiva\b/gi, 'sección')
     .replace(/\b(?:en|de|la|esta|cada)\s+diapositivas?\b/gi, (match) => {
       return match.replace(/diapositivas?/i, (m) => m.toLowerCase().endsWith('s') ? 'secciones' : 'sección');
     })
@@ -9975,12 +9965,9 @@ export async function evaluateShortAnswer(
   }
 
   // Verificación determinista de equivalencia matemática/algebraica (ej. 1/2 = 0.5 = \frac{1}{2}, 2x+3 = 3+2x)
-  const mathEqDirect = evaluateMathEquivalence(trimmedUser, trimmedIdeal);
-  const mathEqAlt =
-    !mathEqDirect.isEquivalent && acceptableAnswers
-      ? acceptableAnswers.find(a => evaluateMathEquivalence(trimmedUser, a).isEquivalent)
-      : undefined;
-  if (mathEqDirect.isEquivalent || mathEqAlt) {
+  const matchesMath = (target: string) => !unitConflict(trimmedUser, target) &&
+    evaluateMathEquivalence(trimmedUser, target).isEquivalent;
+  if (targets.some(matchesMath)) {
     return {
       similarity: 100,
       isCorrect: true,
@@ -9996,7 +9983,7 @@ export async function evaluateShortAnswer(
     keyPointsCovered: [], keyPointsMissed: ['Compara tu respuesta con la solución modelo.'],
   });
   const numericConflict = targets.every(answer => compareQuantities(trimmedUser, answer) === 'conflict');
-  const symbols = (text: string) => text.replace(/[^\^<>≤≥≠±%=+*/-]/g, '');
+  const symbols = (text: string) => text.replace(/[^^<>≤≥≠±%=+*/-]/g, '');
   const symbolConflict = targets.every(answer => {
     const qtyStatus = compareQuantities(trimmedUser, answer);
     if (qtyStatus === 'equal') return false;

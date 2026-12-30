@@ -99,7 +99,7 @@ export const FlashcardsListView: React.FC<FlashcardsListViewProps> = ({
           <h2 className={`text-2xl sm:text-3xl font-extrabold tracking-tight tabular-nums mb-3 ${
             theme === 'kitty' ? 'text-pink-950 font-black' : theme === 'light' ? 'text-slate-900 font-black' : 'text-white'
           }`}>
-            {cards.length} tarjetas de memoria
+            {cards.length} {cards.length === 1 ? 'tarjeta' : 'tarjetas'} de memoria
           </h2>
 
           {/* + Agregar button */}

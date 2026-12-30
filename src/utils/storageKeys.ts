@@ -80,12 +80,11 @@ export function isProtectedStorageKey(k: string): boolean {
   );
 }
 
-/**
- * Purga de LocalStorage cualquier dato residual o legacy de kits o imágenes en Base64
- * que exceda límites o claves no críticas.
- * Los activos y kits completos residen de forma segura y permanente en IndexedDB y Google Drive,
- * por lo que LocalStorage solo debe almacenar índices y tokens de estado ultraligeros (<50KB).
- */
+/** Solo cachés regenerables. No eliminar perfiles, sesiones, kits, preferencias ni registros de otros orígenes. */
+export function isDisposableCacheKey(key: string): boolean {
+  return /^(?:thea_cache_|thea_temp_|thea_drive_(?:progress|kits|materias)_digest_|thea_global_stats_snap_(?!active$))/.test(key);
+}
+
 export function purgeOversizedLegacyDataFromLocalStorage(): void {
   if (typeof localStorage === 'undefined') return;
   try {
@@ -101,7 +100,7 @@ export function purgeOversizedLegacyDataFromLocalStorage(): void {
           k === 'thea_guest_kits' || k === 'thea_study_kits_v2') continue;
 
       // 3. Desalojar sesiones de kits no activos si contienen imágenes o exceden 6KB
-      // Los datos completos están 100% preservados en IndexedDB
+      // La copia local se retira solo cuando la transacción de respaldo termina.
       if (k.startsWith('thea_ss_mem_') || k.startsWith('thea_fc_mem_')) {
         const cleanKitId = extractCleanKitId(k);
         const isCurrentKit = Boolean(activeKitId && cleanKitId && cleanKitId === activeKitId);
@@ -115,10 +114,7 @@ export function purgeOversizedLegacyDataFromLocalStorage(): void {
         }
       }
 
-      if (!k.startsWith('thea_') || isProtectedStorageKey(k) ||
-          k.startsWith('thea_ss_mem_') || k.startsWith('thea_fc_mem_') || k.startsWith('thea_revealed_q_')) continue;
-
-      // 4. Purgar cualquier dato no protegido que contenga imágenes base64, PDFs o cadenas masivas
+      if (!isDisposableCacheKey(k)) continue;
       const val = localStorage.getItem(k);
       if (val && (val.includes('data:image/') || val.includes('data:application/pdf') || val.length > 15000)) {
         keysToRemove.push(k);
@@ -163,9 +159,13 @@ export function recoverAndPurgeCorruptedKeys(): void {
   } catch {}
 }
 
-function getSessionFreshnessRank(val: any): number {
-  if (!val || typeof val !== 'object') return 0;
-  return Math.max(Number(val.lastUpdated) || 0, Number(val.updatedAt) || 0, Number(val.resetAt) || 0);
+type SessionClock = { resetAt?: number; lastUpdated?: number; updatedAt?: number };
+
+// Un borrador viejo puede guardarse hoy sin pertenecer al último reinicio.
+export function compareSessionTime(a: SessionClock, b: SessionClock): number {
+  const time = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : 0;
+  return time(a?.resetAt) - time(b?.resetAt) ||
+    Math.max(time(a?.lastUpdated), time(a?.updatedAt)) - Math.max(time(b?.lastUpdated), time(b?.updatedAt));
 }
 
 function openTheaStorageDB(onReady: (db: IDBDatabase) => void): void {
@@ -215,11 +215,11 @@ function backupSessionToStorageDB(targetKey: string, rawVal: string, sourceKey: 
     let durable = false;
     request.onsuccess = () => {
       const existing = request.result?.value;
-      if (!existing || getSessionFreshnessRank(value) > getSessionFreshnessRank(existing)) {
+      if (!existing || compareSessionTime(value, existing) > 0) {
         store.put({ key: targetKey, value, updatedAt: Date.now() });
         durable = true;
       } else {
-        durable = getSessionFreshnessRank(existing) > getSessionFreshnessRank(value) ||
+        durable = compareSessionTime(existing, value) > 0 ||
           JSON.stringify(existing) === JSON.stringify(value);
       }
     };
@@ -250,9 +250,9 @@ function purgeCorruptedKeysFromStorageDB(): void {
           const value = bad.result?.value;
           if (!value) return;
           const existing = good.result?.value;
-          if (!existing || getSessionFreshnessRank(value)>getSessionFreshnessRank(existing)) {
+          if (!existing || compareSessionTime(value, existing) > 0) {
             store.put({key:target, value, updatedAt:Date.now()});
-          } else if (getSessionFreshnessRank(value) === getSessionFreshnessRank(existing) &&
+          } else if (compareSessionTime(value, existing) === 0 &&
               JSON.stringify(value) !== JSON.stringify(existing)) {
             return; // Empate con contenido diferente. No descartar información.
           }

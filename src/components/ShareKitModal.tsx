@@ -38,11 +38,12 @@ function formatBytesCompact(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export const ShareKitModal: React.FC<ShareKitModalProps> = ({
-  isOpen,
-  onClose,
-  kit,
-}) => {
+export const ShareKitModal: React.FC<ShareKitModalProps> = ({ isOpen, kit, onClose }) => {
+  if (!isOpen || !kit || typeof document === 'undefined') return null;
+  return <ShareKitForm key={kit.id} kit={kit} onClose={onClose} />;
+};
+
+function ShareKitForm({ kit, onClose }: { kit: StudyKit; onClose: () => void }) {
   const { theme } = useTheme();
   const [isGenerating, setIsGenerating] = useState(false);
   const [isDownloadingCrkit, setIsDownloadingCrkit] = useState(false);
@@ -53,27 +54,15 @@ export const ShareKitModal: React.FC<ShareKitModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    setGeneratedUrl(null);
-    setPackageStats(null);
-    setCrkitNotice(null);
-    setCopied(false);
-    setErrorMessage(null);
-    setProgressStatus('');
-  }, [isOpen, kit?.id]);
-
   const isBusy = isGenerating || isDownloadingCrkit;
 
   useEffect(() => {
-    if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !isBusy) onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isBusy, onClose]);
-
-  if (!isOpen || !kit || typeof document === 'undefined') return null;
+  }, [isBusy, onClose]);
 
   const isLight = theme === 'light';
   const isKitty = theme === 'kitty';

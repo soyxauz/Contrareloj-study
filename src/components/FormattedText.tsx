@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo } from 'react';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import { useTheme } from '../services/themeService';
@@ -283,8 +283,8 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
     out = out
       .replace(/\bdiapositiva\s+por\s+diapositiva\b/gi, 'sección por sección')
       .replace(/\bsecci[oó]n\s+por\s+secci[oó]n\s*\/\s*diapositiva\s+por\s+diapositiva\b/gi, 'sección por sección')
-      .replace(/\bdiapositiva\s*[\/\-]\s*secci[oó]n\b/gi, 'sección')
-      .replace(/\bsecci[oó]n\s*[\/\-]\s*diapositiva\b/gi, 'sección')
+      .replace(/\bdiapositiva\s*[/-]\s*secci[oó]n\b/gi, 'sección')
+      .replace(/\bsecci[oó]n\s*[/-]\s*diapositiva\b/gi, 'sección')
       .replace(/\b(?:en|de|la|esta|cada)\s+diapositivas?\b/gi, (match) => {
         return match.replace(/diapositivas?/i, (m) => m.toLowerCase().endsWith('s') ? 'secciones' : 'sección');
       })
@@ -333,8 +333,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
   }, [glossary]);
 
   // Contador de subrayados por término para balance estético (máximo 2 por concepto en el documento)
-  const occurrenceCountMap = useRef<Map<string, number>>(new Map());
-  occurrenceCountMap.current = new Map();
+  const occurrenceCountMap = new Map<string, number>();
 
   if (!text) return null;
 
@@ -344,12 +343,9 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
       return [plainStr];
     }
 
-    glossaryRegex.lastIndex = 0;
     const nodes: React.ReactNode[] = [];
     let lastIdx = 0;
-    let match: RegExpExecArray | null;
-
-    while ((match = glossaryRegex.exec(plainStr)) !== null) {
+    for (const match of plainStr.matchAll(glossaryRegex)) {
       const matchIndex = match.index;
       const matchText = match[0];
       const lower = matchText.toLowerCase();
@@ -357,7 +353,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
 
       if (!concept) continue;
 
-      const currentCount = occurrenceCountMap.current.get(lower) || 0;
+      const currentCount = occurrenceCountMap.get(lower) || 0;
       // Permitir hasta 2 subrayados interactivos por término en el documento
       if (currentCount >= 2) {
         continue;
@@ -367,7 +363,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
         nodes.push(plainStr.substring(lastIdx, matchIndex));
       }
 
-      occurrenceCountMap.current.set(lower, currentCount + 1);
+      occurrenceCountMap.set(lower, currentCount + 1);
 
       nodes.push(
         <span
@@ -397,7 +393,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
         </span>
       );
 
-      lastIdx = glossaryRegex.lastIndex;
+      lastIdx = matchIndex + matchText.length;
     }
 
     if (lastIdx < plainStr.length) {
@@ -740,7 +736,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
     }
 
     // Regla horizontal
-    if (/^(\-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
       if (currentList) flushList(`list-${i}`);
       blocks.push(
         <hr

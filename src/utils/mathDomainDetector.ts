@@ -55,20 +55,20 @@ export function repairJsonMangledLatex(input: string): string {
   }
 
   // Form feed (\x0c): \frac, \forall, \flat, \frown, ...
-  out = out.replace(/\x0c(?=[a-zA-Z])/g, '\\f');
+  out = out.replace(/\f(?=[a-zA-Z])/g, '\\f');
 
   // Backspace (\x08): \beta, \binom, \bar, \begin, \big, \bm, \bmod, \bot, \bullet, ...
-  out = out.replace(/\x08(?=[a-zA-Z])/g, '\\b');
+  out = out.replace(/[\b](?=[a-zA-Z])/g, '\\b');
 
   // Tab (\x09): comandos LaTeX reales que inician con \t (soporta subíndices como \tau_1, \tan_0, \top_1)
   out = out.replace(
-    /\x09(?=(?:heta|imes|ext(?:bf|it|rm|sf|tt)?|frac|au|an(?:h)?|ilde|o|op|riangle|herefore|iny|wohead)(?![a-zA-Z]))/g,
+    /\t(?=(?:heta|imes|ext(?:bf|it|rm|sf|tt)?|frac|au|an(?:h)?|ilde|o|op|riangle|herefore|iny|wohead)(?![a-zA-Z]))/g,
     '\\t'
   );
 
   // Carriage return (\x0d) NO seguido de \n: \rho, \right*, \rm, \rangle, \rceil, \rfloor, \Re
   out = out.replace(
-    /\x0d(?!\n)(?=(?:ho|ight(?:arrow|arrowtail|leftharpoons|squigarrow|harpoonup|harpoondown)?|m|angle|ceil|floor|Vert|vert|times|isingdotseq|e)(?![a-zA-Z]))/g,
+    /\r(?!\n)(?=(?:ho|ight(?:arrow|arrowtail|leftharpoons|squigarrow|harpoonup|harpoondown)?|m|angle|ceil|floor|Vert|vert|times|isingdotseq|e)(?![a-zA-Z]))/g,
     '\\r'
   );
 

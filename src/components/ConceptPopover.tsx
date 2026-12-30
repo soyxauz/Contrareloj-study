@@ -16,12 +16,16 @@ export interface ConceptPopoverProps {
   onClose: () => void;
 }
 
-export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
-  concept,
-  targetRect,
-  category,
-  onClose,
-}) => {
+export const ConceptPopover: React.FC<ConceptPopoverProps> = ({ concept, targetRect, ...props }) => {
+  if (!concept || !targetRect || typeof document === 'undefined') return null;
+  const key = JSON.stringify([concept.term, concept.source, concept.definition, props.category]);
+  return <ConceptDetails {...props} key={key} concept={concept} targetRect={targetRect} />;
+};
+
+function ConceptDetails({ concept, targetRect, category, onClose }: ConceptPopoverProps & {
+  concept: GlossaryConcept;
+  targetRect: DOMRect;
+}) {
   const { theme } = useTheme();
   const popoverRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{
@@ -31,68 +35,34 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
     placement: 'top' | 'bottom';
   } | null>(null);
 
-  const [definitionText, setDefinitionText] = useState<string>(() => {
-    if (!concept) return '';
-    const cached = getCachedAccurateDefinitionSync(concept.term, category);
-    if (cached) return cached;
-    if (concept.source === 'flashcard' && concept.definition) return concept.definition;
-    return '';
-  });
-  const [isLoadingDef, setIsLoadingDef] = useState<boolean>(() => {
-    if (!concept) return false;
-    if (getCachedAccurateDefinitionSync(concept.term, category)) return false;
-    if (concept.source === 'flashcard' && concept.definition) return false;
-    return true;
-  });
+  const [initialDefinition] = useState(() =>
+    getCachedAccurateDefinitionSync(concept.term, category) ||
+    (concept.source === 'flashcard' && concept.definition) || ''
+  );
+  const [definitionText, setDefinitionText] = useState(initialDefinition);
+  const isLoadingDef = !definitionText;
 
   useEffect(() => {
-    if (!concept) {
-      setDefinitionText('');
-      setIsLoadingDef(false);
-      return;
-    }
-    const cached = getCachedAccurateDefinitionSync(concept.term, category);
-    if (cached) {
-      setDefinitionText(cached);
-      setIsLoadingDef(false);
-      return;
-    }
-    if (concept.source === 'flashcard' && concept.definition) {
-      setDefinitionText(concept.definition);
-      setIsLoadingDef(false);
-      return;
-    }
-
-    // No mostrar nunca el texto literal posterior al término; mostrar shimmer limpio mientras llega la definición real
+    if (initialDefinition) return;
     let cancelled = false;
-    setDefinitionText('');
-    setIsLoadingDef(true);
-
     fetchGoogleAccurateDefinition(concept.term, concept.definition, category)
       .then((resolved) => {
         if (cancelled) return;
         const clean = resolved && resolved.trim().length >= 8 ? resolved.trim() : '';
         setDefinitionText(clean || `Concepto clave relacionado con **${concept.term}**.`);
-        setIsLoadingDef(false);
       })
       .catch(() => {
         if (cancelled) return;
         setDefinitionText(`No se pudo obtener la definición de **${concept.term}** en este momento.`);
-        setIsLoadingDef(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [concept, category]);
+  }, [concept.term, concept.definition, category, initialDefinition]);
 
   // Calcular posición exacta con ajuste dinámico y clamping estricto al viewport
   useLayoutEffect(() => {
-    if (!targetRect || !concept) {
-      setCoords(null);
-      return;
-    }
-
     const popoverEl = popoverRef.current;
     const popoverWidth = popoverEl ? popoverEl.offsetWidth : 350;
     const popoverHeight = popoverEl ? popoverEl.offsetHeight : 180;
@@ -174,7 +144,6 @@ export const ConceptPopover: React.FC<ConceptPopoverProps> = ({
     };
   }, [concept, onClose]);
 
-  if (!concept || !targetRect) return null;
 
   const content = (
     <div

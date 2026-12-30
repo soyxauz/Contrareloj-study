@@ -112,7 +112,7 @@ export function sanitizePodcastText(rawText: string): string {
     .replace(/\bmg\/dL\b/gi, 'miligramos por decilitro')
     .replace(/\bmmHg\b/g, 'milímetros de mercurio')
     // Viñetas, checkmarks y emojis decorativos
-    .replace(/[•●◦▪▫▸▹►❖✓✔✕✗✖★☆◆◇■□🔹🔸📌💡✅❌⚠️🎯📖🎧🔊]/g, ' ');
+    .replace(/[•●◦▪▫▸▹►❖✓✔✕✗✖★☆◆◇■□🔹🔸📌💡✅❌⚠🎯📖🎧🔊]\uFE0F?/gu, ' ');
 
   // Flechas bidireccionales entre términos ("A ↔ B" -> "A y B")
   clean = clean.replace(BIDI_ARROW_PATTERN, ' y ');

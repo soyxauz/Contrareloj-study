@@ -1,3 +1,4 @@
+import { compareSessionTime } from '../utils/storageKeys';
 import type { FlashcardProgressState } from '../types';
 import {
   saveSessionItem,
@@ -45,13 +46,15 @@ export const flashcardProgressService = {
     if (!kitId) return null;
     try {
       const userKey = `thea_fc_mem_${userId || 'guest'}_${kitId}`;
+      const cached = inMemoryFlashcardCache.get(userKey);
       const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(userKey) : null;
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object' && parsed.masteryMap) {
-          return parsed as FlashcardProgressState;
+          return cached && compareSessionTime(cached, parsed) > 0 ? cached : parsed;
         }
       }
+      if (cached) return cached;
       // Fallback a invitado si el usuario aun no tiene progreso registrado
       if (userId) {
         const guestKey = `thea_fc_mem_guest_${kitId}`;
@@ -82,27 +85,17 @@ export const flashcardProgressService = {
       const userKey = `thea_fc_mem_${userId || 'guest'}_${kitId}`;
       const res = await getSessionItem<FlashcardProgressState>(userKey);
       if (res && res.masteryMap) {
+        const local = this.getFlashcardProgress(userId, kitId);
+        if (local && compareSessionTime(local, res) >= 0) return local;
+        inMemoryFlashcardCache.set(userKey, res);
         if (typeof localStorage !== 'undefined') {
-          try {
-            const localRaw = localStorage.getItem(userKey);
-            if (localRaw) {
-              const localParsed = JSON.parse(localRaw);
-              if (localParsed && (localParsed.updatedAt || 0) >= (res.updatedAt || 0)) {
-                // Preservar estado local mas nuevo y fusionar mapas
-                const mergedMap = { ...(res.masteryMap || {}), ...(localParsed.masteryMap || {}) };
-                const mergedState: FlashcardProgressState = {
-                  ...localParsed,
-                  masteryMap: mergedMap,
-                };
-                safeLocalStorageSetItem(userKey, JSON.stringify(mergedState));
-                return mergedState;
-              }
-            }
-            safeLocalStorageSetItem(userKey, JSON.stringify(res));
-          } catch {}
+          const { version, updatedAt, resetAt, masteryMap, currentIdx } = res;
+          safeLocalStorageSetItem(userKey, JSON.stringify({ kitId, version, updatedAt, resetAt, masteryMap, currentIdx }));
         }
         return res;
       }
+      const current = this.getFlashcardProgress(userId, kitId);
+      if (current) return current;
       if (userId) {
         const guestKey = `thea_fc_mem_guest_${kitId}`;
         const guestRes = await getSessionItem<FlashcardProgressState>(guestKey);
@@ -131,6 +124,8 @@ export const flashcardProgressService = {
     if (!kitId || !state) return;
     try {
       const userKey = `thea_fc_mem_${userId || 'guest'}_${kitId}`;
+      const previous = this.getFlashcardProgress(userId, kitId);
+      if ((previous?.resetAt || 0) > (state.resetAt || 0)) return;
       const rawMap = state.masteryMap || {};
       const normalizedMap: Record<string, 'to-learn' | 'known' | 'mastered'> = { ...rawMap };
 
@@ -154,9 +149,7 @@ export const flashcardProgressService = {
         ? Math.max(0, state.currentIdx)
         : 0;
 
-      // 1. En LocalStorage: guardar EXCLUSIVAMENTE el estado ultra-compacto (< 500 bytes)
-      // NUNCA almacenar definiciones ni colecciones enteras de tarjetas aqui.
-      // Esto elimina de raiz el QuotaExceededError y la saturacion de memoria (OOM).
+      // El espejo local solo guarda el progreso. Su tamaño depende del número de tarjetas.
       const minimalStorageState: FlashcardProgressState = {
         version: 1,
         updatedAt: state.updatedAt || Date.now(),
@@ -209,7 +202,7 @@ export const flashcardProgressService = {
         flashcardIdbTimers.delete(userKey);
         const payload = pendingFlashcardIdbPayloads.get(userKey) || fullStateForIdb;
         pendingFlashcardIdbPayloads.delete(userKey);
-        saveSessionItem(userKey, payload).catch(() => {});
+        saveSessionItem(userKey, payload).catch(notifyQuotaExceeded);
       }, 150);
       flashcardIdbTimers.set(userKey, timer);
     } catch (e) {
@@ -227,7 +220,7 @@ export const flashcardProgressService = {
       const payload = pendingFlashcardIdbPayloads.get(userKey);
       pendingFlashcardIdbPayloads.delete(userKey);
       if (payload) {
-        saveSessionItem(userKey, payload).catch(() => {});
+        saveSessionItem(userKey, payload).catch(notifyQuotaExceeded);
       }
     }
   },
@@ -257,7 +250,7 @@ export const flashcardProgressService = {
           const parsed = JSON.parse(raw);
           if (parsed && parsed.masteryMap) {
             const existing = result[kitId];
-            if (!existing || (parsed.updatedAt || 0) >= (existing.updatedAt || 0)) {
+            if (!existing || compareSessionTime(parsed, existing) >= 0) {
               result[kitId] = parsed;
             }
           }
@@ -287,7 +280,7 @@ export const flashcardProgressService = {
           currentIdx: idbVal.currentIdx || 0,
         };
         const existing = combined[kitId];
-        if (!existing || (compact.updatedAt || 0) > (existing.updatedAt || 0)) {
+        if (!existing || compareSessionTime(compact, existing) > 0) {
           combined[kitId] = compact;
           inMemoryFlashcardCache.set(`${prefix}${kitId}`, compact);
         }
@@ -325,21 +318,21 @@ export const flashcardProgressService = {
       const incUpdated = incomingState.updatedAt || 0;
 
       // Si uno de los dos dispositivos hizo un reset explícito más reciente, prevalece ese estado limpio
-      if (incResetAt > curResetAt && incResetAt >= curUpdated) {
+      if (incResetAt > curResetAt) {
         if (!areFlashcardStatesEquivalent(currentState, incomingState)) {
           this.saveFlashcardProgress(userId, kitId, incomingState, { source });
           anyChanged = true;
         }
         continue;
       }
-      if (curResetAt > incResetAt && curResetAt >= incUpdated) {
+      if (curResetAt > incResetAt) {
         continue;
       }
 
       type MasteryLevel = 'to-learn' | 'known' | 'mastered';
       const rank = (lvl: string) => lvl === 'mastered' ? 3 : (lvl === 'known' ? 2 : 1);
-      const isIncomingStrictlyNewer = incUpdated > curUpdated + 1000;
-      const isLocalStrictlyNewer = curUpdated > incUpdated + 1000;
+      const isIncomingStrictlyNewer = incUpdated > curUpdated;
+      const isLocalStrictlyNewer = curUpdated > incUpdated;
 
       const mergedMastery: Record<string, MasteryLevel> = {
         ...(currentState.masteryMap || {}),
@@ -364,7 +357,10 @@ export const flashcardProgressService = {
         ...incomingState,
         masteryMap: mergedMastery,
         currentIdx: newestIsIncoming ? (incomingState.currentIdx ?? currentState.currentIdx ?? 0) : (currentState.currentIdx ?? incomingState.currentIdx ?? 0),
-        cards: incomingState.cards || currentState.cards,
+        // El mapa ya se fusionó por fecha. Una tarjeta incrustada puede contener un valor anterior.
+        cards: (newestIsIncoming ? incomingState.cards : currentState.cards)?.map(card => ({
+          ...card, mastery: mergedMastery[card.id] || mergedMastery[card.term] || card.mastery,
+        })),
         archivedCards: incomingState.archivedCards || currentState.archivedCards,
         updatedAt: Math.max(curUpdated, incUpdated),
         ...(Math.max(curResetAt, incResetAt) > 0 ? { resetAt: Math.max(curResetAt, incResetAt) } : {}),
@@ -388,6 +384,11 @@ export const flashcardProgressService = {
   removeFlashcardProgress(userId: string | null, kitId: string): void {
     if (!kitId) return;
     const userKey = `thea_fc_mem_${userId || 'guest'}_${kitId}`;
+    clearTimeout(flashcardIdbTimers.get(userKey));
+    flashcardIdbTimers.delete(userKey);
+    pendingFlashcardIdbPayloads.delete(userKey);
+    inMemoryFlashcardCache.delete(userKey);
+    invalidateFlashcardMasteryCache(kitId);
     if (typeof localStorage !== 'undefined') {
       try {
         localStorage.removeItem(userKey);

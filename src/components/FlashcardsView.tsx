@@ -16,7 +16,7 @@ import { DefinitionBuilderGame } from './flashcards/games/DefinitionBuilderGame'
 import { TermBuilderGame } from './flashcards/games/TermBuilderGame';
 import { GuessTheTermGame } from './flashcards/games/GuessTheTermGame';
 import { gameAudio } from './flashcards/games/gameAudio';
-import { cleanConceptDefinition, cleanConceptTerm } from './flashcards/flashcardSanitizer';
+import { cleanConceptDefinition, cleanConceptTerm, appendUniqueFlashcards, getCardTerm, getCardDef } from './flashcards/flashcardSanitizer';
 import { filterCompliantQuestions } from '../utils/questionValidator';
 
 interface FlashcardsViewProps {
@@ -27,31 +27,17 @@ interface FlashcardsViewProps {
 
 type MainTab = 'lista' | 'mazo' | 'juegos';
 
-const getCardTerm = (c: Flashcard): string =>
-  cleanConceptTerm(c.term || (c as any).frontText || '', c.type === 'question');
-const getCardDef = (c: Flashcard): string => cleanConceptDefinition(c.definition || (c as any).backText || '');
+export const FlashcardsView: React.FC<FlashcardsViewProps> = props => (
+  <FlashcardSession key={JSON.stringify([props.userId ?? null, props.kit.id])} {...props} />
+);
 
-export function appendUniqueFlashcards(current: Flashcard[], generated: Flashcard[]): Flashcard[] {
-  const normalize = (card: Flashcard) => getCardTerm(card).trim().toLowerCase().replace(/\s+/g, ' ');
-  const terms = new Set(current.map(normalize));
-  const ids = new Set(current.map(card => card.id));
-  const added = generated.filter(card => {
-    const term = normalize(card);
-    if (!term || !card.definition.trim() || terms.has(term) || ids.has(card.id)) return false;
-    terms.add(term);
-    ids.add(card.id);
-    return true;
-  });
-  return [...current, ...added];
-}
-
-export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
+const FlashcardSession: React.FC<FlashcardsViewProps> = ({
   kit,
   userId = null,
   onUpdateKit,
 }) => {
   // Load persisted progress
-  const savedProgress = authService.getFlashcardProgress(userId, kit.id);
+  const [savedProgress] = useState(() => authService.getFlashcardProgress(userId, kit.id));
   const { theme } = useTheme();
 
   const getCardMastery = (card: Flashcard, map?: Record<string, 'to-learn' | 'known' | 'mastered'> | null): 'to-learn' | 'known' | 'mastered' => {
@@ -121,7 +107,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     }));
   });
 
-  const [archivedCards, setArchivedCards] = useState<Flashcard[]>(() => {
+  const [archivedCards] = useState<Flashcard[]>(() => {
     if (savedProgress?.archivedCards && savedProgress.archivedCards.length > 0) {
       return savedProgress.archivedCards;
     }
@@ -133,15 +119,18 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
   // Active top tab: 'lista' | 'mazo' | 'juegos'
   const [activeTab, setActiveTab] = useState<MainTab>('lista');
-  const [activeGame, setActiveGame] = useState<GameId | null>(null);
+  // La partida mantiene el mazo de inicio aunque se sincronice el dominio de las tarjetas.
+  const [activeGame, setActiveGame] = useState<{ id: GameId; cards: Flashcard[] } | null>(null);
 
   // AI Generation states
   const [isGeneratingMore, setIsGeneratingMore] = useState(false);
-  const [isGeneratingInitialDeck, setIsGeneratingInitialDeck] = useState(false);
+  const [isGeneratingInitialDeck, setIsGeneratingInitialDeck] = useState(
+    () => cards.length === 0 && !kit.flashcardsClearedAt
+  );
   const [isUsingTemporaryFallback, setIsUsingTemporaryFallback] = useState(false);
   const [statusNotification, setStatusNotification] = useState<string | null>(null);
   const isTemporaryFallbackCardsRef = useRef<boolean>(false);
-  const initialGenAttemptedKitIdRef = useRef<string | null>(null);
+  const initialRequest = useRef<Promise<Flashcard[]> | null>(null);
 
   const masteryMapRef = useRef<Record<string, 'to-learn' | 'known' | 'mastered'>>(
     savedProgress?.masteryMap ? { ...savedProgress.masteryMap } : {}
@@ -149,19 +138,20 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
   const mountedRef = useRef(false);
   const clearRevisionRef = useRef(0);
+  const resetAtRef = useRef(Math.max(savedProgress?.resetAt || 0, kit.flashcardsClearedAt || 0));
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
 
   const cardsRef = useRef(cards);
-  cardsRef.current = cards;
-
   const kitRef = useRef(kit);
-  kitRef.current = kit;
-
   const onUpdateKitRef = useRef(onUpdateKit);
-  onUpdateKitRef.current = onUpdateKit;
+  React.useLayoutEffect(() => {
+    cardsRef.current = cards;
+    kitRef.current = kit;
+    onUpdateKitRef.current = onUpdateKit;
+  }, [cards, kit, onUpdateKit]);
 
   const showNotification = (msg: string) => {
     setStatusNotification(msg);
@@ -186,9 +176,11 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
     });
 
     masteryMapRef.current = map;
+    if (!nextCards.length) resetAtRef.current = Date.now();
     authService.saveFlashcardProgress(userId, kit.id, {
       version: 1,
       updatedAt: Date.now(),
+      resetAt: resetAtRef.current || undefined,
       kitId: kit.id,
       ...(masteryOnly ? {} : { cards: nextCards, archivedCards }),
       masteryMap: map,
@@ -200,97 +192,64 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
         ...kitRef.current,
         flashcards: nextCards,
         archivedFlashcards: archivedCards,
-        flashcardsClearedAt: nextCards.length ? undefined : Date.now(),
+        flashcardsClearedAt: nextCards.length ? undefined : resetAtRef.current,
       });
     }
   }, [archivedCards, kit.id, userId]);
 
-  const generateInitialAIDeck = useCallback(async (forceRetry: boolean = false) => {
+  // En StrictMode los dos montajes del efecto comparten la misma solicitud.
+  useEffect(() => {
+    if (!isGeneratingInitialDeck) return;
     const activeKit = kitRef.current;
-    if (!forceRetry && initialGenAttemptedKitIdRef.current === activeKit.id) return;
-    initialGenAttemptedKitIdRef.current = activeKit.id;
-    const reqKitId = activeKit.id;
     const revision = clearRevisionRef.current;
-    setIsGeneratingInitialDeck(true);
-    try {
-      const generated = await generateAIFlashcards(
-        activeKit.sourceText || activeKit.description || '',
-        activeKit.title,
-        activeKit.category
-      );
-      if (!mountedRef.current || kitRef.current.id !== reqKitId || revision !== clearRevisionRef.current) return;
+    let cancelled = false;
+    initialRequest.current ??= generateAIFlashcards(
+      activeKit.sourceText || activeKit.description || '', activeKit.title, activeKit.category
+    );
+    initialRequest.current.catch(() => []).then(generated => {
+      if (cancelled || revision !== clearRevisionRef.current) return;
       const currentCards = isTemporaryFallbackCardsRef.current ? [] : cardsRef.current;
       if (generated.length > 0) {
         const cleaned = generated.map(c => ({
           ...c,
           term: getCardTerm(c),
-          definition: cleanConceptDefinition(getCardDef(c)),
+          definition: getCardDef(c),
           mastery: getCardMastery(c, masteryMapRef.current),
         }));
-        isTemporaryFallbackCardsRef.current = false;
-        setIsUsingTemporaryFallback(false);
         const nextCards = appendUniqueFlashcards(currentCards, cleaned);
-        setCards(nextCards);
-        persistChanges(nextCards);
-        showNotification(`Se añadieron ${nextCards.length - currentCards.length} tarjetas con IA.`);
-      } else {
-        if (currentCards.length > 0) return;
-        const tempCards = extractTemporaryFallbackCards(activeKit);
-        if (tempCards.length > 0) {
-          isTemporaryFallbackCardsRef.current = true;
-          setIsUsingTemporaryFallback(true);
-          setCards(tempCards);
+        if (nextCards.length > currentCards.length) {
+          isTemporaryFallbackCardsRef.current = false;
+          setIsUsingTemporaryFallback(false);
+          setCards(nextCards);
+          persistChanges(nextCards);
+          showNotification(`Se añadieron ${nextCards.length - currentCards.length} tarjetas con IA.`);
+          return;
         }
       }
-    } catch {
-      if (!mountedRef.current || kitRef.current.id !== reqKitId || revision !== clearRevisionRef.current) return;
-      if (!isTemporaryFallbackCardsRef.current && cardsRef.current.length > 0) return;
+      if (currentCards.length > 0) return;
       const tempCards = extractTemporaryFallbackCards(activeKit);
       if (tempCards.length > 0) {
         isTemporaryFallbackCardsRef.current = true;
         setIsUsingTemporaryFallback(true);
         setCards(tempCards);
       }
-    } finally {
-      if (kitRef.current.id === reqKitId) {
+    }).finally(() => {
+      if (!cancelled) {
+        initialRequest.current = null;
         setIsGeneratingInitialDeck(false);
       }
-    }
-  }, [extractTemporaryFallbackCards, persistChanges]);
-
-  // 0. Resincronización limpia al cambiar de kit
-  useEffect(() => {
-    const progress = authService.getFlashcardProgress(userId, kit.id);
-    masteryMapRef.current = progress?.masteryMap ? { ...progress.masteryMap } : {};
-    const rawCards = kit.flashcardsClearedAt ? [] : (kit.flashcards && Array.isArray(kit.flashcards) && kit.flashcards.length > 0)
-      ? kit.flashcards
-      : (progress?.cards && progress.cards.length > 0 ? progress.cards : []);
-    const hydrated = rawCards.map(c => ({
-      ...c,
-      term: getCardTerm(c),
-      definition: cleanConceptDefinition(getCardDef(c)),
-      mastery: getCardMastery(c, masteryMapRef.current),
-    }));
-    isTemporaryFallbackCardsRef.current = false;
-    setIsUsingTemporaryFallback(false);
-    setActiveGame(null);
-    setCards(hydrated);
-    setArchivedCards(
-      progress?.archivedCards && progress.archivedCards.length > 0
-        ? progress.archivedCards
-        : (kit.archivedFlashcards && Array.isArray(kit.archivedFlashcards) ? kit.archivedFlashcards : [])
-    );
-    if (hydrated.length === 0 && !kit.flashcardsClearedAt) {
-      void generateInitialAIDeck(false);
-    }
-  }, [kit.id, userId]);
+    });
+    return () => { cancelled = true; };
+  }, [isGeneratingInitialDeck, extractTemporaryFallbackCards, persistChanges]);
 
   // 2. Hidratación asíncrona desde IndexedDB si LocalStorage aún no la tenía
   useEffect(() => {
     let cancelled = false;
     authService.restoreFlashcardProgressAsync(userId || null, kit.id).then(idbProgress => {
       if (cancelled || !idbProgress?.masteryMap) return;
-      masteryMapRef.current = { ...masteryMapRef.current, ...idbProgress.masteryMap };
+      if ((idbProgress.resetAt || 0) < resetAtRef.current) return;
+      resetAtRef.current = idbProgress.resetAt || 0;
+      masteryMapRef.current = { ...idbProgress.masteryMap };
       setCards(prevCards =>
         prevCards.map(c => ({
           ...c,
@@ -310,7 +269,9 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
       if (detail && detail.kitId && detail.kitId !== kit.id) return;
       const progress = authService.getFlashcardProgress(userId || null, kit.id);
       if (progress?.masteryMap) {
-        masteryMapRef.current = { ...masteryMapRef.current, ...progress.masteryMap };
+        if ((progress.resetAt || 0) < resetAtRef.current) return;
+        resetAtRef.current = progress.resetAt || 0;
+        masteryMapRef.current = { ...progress.masteryMap };
         setCards(prevCards =>
           prevCards.map(c => ({
             ...c,
@@ -467,46 +428,46 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
   // If currently playing a game, render only the active game (with its own top back button)
   if (activeTab === 'juegos' && activeGame) {
-    if (activeGame === 'matching') {
+    if (activeGame.id === 'matching') {
       return (
         <MatchingGame
-          flashcards={cards}
+          flashcards={activeGame.cards}
           onBack={() => setActiveGame(null)}
           onGameComplete={handleGameVictory}
         />
       );
     }
-    if (activeGame === 'stacker') {
+    if (activeGame.id === 'stacker') {
       return (
         <StackerGame
-          flashcards={cards}
+          flashcards={activeGame.cards}
           onBack={() => setActiveGame(null)}
           onGameComplete={handleGameVictory}
         />
       );
     }
-    if (activeGame === 'definition-builder') {
+    if (activeGame.id === 'definition-builder') {
       return (
         <DefinitionBuilderGame
-          flashcards={cards}
+          flashcards={activeGame.cards}
           onBack={() => setActiveGame(null)}
           onGameComplete={handleGameVictory}
         />
       );
     }
-    if (activeGame === 'term-builder') {
+    if (activeGame.id === 'term-builder') {
       return (
         <TermBuilderGame
-          flashcards={cards}
+          flashcards={activeGame.cards}
           onBack={() => setActiveGame(null)}
           onGameComplete={handleGameVictory}
         />
       );
     }
-    if (activeGame === 'guess-the-term') {
+    if (activeGame.id === 'guess-the-term') {
       return (
         <GuessTheTermGame
-          flashcards={cards}
+          flashcards={activeGame.cards}
           category={kit.category}
           kitTitle={kit.title}
           onBack={() => setActiveGame(null)}
@@ -586,7 +547,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
           <button
             type="button"
             disabled={isGeneratingMore}
-            onClick={() => void generateInitialAIDeck(true)}
+            onClick={() => setIsGeneratingInitialDeck(true)}
             className="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 font-semibold whitespace-nowrap cursor-pointer"
           >
             Reintentar con IA
@@ -629,7 +590,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
       {activeTab === 'juegos' && (
         <FlashcardsGamesHub
-          onSelectGame={(gameId) => setActiveGame(gameId)}
+          onSelectGame={(id) => setActiveGame({ id, cards })}
           cardCount={cards.length}
         />
       )}

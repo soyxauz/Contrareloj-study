@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useEffectEvent } from 'react';
 import type { StudyKit, DocumentAsset } from '../types';
 import {
   Image as ImageIcon,
@@ -11,7 +11,8 @@ import {
 } from 'lucide-react';
 import { ImageZoomModal } from './ImageZoomModal';
 import { SegmentedControl } from './ui/SegmentedControl';
-import { getAssetsMap, getAssetById, saveAssetsToIndexedDB } from '../services/storageService';
+import { getAssetById } from '../services/storageService';
+import { usePageAssets } from './usePageAssets';
 import { googleDriveService } from '../services/googleDriveService';
 import { useTheme } from '../services/themeService';
 import { cleanImageBlackBackground } from '../utils/imageCleaner';
@@ -27,19 +28,30 @@ interface ImagesGalleryViewProps {
 
 type FilterMode = 'pedagogical' | 'all' | 'high_res';
 
-export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpdateKit }) => {
-  const { theme } = useTheme();
-  // Metadatos ligeros sin dataUrl para los activos del kit
-  const [assets, setAssets] = useState<DocumentAsset[]>(() =>
-    (kit.assets || []).map(({ dataUrl: _d, ...meta }) => meta)
-  );
-  // Ventana estricta en RAM: solo los dataUrl de la página visible (máx 12) + modal de zoom si está abierto
-  const [pageDataUrls, setPageDataUrls] = useState<Map<string, string>>(new Map());
-  const [selectedAsset, setSelectedAsset] = useState<DocumentAsset | null>(null);
-  const [loadingAssetIds, setLoadingAssetIds] = useState<Set<string>>(new Set());
-  const [isHydrating, setIsHydrating] = useState(false);
-  const [syncProgress, setSyncProgress] = useState<{ completed: number; total: number } | null>(null);
+function GalleryImage({ src, alt }: { src: string; alt: string }) {
+  const [clean, setClean] = useState<{ source: string; url: string } | null>(null);
+  useEffect(() => {
+    if (!src.startsWith('data:image')) return;
+    let cancelled = false;
+    cleanImageBlackBackground(src).then(url => {
+      if (!cancelled && url && url !== src) setClean({ source: src, url });
+    }).catch(() => { /* Se utiliza la imagen original. */ });
+    return () => { cancelled = true; };
+  }, [src]);
+  return <img src={clean?.source === src ? clean.url : src} alt={alt}
+    className="w-full h-full object-contain rounded-lg bg-white" loading="lazy" />;
+}
 
+export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = props => (
+  <KitGallery key={props.kit.id} {...props} />
+);
+
+const KitGallery: React.FC<ImagesGalleryViewProps> = ({ kit, onUpdateKit }) => {
+  const { theme } = useTheme();
+  const [removed, setRemoved] = useState<Set<string>>(() => new Set());
+  const assets = useMemo(() =>
+    (kit.assets ?? []).filter(asset => !removed.has(asset.id)), [kit.assets, removed]);
+  const [selectedAsset, setSelectedAsset] = useState<DocumentAsset | null>(null);
   // Modo de filtrado: 'pedagogical' (default recomendado), 'all' (todo), 'high_res' (≥400px)
   const [filterMode, setFilterMode] = useState<FilterMode>('pedagogical');
   const [classificationMap, setClassificationMap] = useState<Map<string, ImageClassificationResult>>(new Map());
@@ -47,27 +59,7 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
 
   // Paginación eficiente para mantener el uso de memoria bajo control (máximo 12 imágenes en DOM/RAM a la vez)
   const PAGE_SIZE = 12;
-  const [currentPage, setCurrentPage] = useState(1);
-  const prevKitIdRef = useRef(kit.id);
-
-  // Mantener metadatos de activos sincronizados sin retener dataUrls fuera de la ventana visible
-  useEffect(() => {
-    const isNewKit = kit.id !== prevKitIdRef.current;
-    prevKitIdRef.current = kit.id;
-
-    const metaList = (kit.assets || []).map(({ dataUrl: _d, ...meta }) => meta);
-    setAssets(metaList);
-
-    if (isNewKit) {
-      setPageDataUrls(new Map());
-      setCurrentPage(1);
-    } else {
-      setCurrentPage(prevPage => {
-        const total = Math.max(1, Math.ceil(metaList.length / PAGE_SIZE));
-        return prevPage > total ? total : prevPage;
-      });
-    }
-  }, [kit.id, kit.assets]);
+  const [requestedPage, setCurrentPage] = useState(1);
 
   // Cantidad de elementos de diseño/plantilla clasificados
   const decorativeCount = useMemo(() => {
@@ -100,10 +92,12 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
   }, [assets, classificationMap, filterMode]);
 
   const totalPages = Math.max(1, Math.ceil(filteredAssets.length / PAGE_SIZE));
+  const currentPage = Math.min(requestedPage, totalPages);
   const visibleSlice = useMemo(
     () => filteredAssets.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
     [filteredAssets, currentPage]
   );
+  const { pageDataUrls, loadSingleAsset, isHydrating, syncProgress } = usePageAssets(visibleSlice);
   const visibleAssets = useMemo(
     () => visibleSlice.map(a => {
       const dataUrl = pageDataUrls.get(a.id);
@@ -111,31 +105,33 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     }),
     [visibleSlice, pageDataUrls]
   );
-  const visibleIdsKey = useMemo(() => visibleSlice.map(a => a.id).join(','), [visibleSlice]);
+  const visibleIdsKey = JSON.stringify(visibleSlice.map(a => a.id));
+  const readClassification = useEffectEvent(() => classificationMap);
 
   // Clasificación priorizada y paginada: primero los 12 visibles, luego lotes de 4 cediendo el hilo
   useEffect(() => {
     let isMounted = true;
 
     const runClassification = async () => {
-      const visibleIds = new Set(visibleSlice.map(a => a.id));
-      const prioritized = [
-        ...visibleSlice,
-        ...assets.filter(a => !visibleIds.has(a.id)),
+      const visibleIds = new Set<string>(JSON.parse(visibleIdsKey));
+      const known = readClassification();
+      const pending = assets.filter(a => !known.has(a.id) || known.get(a.id)?.pending);
+      const pendingList = [
+        ...pending.filter(a => visibleIds.has(a.id)),
+        ...pending.filter(a => !visibleIds.has(a.id)),
       ];
-
-      const pendingList = prioritized.filter(a => {
-        const existing = classificationMap.get(a.id);
-        return !existing || existing.pending;
-      });
-      if (pendingList.length === 0) return;
+      if (!pendingList.length) return;
 
       const BATCH_SIZE = 4;
       for (let i = 0; i < pendingList.length; i += BATCH_SIZE) {
         if (!isMounted) return;
         const batch = pendingList.slice(i, i + BATCH_SIZE);
         const batchResults = await Promise.all(
-          batch.map(async (asset) => ({ id: asset.id, res: await classifyDocumentAsset(asset) }))
+          batch.map(async asset => {
+            const dataUrl = pageDataUrls.get(asset.id);
+            const res = await classifyDocumentAsset(dataUrl ? { ...asset, dataUrl } : asset);
+            return { id: asset.id, res };
+          })
         );
         if (!isMounted) return;
 
@@ -149,7 +145,7 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
                 !existing ||
                 existing.isDecorative !== res.isDecorative ||
                 existing.pending !== res.pending ||
-                existing.width !== res.width
+                existing.width !== res.width || existing.height !== res.height
               ) {
                 next.set(id, res);
                 changed = true;
@@ -172,215 +168,12 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     };
   }, [assets, visibleIdsKey, pageDataUrls]);
 
-  // Garantizar fondo blanco puro (#ffffff) eliminando fondos negros de transparencia JPEG solo en la página visible
-  const cleanedIdsRef = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    cleanedIdsRef.current = new Set();
-  }, [kit.id, currentPage, filterMode]);
-
-  useEffect(() => {
-    let isMounted = true;
-    const toClean = visibleAssets.filter(
-      a => a.dataUrl && a.dataUrl.startsWith('data:image') && !cleanedIdsRef.current.has(a.id)
-    );
-    if (toClean.length === 0) return;
-
-    const sanitize = async () => {
-      const updates: Array<{ id: string; url: string }> = [];
-      for (const a of toClean) {
-        if (!isMounted) return;
-        cleanedIdsRef.current.add(a.id);
-        const cleaned = await cleanImageBlackBackground(a.dataUrl!);
-        if (cleaned !== a.dataUrl) {
-          updates.push({ id: a.id, url: cleaned });
-        }
-      }
-      if (isMounted && updates.length > 0) {
-        setPageDataUrls(prev => {
-          const next = new Map(prev);
-          for (const u of updates) {
-            if (next.has(u.id)) next.set(u.id, u.url);
-          }
-          return next;
-        });
-      }
-    };
-    sanitize();
-    return () => {
-      isMounted = false;
-    };
-  }, [visibleAssets]);
-
-  // Podar estrictamente pageDataUrls al cambiar página, filtro o kit (máx 12 visibles + zoom abierto)
-  useEffect(() => {
-    const allowed = new Set(visibleSlice.map(a => a.id).filter(Boolean));
-    if (selectedAsset?.id) allowed.add(selectedAsset.id);
-
-    setPageDataUrls(prev => {
-      let needsPrune = false;
-      for (const k of prev.keys()) {
-        if (!allowed.has(k)) {
-          needsPrune = true;
-          break;
-        }
-      }
-      if (!needsPrune) return prev;
-      const pruned = new Map<string, string>();
-      for (const [k, v] of prev.entries()) {
-        if (allowed.has(k)) pruned.set(k, v);
-      }
-      return pruned;
-    });
-  }, [visibleIdsKey, selectedAsset?.id]);
-
-  // Carga individual e inmediata para una imagen específica al pulsar sobre ella
-  const loadSingleAsset = async (assetId: string) => {
-    if (!assetId || loadingAssetIds.has(assetId)) return;
-
-    setLoadingAssetIds(prev => new Set(prev).add(assetId));
-
-    try {
-      // 1. Consultar IndexedDB local
-      const local = await getAssetById(assetId);
-      if (local?.dataUrl) {
-        setPageDataUrls(prev => {
-          const next = new Map(prev);
-          next.set(assetId, local.dataUrl!);
-          return next;
-        });
-        return;
-      }
-
-      // 2. Descargar prioritariamente desde Google Drive con reintentos y guardar en IndexedDB
-      const driveMap = await googleDriveService.prioritizeAssetsDownload([assetId]);
-      if (driveMap.has(assetId)) {
-        const downloaded = driveMap.get(assetId)!;
-        try {
-          await saveAssetsToIndexedDB([downloaded]);
-        } catch {}
-        if (downloaded.dataUrl) {
-          setPageDataUrls(prev => {
-            const next = new Map(prev);
-            next.set(assetId, downloaded.dataUrl!);
-            return next;
-          });
-        }
-        return;
-      }
-    } catch (err) {
-      console.warn(`[ImagesGalleryView] Error al cargar activo individual ${assetId}:`, err);
-    } finally {
-      setLoadingAssetIds(prev => {
-        const next = new Set(prev);
-        next.delete(assetId);
-        return next;
-      });
-    }
-  };
-
-  // Carga e hidratación bajo demanda exclusivamente para las imágenes de la página visible
-  const loadMissingAssetsForCurrentPage = async (pageItems: DocumentAsset[] = visibleSlice) => {
-    const allowedIds = new Set(pageItems.map(a => a.id).filter(Boolean));
-    const missing = pageItems.filter(a => a.id && !pageDataUrls.has(a.id));
-    if (missing.length === 0) return;
-
-    const missingIds = missing.map(a => a.id);
-    setLoadingAssetIds(prev => new Set([...prev, ...missingIds]));
-    setIsHydrating(true);
-
-    try {
-      // 1. Consultar IndexedDB local primero
-      const localMap = await getAssetsMap(missingIds);
-      if (localMap.size > 0) {
-        setPageDataUrls(prev => {
-          const next = new Map(prev);
-          localMap.forEach((asset, id) => {
-            if (allowedIds.has(id) && asset?.dataUrl) {
-              next.set(id, asset.dataUrl);
-            }
-          });
-          return next;
-        });
-      }
-
-      // 2. Detectar cuáles realmente siguen sin dataUrl
-      const stillMissingIds = missingIds.filter(id => !localMap.has(id) || !localMap.get(id)?.dataUrl);
-
-      // 3. Descargar inmediatamente de Google Drive las que falten y persistir en IndexedDB
-      if (stillMissingIds.length > 0) {
-        setSyncProgress({ completed: 0, total: stillMissingIds.length });
-        const driveMap = await googleDriveService.prioritizeAssetsDownload(
-          stillMissingIds,
-          (done, total) => setSyncProgress({ completed: done, total })
-        );
-        if (driveMap.size > 0) {
-          const downloaded = Array.from(driveMap.values());
-          try {
-            await saveAssetsToIndexedDB(downloaded);
-          } catch {}
-          setPageDataUrls(prev => {
-            const next = new Map(prev);
-            driveMap.forEach((asset, id) => {
-              if (allowedIds.has(id) && asset?.dataUrl) {
-                next.set(id, asset.dataUrl);
-              }
-            });
-            return next;
-          });
-        }
-      }
-    } catch (err) {
-      console.warn('[ImagesGalleryView] Error al cargar activos de página:', err);
-    } finally {
-      setLoadingAssetIds(prev => {
-        const next = new Set(prev);
-        missingIds.forEach(id => next.delete(id));
-        return next;
-      });
-      setIsHydrating(false);
-      setSyncProgress(null);
-    }
-  };
-
-  // Ejecutar carga de imágenes al montar, cambiar kit, filtro, página o cambiar las figuras visibles
-  useEffect(() => {
-    loadMissingAssetsForCurrentPage(visibleSlice);
-  }, [kit.id, currentPage, filterMode, visibleIdsKey]);
-
-  // Reaccionar cuando la sincronización en segundo plano guarda nuevas imágenes (solo para las 12 visibles)
-  useEffect(() => {
-    const handleAssetsSynced = async () => {
-      const missing = visibleSlice.filter(a => a.id && !pageDataUrls.has(a.id));
-      if (missing.length === 0) return;
-      const localMap = await getAssetsMap(missing.map(a => a.id));
-      if (localMap.size > 0) {
-        setPageDataUrls(prev => {
-          const next = new Map(prev);
-          localMap.forEach((asset, id) => {
-            if (asset?.dataUrl) next.set(id, asset.dataUrl);
-          });
-          return next;
-        });
-      }
-    };
-
-    window.addEventListener('thea_assets_synced', handleAssetsSynced);
-    return () => {
-      window.removeEventListener('thea_assets_synced', handleAssetsSynced);
-    };
-  }, [visibleSlice, pageDataUrls]);
-
   // Eliminación individual de un activo del Study Kit
   const handleDeleteAsset = (assetId: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     const updated = assets.filter(a => a.id !== assetId);
-    setAssets(updated);
-    setPageDataUrls(prev => {
-      if (!prev.has(assetId)) return prev;
-      const next = new Map(prev);
-      next.delete(assetId);
-      return next;
-    });
+    setRemoved(prev => new Set(prev).add(assetId));
+    if (selectedAsset?.id === assetId) setSelectedAsset(null);
     if (onUpdateKit) {
       onUpdateKit({
         ...kit,
@@ -397,7 +190,8 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
       return !(a.isDecorative === true || info?.isDecorative === true);
     });
     const purgedCount = assets.length - cleanAssets.length;
-    setAssets(cleanAssets);
+    const keptIds = new Set(cleanAssets.map(asset => asset.id));
+    setRemoved(prev => new Set([...prev, ...assets.filter(asset => !keptIds.has(asset.id)).map(asset => asset.id)]));
     if (onUpdateKit) {
       onUpdateKit({
         ...kit,
@@ -406,10 +200,6 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     }
     showNotification(`Se purgaron ${purgedCount} imágenes de diseño del kit`);
 
-    setTimeout(() => {
-      const newVisible = cleanAssets.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
-      loadMissingAssetsForCurrentPage(newVisible);
-    }, 50);
   };
 
   const showNotification = (msg: string) => {
@@ -427,30 +217,19 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
   const hasNext = currentIndex >= 0 && currentIndex < filteredAssets.length - 1;
 
   const openAssetInZoom = async (target: DocumentAsset) => {
-    const cachedUrl = pageDataUrls.get(target.id);
-    if (cachedUrl) {
-      setSelectedAsset({ ...target, dataUrl: cachedUrl });
-      return;
-    }
-    const local = await getAssetById(target.id);
-    if (local?.dataUrl) {
-      setSelectedAsset({ ...target, dataUrl: local.dataUrl });
-      return;
-    }
-    // Si la imagen no está en disco local (ej. en otra página de la galería), descargarla desde Drive
-    setSelectedAsset(target);
+    const cachedUrl = target.dataUrl || pageDataUrls.get(target.id);
+    setSelectedAsset(cachedUrl ? { ...target, dataUrl: cachedUrl } : target);
+    if (cachedUrl) return;
     try {
-      const driveMap = await googleDriveService.prioritizeAssetsDownload([target.id]);
-      const downloaded = driveMap.get(target.id);
-      if (downloaded?.dataUrl) {
-        setSelectedAsset(prev => (prev?.id === target.id ? { ...target, dataUrl: downloaded.dataUrl } : prev));
-        setPageDataUrls(prev => {
-          const next = new Map(prev);
-          next.set(target.id, downloaded.dataUrl!);
-          return next;
-        });
+      const local = await getAssetById(target.id);
+      const dataUrl = local?.dataUrl ||
+        (await googleDriveService.prioritizeAssetsDownload([target.id])).get(target.id)?.dataUrl;
+      if (dataUrl) {
+        setSelectedAsset(prev => prev?.id === target.id ? { ...target, dataUrl } : prev);
       }
-    } catch {}
+    } catch {
+      showNotification('No se pudo cargar la imagen.');
+    }
   };
 
   const handlePrev = () => {
@@ -636,7 +415,7 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
               const globalIndex = ((currentPage - 1) * PAGE_SIZE) + index;
               const isImage = asset.type === 'image';
               const pageInfo = asset.pageOrSlide ? `Pág. / Diap. ${asset.pageOrSlide}` : `Elemento #${globalIndex + 1}`;
-              const isAssetLoading = loadingAssetIds.has(asset.id);
+              const isAssetLoading = isHydrating && !asset.dataUrl;
               const classInfo = classificationMap.get(asset.id);
               const isDec = asset.isDecorative === true || classInfo?.isDecorative === true;
 
@@ -661,12 +440,7 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
                   {/* Image Box - Pure White Background in all themes (never deform image on hover) */}
                   <div className="relative aspect-video overflow-hidden flex items-center justify-center p-2 border-b bg-white border-black/5">
                     {asset.dataUrl ? (
-                      <img
-                        src={asset.dataUrl}
-                        alt={asset.caption || 'Figura del documento'}
-                        className="w-full h-full object-contain rounded-lg bg-white"
-                        loading="lazy"
-                      />
+                      <GalleryImage src={asset.dataUrl} alt={asset.caption || 'Figura del documento'} />
                     ) : isAssetLoading ? (
                       <div className="flex flex-col items-center justify-center gap-2 p-4 text-zinc-500 animate-pulse">
                         <Loader2 className="w-6 h-6 animate-spin text-zinc-500" />
@@ -801,7 +575,7 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
                   type="button"
                   disabled={currentPage === 1}
                   onClick={() => {
-                    setCurrentPage(p => Math.max(1, p - 1));
+                    setCurrentPage(Math.max(1, currentPage - 1));
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-transform duration-150 active:scale-[0.97] cursor-pointer disabled:opacity-30 disabled:pointer-events-none ${
@@ -816,7 +590,7 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
                   type="button"
                   disabled={currentPage === totalPages}
                   onClick={() => {
-                    setCurrentPage(p => Math.min(totalPages, p + 1));
+                    setCurrentPage(Math.min(totalPages, currentPage + 1));
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-transform duration-150 active:scale-[0.97] cursor-pointer disabled:opacity-30 disabled:pointer-events-none ${

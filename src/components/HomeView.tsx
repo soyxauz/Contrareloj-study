@@ -58,7 +58,8 @@ import {
   Share2,
   Upload,
 } from 'lucide-react';
-import { getGlobalRealStats, getBookRealStats } from '../services/statsService';
+import { getBookRealStats } from '../services/statsService';
+import { useLibraryProgress, useLibrarySnapshot } from './useLibrarySnapshot';
 import {
   OPAQUE_DARK_PALETTES,
   getMateriaTheme,
@@ -228,6 +229,20 @@ const QUICK_ACTIONS: {
   },
 ];
 
+const materiaEvents = ['thea_materias_updated'];
+
+function matchesMateria(kit: StudyKit, selected: string) {
+  return selected === 'all' || (kit.category || 'General').trim().toLowerCase() === selected.trim().toLowerCase();
+}
+
+function orderByActiveKit(kits: StudyKit[], selected: string, activeId?: string) {
+  const visible = selected === 'all' ? kits : kits.filter(kit => matchesMateria(kit, selected));
+  if (!activeId) return visible;
+  const index = visible.findIndex(kit => kit.id === activeId);
+  if (index <= 0) return visible;
+  return [visible[index], ...visible.slice(0, index), ...visible.slice(index + 1)];
+}
+
 export const HomeView: React.FC<HomeViewProps> = ({
   kits,
   currentKit,
@@ -247,8 +262,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const materiaDragScroll = useDragScroll<HTMLDivElement>();
   const importCrkitInputRef = React.useRef<HTMLInputElement | null>(null);
 
-  const [selectedMateria, setSelectedMateria] = React.useState<string>('all');
-  const [materiaVersion, setMateriaVersion] = React.useState<number>(0);
+  const [selectedMateria, changeMateria] = React.useState<string>('all');
+  const readMaterias = React.useCallback(() => getAllAvailableMaterias(kits, userId), [kits, userId]);
+  const [availableMateriasList, refreshMaterias] = useLibrarySnapshot(readMaterias, materiaEvents);
   const [showMateriaManagerModal, setShowMateriaManagerModal] = React.useState<boolean>(false);
   const [reassignKitModal, setReassignKitModal] = React.useState<StudyKit | null>(null);
   const [kitMenuOpenId, setKitMenuOpenId] = React.useState<string | null>(null);
@@ -286,40 +302,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [kitMenuOpenId]);
 
-  // Sincronizacion de temas de materias en tiempo real desde IndexedDB y Google Drive
-  React.useEffect(() => {
-    const handleMateriasUpdated = () => {
-      setMateriaVersion(v => v + 1);
-    };
-    window.addEventListener('thea_materias_updated', handleMateriasUpdated);
-    return () => {
-      window.removeEventListener('thea_materias_updated', handleMateriasUpdated);
-    };
-  }, []);
-
   // Estados y funciones de Selección y Operaciones en Lote
   const [isSelectionMode, setIsSelectionMode] = React.useState<boolean>(false);
-  const [selectedKitIds, setSelectedKitIds] = React.useState<Set<string>>(new Set());
-
-  // Limpiar selecciones batch que queden ocultas al cambiar el filtro de materia
-  React.useEffect(() => {
-    if (selectedMateria === 'all') return;
-    setSelectedKitIds(prev => {
-      if (prev.size === 0) return prev;
-      const visibleIds = new Set(
-        kits
-          .filter(k => (k.category || 'General') === selectedMateria)
-          .map(k => k.id)
-      );
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (visibleIds.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [selectedMateria, kits]);
+  const [selection, setSelectedKitIds] = React.useState<Set<string>>(new Set());
+  const filteredKits = React.useMemo(
+    () => orderByActiveKit(kits, selectedMateria, currentKit?.id),
+    [kits, selectedMateria, currentKit?.id]
+  );
+  const selectedKitIds = React.useMemo(() => selection.size
+    ? new Set(filteredKits.filter(kit => selection.has(kit.id)).map(kit => kit.id))
+    : selection, [filteredKits, selection]);
+  const setSelectedMateria = (name: string) => {
+    changeMateria(name);
+    if (!selection.size) return;
+    const ids = kits.filter(kit => selectedKitIds.has(kit.id) && matchesMateria(kit, name)).map(kit => kit.id);
+    setSelectedKitIds(new Set(ids));
+  };
   const [showBatchMateriaModal, setShowBatchMateriaModal] = React.useState<boolean>(false);
   const [showBatchDeleteModal, setShowBatchDeleteModal] = React.useState<boolean>(false);
   const [batchSelectedMateria, setBatchSelectedMateria] = React.useState<string>('');
@@ -364,7 +362,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
     if (batchNewMateriaName.trim()) {
       addCustomMateria(targetMateria, undefined, userId);
-      setMateriaVersion(v => v + 1);
+      refreshMaterias();
     }
 
     const ids = Array.from(selectedKitIds);
@@ -421,27 +419,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [kitMenuOpenId]);
 
-  // Lista unificada de materias
-  const availableMateriasList = React.useMemo(() => {
-    return getAllAvailableMaterias(kits, userId);
-  }, [kits, materiaVersion, userId]);
-
-  // Kits filtrados por la materia seleccionada, ubicando siempre al principio el último kit abierto o activo
-  const filteredKits = React.useMemo(() => {
-    const baseKits = selectedMateria === 'all'
-      ? kits
-      : kits.filter(k => (k.category || 'General').trim().toLowerCase() === selectedMateria.trim().toLowerCase());
-
-    if (!currentKit) return baseKits;
-
-    const activeIdx = baseKits.findIndex(k => k.id === currentKit.id);
-    if (activeIdx <= 0) return baseKits;
-
-    const activeKit = baseKits[activeIdx];
-    const rest = baseKits.filter((_, i) => i !== activeIdx);
-    return [activeKit, ...rest];
-  }, [kits, selectedMateria, currentKit]);
-
 const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: string; style?: React.CSSProperties }>> = {
   Lungs: LungsIllustration,
   HeartPulse,
@@ -488,27 +465,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
     return <IconComp className="w-28 h-28 stroke-[2.2] fill-current/25" />;
   };
 
-  const [statsVersion, setStatsVersion] = React.useState(0);
-
-  // Escuchar eventos reales de guardado y sincronización sin sobrecargar el hilo con focus/blur
-  React.useEffect(() => {
-    const handleProgressUpdate = () => {
-      setStatsVersion(v => v + 1);
-    };
-    window.addEventListener('thea_session_saved', handleProgressUpdate);
-    window.addEventListener('thea_flashcard_saved', handleProgressUpdate);
-    window.addEventListener('thea_progress_synced', handleProgressUpdate);
-    return () => {
-      window.removeEventListener('thea_session_saved', handleProgressUpdate);
-      window.removeEventListener('thea_flashcard_saved', handleProgressUpdate);
-      window.removeEventListener('thea_progress_synced', handleProgressUpdate);
-    };
-  }, []);
-
-  // Métricas reales consolidadas de todos los libros
-  const globalStats = React.useMemo(() => {
-    return getGlobalRealStats(kits, userId);
-  }, [kits, userId, statsVersion]);
+  const [{ globalStats }] = useLibraryProgress(kits, userId);
 
   // Mapa indexado de estadísticas reales por kit para consulta O(1)
   const bookStatsMap = React.useMemo(() => {
@@ -526,9 +483,18 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
       map.set(m.name.trim().toLowerCase(), getMateriaTheme(m.name, kits, userId));
     }
     return map;
-  }, [availableMateriasList, kits, userId, materiaVersion]);
+  }, [availableMateriasList, kits, userId]);
 
-  const heroHour = new Date().getHours();
+  const [heroHour, setHeroHour] = React.useState(() => new Date().getHours());
+  React.useEffect(() => {
+    const updateGreeting = () => setHeroHour(new Date().getHours());
+    const timer = window.setInterval(updateGreeting, 60000);
+    window.addEventListener('focus', updateGreeting);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', updateGreeting);
+    };
+  }, []);
   const heroGreeting = heroHour < 12 ? 'Buenos días' : heroHour < 19 ? 'Buenas tardes' : 'Buenas noches';
   const firstUserName = React.useMemo(() => {
     const raw = (userName || '').trim();
@@ -1409,9 +1375,9 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
         <MateriaManagerModal
           kits={kits}
           userId={userId}
-          materiaVersion={materiaVersion}
+          activeMaterias={availableMateriasList}
           onClose={() => setShowMateriaManagerModal(false)}
-          onMateriasChanged={() => setMateriaVersion(v => v + 1)}
+          onMateriasChanged={refreshMaterias}
           onUpdateKit={onUpdateKit}
           onChangeCategoryBatch={onChangeCategoryBatch}
           onRenameSelectedFilter={(oldName, newName) => {
@@ -1436,7 +1402,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
                 category: newCategory,
               });
             }
-            setMateriaVersion(v => v + 1);
+            refreshMaterias();
             setReassignKitModal(null);
           }}
         />
@@ -1899,7 +1865,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
 interface MateriaManagerModalProps {
   kits: StudyKit[];
   userId?: string | null;
-  materiaVersion: number;
+  activeMaterias: ReturnType<typeof getAllAvailableMaterias>;
   onClose: () => void;
   onMateriasChanged: () => void;
   onUpdateKit?: (kit: StudyKit) => void;
@@ -1910,7 +1876,7 @@ interface MateriaManagerModalProps {
 const MateriaManagerModal: React.FC<MateriaManagerModalProps> = ({
   kits,
   userId = null,
-  materiaVersion,
+  activeMaterias,
   onClose,
   onMateriasChanged,
   onUpdateKit,
@@ -1918,7 +1884,6 @@ const MateriaManagerModal: React.FC<MateriaManagerModalProps> = ({
   onRenameSelectedFilter,
 }) => {
   const { theme } = useTheme();
-  const activeMaterias = React.useMemo(() => getAllAvailableMaterias(kits, userId), [kits, userId, materiaVersion]);
   const [editingMateriaName, setEditingMateriaName] = React.useState<string | null>(null);
   const [editingName, setEditingName] = React.useState('');
   const [editingColor, setEditingColor] = React.useState('blue');

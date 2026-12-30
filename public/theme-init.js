@@ -14,7 +14,7 @@
     if (isStandalone) {
       document.documentElement.classList.add('pwa-standalone');
     }
-  } catch (e) {
+  } catch {
     document.documentElement.setAttribute('data-theme', 'dark');
     document.documentElement.classList.add('dark');
   }

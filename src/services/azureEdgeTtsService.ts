@@ -670,5 +670,5 @@ export async function clearAzureAudioCache(): Promise<void> {
   try {
     const tx = db.transaction([STORE_NAME], 'readwrite');
     tx.objectStore(STORE_NAME).clear();
-  } catch (_) {}
+  } catch {}
 }

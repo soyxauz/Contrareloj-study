@@ -1,5 +1,5 @@
 import type { DocumentAsset, StudyKit, PodcastEpisode } from '../types';
-import { isProtectedStorageKey, isCorruptedStorageKey, purgeOversizedLegacyDataFromLocalStorage } from '../utils/storageKeys';
+import { isDisposableCacheKey } from '../utils/storageKeys';
 
 /**
  * Servicio de persistencia de activos pesados en IndexedDB.
@@ -142,7 +142,7 @@ export async function requestPersistentStorage(): Promise<boolean> {
  */
 export async function saveSessionItem(key: string, value: any): Promise<void> {
   const db = await getDatabase();
-  if (!db) return;
+  if (!db) throw new Error('No se pudo abrir IndexedDB para guardar el registro.');
 
   return new Promise<void>((resolve, reject) => {
     const tx = db.transaction(SESSION_STORE, 'readwrite');
@@ -1274,7 +1274,7 @@ export async function getSlimmedKitsFromIndexedDB(
 export function saveKitsToIndexedDB(key: string, kits: StudyKit[]): Promise<void> {
   return queueKitWrite(key, async () => {
     const db = await getDatabase();
-    if (!db) return;
+    if (!db) throw new Error('No se pudo abrir IndexedDB para guardar la biblioteca.');
     await migrateLegacyKits(db, key);
     const tombstones = getDeletedKitTombstones();
     const deleted = new Set(Object.keys(tombstones));
@@ -1717,112 +1717,26 @@ export function safeLocalStorageSetItem(key: string, value: string): boolean {
   try {
     localStorage.setItem(key, value);
     return true;
-  } catch (err: any) {
-    const isQuota =
-      err?.name === 'QuotaExceededError' ||
-      err?.code === 22 ||
-      err?.code === 1014 ||
-      err?.number === -2147024882 ||
-      err?.message?.toLowerCase().includes('quota');
-
-    if (!isQuota) {
-      console.warn(`[StorageService] Error inesperado guardando clave '${key}':`, err);
+  } catch (err) {
+    const reason = err as {name?:string; code?:number; message?:string};
+    const quota = reason.name === 'QuotaExceededError' || reason.code === 22 ||
+      reason.code === 1014 || /quota/i.test(reason.message || '');
+    if (quota) {
+      // Sin confirmación de IndexedDB ningún registro de usuario es descartable.
+      // El repositorio persiste el registro completo por separado.
       try {
-        saveSessionItem(key, value).catch(() => {});
-      } catch {}
-      return false;
+        const cacheKeys: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const candidate = localStorage.key(i);
+          if (candidate && candidate !== key && isDisposableCacheKey(candidate)) cacheKeys.push(candidate);
+        }
+        for (const candidate of cacheKeys) localStorage.removeItem(candidate);
+        localStorage.setItem(key, value);
+        return true;
+      } catch { /* Informar del fallo del espejo sin reemplazar el registro completo. */ }
     }
-
-    console.warn(`[StorageService] Alerta de cuota en LocalStorage al guardar '${key}'. Iniciando purga automática.`);
-
-    // 1. Ejecutar purga de claves corruptas y activos sobredimensionados
-    try {
-      purgeOversizedLegacyDataFromLocalStorage();
-      localStorage.setItem(key, value);
-      return true;
-    } catch {}
-
-    // 2. Desalojo masivo de sesiones de kits no activos (están 100% preservadas en IndexedDB)
-    try {
-      const activeKitId = localStorage.getItem('thea_current_kit_id') || localStorage.getItem('thea_currentkit_id') || '';
-      const keysToRemove: string[] = [];
-
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (!k) continue;
-
-        if (isCorruptedStorageKey(k)) {
-          keysToRemove.push(k);
-          continue;
-        }
-
-        if (
-          (k.startsWith('thea_ss_mem_') || k.startsWith('thea_fc_mem_')) &&
-          (!activeKitId || !k.includes(activeKitId))
-        ) {
-          keysToRemove.push(k);
-          continue;
-        }
-
-        if (
-          k.startsWith('contrareloj_azure_') ||
-          k.startsWith('thea_temp_') ||
-          k.startsWith('thea_cache_') ||
-          k.includes('_log_') ||
-          k.includes('disambig')
-        ) {
-          keysToRemove.push(k);
-          continue;
-        }
-      }
-
-      for (const rk of keysToRemove) {
-        try { localStorage.removeItem(rk); } catch {}
-      }
-
-      localStorage.setItem(key, value);
-      return true;
-    } catch {}
-
-    // 3. Purgar kits completos legacy y snapshots secundarios en LocalStorage (preservados 100% en IndexedDB)
-    try {
-      const keysToEvict: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (!k) continue;
-        if (
-          (k.startsWith('thea_user_kits_') && !k.startsWith('thea_user_kits_index_')) ||
-          k === 'thea_guest_kits' ||
-          k === 'thea_study_kits_v2' ||
-          (k.startsWith('thea_global_stats_snap_') && k !== 'thea_global_stats_snap_active')
-        ) {
-          keysToEvict.push(k);
-          continue;
-        }
-        if (!isProtectedStorageKey(k)) {
-          const val = localStorage.getItem(k);
-          if (val && (val.includes('data:image/') || val.includes('data:application/pdf') || val.length > 5000)) {
-            keysToEvict.push(k);
-          }
-        }
-      }
-      for (const k of keysToEvict) {
-        try { localStorage.removeItem(k); } catch {}
-      }
-
-      localStorage.setItem(key, value);
-      return true;
-    } catch {}
-
-    // 4. Fallback definitivo: Guardar íntegro en IndexedDB sin fallar jamás
-    try {
-      const parsedVal = JSON.parse(value);
-      saveSessionItem(key, parsedVal).catch(() => {});
-    } catch {
-      saveSessionItem(key, value).catch(() => {});
-    }
-    console.info(`[StorageService] Clave '${key}' preservada en IndexedDB como salvaguarda ante cuota completa.`);
-    return true;
+    notifyQuotaExceeded(err);
+    return false;
   }
 }
 
@@ -1910,11 +1824,13 @@ export async function getStorageUsageEstimate(): Promise<{ usageMB: number; quot
   return { usageMB: 0, quotaMB: 0, percentUsed: 0 };
 }
 
-/**
- * Gestiona silenciosamente cuando la cuota de LocalStorage ha sido alcanzada,
- * apoyándose automáticamente en IndexedDB sin interrumpir al usuario en la interfaz.
- */
+// Evitar avisos repetidos si fallan varias escrituras del mismo guardado.
+let lastStorageWarning = 0;
 export function notifyQuotaExceeded(err: unknown): void {
-  console.warn('[StorageService] QuotaExceeded gestionada silenciosamente. Los datos permanecen íntegros en IndexedDB:', err);
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  const now = Date.now();
+  if (now - lastStorageWarning < 15000) return;
+  lastStorageWarning = now;
+  console.warn('[StorageService] No se pudo confirmar el guardado local.', (err as Error)?.name);
+  window.dispatchEvent(new CustomEvent('thea_storage_warning'));
 }
-

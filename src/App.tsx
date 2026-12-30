@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import type { StudyKit, StudyMode, DeveloperSettings, User } from './types';
 import { BookOpen, AlertCircle, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { GoogleDriveAuthGate } from './components/GoogleDriveAuthGate';
@@ -17,6 +17,7 @@ import {
   stripAssetDataUrlsFromKit,
   cleanOrphanAssetsFromIndexedDB,
   safeLocalStorageSetItem,
+  notifyQuotaExceeded,
   unrecordDeletedKitId,
 } from './services/storageService';
 import { clearActiveGlobalStatsSnapshot } from './services/statsService';
@@ -202,9 +203,17 @@ export const App: React.FC = () => {
     if (sk) return sk;
     return peekPendingShareIntent()?.payload || null;
   });
-  const [isImportingSharedKit, setIsImportingSharedKit] = useState(false);
+  const [isImportingFile, setIsImportingFile] = useState(false);
+  const importUserId = currentUser?.id || null;
+  const isImportingSharedKit = isImportingFile || Boolean((sharedFileId || sharedPayload) && isDriveLinked && importUserId);
   const [importProgressText, setImportProgressText] = useState<string>('');
   const [toastNotification, setToastNotification] = useState<string | null>(null);
+  const [storageWarning, setStorageWarning] = useState(false);
+  useEffect(() => {
+    const warn = () => setStorageWarning(true);
+    window.addEventListener('thea_storage_warning', warn);
+    return () => window.removeEventListener('thea_storage_warning', warn);
+  }, []);
   const [kitToShare, setKitToShare] = useState<{ kit: StudyKit } | null>(null);
 
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -217,7 +226,9 @@ export const App: React.FC = () => {
   const skipNextKitsEffectSaveRef = useRef(false);
   const latestSelectedKitIdRef = useRef<string | null>(null);
   const modeCleanupTimerRef = useRef<any>(null);
-  const activeImportKeyRef = useRef<string | null>(null);
+  const activeImportRef = useRef<AbortController | null>(null);
+  const authRevision = useRef(0);
+  useLayoutEffect(() => () => activeImportRef.current?.abort(), [currentUser?.id]);
   const [hydratingKitIds] = useState<Set<string>>(() => new Set());
   const hydrationControllersRef = useRef<Map<string, AbortController>>(new Map());
 
@@ -266,6 +277,74 @@ export const App: React.FC = () => {
     };
   }, [sharedFileId, sharedPayload]);
 
+  // Carga inicial robusta de kits (para usuario autenticado o sesión de invitado con kits de fábrica garantizados)
+  const [kits, setKits] = useState<StudyKit[]>(() => {
+    const initialUserId = authService.getCurrentUser()?.id || null;
+    const savedCurrentId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
+    const initialKits = authService
+      .getUserKits(initialUserId)
+      .filter(k => !isCorruptedKit(k))
+      .map(k => stripAssetDataUrlsFromKit(k, k.id === savedCurrentId));
+    if (savedCurrentId) {
+      if (['bio-respiration', 'cs-algorithms', 'cs-algo'].includes(savedCurrentId)) {
+        try { localStorage.removeItem(STORAGE_CURRENT_KIT_KEY); } catch {}
+      } else {
+        const activeIdx = initialKits.findIndex(k => k.id === savedCurrentId);
+        if (activeIdx > 0) {
+          const active = initialKits[activeIdx];
+          const rest = initialKits.filter((_, i) => i !== activeIdx);
+          return [active, ...rest];
+        }
+      }
+    }
+    return initialKits;
+  });
+
+  const kitsRef = useRef<StudyKit[]>(kits);
+  useLayoutEffect(() => {
+    kitsRef.current = kits;
+  }, [kits]);
+
+  // Selección inicial del kit activo (soporta detección de ID en rutas jerárquicas /study/:id y /smartStudy/:id)
+  const [selectedKit, setCurrentKit] = useState<StudyKit | null>(() => {
+    let targetKitId: string | null = null;
+    if (typeof window !== 'undefined') {
+      const match = window.location.pathname.match(/^\/(?:study|smartStudy|kit|flashcards)\/([^/?#]+)/i);
+      if (match && match[1]) {
+        targetKitId = decodeURIComponent(match[1]);
+      }
+    }
+    if (!targetKitId && typeof localStorage !== 'undefined') {
+      targetKitId = localStorage.getItem(STORAGE_CURRENT_KIT_KEY);
+    }
+    if (targetKitId) {
+      if (['bio-respiration', 'cs-algorithms', 'cs-algo'].includes(targetKitId)) {
+        try { localStorage.removeItem(STORAGE_CURRENT_KIT_KEY); } catch {}
+      } else {
+        const found = kits.find(k => k.id === targetKitId && !isCorruptedKit(k));
+        if (found) return stripAssetDataUrlsFromKit(found, true);
+      }
+    }
+    const cleanFirst = kits.find(k => !isCorruptedKit(k));
+    if (cleanFirst) {
+      safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, cleanFirst.id);
+      return stripAssetDataUrlsFromKit(cleanFirst, true);
+    }
+    return null;
+  });
+
+
+  const currentKit = selectedKit && isCorruptedKit(selectedKit)
+    ? kits.find(kit => !isCorruptedKit(kit)) || null
+    : selectedKit;
+
+  const [currentMode, setCurrentMode] = useState<StudyMode>(() => {
+    if (typeof window !== 'undefined') {
+      return resolveStudyModeFromPathname(window.location.pathname);
+    }
+    return 'home';
+  });
+
   // Helper unificado para activar un kit importado (enlace Drive o archivo .crkit) y sincronizarlo una sola vez
   const completeKitImport = useCallback((imported: StudyKit, effectiveUserId: string | null, assetCount: number) => {
     unrecordDeletedKitId(imported.id);
@@ -273,13 +352,8 @@ export const App: React.FC = () => {
     const storedKits = authService.getUserKits(effectiveUserId);
     const syncList = [strippedImported, ...storedKits.filter(k => k.id !== imported.id)];
 
-    try {
-      skipNextKitsEffectSaveRef.current = true;
-      authService.saveUserKits(effectiveUserId, syncList);
-    } catch (e) {
-      console.error('[App] Error al persistir kit importado:', e);
-    }
-
+    // finalizeImportedBaseKit ya confirmó la escritura en IndexedDB.
+    skipNextKitsEffectSaveRef.current = true;
     setKits(prev => [strippedImported, ...prev.filter(k => k.id !== imported.id)]);
 
     setCurrentKit(strippedImported);
@@ -326,21 +400,29 @@ export const App: React.FC = () => {
   const handleImportCrkitFile = useCallback(async (file: File) => {
     const activeUser = currentUser || authService.getCurrentUser();
     const effectiveUserId = activeUser ? activeUser.id : null;
-    setIsImportingSharedKit(true);
+    activeImportRef.current?.abort();
+    const controller = new AbortController();
+    activeImportRef.current = controller;
+    setIsImportingFile(true);
     setImportProgressText('Leyendo paquete offline .crkit...');
     try {
       const imported = await googleDriveService.importKitFromCrkitFile(file, effectiveUserId, (status) => {
-        setImportProgressText(status);
-      });
+        if (!controller.signal.aborted) setImportProgressText(status);
+      }, controller.signal);
+      if (controller.signal.aborted) return;
       const assetCount = Array.isArray(imported.assets) ? imported.assets.length : 0;
       completeKitImport(imported, effectiveUserId, assetCount);
     } catch (err: any) {
+      if (controller.signal.aborted) return;
       console.error('[App] Error al importar archivo .crkit:', err);
       setToastNotification(`Error al importar paquete: ${err?.message || 'Archivo .crkit inválido'}`);
       setTimeout(() => setToastNotification(null), 6000);
     } finally {
-      setIsImportingSharedKit(false);
-      setImportProgressText('');
+      if (activeImportRef.current === controller) {
+        activeImportRef.current = null;
+        setIsImportingFile(false);
+        setImportProgressText('');
+      }
     }
   }, [currentUser, completeKitImport]);
 
@@ -354,22 +436,21 @@ export const App: React.FC = () => {
       return;
     }
 
-    const activeUser = currentUser || authService.getCurrentUser();
-    const effectiveUserId = activeUser ? activeUser.id : null;
+    const effectiveUserId = importUserId;
     if (!effectiveUserId) return;
-
-    const currentImportKey = `${effectiveUserId}::${sharedFileId || ''}::${sharedPayload ? sharedPayload.slice(0, 32) : ''}`;
-    if (activeImportKeyRef.current === currentImportKey) return;
-
-    activeImportKeyRef.current = currentImportKey;
-    setIsImportingSharedKit(true);
-    setImportProgressText('Descargando base del kit compartido...');
+    activeImportRef.current?.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    activeImportRef.current = controller;
+    // La pantalla de progreso se deriva del enlace activo y de la cuenta.
 
     // Timeout de seguridad ampliado (90s) para kits con múltiples partes ZIP de imágenes e IA inicial
     const safetyTimer = setTimeout(() => {
-      activeImportKeyRef.current = null;
+      if (signal.aborted) return;
+      controller.abort();
+      activeImportRef.current = null;
       isImportingSharedKitRef.current = false;
-      setIsImportingSharedKit(false);
+      setIsImportingFile(false);
       setImportProgressText('');
       clearPendingShareIntent();
       setSharedFileId(null);
@@ -384,12 +465,15 @@ export const App: React.FC = () => {
           sharedFileId || '',
           effectiveUserId,
           sharedPayload,
-          (status) => setImportProgressText(status)
+          status => { if (!signal.aborted) setImportProgressText(status); },
+          signal
         );
+        if (signal.aborted) return;
         clearTimeout(safetyTimer);
         const assetCount = Array.isArray(imported.assets) ? imported.assets.length : 0;
         completeKitImport(imported, effectiveUserId, assetCount);
       } catch (err: any) {
+        if (signal.aborted) return;
         clearTimeout(safetyTimer);
         console.error('[App] Error al importar kit compartido:', err);
         setToastNotification(`Error al importar kit: ${err?.message || 'Archivo no encontrado'}`);
@@ -413,18 +497,20 @@ export const App: React.FC = () => {
         setSharedPayload(null);
       } finally {
         clearTimeout(safetyTimer);
-        activeImportKeyRef.current = null;
-        isImportingSharedKitRef.current = false;
-        setIsImportingSharedKit(false);
-        setImportProgressText('');
+        if (activeImportRef.current === controller) {
+          activeImportRef.current = null;
+          isImportingSharedKitRef.current = false;
+          setIsImportingFile(false);
+          setImportProgressText('');
+        }
       }
     })();
 
     return () => {
       clearTimeout(safetyTimer);
-      activeImportKeyRef.current = null;
+      controller.abort();
     };
-  }, [sharedFileId, sharedPayload, currentUser?.id, isDriveLinked, completeKitImport]);
+  }, [sharedFileId, sharedPayload, importUserId, isDriveLinked, completeKitImport]);
 
   // Motor de scroll inercial suave ultraligero (0 dependencias, 0% CPU en reposo)
   useEffect(() => {
@@ -449,76 +535,30 @@ export const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, []);
 
-  // Carga inicial robusta de kits (para usuario autenticado o sesión de invitado con kits de fábrica garantizados)
-  const [kits, setKits] = useState<StudyKit[]>(() => {
-    const initialUserId = authService.getCurrentUser()?.id || null;
-    const savedCurrentId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
-    const initialKits = authService
-      .getUserKits(initialUserId)
-      .filter(k => !isCorruptedKit(k))
-      .map(k => stripAssetDataUrlsFromKit(k, k.id === savedCurrentId));
-    if (savedCurrentId) {
-      if (['bio-respiration', 'cs-algorithms', 'cs-algo'].includes(savedCurrentId)) {
-        try { localStorage.removeItem(STORAGE_CURRENT_KIT_KEY); } catch {}
-      } else {
-        const activeIdx = initialKits.findIndex(k => k.id === savedCurrentId);
-        if (activeIdx > 0) {
-          const active = initialKits[activeIdx];
-          const rest = initialKits.filter((_, i) => i !== activeIdx);
-          return [active, ...rest];
-        }
-      }
-    }
-    return initialKits;
-  });
-
-  const kitsRef = useRef<StudyKit[]>(kits);
-  kitsRef.current = kits;
-
-  // Selección inicial del kit activo (soporta detección de ID en rutas jerárquicas /study/:id y /smartStudy/:id)
-  const [currentKit, setCurrentKit] = useState<StudyKit | null>(() => {
-    let targetKitId: string | null = null;
-    if (typeof window !== 'undefined') {
-      const match = window.location.pathname.match(/^\/(?:study|smartStudy|kit|flashcards)\/([^/?#]+)/i);
-      if (match && match[1]) {
-        targetKitId = decodeURIComponent(match[1]);
-      }
-    }
-    if (!targetKitId && typeof localStorage !== 'undefined') {
-      targetKitId = localStorage.getItem(STORAGE_CURRENT_KIT_KEY);
-    }
-    if (targetKitId) {
-      if (['bio-respiration', 'cs-algorithms', 'cs-algo'].includes(targetKitId)) {
-        try { localStorage.removeItem(STORAGE_CURRENT_KIT_KEY); } catch {}
-      } else {
-        const found = kits.find(k => k.id === targetKitId && !isCorruptedKit(k));
-        if (found) return stripAssetDataUrlsFromKit(found, true);
-      }
-    }
-    const cleanFirst = kits.find(k => !isCorruptedKit(k));
-    if (cleanFirst) {
-      safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, cleanFirst.id);
-      return stripAssetDataUrlsFromKit(cleanFirst, true);
-    }
-    return null;
-  });
-
   // Restauración de sesión persistente triple y recuperación asíncrona de kits desde IndexedDB
   useEffect(() => {
     let isCancelled = false;
+    const revision = authRevision.current;
+    const stillRestoring = () => !isCancelled && revision === authRevision.current;
+    let hydrationTimer: ReturnType<typeof setTimeout> | undefined;
+    const endHydration = () => {
+      if (!stillRestoring()) return;
+      clearTimeout(hydrationTimer);
+      hydrationTimer = setTimeout(() => { isStartupHydrationRef.current = false; }, 1200);
+    };
 
     // 1. Recuperar kits y materias inmediatamente desde IndexedDB sin esperar la sesión
-    const initialUserId = currentUser ? currentUser.id : authService.getCurrentUser()?.id || null;
+    const initialUserId = currentUserRef.current?.id || authService.getCurrentUser()?.id || null;
     authService.restoreUserKitsAsync(initialUserId).then((recoveredKits) => {
-      if (isCancelled) return;
+      if (!stillRestoring() || (currentUserRef.current?.id || null) !== initialUserId) return;
+      isHydratedRef.current = true;
       const cleanKits = recoveredKits.filter(k => !isCorruptedKit(k));
       if (cleanKits.length > 0) {
         const savedIdForMap = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
         const cleanStrippedKits = cleanKits.map(k => stripAssetDataUrlsFromKit(k, k.id === savedIdForMap));
         setKits(prev => {
           const merged = mergeKitsByUpdatedAt(prev, cleanStrippedKits);
-          isHydratedRef.current = true;
-          const savedCurrentId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
+          const savedCurrentId = savedIdForMap;
           if (savedCurrentId) {
             const activeIdx = merged.findIndex(k => k.id === savedCurrentId);
             if (activeIdx > 0) {
@@ -530,7 +570,7 @@ export const App: React.FC = () => {
           return merged;
         });
         setCurrentKit(prev => {
-          const savedCurrentId = localStorage.getItem(STORAGE_CURRENT_KIT_KEY);
+          const savedCurrentId = savedIdForMap;
           const targetId = prev ? prev.id : savedCurrentId;
           const fullKit = cleanKits.find(k => k.id === targetId);
 
@@ -545,70 +585,55 @@ export const App: React.FC = () => {
 
           if (!prev) {
             const selected = fullKit ? stripAssetDataUrlsFromKit(fullKit, true) : cleanStrippedKits[0];
-            if (selected) {
-              safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, selected.id);
-            }
             return selected;
           }
           return prev;
         });
-        setTimeout(() => {
-          isStartupHydrationRef.current = false;
-        }, 1200);
-      } else {
-        isHydratedRef.current = true;
-        setTimeout(() => {
-          isStartupHydrationRef.current = false;
-        }, 1200);
       }
-    });
+    }).catch(notifyQuotaExceeded).finally(endHydration);
 
     restoreCustomMateriasAsync(initialUserId).catch(() => {});
 
     // Restauración universal e inmediata de sesiones de estudio y flashcards desde IndexedDB
     authService.restoreAllSessionsFromIndexedDB().catch(() => {});
 
-    // 2. Restauración de sesión persistente en paralelo si el usuario no estaba cargado
-    authService.restorePersistentSession().then(async (restoredUser) => {
-      if (isCancelled) return;
-      if (restoredUser && (!currentUser || currentUser.id !== restoredUser.id)) {
-        setCurrentUser(restoredUser);
-        restoreCustomMateriasAsync(restoredUser.id).catch(() => {});
-        const secondKits = await authService.restoreUserKitsAsync(restoredUser.id);
-        if (isCancelled) return;
-        const cleanKits = secondKits.filter(k => !isCorruptedKit(k));
-        if (cleanKits.length > 0) {
-          const savedRestoreKitId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
-          setKits(prev => mergeKitsByUpdatedAt(prev, cleanKits.map(k => stripAssetDataUrlsFromKit(k, k.id === savedRestoreKitId))));
-        }
-        authService.restoreAllSessionsFromIndexedDB().catch(() => {});
-      }
-      setTimeout(() => {
-        isStartupHydrationRef.current = false;
-      }, 1200);
-    });
-
-    // 3. Restauración automática desde cookie HttpOnly de 6 meses si el navegador limpió localStorage/IndexedDB
-    googleDriveService.restoreSessionFromServerCookie().then(async (cookieUser) => {
-      if (isCancelled || !cookieUser) return;
+    // Una sesión recuperada sustituye a la de invitado. Un inicio o cierre
+    // manual posterior invalida los resultados pendientes del arranque.
+    const restoreLibrary = async (user: User | null) => {
+      if (!stillRestoring() || !user || currentUserRef.current?.id === user.id) return;
+      currentUserRef.current = user;
+      setCurrentUser(user);
+      const stored = authService.getUserKits(user.id).filter(k => !isCorruptedKit(k));
+      setKits(stored);
+      setCurrentKit(stored[0] || null);
+      void restoreCustomMateriasAsync(user.id).catch(() => {});
+      const recovered = await authService.restoreUserKitsAsync(user.id);
+      if (!stillRestoring() || currentUserRef.current?.id !== user.id) return;
+      const clean = recovered.filter(k => !isCorruptedKit(k));
+      const savedId = localStorage.getItem(STORAGE_CURRENT_KIT_KEY);
+      const fresh = clean.map(k => stripAssetDataUrlsFromKit(k, k.id === savedId));
+      isHydratedRef.current = true;
+      setKits(prev => mergeKitsByUpdatedAt(prev, fresh));
+      setCurrentKit(prev => {
+        const match = fresh.find(k => k.id === (prev?.id || savedId));
+        return prev && match ? mergeKitsByUpdatedAt([prev], [match])[0] || prev
+          : prev || match || fresh[0] || null;
+      });
+      endHydration();
+    };
+    authService.restorePersistentSession().then(user => {
+      if (!currentUserRef.current) return restoreLibrary(user);
+    }).catch(notifyQuotaExceeded);
+    googleDriveService.restoreSessionFromServerCookie().then(user => {
+      if (!stillRestoring() || !user) return;
       setIsDriveLinked(true);
       setDriveNeedsReauth(false);
-      if (!currentUser || currentUser.id !== cookieUser.id) {
-        setCurrentUser(cookieUser);
-        restoreCustomMateriasAsync(cookieUser.id).catch(() => {});
-        const cookieKits = await authService.restoreUserKitsAsync(cookieUser.id);
-        if (isCancelled) return;
-        const cleanCookieKits = cookieKits.filter(k => !isCorruptedKit(k));
-        if (cleanCookieKits.length > 0) {
-          const savedCookieKitId = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CURRENT_KIT_KEY) : null;
-          setKits(prev => mergeKitsByUpdatedAt(prev, cleanCookieKits.map(k => stripAssetDataUrlsFromKit(k, k.id === savedCookieKitId))));
-        }
-        authService.restoreAllSessionsFromIndexedDB().catch(() => {});
-      }
+      return restoreLibrary(user);
     }).catch(() => {});
 
     return () => {
       isCancelled = true;
+      clearTimeout(hydrationTimer);
     };
   }, []);
 
@@ -623,13 +648,13 @@ export const App: React.FC = () => {
 
   // Garbage Collection silencioso de activos huérfanos en IndexedDB
   useEffect(() => {
-    if (kits && kits.length > 0 && isHydratedRef.current) {
+    if (kits.length > 0 && isHydratedRef.current) {
       const timer = setTimeout(() => {
-        cleanOrphanAssetsFromIndexedDB(kits).catch(() => {});
+        cleanOrphanAssetsFromIndexedDB(kitsRef.current).catch(() => {});
       }, 4000);
       return () => clearTimeout(timer);
     }
-  }, [kits?.length]);
+  }, [kits.length]);
 
 
   // Volcado de seguridad (Safety Flush) ante pagehide o cambio de pestaña (sin re-adjuntar listeners en cada cambio de kit)
@@ -665,12 +690,6 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const [currentMode, setCurrentMode] = useState<StudyMode>(() => {
-    if (typeof window !== 'undefined') {
-      return resolveStudyModeFromPathname(window.location.pathname);
-    }
-    return 'home';
-  });
   const prevModeRef = useRef<StudyMode>(currentMode);
   const { theme } = useTheme();
 
@@ -841,7 +860,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     currentKitRef.current = currentKit;
   }, [currentKit]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     currentUserRef.current = currentUser;
   }, [currentUser]);
   useEffect(() => {
@@ -997,7 +1016,7 @@ export const App: React.FC = () => {
       if (lastStartupSyncUserRef.current === targetUserId) return;
       lastStartupSyncUserRef.current = targetUserId;
       googleDriveService.autoSyncOnStartup(targetUserId).then((pulled) => {
-        if (isImportingSharedKitRef.current) return;
+        if (isImportingSharedKitRef.current || currentUserRef.current?.id !== targetUserId) return;
         if (pulled && Array.isArray(pulled)) {
           const delIds = getDeletedKitIds();
           const clean = pulled.filter(k => !isCorruptedKit(k) && !delIds.has(k.id));
@@ -1123,30 +1142,16 @@ export const App: React.FC = () => {
     };
   }, [currentUser?.id]);
 
-  // Sync Current Kit ID to LocalStorage (solo cuando cambia el ID activo, no en cada lote de hidratación)
+  const activeKitId = currentKit && !isCorruptedKit(currentKit) ? currentKit.id : null;
   useEffect(() => {
-    if (currentKit && !isCorruptedKit(currentKit)) {
-      safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, currentKit.id);
-    } else if (!currentKit) {
-      localStorage.removeItem(STORAGE_CURRENT_KIT_KEY);
-    }
-  }, [currentKit?.id]);
-
-  // Safety check: ensure currentKit is never corrupted
-  useEffect(() => {
-    if (currentKit && isCorruptedKit(currentKit)) {
-      const clean = kits.find(k => !isCorruptedKit(k));
-      if (clean) {
-        setCurrentKit(clean);
-        safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, clean.id);
-      } else {
-        setCurrentKit(null);
-        localStorage.removeItem(STORAGE_CURRENT_KIT_KEY);
-      }
-    }
-  }, [currentKit, kits]);
+    if (activeKitId) safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, activeKitId);
+    else localStorage.removeItem(STORAGE_CURRENT_KIT_KEY);
+  }, [activeKitId]);
 
   const handleAuthSuccess = (user: User, syncedKits?: StudyKit[] | null) => {
+    authRevision.current++;
+    isStartupHydrationRef.current = false;
+    isHydratedRef.current = true;
     isLoggingOutRef.current = false;
     setCurrentUser(user);
 
@@ -1273,6 +1278,9 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = () => {
+    authRevision.current++;
+    isStartupHydrationRef.current = false;
+    isHydratedRef.current = true;
     isLoggingOutRef.current = true;
     setIsDriveLinked(false);
     const prevUserId = currentUser?.id || null;
@@ -1437,7 +1445,7 @@ export const App: React.FC = () => {
 
     const userId = currentUser ? currentUser.id : null;
     try {
-      authService.saveUserKitsAsync(userId, unstrippedUpdated, false).catch(() => {});
+      authService.saveUserKitsAsync(userId, unstrippedUpdated, false).catch(notifyQuotaExceeded);
     } catch (e) {
       console.error('Error al persistir Study Kits tras actualizar:', e);
     }
@@ -1550,6 +1558,9 @@ export const App: React.FC = () => {
   const isScreenFittingMode = currentMode === 'podcast' || currentMode === 'ask-thea' || currentMode === 'oral-lesson';
 
   const handleAuthGateSuccess = (user: User, pulledKits: StudyKit[] | null) => {
+    authRevision.current++;
+    isStartupHydrationRef.current = false;
+    isHydratedRef.current = true;
     setIsDriveLinked(true);
     setCurrentUser(user);
     if (pulledKits && pulledKits.length > 0) {
@@ -1696,10 +1707,11 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                activeImportKeyRef.current = null;
+                activeImportRef.current?.abort();
+                activeImportRef.current = null;
                 isImportingSharedKitRef.current = false;
                 clearPendingShareIntent();
-                setIsImportingSharedKit(false);
+                setIsImportingFile(false);
                 setImportProgressText('');
                 setSharedFileId(null);
                 setSharedPayload(null);
@@ -1896,6 +1908,12 @@ export const App: React.FC = () => {
       )}
 
       {/* Notificación Toast Flotante */}
+      {storageWarning && (
+        <div role="alert" className="fixed inset-x-4 top-4 z-[100000] mx-auto max-w-lg rounded-xl border border-amber-400 bg-amber-50 p-4 text-sm text-amber-950 shadow-lg">
+          No se pudo confirmar el guardado local. Revisa el espacio del navegador y la sincronización antes de salir.
+          <button type="button" className="ml-3 underline" onClick={() => setStorageWarning(false)}>Entendido</button>
+        </div>
+      )}
       {toastNotification && (
         <div className="fixed bottom-20 md:bottom-6 right-4 md:right-6 z-[99999] bg-zinc-900/95 text-white border border-white/10 px-4 py-3 rounded-2xl shadow-2xl flex items-center gap-2.5 backdrop-blur-xl animate-fadeIn">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -1923,10 +1941,11 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              activeImportKeyRef.current = null;
+              activeImportRef.current?.abort();
+              activeImportRef.current = null;
               isImportingSharedKitRef.current = false;
               clearPendingShareIntent();
-              setIsImportingSharedKit(false);
+              setIsImportingFile(false);
               setImportProgressText('');
               setSharedFileId(null);
               setSharedPayload(null);

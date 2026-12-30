@@ -261,7 +261,7 @@ export async function startWhisperRecording(opts: WhisperMicOptions): Promise<Wh
 
   const mimeType = pickMimeType();
   let recorder: MediaRecorder;
-  let audioCtx: AudioContext;
+  let audioCtx: AudioContext | undefined;
   let source: MediaStreamAudioSourceNode;
   let analyser: AnalyserNode;
   try {
@@ -274,7 +274,7 @@ export async function startWhisperRecording(opts: WhisperMicOptions): Promise<Wh
     source.connect(analyser);
   } catch (initErr) {
     stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
-    try { await audioCtx!?.close?.(); } catch {}
+    try { await audioCtx?.close(); } catch {}
     throw initErr instanceof Error ? initErr : new Error('No se pudo inicializar el grabador de audio.');
   }
   const chunks: Blob[] = [];
@@ -308,7 +308,7 @@ export async function startWhisperRecording(opts: WhisperMicOptions): Promise<Wh
     if (vadTimer) clearInterval(vadTimer);
     vadTimer = null;
     try { source.disconnect(); } catch { /* ignore */ }
-    try { audioCtx.close(); } catch { /* ignore */ }
+    void audioCtx?.close().catch(() => {});
     stream.getTracks().forEach(t => t.stop());
     opts.onVolume?.(0);
   };

@@ -8,7 +8,7 @@ const PURE_FORMULA_NOISE_REGEX =
 function isSearchableWikiConcept(raw: string): boolean {
   const s = (raw || '').trim();
   if (s.length < 3) return false;
-  if (/[\$\\{}^_=<>]/.test(s)) return false;
+  if (/[$\\{}^_=<>]/.test(s)) return false;
   const words = s.split(/\s+/).filter(Boolean);
   if (words.length === 0) return false;
   if (words.every(w => /^[\d.,+\-*/()%]+$/.test(w) || PURE_FORMULA_NOISE_REGEX.test(w))) return false;
@@ -51,7 +51,7 @@ function getCachedResult(key: string): WebImageResult | null | undefined {
         return parsed;
       }
     }
-  } catch (err) {
+  } catch {
     // Ignorar fallos de cuota o parseo
   }
   return undefined;
@@ -63,7 +63,7 @@ function setCachedResult(key: string, result: WebImageResult | null): void {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       sessionStorage.setItem(SESSION_CACHE_PREFIX + key, JSON.stringify(result));
     }
-  } catch (err) {
+  } catch {
     // Modo privado o cuota excedida
   }
 }
@@ -82,7 +82,7 @@ async function fetchWithTimeout(
     const res = await fetch(url, { headers, signal: controller.signal });
     clearTimeout(timeoutId);
     return res;
-  } catch (err) {
+  } catch {
     return null;
   }
 }
@@ -324,7 +324,7 @@ async function queryWikipediaSummaryApi(
         };
       }
     }
-  } catch (err) {
+  } catch {
     // Ignorar errores de parseo
   }
   return null;
@@ -372,7 +372,7 @@ async function queryWikipediaSearchApi(
         }
       }
     }
-  } catch (err) {
+  } catch {
     // Silencioso
   }
   return null;
@@ -419,7 +419,7 @@ async function queryWikimediaCommonsApi(
         }
       }
     }
-  } catch (err) {
+  } catch {
     // Silencioso
   }
   return null;

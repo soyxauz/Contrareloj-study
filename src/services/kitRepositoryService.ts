@@ -33,7 +33,7 @@ function filterCompliantQuestionsCached(questions: Question[]): Question[] {
         Boolean((q as any).diagramTitle) ||
         /cuadro de texto del banco|punto correspondiente del esquema|ubica las etapas del algoritmo terap[eé]utico para la diabetes tipo 2|esquema de terapia escalonada dm2/i.test(q.question || '');
       if (isBadDiagram) {
-        const { imageHotspots, diagramTitle, imageWordBank, sourceAsset, etiquetas_diagrama, ...restQ } = q as any;
+        const { imageHotspots, diagramTitle, imageWordBank: _imageWordBank, sourceAsset: _sourceAsset, etiquetas_diagrama, ...restQ } = q as any;
         const hotspots = imageHotspots || etiquetas_diagrama;
         const cleanText = (restQ.question || '')
           .replace(/Arrastra o selecciona un cuadro de texto del banco inferior y col[oó]calo en el punto correspondiente del esquema:?/gi, '')
@@ -334,7 +334,7 @@ export const kitRepositoryService = {
             );
           });
         if (shouldPersistIdb) {
-          saveKitsToIndexedDB(key, sanitizedMerged).catch(() => {});
+          saveKitsToIndexedDB(key, sanitizedMerged).catch(notifyQuotaExceeded);
         }
         return hydrated;
       }
@@ -542,16 +542,11 @@ export const kitRepositoryService = {
           ? (localStorage.getItem('thea_currentkit_id') || localStorage.getItem('thea_current_kit_id'))
           : null;
       const snapshot = buildLocalStorageKitsSnapshot(cleanKits, activeKitId, 350000);
-      if (snapshot) {
-        safeLocalStorageSetItem(key, snapshot.serialized);
-      } else {
-        localStorage.removeItem(key);
-      }
+      // Si la biblioteca ya no cabe, conservar el último espejo recuperable.
+      // La lectura lo concilia con IndexedDB por fecha de edición y bajas explícitas.
+      if (snapshot) safeLocalStorageSetItem(key, snapshot.serialized);
     } catch (err) {
       notifyQuotaExceeded(err);
-      try {
-        localStorage.removeItem(key);
-      } catch {}
     }
 
     return cleanKits;

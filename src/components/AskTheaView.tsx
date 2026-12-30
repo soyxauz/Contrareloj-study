@@ -20,6 +20,10 @@ interface AskTheaViewProps {
   onNavigateToOral?: () => void;
 }
 
+function nowLabel() {
+  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 interface Message {
   id: string;
   sender: 'thea' | 'user';
@@ -70,15 +74,13 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages, isTyping]);
 
-  const nowLabel = () =>
-    new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
   const handleSend = async (textToSend: string) => {
     const trimmed = textToSend.trim();
     if (!trimmed || isTyping) return;
 
+    const currentReqId = ++requestIdRef.current;
     const userMsg: Message = {
-      id: Date.now().toString(),
+      id: `user-${currentReqId}`,
       sender: 'user',
       text: trimmed,
       timestamp: nowLabel(),
@@ -89,7 +91,6 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
     setInput('');
     setIsTyping(true);
 
-    const currentReqId = ++requestIdRef.current;
     let replyText: string;
     try {
       pendingTurnRef.current?.abort();
@@ -102,15 +103,13 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
 
     if (!isMountedRef.current || requestIdRef.current !== currentReqId) return;
 
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: (Date.now() + 1).toString(),
-        sender: 'thea',
-        text: replyText,
-        timestamp: nowLabel(),
-      },
-    ]);
+    const reply: Message = {
+      id: `thea-${currentReqId}`,
+      sender: 'thea',
+      text: replyText,
+      timestamp: nowLabel(),
+    };
+    setMessages(prev => [...prev, reply]);
     setIsTyping(false);
   };
 

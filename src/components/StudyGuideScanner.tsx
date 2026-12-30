@@ -62,7 +62,6 @@ export const StudyGuideScanner: React.FC<StudyGuideScannerProps> = ({
 }) => {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [telemetryIndex, setTelemetryIndex] = useState(0);
-  const [detectedKeywords, setDetectedKeywords] = useState<string[]>([]);
 
   const depthInfo = DEPTH_LABELS[depth] || DEPTH_LABELS.ultra;
 
@@ -83,18 +82,16 @@ export const StudyGuideScanner: React.FC<StudyGuideScannerProps> = ({
   }, []);
 
   // Extraer palabras clave dinámicas del texto para el ticker en vivo
-  useEffect(() => {
+  const detectedKeywords = React.useMemo(() => {
     if (sampleText && sampleText.length > 50) {
       const words = sampleText
         .replace(/[#*`_~>[\]()]/g, ' ')
         .split(/\s+/)
         .map(w => w.trim())
         .filter(w => w.length >= 6 && !/^(presente|documento|analiza|estudio|capitulo|seccion|pantalla)$/i.test(w));
-      const unique = Array.from(new Set(words)).slice(0, 16);
-      if (unique.length > 0) {
-        setDetectedKeywords(unique);
-      }
+      return Array.from(new Set(words)).slice(0, 16);
     }
+    return [];
   }, [sampleText]);
 
   const activeMessage = progress.message || TELEMETRY_MESSAGES[telemetryIndex];

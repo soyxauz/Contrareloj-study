@@ -1,5 +1,6 @@
+import {recordStudyAttempt} from '../engine/studyProgress';
 import { attemptAction, mergeStudyTotals, readStudyTotals } from '../engine/studyProgress';
-import { extractCleanKitId, isCorruptedStorageKey } from '../utils/storageKeys';
+import { compareSessionTime, extractCleanKitId, isCorruptedStorageKey } from '../utils/storageKeys';
 import type { User, StudyKit, SmartStudySessionState, PodcastSettings, FlashcardProgressState } from '../types';
 import type { AISettings } from './aiService';
 import { normalizePodcastSettings } from './podcastSettingsNormalizer';
@@ -10,6 +11,7 @@ import {
   removeSessionItem,
   requestPersistentStorage,
   safeLocalStorageSetItem,
+  notifyQuotaExceeded,
 } from './storageService';
 import { kitRepositoryService, inMemoryKitsCache } from './kitRepositoryService';
 import { flashcardProgressService } from './flashcardProgressService';
@@ -67,7 +69,7 @@ function persistSessionRecord(userId: string): void {
   try {
     safeLocalStorageSetItem(STORAGE_CURRENT_SESSION_KEY, userId);
     setSessionCookie(STORAGE_CURRENT_SESSION_KEY, userId, 365);
-    saveSessionItem(STORAGE_CURRENT_SESSION_KEY, userId).catch(() => {});
+    saveSessionItem(STORAGE_CURRENT_SESSION_KEY, userId).catch(notifyQuotaExceeded);
     requestPersistentStorage().catch(() => {});
   } catch (e) {
     console.warn('[authService] Error al persistir sesión extendida:', e);
@@ -136,7 +138,7 @@ function getStoredUsers(): StoredUserRecord[] {
 function saveStoredUsers(users: StoredUserRecord[]): void {
   try {
     safeLocalStorageSetItem(STORAGE_USERS_KEY, JSON.stringify(users));
-    saveSessionItem(STORAGE_USERS_KEY, users).catch(() => {});
+    saveSessionItem(STORAGE_USERS_KEY, users).catch(notifyQuotaExceeded);
   } catch (e) {
     console.error('Error al guardar usuarios en localStorage', e);
   }
@@ -169,14 +171,8 @@ function isSessionNewerOrBetter(
   baseline: SmartStudySessionState | null | undefined
 ): boolean {
   if (!baseline) return true;
-  const candReset = (candidate as any).resetAt || 0;
-  const baseReset = (baseline as any).resetAt || 0;
-  const candUpdated = candidate.lastUpdated || 0;
-  const baseUpdated = baseline.lastUpdated || 0;
-
-  if (candReset > baseReset && candReset >= baseUpdated) return true;
-  if (baseReset > candReset && baseReset >= candUpdated) return false;
-  if (candUpdated !== baseUpdated) return candUpdated > baseUpdated;
+  const order = compareSessionTime(candidate, baseline);
+  if (order !== 0) return order > 0;
 
   const candProg = getSessionProgressRank(candidate);
   const baseProg = getSessionProgressRank(baseline);
@@ -233,7 +229,8 @@ export function sanitizeSmartStudySession(session: SmartStudySessionState | null
     : studyTotals.answered;
   const answeredQuestionIds = Array.isArray(session.answeredQuestionIds)
     ? session.answeredQuestionIds
-    : Array.from(new Set<string>(history.filter(h => h.actionType !== 'skip').map(h => h.questionId).filter(Boolean)));
+    : Array.from(new Set<string>(history.filter(h => h.actionType !== 'skip' &&
+      (!session.resetAt || (h.timestampEpoch || 0) > session.resetAt)).map(h => h.questionId).filter(Boolean)));
 
   if (answeredTotal === 0 && rawCorrect === 0) {
     return {
@@ -739,7 +736,7 @@ export const authService = {
    */
   async restoreSmartStudySessionAsync(userId: string | null, rawKitId: string): Promise<SmartStudySessionState | null> {
     try {
-      const syncSession = this.getSmartStudySession(userId, rawKitId);
+      let syncSession = this.getSmartStudySession(userId, rawKitId);
       const kitId = extractCleanKitId(rawKitId);
       if (!kitId) return syncSession;
       const userKey = `thea_ss_mem_${userId || 'guest'}_${kitId}`;
@@ -747,6 +744,8 @@ export const authService = {
       if (!idbVal && userId && userId !== 'guest') {
         idbVal = await getSessionItem<SmartStudySessionState>(`thea_ss_mem_guest_${kitId}`);
       }
+      // Puede haber llegado un reinicio mientras se abría IndexedDB.
+      syncSession = this.getSmartStudySession(userId, rawKitId) || syncSession;
       if (idbVal) {
         const sanitized = sanitizeSmartStudySession(idbVal);
         if (sanitized && isSessionNewerOrBetter(sanitized, syncSession)) {
@@ -801,7 +800,7 @@ export const authService = {
 
             if (currentBest && !isSessionNewerOrBetter(sanitized, currentBest)) {
               inMemorySessionCache.set(item.key, currentBest);
-              saveSessionItem(item.key, currentBest).catch(() => {});
+              saveSessionItem(item.key, currentBest).catch(notifyQuotaExceeded);
             } else {
               inMemorySessionCache.set(item.key, sanitized);
               const activeKitId = typeof localStorage !== 'undefined'
@@ -869,6 +868,13 @@ export const authService = {
       const sanitized = sanitizeSmartStudySession(state) || state;
       const key = `thea_ss_mem_${userId || 'guest'}_${kitId}`;
       
+      if (source === 'local' || source === 'initial_pin') {
+        const latest = this.getSmartStudySession(userId, kitId);
+        if ((latest?.resetAt || 0) > (sanitized.resetAt || 0)) {
+          this.mergeSmartStudySession(userId, kitId, sanitized, { source: 'local' });
+          return;
+        }
+      }
       inMemorySessionCache.set(key, sanitized);
 
       // Desprender datos pesados binarios base64 de la pregunta activa para aligerar LocalStorage (<5KB)
@@ -912,7 +918,7 @@ export const authService = {
       };
       safeLocalStorageSetItem(key, JSON.stringify(compactSession));
       
-      saveSessionItem(key, sanitized).catch(() => {});
+      saveSessionItem(key, sanitized).catch(notifyQuotaExceeded);
 
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('thea_session_saved', {
@@ -1103,14 +1109,38 @@ export const authService = {
     const localLastUpdated = localSession.lastUpdated || 0;
     const incomingLastUpdated = sanitizedIncoming.lastUpdated || 0;
 
-    // Respetar reinicios explícitos más recientes para que el progreso viejo del otro dispositivo no resucite
-    if (incomingResetAt > localResetAt && incomingResetAt >= localLastUpdated) {
-      if (areSmartStudySessionsEquivalent(localSession, sanitizedIncoming)) return false;
-      this.saveSmartStudySession(userId, kitId, sanitizedIncoming, { source });
+    // resetAt identifica la generación del progreso. Abrir una pestaña antigua
+    // actualiza lastUpdated aunque no se conteste nada. Conservar únicamente
+    // los intentos nuevos y fechados de una copia anterior al reinicio.
+    if (incomingResetAt !== localResetAt) {
+      const incomingWins = incomingResetAt > localResetAt;
+      const baseline = incomingWins ? sanitizedIncoming : localSession;
+      const older = incomingWins ? localSession : sanitizedIncoming;
+      const cutoff = Math.max(incomingResetAt, localResetAt);
+      const known = new Set(baseline.history.map(h => h.id));
+      const after = older.history.filter(h => h.id && !known.has(h.id) && (h.timestampEpoch || 0) > cutoff);
+      if (!after.length) {
+        if (!incomingWins) return false;
+        this.saveSmartStudySession(userId, kitId, baseline, {source});
+        return true;
+      }
+      // La clave por intento impide volver a sumar eventos incluso tras compactar el historial.
+      let totals = readStudyTotals(baseline);
+      for (const item of after) {
+        const key = 'recovered-' + item.id;
+        if (!totals.sources?.[key]) totals = recordStudyAttempt(totals, item, key);
+      }
+      const history = [...baseline.history, ...after]
+        .sort((a,b)=>(b.timestampEpoch||0)-(a.timestampEpoch||0)).slice(0,50);
+      const recovered = {
+        ...baseline, history, studyTotals: totals,
+        questionsAnsweredTotal: Math.max(baseline.questionsAnsweredTotal || 0, totals.answered),
+        answeredQuestionIds: [...new Set([...(baseline.answeredQuestionIds || []), ...totals.questionIds])],
+        lastUpdated: Math.max(localLastUpdated, incomingLastUpdated),
+      };
+      if (areSmartStudySessionsEquivalent(localSession, recovered)) return false;
+      this.saveSmartStudySession(userId, kitId, recovered, {source});
       return true;
-    }
-    if (localResetAt > incomingResetAt && localResetAt >= incomingLastUpdated) {
-      return false;
     }
 
     // Fusión por marca temporal: si ambos dispositivos han progresado desde el mismo punto,
@@ -1136,9 +1166,7 @@ export const authService = {
     for (const lv of Array.from(allLevelKeys).sort((a, b) => a - b)) {
       const lvLocal = localSession.levelCorrectCounts?.[lv] || 0;
       const lvIn = sanitizedIncoming.levelCorrectCounts?.[lv] || 0;
-      mergedLevelCorrectCounts[lv] = incomingClearlyNewer && incomingResetAt > 0
-        ? Math.min(25, lvIn)
-        : Math.min(25, Math.max(lvLocal, lvIn));
+      mergedLevelCorrectCounts[lv] = Math.min(25, Math.max(lvLocal, lvIn));
     }
 
     const mergedL1 = mergedLevelCorrectCounts[1] || 0;
@@ -1157,9 +1185,7 @@ export const authService = {
         finalLevel = 2;
       }
     }
-    const highestExplicitLevel = incomingClearlyNewer && incomingResetAt > 0
-      ? incomingRawLevel
-      : Math.max(localRawLevel, incomingRawLevel);
+    const highestExplicitLevel = Math.max(localRawLevel, incomingRawLevel);
     if (highestExplicitLevel > finalLevel) {
       finalLevel = highestExplicitLevel;
     }
@@ -1296,7 +1322,7 @@ export const authService = {
             const key = `thea_revealed_q_${userId || 'guest'}_${kitId}`;
             try {
               safeLocalStorageSetItem(key, JSON.stringify(union));
-              saveSessionItem(key, union).catch(() => {});
+              saveSessionItem(key, union).catch(notifyQuotaExceeded);
               anyChanged = true;
             } catch {}
           }
@@ -1406,7 +1432,7 @@ export const authService = {
       }
       const key = `thea_revealed_q_${userId || 'guest'}_${kitId}`;
       safeLocalStorageSetItem(key, JSON.stringify(current));
-      saveSessionItem(key, current).catch(() => {});
+      saveSessionItem(key, current).catch(notifyQuotaExceeded);
 
       // Actualizar también la sesión activa para consistencia inmediata
       const session = this.getSmartStudySession(userId, kitId);

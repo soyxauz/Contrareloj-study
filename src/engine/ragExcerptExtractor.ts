@@ -95,7 +95,7 @@ function computeOcrNoiseMultiplier(text: string): number {
   const junkSymbols = (text.match(/[~\\|@#$^_{}]/g) || []).length;
   const tokens = text.split(/\s+/).filter(Boolean);
   if (tokens.length < 6) return 1.0;
-  const shortNumericTokens = tokens.filter(t => /^[\d.,'\-~()\/\\]+$|^[a-zA-Z]$/.test(t)).length;
+  const shortNumericTokens = tokens.filter(t => /^[\d.,'\-~()/\\]+$|^[a-zA-Z]$/.test(t)).length;
   const shortRatio = shortNumericTokens / tokens.length;
 
   if (junkSymbols >= 4 || (shortRatio >= 0.42 && tokens.length >= 12)) {
@@ -157,12 +157,12 @@ function extractDiscriminatingEntities(questionText: string, concept: string = '
   const entities = new Set<string>();
 
   // 1. Códigos clínicos / técnicos alfanuméricos con barras o guiones (ej. 2HRZE/4HR, FEV1/FVC, FEF25-75, GLP-1, HbA1c, ISO-9001)
-  const regimenMatches = combined.match(/\b(?=[A-Z0-9\/\-]*\d)(?=[A-Z0-9\/\-]*[A-ZÁÉÍÓÚÑ])[A-Z0-9][A-Z0-9\/\-]{2,18}\b/gi) || [];
+  const regimenMatches = combined.match(/\b(?=[A-Z0-9/-]*\d)(?=[A-Z0-9/-]*[A-ZÁÉÍÓÚÑ])[A-Z0-9][A-Z0-9/-]{2,18}\b/gi) || [];
   for (const reg of regimenMatches) {
     const normFull = normalizeForMatch(reg);
     if (normFull.length >= 3 && !INSTITUTIONAL_ACRONYMS.has(normFull)) {
       entities.add(normFull);
-      for (const sub of normFull.split(/[\/\-]+/)) {
+      for (const sub of normFull.split(/[/-]+/)) {
         if (sub.length >= 3 && !SPANISH_STOPWORDS.has(sub) && !INSTITUTIONAL_ACRONYMS.has(sub)) {
           entities.add(sub);
         }
@@ -171,7 +171,7 @@ function extractDiscriminatingEntities(questionText: string, concept: string = '
   }
 
   // 2. Siglas o identificadores en mayúsculas específicos sin instituciones ni romanos
-  const acronymMatches = combined.match(/\b[A-ZÁÉÍÓÚÑ][A-Z0-9\/\-]{1,12}\b/g) || [];
+  const acronymMatches = combined.match(/\b[A-ZÁÉÍÓÚÑ][A-Z0-9/-]{1,12}\b/g) || [];
   for (const acr of acronymMatches) {
     const norm = normalizeForMatch(acr);
     const isRomanNumeral = /^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii)$/i.test(norm);
@@ -260,7 +260,7 @@ export function splitDocumentIntoSentences(text: string): string[] {
 
   // Segmentar por fin de oración, saltos de párrafo, o saltos de línea de viñetas/ítems de diapositiva
   const rawSegments = protectedText
-    .split(/(?:(?<=[.?!])\s+(?=[A-ZÁÉÍÓÚÑ"«0-9(•\-])|\n\s*\n|\n(?=\s*(?:[•●▪\-*]|\d+[.)]|[A-ZÁÉÍÓÚÑ])))/)
+    .split(/(?:(?<=[.?!])\s+(?=[A-ZÁÉÍÓÚÑ"«0-9(•-])|\n\s*\n|\n(?=\s*(?:[•●▪\-*]|\d+[.)]|[A-ZÁÉÍÓÚÑ])))/)
     .map(s => s.trim())
     .filter(Boolean);
 
@@ -304,7 +304,7 @@ function splitIntoPreservedUnits(text: string): Array<{ text: string; sepBefore:
   const DANGLING_CONNECTOR = /\b(?:de|del|la|el|los|las|un|una|unos|unas|en|con|por|para|y|o|a|al|e|u|ni|que|como|sobre|entre|hasta|hacia|desde|durante|mediante|tras|según|sin)$/i;
 
   const marked = protectedText.replace(
-    /(?<=[.?!])(\s+)(?=[A-ZÁÉÍÓÚÑ"«0-9(•\-*])|(\n\s*\n+)|(\n+)(?=\s*(?:[•●▪\-*]|\d+[.)]|[A-ZÁÉÍÓÚÑ]))|(?<=[\d%\)a-záéíóúñ]|\b[A-Z0-9]{1,3})(\s+)(?=[A-ZÁÉÍÓÚÑ]{4,}(?:\s+[A-ZÁÉÍÓÚÑ]{2,}){1,4}\s*=)/g,
+    /(?<=[.?!])(\s+)(?=[A-ZÁÉÍÓÚÑ"«0-9(•\-*])|(\n\s*\n+)|(\n+)(?=\s*(?:[•●▪\-*]|\d+[.)]|[A-ZÁÉÍÓÚÑ]))|(?<=[\d%)a-záéíóúñ]|\b[A-Z0-9]{1,3})(\s+)(?=[A-ZÁÉÍÓÚÑ]{4,}(?:\s+[A-ZÁÉÍÓÚÑ]{2,}){1,4}\s*=)/g,
     (fullMatch, ws, dblNl, nlBeforeItem, wsUpperEq, offset: number, fullStr: string) => {
       if (ws || dblNl || wsUpperEq) {
         return `${SPLIT_TOKEN}${ws || dblNl || wsUpperEq}${SPLIT_TOKEN}`;
@@ -468,10 +468,10 @@ function evaluatePreferredTermMatch(
     return { exactHit: false, allTokensHit: false, matchedCount: 0, coverageRatio: 0, isStrongMatch: false };
   }
 
-  const compactText = normText.replace(/\s*([\/\-])\s*/g, '$1');
-  const compactPref = normPref.replace(/\s*([\/\-])\s*/g, '$1');
-  const noSepText = compactText.replace(/[\/\-]/g, ' ');
-  const noSepPref = compactPref.replace(/[\/\-]/g, ' ');
+  const compactText = normText.replace(/\s*([/-])\s*/g, '$1');
+  const compactPref = normPref.replace(/\s*([/-])\s*/g, '$1');
+  const noSepText = compactText.replace(/[/-]/g, ' ');
+  const noSepPref = compactPref.replace(/[/-]/g, ' ');
 
   const exactHit =
     (compactPref.length >= 2 && compactText.includes(compactPref)) ||
@@ -684,7 +684,7 @@ function isolateSubClause(
   // 2. Dividir también por delimitadores sintácticos fuertes (; , encabezados de fórmula con '=' y conectores explicativos)
   if (!delimited.includes(SPLIT_MARKER)) {
     delimited = body.replace(
-      /(;\s+|(?<=[\d%\)a-záéíóúñ]|\b[A-Z0-9]{1,3})\s+(?=[A-ZÁÉÍÓÚÑ]{4,}(?:\s+[A-ZÁÉÍÓÚÑ]{2,}){1,4}\s*=)|(?<=[^0-9]),\s+(?=(?:mientras\s+que|a\s+diferencia\s+de|sin\s+embargo|aunque|debido\s+a|ya\s+que|puesto\s+que|lo\s+cual|los\s+cuales|las\s+cuales|la\s+cual|el\s+cual|donde|cuya|cuyo|por\s+lo\s+que|pero\s+el\s+hecho|excepto|salvo|siendo|mediante|produc[ei]|inhib[ei]|activ[ao]|induc[ei]|reduc[ei]|aument[ao]|mediad[ao]|caracteriz[aá]ndose|presenta)\b)|(?<=.{35}),\s+(?=.{22,}))/gi,
+      /(;\s+|(?<=[\d%)a-záéíóúñ]|\b[A-Z0-9]{1,3})\s+(?=[A-ZÁÉÍÓÚÑ]{4,}(?:\s+[A-ZÁÉÍÓÚÑ]{2,}){1,4}\s*=)|(?<=[^0-9]),\s+(?=(?:mientras\s+que|a\s+diferencia\s+de|sin\s+embargo|aunque|debido\s+a|ya\s+que|puesto\s+que|lo\s+cual|los\s+cuales|las\s+cuales|la\s+cual|el\s+cual|donde|cuya|cuyo|por\s+lo\s+que|pero\s+el\s+hecho|excepto|salvo|siendo|mediante|produc[ei]|inhib[ei]|activ[ao]|induc[ei]|reduc[ei]|aument[ao]|mediad[ao]|caracteriz[aá]ndose|presenta)\b)|(?<=.{35}),\s+(?=.{22,}))/gi,
       (m) => `${SPLIT_MARKER}${m}${SPLIT_MARKER}`
     );
   }
@@ -808,7 +808,7 @@ export function highlightAnswerInParagraph(
       const isPureShortTitle =
         units.length > 1 &&
         trimmedUnitText.length < 52 &&
-        (/^(?:Tabla|Figura|Cuadro|Esquema|Gr[aá]fico|Cap[ií]tulo|Secci[oó]n)\s+[\dA-Za-z.\-]+$/i.test(trimmedUnitText) ||
+        (/^(?:Tabla|Figura|Cuadro|Esquema|Gr[aá]fico|Cap[ií]tulo|Secci[oó]n)\s+[\dA-Za-z.-]+$/i.test(trimmedUnitText) ||
           (!/[.?!:]/.test(trimmedUnitText) && i === 0));
       const penalty = isPureShortTitle ? 0.12 : 1.0;
 

@@ -25,8 +25,19 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
   onUpdateMastery,
 }) => {
   const { theme } = useTheme();
-  const [deck, setDeck] = useState<Flashcard[]>(cards);
-  const [currentIdx, setCurrentIdx] = useState(0);
+  const [order, setOrder] = useState(() => cards.map(card => card.id));
+  const deck = useMemo(() => {
+    const pending = new Map(cards.map(card => [card.id, card]));
+    const sorted: Flashcard[] = [];
+    for (const id of order) {
+      const card = pending.get(id);
+      if (card) sorted.push(card);
+      pending.delete(id);
+    }
+    return sorted.concat([...pending.values()]);
+  }, [cards, order]);
+  const [position, setCurrentIdx] = useState(0);
+  const currentIdx = Math.max(0, Math.min(position, deck.length - 1));
   const [isFlipped, setIsFlipped] = useState(false);
   const autoAdvanceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -38,29 +49,6 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
       }
     };
   }, []);
-
-  useEffect(() => {
-    setDeck(prevDeck => {
-      if (prevDeck.length === 0) return cards;
-      const incomingById = new Map(cards.map(c => [c.id, c]));
-      const updatedExisting: Flashcard[] = [];
-      const seenIds = new Set<string>();
-      for (const item of prevDeck) {
-        const match = incomingById.get(item.id);
-        if (match) {
-          updatedExisting.push(match);
-          seenIds.add(item.id);
-        }
-      }
-      for (const c of cards) {
-        if (!seenIds.has(c.id)) {
-          updatedExisting.push(c);
-        }
-      }
-      return updatedExisting;
-    });
-    setCurrentIdx(prev => (cards.length === 0 ? 0 : Math.min(prev, cards.length - 1)));
-  }, [cards]);
 
   const currentCard = deck[currentIdx] || null;
   const currentTerm = useMemo(
@@ -93,7 +81,7 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
     if (currentIdx > 0) {
       gameAudio.playTap();
       setIsFlipped(false);
-      setCurrentIdx(prev => prev - 1);
+      setCurrentIdx(currentIdx - 1);
     }
   }, [currentIdx]);
 
@@ -105,7 +93,7 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
     if (currentIdx < deck.length - 1) {
       gameAudio.playTap();
       setIsFlipped(false);
-      setCurrentIdx(prev => prev + 1);
+      setCurrentIdx(currentIdx + 1);
     }
   }, [currentIdx, deck.length]);
 
@@ -116,7 +104,7 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
     }
     gameAudio.playTap();
     const shuffled = [...deck].sort(() => Math.random() - 0.5);
-    setDeck(shuffled);
+    setOrder(shuffled.map(card => card.id));
     setCurrentIdx(0);
     setIsFlipped(false);
   };

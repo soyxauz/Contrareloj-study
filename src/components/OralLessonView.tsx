@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import type { StudyKit } from '../types';
 import { useTheme } from '../services/themeService';
@@ -80,7 +80,12 @@ const SR: any =
     ? (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
     : null;
 
-export const OralLessonView: React.FC<OralLessonViewProps> = ({
+// Cada kit tiene su propio historial, solicitudes y recursos de micrófono.
+export const OralLessonView: React.FC<OralLessonViewProps> = (props) => (
+  <OralLessonSession key={props.kit.id} {...props} />
+);
+
+const OralLessonSession: React.FC<OralLessonViewProps> = ({
   kit,
   onOpenAISettings,
   onNavigateToChat,
@@ -119,7 +124,6 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   }, [aiSettingsVersion]);
   const useWhisper = whisperPool.length > 0 && isWhisperMicSupported();
   const useWhisperRef = useRef(useWhisper);
-  useWhisperRef.current = useWhisper;
   const whisperRef = useRef<WhisperRecording | null>(null);
   const [transcribing, setTranscribing] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
@@ -151,14 +155,12 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   // Planificador de cobertura por secciones y preferencias persistentes de la sesión oral
   const documentSections = useMemo(
     () => partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description || ''),
-    [kit.id, kit.chunks, kit.sourceText, kit.description]
+    [kit.chunks, kit.sourceText, kit.description]
   );
   const sessionPreferencesRef = useRef<string[]>([]);
   const currentSectionIdxRef = useRef(0);
   const coveredSectionIndicesRef = useRef<number[]>([0]);
   const turnsInSectionRef = useRef(0);
-
-  modeRef.current = mode;
 
   const isListeningDesiredRef = useRef(false);
   const transcriptBufferRef = useRef('');
@@ -170,14 +172,19 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   const startListeningRef = useRef<(isFallback?: boolean) => Promise<void>>(async () => {});
   const startOralLessonRef = useRef<() => void>(() => {});
 
-  voiceOnRef.current = voiceOn;
-  handsFreeRef.current = handsFree;
-  listeningRef.current = listening;
-  speakingRef.current = speaking;
-  isTypingRef.current = isTyping;
-  transcribingRef.current = transcribing;
-  speechLangRef.current = speechLang;
-  messagesRef.current = messages;
+  // Actualizar las lecturas de eventos de voz únicamente cuando React confirma la vista.
+  useLayoutEffect(() => {
+    useWhisperRef.current = useWhisper;
+    modeRef.current = mode;
+    voiceOnRef.current = voiceOn;
+    handsFreeRef.current = handsFree;
+    listeningRef.current = listening;
+    speakingRef.current = speaking;
+    isTypingRef.current = isTyping;
+    transcribingRef.current = transcribing;
+    speechLangRef.current = speechLang;
+    messagesRef.current = messages;
+  }, [useWhisper, mode, voiceOn, handsFree, listening, speaking, isTyping, transcribing, speechLang, messages]);
 
   const recognitionRef = useRef<any>(null);
   const speechPlayerRef = useRef<PersistentSpeechPlayer | null>(null);
@@ -193,19 +200,6 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   const handleSendRef = useRef<(display: string, prompt?: string) => Promise<void>>(async () => {});
 
   const canListen = Boolean(SR) || useWhisper;
-
-  // Cancelar turnos e audio en vuelo al cambiar de Study Kit
-  useEffect(() => {
-    pendingTurnRef.current?.abort();
-    pendingTurnRef.current = null;
-    setIsTyping(false);
-    stopSpeaking();
-    stopListening(false);
-    currentSectionIdxRef.current = 0;
-    coveredSectionIndicesRef.current = [0];
-    turnsInSectionRef.current = 0;
-    sessionPreferencesRef.current = [];
-  }, [kit.id]);
 
   // Detección de Brave Browser
   useEffect(() => {
@@ -223,37 +217,39 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
     detectBrave();
   }, []);
 
-  // Limpieza al desmontar y al cambiar de pestaña / salir del módulo
-  useEffect(() => {
+  const stopBargeInListener = useCallback(() => {
+    isPausedForInterruptionRef.current = false;
+    if (isMountedRef.current) setIsInterrupted(false);
+    const rec = bargeInRef.current;
+    bargeInRef.current = null;
+    rec?.cancel();
+  }, []);
+
+  const stopSpeaking = useCallback(() => {
+    speakToken.current++;
+    stopBargeInListener();
+    speechPlayerRef.current?.stop();
+    if (isMountedRef.current) setSpeaking(false);
+  }, [stopBargeInListener]);
+
+  // Invalidar las respuestas de este kit antes de desmontar el reproductor.
+  useLayoutEffect(() => {
     isMountedRef.current = true;
     const handleVisibilityChange = () => {
-      if (document.hidden) {
-        stopSpeaking();
-      }
+      if (document.hidden) stopSpeaking();
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
-
     return () => {
       isMountedRef.current = false;
-      pendingTurnRef.current?.abort();
-      recordingGeneration.current++;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      pendingTurnRef.current?.abort();
+      pendingTurnRef.current = null;
       stopSpeaking();
-      stopBargeInListener();
-      stopListening(false);
+      stopListeningRef.current(false);
       speechPlayerRef.current?.dispose();
       speechPlayerRef.current = null;
-      isListeningDesiredRef.current = false;
-      if (restartTimeoutRef.current) clearTimeout(restartTimeoutRef.current);
-      if (silenceTimeoutRef.current) clearTimeout(silenceTimeoutRef.current);
-      whisperRef.current?.cancel();
-      whisperRef.current = null;
-      try {
-        recognitionRef.current?.abort();
-      } catch {}
-      recognitionRef.current = null;
     };
-  }, []);
+  }, [stopSpeaking]);
 
   // ───────────────────────── CONTROL DE ESPACIO (ACCION IDENTICA AL BOTON CENTRAL) ─────────────────────────
   useEffect(() => {
@@ -331,27 +327,9 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('keyup', handleKeyUp, true);
     };
-  }, []);
-
-  // ───────────────────────── ESCUCHA DE INTERRUPCIÓN ─────────────────────────
-  const stopBargeInListener = () => {
-    isPausedForInterruptionRef.current = false;
-    setIsInterrupted(false);
-    if (bargeInRef.current) {
-      const rec = bargeInRef.current;
-      bargeInRef.current = null;
-      rec.cancel();
-    }
-  };
+  }, [showHistoryModal, stopSpeaking]);
 
   // ───────────────────────── VOZ: SALIDA (TTS) ─────────────────────────
-  const stopSpeaking = () => {
-    speakToken.current++;
-    stopBargeInListener();
-    speechPlayerRef.current?.stop();
-    setSpeaking(false);
-  };
-
   const playUrl = (url: string) => getSpeechPlayer().play(url);
 
   const speak = async (text: string): Promise<boolean> => {
@@ -434,23 +412,25 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
     isListeningDesiredRef.current = true;
     listeningRef.current = true;
     setListening(true);
+    const generation = ++recordingGeneration.current;
+    const isActiveRecording = () => isMountedRef.current && generation === recordingGeneration.current;
     try {
-      const generation = ++recordingGeneration.current;
       const rec = await startWhisperRecording({
         apiKey: pickActiveGroqKey('oral', undefined, GROQ_WHISPER_MODEL).apiKey,
         language: 'es',
         prompt: kit.title,                        // mejora términos técnicos
         autoStopOnSilence: true,                  // Auto-detección activa para responder solo
         silenceMs: 1500,                          // 1.5s de silencio tras hablar para permitir pausas naturales
-        onVolume: setMicLevel,
+        onVolume: level => { if (isActiveRecording()) setMicLevel(level); },
         onTranscribing: () => {
+          if (!isActiveRecording()) return;
           listeningRef.current = false;
           transcribingRef.current = true;
           setListening(false);
           setTranscribing(true);
         },
       });
-      if (!isMountedRef.current || generation !== recordingGeneration.current) {
+      if (!isActiveRecording()) {
         rec.cancel();
         return;
       }
@@ -479,8 +459,8 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
           }
         })
         .catch((err: Error) => {
-          isInterruptionContextRef.current = false;
           if (whisperRef.current !== rec) return;
+          isInterruptionContextRef.current = false;
           whisperRef.current = null;
           isListeningDesiredRef.current = false;
           listeningRef.current = false;
@@ -490,6 +470,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
           setVoiceError(err.message);
         });
     } catch (err: any) {
+      if (!isActiveRecording()) return;
       isListeningDesiredRef.current = false;
       listeningRef.current = false;
       transcribingRef.current = false;
@@ -499,9 +480,9 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
   };
 
   const stopListening = (shouldSend = false) => {
-    if (!shouldSend) recordingGeneration.current++;
+    if (!shouldSend || !whisperRef.current) recordingGeneration.current++;
     listeningRef.current = false;
-    if (useWhisperRef.current && whisperRef.current) {
+    if (whisperRef.current) {
       const rec = whisperRef.current;
       if (shouldSend) {
         rec.stop();               // el .then() de startListeningWhisper envía el texto
@@ -513,8 +494,10 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
         rec.cancel();
         isListeningDesiredRef.current = false;
         transcribingRef.current = false;
-        setListening(false);
-        setTranscribing(false);
+        if (isMountedRef.current) {
+          setListening(false);
+          setTranscribing(false);
+        }
       }
       return;
     }
@@ -539,6 +522,7 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
       recognitionRef.current = null;
     }
 
+    if (!isMountedRef.current) return;
     setListening(false);
 
     const textToSend = (transcriptBufferRef.current || input).trim();
@@ -557,7 +541,6 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
       isInterruptionContextRef.current = false;
     }
   };
-  stopListeningRef.current = stopListening;
 
   const startListening = async (isFallback = false) => {
     if (useWhisperRef.current) { await startListeningWhisper(); return; }
@@ -716,7 +699,6 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
       }
     }
   };
-  startListeningRef.current = startListening;
 
   const toggleMic = () => {
     getSpeechPlayer().unlock();
@@ -849,7 +831,6 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
       }
     }
   };
-  handleSendRef.current = handleSend;
 
   const handleInterruption = async (userSpeech: string) => {
     stopSpeaking();
@@ -900,7 +881,6 @@ Reglas obligatorias estrictas:
 
     await handleSend(userSpeech, directive);
   };
-  handleInterruptionRef.current = handleInterruption;
 
   const startOralLesson = () => {
     if (modeRef.current === 'exam') {
@@ -909,7 +889,15 @@ Reglas obligatorias estrictas:
       handleSend('Iniciar conversación', CONVERSATION_DIRECTIVE + 'Hola Contrareloj, conversemos sobre el tema.');
     }
   };
-  startOralLessonRef.current = startOralLesson;
+
+  // Los eventos del navegador y las transcripciones pueden llegar después de otro render.
+  useLayoutEffect(() => {
+    stopListeningRef.current = stopListening;
+    startListeningRef.current = startListening;
+    handleSendRef.current = handleSend;
+    handleInterruptionRef.current = handleInterruption;
+    startOralLessonRef.current = startOralLesson;
+  });
 
   const handleModeChange = (newMode: OralMode) => {
     if (newMode === mode) return;

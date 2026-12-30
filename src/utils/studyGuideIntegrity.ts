@@ -1,7 +1,10 @@
 // Check generated content against the actual source before saving. A lexical
 // match is evidence of overlap, not a substitute for a semantic entailment test.
 function normalize(text: string): string {
-  return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+  return text.replace(/(?<![\p{L}\d])[-−﹣－](?=\d)/gu, 'menos')
+    .replace(/(\d)[,.](?=\d)/g, '$1decimal')
+    .replace(/(\d)\s*Mg\b/g, '$1megagramo')
+    .normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
@@ -28,7 +31,8 @@ function supportedTable(rows: string[], source: string, passages: string[]): boo
   const data = rows.slice(2).map(tableCells);
   if (data.some(row => row.length !== headers.length || row.some(value => !value))) return false;
   // A source table is safe to reproduce, including its exact header and cell order.
-  if (source.includes(normalize(rows.join(' ')))) return true;
+  const contains = (passage: string, phrase: string) => (' ' + passage + ' ').includes(' ' + phrase + ' ');
+  if (contains(source, normalize(rows.join(' ')))) return true;
   // Otherwise require the entity, attribute and value in the same source passage.
   return data.every(row => {
     const entity = normalize(row[0]);
@@ -36,8 +40,8 @@ function supportedTable(rows: string[], source: string, passages: string[]): boo
       if (/^no (?:consta|se (?:indica|especifica|menciona))\b/i.test(value)) return true;
       const attribute = terms(headers[index + 1]);
       const normalizedValue = normalize(value);
-      return normalizedValue && passages.some(passage => passage.includes(entity)
-        && passage.includes(normalizedValue) && attribute.some(word => passage.includes(word)));
+      return normalizedValue && passages.some(passage => contains(passage, entity)
+        && contains(passage, normalizedValue) && attribute.some(word => contains(passage, word)));
     });
   });
 }
@@ -53,7 +57,7 @@ export function groundStudyGuide(markdown: string, material: string, title: stri
   const pending: string[] = [];
   let rejected = false;
   const supported = (sentence: string): boolean => {
-    const plain = sentence.replace(/^[*>\s-]*(?:\d+[.)]\s+)?/, '').replace(/\*+/g, '');
+    const plain = sentence.replace(/^[*>\s]*(?:-\s+)?(?:\d+[.)]\s+)?/, '').replace(/\*+/g, '');
     if (/^no (?:consta|se (?:indica|especifica|menciona))\b/i.test(plain)) return true;
     if ((plain.match(/\d+(?:[.,]\d+)?/g) ?? []).some(number => !digits.has(number))) return false;
     const words = terms(plain);
@@ -63,8 +67,20 @@ export function groundStudyGuide(markdown: string, material: string, title: stri
     // Names and restrictive rules need local support, even in a paragraph with high overall overlap.
     const names = plain.match(/\b\p{Lu}\p{L}+(?:\s+\p{Lu}\p{L}+)+/gu) ?? [];
     if (names.some(name => !source.includes(normalize(name)))) return false;
-    if (/\d|\b(s[oó]lo|únic\w+|prohibid\w*|restringid\w*|exclusiv\w*|permitid\w*|obligatori\w*|debe\w*|excepto|requiere\w*|acceso)\b/iu.test(plain)) {
-      return passages.some(passage => words.every(word => passage.includes(word)));
+    const polarity = (phrase: string) => /\b(?:no|nunca|tampoco|sin|prohibido|prohibida|ningun|ninguna)\b/.test(phrase);
+    const normalized = normalize(plain);
+    const hasNumber = /\d/.test(plain);
+    const restricted = /\b(solo|unic\w+|prohibid\w*|restringid\w*|exclusiv\w*|permitid\w*|obligatori\w*|debe\w*|excepto|requiere\w*|acceso)\b/.test(normalized);
+    if (hasNumber || restricted || polarity(normalized)) {
+      return passages.some(passage => {
+        if (polarity(passage) !== polarity(normalized)) return false;
+        const tokens = new Set(passage.split(' '));
+        return words.every(word => tokens.has(word));
+      });
+    }
+    // Detectar también omisiones de «no» en una frase copiada casi literalmente.
+    if (words.length >= 3 && passages.some(p => polarity(p) && words.every(w => p.includes(w)))) {
+      return passages.some(p=>!polarity(p) && words.every(w=>p.includes(w)));
     }
     return true;
   };

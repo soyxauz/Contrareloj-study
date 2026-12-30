@@ -26,3 +26,6 @@ dist-ssr
 *.sln
 *.sw?
 scratch/
+
+# Mapa local generado por Graphify
+/graphify-out/

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { useTheme } from '../services/themeService';
 import type { StudyKit, PodcastFormat, PodcastDuration } from '../types';
 import {
@@ -88,7 +88,6 @@ import {
   getAzureVoiceForSpeaker,
   synthesizeAzureEdgeSpeech,
   preloadEntireAzurePodcast,
-  clearAzureAudioCache,
   getCachedAudioDuration,
   setActiveAzureAudioUrl,
 } from '../services/azureEdgeTtsService';
@@ -110,8 +109,21 @@ interface PodcastViewProps {
   onUpdateKit?: (updatedKit: StudyKit) => void;
 }
 
-export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) => {
-  const initialPosition = useMemo(() => {
+// Al cambiar de episodio, desmontar su reproductor y descartar solo sus opciones locales.
+export const PodcastView: React.FC<PodcastViewProps> = (props) => {
+  const { id, podcast } = props.kit;
+  const key = JSON.stringify([id, podcast?.id, podcast?.format, podcast?.durationMode]);
+  return <PodcastPlayer key={key} {...props} />;
+};
+
+const PodcastPlayer: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) => {
+  const podcast = kit.podcast;
+  const dialogue = podcast?.dialogue;
+  const currentKitRef = useRef(kit);
+  useLayoutEffect(() => {
+    currentKitRef.current = kit;
+  }, [kit]);
+  const [initialPosition] = useState(() => {
     try {
       const raw = localStorage.getItem(`thea_podcast_pos_${kit.id}`);
       if (raw) {
@@ -130,9 +142,9 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
           };
         }
       }
-    } catch (_) {}
+    } catch {}
     return { lineIndex: 0, wordIndexInSegment: 0, globalIndex: 0 };
-  }, [kit.id, kit.podcast?.dialogue?.length]);
+  });
 
   const [isPlaying, setIsPlaying] = useState(false);
   const { theme } = useTheme();
@@ -141,12 +153,12 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   const [activeTab, setActiveTab] = useState<'player' | 'transcript'>('player');
   const [isGenerating, setIsGenerating] = useState(false);
   const [generationStatus, setGenerationStatus] = useState<string>('');
-  const [isReplacingEpisode, setIsReplacingEpisode] = useState(false);
-  const lastReplacementOptsRef = useRef<{
-    format?: PodcastFormat;
-    duration?: PodcastDuration;
-    orientation?: string;
+  const [replacement, setReplacement] = useState<{
+    format: PodcastFormat;
+    duration: PodcastDuration;
+    orientation: string;
   } | null>(null);
+  const isReplacingEpisode = replacement !== null;
   const [isMuted, setIsMuted] = useState(false);
   const [isAudioActive, setIsAudioActive] = useState(false);
 
@@ -161,11 +173,6 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   const [selectedDuration, setSelectedDuration] = useState<PodcastDuration>(kit.podcast?.durationMode || 'normal');
   const [orientationInput, setOrientationInput] = useState<string>(() => getPodcastSettings().orientation || '');
 
-  // Sincronizar formato y duración al cambiar de kit o cuando llega un episodio guardado
-  useEffect(() => {
-    setSelectedFormat(kit.podcast?.format || 'detailed');
-    setSelectedDuration(kit.podcast?.durationMode || 'normal');
-  }, [kit.id, kit.podcast?.id, kit.podcast?.format, kit.podcast?.durationMode]);
   const [isTestingVoice, setIsTestingVoice] = useState(false);
   const [synthesisError, setSynthesisError] = useState<string | null>(null);
 
@@ -200,54 +207,44 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     isMutedRef.current = isMuted;
   }, [isMuted]);
 
-  // Duraciones reales medidas por segmento (seg) desde los audios sintetizados; sin estimación inflada
-  const [realSegmentDurations, setRealSegmentDurations] = useState<Record<number, number>>(() => {
-    const initialMap: Record<number, number> = {};
-    if (kit.podcast?.dialogue) {
-      const sVoice = getPodcastSettings().edgeSofiaVoice || 'es-ES-ElviraNeural';
-      const mVoice = getPodcastSettings().edgeMateoVoice || 'es-ES-AlvaroNeural';
-      kit.podcast.dialogue.forEach((item, idx) => {
-        const dur = getCachedAudioDuration(item.text, getAzureVoiceForSpeaker(item.speaker, sVoice, mVoice));
-        if (typeof dur === 'number' && dur > 0) {
-          initialMap[idx] = dur;
-        }
-      });
-    }
-    return initialMap;
-  });
+  // Las mediciones solo se aplican al texto y las voces con que se obtuvieron.
+  const cachedDurations = useMemo(() => {
+    const seconds: Record<number, number> = {};
+    dialogue?.forEach((item, index) => {
+      const voice = getAzureVoiceForSpeaker(item.speaker, edgeSofiaVoice, edgeMateoVoice);
+      const duration = getCachedAudioDuration(item.text, voice);
+      if (typeof duration === 'number' && duration > 0) seconds[index] = duration;
+    });
+    return seconds;
+  }, [dialogue, edgeSofiaVoice, edgeMateoVoice]);
+  const [measured, setMeasured] = useState(() => ({ source: cachedDurations, seconds: cachedDurations }));
+  const realSegmentDurations = measured.source === cachedDurations ? measured.seconds : cachedDurations;
 
   const recordRealSegmentDuration = useCallback((segIdx: number, durationSec: number) => {
     if (!Number.isFinite(durationSec) || durationSec <= 0) return;
-    setRealSegmentDurations((prev) => {
-      if (prev[segIdx] !== undefined && Math.abs(prev[segIdx] - durationSec) < 0.05) {
-        return prev;
-      }
-      return { ...prev, [segIdx]: durationSec };
+    setMeasured(prev => {
+      const seconds = prev.source === cachedDurations ? prev.seconds : cachedDurations;
+      if (Math.abs(seconds[segIdx] - durationSec) < 0.05) return prev;
+      return { source: cachedDurations, seconds: { ...seconds, [segIdx]: durationSec } };
     });
-  }, []);
+  }, [cachedDurations]);
 
-  // Línea de tiempo unificada y continua calculada por cada segmento (duración real o estimación realista sin topes inventados)
   const segmentTimelines = useMemo(() => {
-    const dialogue = kit.podcast?.dialogue || [];
-    let accSecs = 0;
-    return dialogue.map((item, idx) => {
-      const startSecs = accSecs;
-      const realDur = realSegmentDurations[idx];
-      const durationSecs = (typeof realDur === 'number' && Number.isFinite(realDur) && realDur > 0)
-        ? realDur
-        : estimateTurnDurationSecs(cleanPodcastDialogueText(item.text));
-      accSecs += durationSecs;
-      return {
-        startSecs,
-        durationSecs,
-        endSecs: accSecs,
-        timeLabel: formatSeconds(Math.round(startSecs)),
-      };
-    });
-  }, [kit.podcast?.dialogue, realSegmentDurations]);
+    const timeline = [];
+    let startSecs = 0;
+    for (const [idx, item] of (dialogue || []).entries()) {
+      const durationSecs = realSegmentDurations[idx] ?? estimateTurnDurationSecs(cleanPodcastDialogueText(item.text));
+      const endSecs = startSecs + durationSecs;
+      timeline.push({ startSecs, durationSecs, endSecs, timeLabel: formatSeconds(Math.round(startSecs)) });
+      startSecs = endSecs;
+    }
+    return timeline;
+  }, [dialogue, realSegmentDurations]);
 
   const segmentTimelinesRef = useRef(segmentTimelines);
-  segmentTimelinesRef.current = segmentTimelines;
+  useLayoutEffect(() => {
+    segmentTimelinesRef.current = segmentTimelines;
+  }, [segmentTimelines]);
 
   // Duración total real del podcast en segundos
   const totalDurationSecs = useMemo(() => {
@@ -288,7 +285,12 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   const wasPlayingBeforeScrubRef = useRef(false);
   const isAudioSeekingRef = useRef(false);
   const loadedAudioSegmentRef = useRef<number>(-1);
-  const preloadedNextAudioRef = useRef<{ index: number; audio: HTMLAudioElement } | null>(null);
+  const preloadedNextAudioRef = useRef<{
+    index: number;
+    audio: HTMLAudioElement;
+    voice: string;
+    text: string;
+  } | null>(null);
 
   // Helper síncrono para mantener estado y referencias siempre alineados en el mismo tick
   // Persiste en localStorage solo al cambiar de segmento, cada >= 4s o cuando forcePersist=true
@@ -329,7 +331,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new Event('contrareloj_podcast_pos_changed'));
       }
-    } catch (_) {}
+    } catch {}
   }, [kit.id]);
 
   useEffect(() => {
@@ -390,6 +392,8 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   // Detener de forma limpia y unificada la reproducción de audio HTML5 (Azure Neural)
   const stopCurrentAudio = useCallback((dismantle: boolean = false) => {
     speechRequestGenRef.current += 1;
+    loadedAudioSegmentRef.current = -1;
+    isAudioSeekingRef.current = false;
     if (mutedAdvanceTimerRef.current) {
       clearTimeout(mutedAdvanceTimerRef.current);
       mutedAdvanceTimerRef.current = null;
@@ -408,6 +412,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     }
     if (audioPlayerRef.current) {
       const audio = audioPlayerRef.current;
+      audio.onseeked = null;
       audio.ontimeupdate = null;
       audio.onended = null;
       audio.onerror = null;
@@ -435,18 +440,20 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         preloadedNextAudioRef.current = null;
       }
     }
-    setIsAudioActive(false);
-    setIsSynthesizing(false);
+    if (isMountedRef.current) {
+      setIsAudioActive(false);
+      setIsSynthesizing(false);
+    }
   }, []);
 
-  // Al desmontar la vista de podcast (cambio de sección en la app)
-  useEffect(() => {
+  // Invalidar las peticiones antes de que se active el reproductor del siguiente episodio.
+  useLayoutEffect(() => {
     isMountedRef.current = true;
+    isManualInterruptionRef.current = false;
     return () => {
       isMountedRef.current = false;
       isManualInterruptionRef.current = true;
       isPlayingRef.current = false;
-      setIsPlaying(false);
       stopCurrentAudio(true);
     };
   }, [stopCurrentAudio]);
@@ -468,27 +475,17 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     };
   }, [stopCurrentAudio]);
 
-  const podcast = kit.podcast;
-
   // Pre-sintetizar turno 0 y medir en segundo plano la duración real de todos los segmentos de audio (sin retener Blobs en RAM)
   useEffect(() => {
     if (!podcast?.dialogue || podcast.dialogue.length === 0 || isReplacingEpisode) return;
 
     let cancelled = false;
-    const initialMap: Record<number, number> = {};
-    podcast.dialogue.forEach((item, idx) => {
-      const dur = getCachedAudioDuration(item.text, getAzureVoiceForSpeaker(item.speaker, edgeSofiaVoice, edgeMateoVoice));
-      if (typeof dur === 'number' && dur > 0) {
-        initialMap[idx] = dur;
-      }
-    });
-    setRealSegmentDurations(initialMap);
-
+    const preloadGen = speechRequestGenRef.current;
     const firstItem = podcast.dialogue[0];
     const firstVoice = getAzureVoiceForSpeaker(firstItem.speaker, edgeSofiaVoice, edgeMateoVoice);
     synthesizeAzureEdgeSpeech(firstItem.text, firstVoice)
       .then((url) => {
-        if (cancelled || !isMountedRef.current) return;
+        if (cancelled || !isMountedRef.current || speechRequestGenRef.current !== preloadGen) return;
         const firstAudio = new Audio();
         firstAudio.preload = 'auto';
         firstAudio.onloadedmetadata = () => {
@@ -498,7 +495,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         };
         firstAudio.src = url;
         firstAudio.load();
-        preloadedNextAudioRef.current = { index: 0, audio: firstAudio };
+        preloadedNextAudioRef.current = { index: 0, audio: firstAudio, voice: firstVoice, text: firstItem.text };
 
         // Pre-cargar los siguientes turnos para reproducción sin pausas (las duraciones reales se registran bajo demanda al cargar metadata)
         preloadEntireAzurePodcast(podcast.dialogue, edgeSofiaVoice, edgeMateoVoice, 1, 3);
@@ -512,45 +509,25 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     };
   }, [podcast?.id, podcast?.dialogue, edgeSofiaVoice, edgeMateoVoice, recordRealSegmentDuration, isReplacingEpisode]);
 
-  // Mapeo exhaustivo de todas las palabras del podcast para scrubber palabra por palabra
-  const allWords = useMemo(() => {
-    if (!podcast?.dialogue) return [];
-    const list: { segmentIndex: number; wordIndexInSegment: number; globalIndex: number; word: string }[] = [];
-    podcast.dialogue.forEach((item, sIdx) => {
+  // Analizar el guion una vez. El resaltado y los dos tipos de salto comparten los mismos índices.
+  const { allWords, segmentStartGlobalIndices, wordsBySegment } = useMemo(() => {
+    const allWords: { segmentIndex: number; wordIndexInSegment: number; globalIndex: number; word: string }[] = [];
+    const segmentStartGlobalIndices: number[] = [];
+    const wordsBySegment = (dialogue || []).map((item, segmentIndex) => {
       const clean = cleanPodcastDialogueText(item.text);
-      const words = clean ? clean.split(/\s+/).filter(Boolean) : ['...'];
-      words.forEach((w, wIdx) => {
-        list.push({
-          segmentIndex: sIdx,
-          wordIndexInSegment: wIdx,
-          globalIndex: list.length,
-          word: w,
-        });
+      const words = clean ? clean.split(/\s+/).filter(Boolean) : [];
+      segmentStartGlobalIndices.push(allWords.length);
+      const visibleWords = words.length > 0 ? words : ['...'];
+      visibleWords.forEach((word, wordIndexInSegment) => {
+        allWords.push({ segmentIndex, wordIndexInSegment, globalIndex: allWords.length, word });
       });
+      return words;
     });
-    return list;
-  }, [podcast?.dialogue]);
+    return { allWords, segmentStartGlobalIndices, wordsBySegment };
+  }, [dialogue]);
 
-  const segmentStartGlobalIndices = useMemo(() => {
-    if (!podcast?.dialogue) return [];
-    const offsets: number[] = [];
-    let count = 0;
-    podcast.dialogue.forEach((item) => {
-      offsets.push(count);
-      const clean = cleanPodcastDialogueText(item.text);
-      const words = clean ? clean.split(/\s+/).filter(Boolean) : ['...'];
-      count += words.length;
-    });
-    return offsets;
-  }, [podcast?.dialogue]);
-
-  const currentItem = podcast?.dialogue ? (podcast.dialogue[currentLineIndex] || podcast.dialogue[0]) : null;
-
-  const currentSegmentWords = useMemo(() => {
-    if (!currentItem?.text) return [];
-    const clean = cleanPodcastDialogueText(currentItem.text);
-    return clean ? clean.split(/\s+/).filter(Boolean) : [];
-  }, [currentItem?.text]);
+  const currentItem = dialogue?.[currentLineIndex] || dialogue?.[0] || null;
+  const currentSegmentWords = wordsBySegment[currentLineIndex] || wordsBySegment[0] || [];
 
   // Tiempo formateado actual sincronizado exactamente con la duración total real al llegar al final
   const currentTimeDisplay = useMemo(() => {
@@ -662,9 +639,9 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   // Avanzar a la siguiente intervención de diálogo
   const advanceToNextLine = useCallback((fromIndex: number) => {
     if (!isMountedRef.current || isManualInterruptionRef.current || !isPlayingRef.current) return;
-    if (!podcast?.dialogue) return;
+    if (!dialogue) return;
 
-    if (fromIndex < podcast.dialogue.length - 1) {
+    if (fromIndex < dialogue.length - 1) {
       const nextSeg = fromIndex + 1;
       const nextGlobal = segmentStartGlobalIndices[nextSeg] || 0;
       const nextStartSecs = segmentTimelinesRef.current[nextSeg]?.startSecs || 0;
@@ -673,7 +650,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       setWordPosition(nextGlobal, nextSeg, 0, nextStartSecs, true);
 
       // Deslizar ventana de precarga para los próximos turnos de diálogo con Azure Neural
-      preloadEntireAzurePodcast(podcast.dialogue, edgeSofiaVoice, edgeMateoVoice, nextSeg);
+      preloadEntireAzurePodcast(dialogue, edgeSofiaVoice, edgeMateoVoice, nextSeg);
 
       speakDialogueLineRef.current?.(nextSeg, 0);
     } else {
@@ -684,26 +661,15 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       setCurrentPlaybackSecs(0);
       setWordPosition(0, 0, 0, 0, true);
     }
-  }, [podcast?.dialogue, segmentStartGlobalIndices, setWordPosition, edgeSofiaVoice, edgeMateoVoice]);
+  }, [dialogue, segmentStartGlobalIndices, setWordPosition, edgeSofiaVoice, edgeMateoVoice]);
 
   // Reproducir vocalmente una línea del diálogo con soporte para Azure Neural TTS y Fallback local
   const speakDialogueLine = useCallback(async (index: number, startWordIdx: number = 0) => {
     if (!isMountedRef.current || isManualInterruptionRef.current) return;
     if (!podcast || !podcast.dialogue || !podcast.dialogue[index]) return;
 
-    const isPreloaded = Boolean(
-      preloadedNextAudioRef.current && preloadedNextAudioRef.current.index === index
-    );
-
-    if (!isPreloaded) {
-      stopCurrentAudio();
-    } else if (audioPlayerRef.current) {
-      audioPlayerRef.current.ontimeupdate = null;
-      audioPlayerRef.current.onended = null;
-      audioPlayerRef.current.onerror = null;
-      audioPlayerRef.current.pause();
-    }
-
+    // Desconectar los eventos del turno anterior, conservando el audio precargado.
+    stopCurrentAudio();
     const item = podcast.dialogue[index];
     const cleanText = cleanPodcastDialogueText(item.text);
 
@@ -776,12 +742,15 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         }
         const audio = audioPlayerRef.current;
 
-        if (preloadedNextAudioRef.current && preloadedNextAudioRef.current.index === index && preloadedNextAudioRef.current.audio.src) {
-          audioUrl = preloadedNextAudioRef.current.audio.src;
+        const preloaded = preloadedNextAudioRef.current;
+        if (preloaded?.index === index && preloaded.audio.src &&
+            preloaded.voice === targetVoice && preloaded.text === item.text) {
+          audioUrl = preloaded.audio.src;
           preloadedNextAudioRef.current = null;
         } else {
           setIsSynthesizing(true);
           audioUrl = await synthesizeAzureEdgeSpeech(cleanText, targetVoice);
+          if (speechRequestGenRef.current !== reqGen) return;
           setIsSynthesizing(false);
 
           if (!isMountedRef.current || !isPlayingRef.current || isManualInterruptionRef.current || speechRequestGenRef.current !== reqGen) {
@@ -808,17 +777,18 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
           synthesizeAzureEdgeSpeech(nextClean, nextVoice)
             .then((nextUrl) => {
-              if (isMountedRef.current && isPlayingRef.current && !isManualInterruptionRef.current) {
+              if (isMountedRef.current && isPlayingRef.current && !isManualInterruptionRef.current &&
+                  speechRequestGenRef.current === reqGen) {
                 const nextAudio = new Audio();
                 nextAudio.preload = 'auto';
                 nextAudio.onloadedmetadata = () => {
-                  if (Number.isFinite(nextAudio.duration) && nextAudio.duration > 0) {
+                  if (speechRequestGenRef.current === reqGen && Number.isFinite(nextAudio.duration) && nextAudio.duration > 0) {
                     recordRealSegmentDuration(nextIdx, nextAudio.duration);
                   }
                 };
                 nextAudio.src = nextUrl;
                 nextAudio.load();
-                preloadedNextAudioRef.current = { index: nextIdx, audio: nextAudio };
+                preloadedNextAudioRef.current = { index: nextIdx, audio: nextAudio, voice: nextVoice, text: nextItem.text };
               }
             })
             .catch((err) => {
@@ -902,7 +872,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
             retryTimerRef.current = setTimeout(() => {
               retryTimerRef.current = null;
               if (isMountedRef.current && isPlayingRef.current && speechRequestGenRef.current === retryGen) {
-                speakDialogueLine(index, safeWordIdx);
+                speakDialogueLineRef.current?.(index, safeWordIdx);
               }
             }, 800);
           } else {
@@ -921,6 +891,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         try {
           await audio.play();
         } catch (playErr: unknown) {
+          if (speechRequestGenRef.current !== reqGen) return;
           const isAbort =
             playErr instanceof Error &&
             (playErr.name === 'AbortError' ||
@@ -934,6 +905,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         }
         return;
       } catch (err: unknown) {
+        if (speechRequestGenRef.current !== reqGen) return;
         setIsSynthesizing(false);
         const isAbort =
           err instanceof Error &&
@@ -950,9 +922,11 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         if (synthesisRetryCountRef.current < 2) {
           synthesisRetryCountRef.current += 1;
           setSynthesisError('Reintentando enlace con voz Azure Neural...');
-          setTimeout(() => {
-            if (isMountedRef.current && isPlayingRef.current) {
-              speakDialogueLine(index, safeWordIdx);
+          if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = setTimeout(() => {
+            retryTimerRef.current = null;
+            if (isMountedRef.current && isPlayingRef.current && speechRequestGenRef.current === reqGen) {
+              speakDialogueLineRef.current?.(index, safeWordIdx);
             }
           }, 800);
         } else {
@@ -962,10 +936,12 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         }
         return;
       }
-  }, [podcast, edgeSofiaVoice, edgeMateoVoice, stopCurrentAudio, advanceToNextLine, segmentStartGlobalIndices, setWordPosition]);
+  }, [podcast, edgeSofiaVoice, edgeMateoVoice, stopCurrentAudio, advanceToNextLine, segmentStartGlobalIndices, setWordPosition, recordRealSegmentDuration]);
 
   // Mantener referencia mutable siempre actualizada
-  speakDialogueLineRef.current = speakDialogueLine;
+  useLayoutEffect(() => {
+    speakDialogueLineRef.current = speakDialogueLine;
+  }, [speakDialogueLine]);
 
   // Cambio de velocidad sin reiniciar el guion ni la posición de palabra
   const handleSpeedChange = (newSpeed: number) => {
@@ -982,95 +958,96 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     }
   };
 
-  // Preescucha individual de una voz de Azure Neural en el catálogo
-  const previewAzureVoiceSample = async (e: React.MouseEvent, voiceOption: AzureEdgeVoiceOption) => {
-    e.stopPropagation();
+  const playVoiceSample = async (text: string, voice: string) => {
     stopCurrentAudio();
+    isPlayingRef.current = false;
+    setIsPlaying(false);
     const previewGen = speechRequestGenRef.current;
+    const isCurrent = () => isMountedRef.current && speechRequestGenRef.current === previewGen;
     setIsTestingVoice(true);
-    const cleanName = voiceOption.name.replace(' Neural', '');
-    const sampleText = `¡Hola! Soy ${cleanName} con la voz natural y emotiva de Microsoft Azure.`;
     try {
-      const testUrl = await synthesizeAzureEdgeSpeech(sampleText, voiceOption.id);
-      if (!isMountedRef.current || speechRequestGenRef.current !== previewGen) {
-        return;
-      }
-      let audio = audioPlayerRef.current;
-      if (!audio) {
-        audio = new Audio();
-        audioPlayerRef.current = audio;
-      }
-      audio.ontimeupdate = null;
-      audio.onloadedmetadata = null;
+      const testUrl = await synthesizeAzureEdgeSpeech(text, voice);
+      if (!isCurrent()) return;
+      if (!audioPlayerRef.current) audioPlayerRef.current = new Audio();
+      const audio = audioPlayerRef.current;
       audio.muted = false;
       audio.src = testUrl;
       audio.playbackRate = 1;
       setActiveAzureAudioUrl(testUrl);
-      audio.onended = () => {
-        if (isMountedRef.current && speechRequestGenRef.current === previewGen) setIsTestingVoice(false);
+      const finishSample = () => {
+        if (isCurrent()) setIsTestingVoice(false);
       };
-      audio.onerror = () => {
-        if (isMountedRef.current && speechRequestGenRef.current === previewGen) setIsTestingVoice(false);
-      };
+      audio.onended = finishSample;
+      audio.onerror = finishSample;
       await audio.play();
     } catch (err: unknown) {
-      if (isMountedRef.current && speechRequestGenRef.current === previewGen) {
-        setIsTestingVoice(false);
-        const isAbort = err instanceof Error && /abort|interrupted|pause/i.test(`${err.name} ${err.message}`);
-        if (!isAbort) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setSynthesisError('Error al reproducir voz Azure Neural: ' + (msg || 'Error de conexión'));
-        }
+      if (!isCurrent()) return;
+      setIsTestingVoice(false);
+      const isAbort = err instanceof Error && /abort|interrupted|pause/i.test(`${err.name} ${err.message}`);
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSynthesisError('Error al reproducir voz Azure Neural: ' + (msg || 'Error de conexión'));
       }
     }
   };
 
-  // Probar la voz Azure Neural configurada activa (para Sofía o Mateo) en el modal
-  const testVoiceSample = async (speaker: 'sofia' | 'mateo') => {
-    stopCurrentAudio();
-    const previewGen = speechRequestGenRef.current;
-    setIsTestingVoice(true);
+  const previewAzureVoiceSample = (e: React.MouseEvent, voiceOption: AzureEdgeVoiceOption) => {
+    e.stopPropagation();
+    const cleanName = voiceOption.name.replace(' Neural', '');
+    return playVoiceSample(`¡Hola! Soy ${cleanName} con la voz natural y emotiva de Microsoft Azure.`, voiceOption.id);
+  };
 
+  const testVoiceSample = (speaker: 'sofia' | 'mateo') => {
     const isSofia = speaker === 'sofia';
     const text = isSofia
       ? `¡Hola! Soy Sofía en ${theme === 'kitty' ? 'Kitty Study' : 'Contrareloj Study'}. ¡Me alegra mucho que estemos repasando juntos hoy!`
       : '¡Y yo soy Mateo! Vamos a profundizar en cada concepto para que apruebes con la máxima nota.';
-
-    try {
-      const voice = isSofia ? edgeSofiaVoice : edgeMateoVoice;
-      const testUrl = await synthesizeAzureEdgeSpeech(text, voice);
-      if (!isMountedRef.current || speechRequestGenRef.current !== previewGen) {
-        return;
-      }
-      let audio = audioPlayerRef.current;
-      if (!audio) {
-        audio = new Audio();
-        audioPlayerRef.current = audio;
-      }
-      audio.ontimeupdate = null;
-      audio.onloadedmetadata = null;
-      audio.muted = false;
-      audio.src = testUrl;
-      audio.playbackRate = 1;
-      setActiveAzureAudioUrl(testUrl);
-      audio.onended = () => {
-        if (isMountedRef.current && speechRequestGenRef.current === previewGen) setIsTestingVoice(false);
-      };
-      audio.onerror = () => {
-        if (isMountedRef.current && speechRequestGenRef.current === previewGen) setIsTestingVoice(false);
-      };
-      await audio.play();
-    } catch (err: unknown) {
-      if (isMountedRef.current && speechRequestGenRef.current === previewGen) {
-        setIsTestingVoice(false);
-        const isAbort = err instanceof Error && /abort|interrupted|pause/i.test(`${err.name} ${err.message}`);
-        if (!isAbort) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setSynthesisError('Fallo al probar la voz de Azure Neural: ' + (msg || 'Error de conexión'));
-        }
-      }
-    }
+    return playVoiceSample(text, isSofia ? edgeSofiaVoice : edgeMateoVoice);
   };
+
+  // Los saltos por palabra y por tiempo comparten un único reloj y un solo reinicio cancelable.
+  const seekToPosition = useCallback((
+    segment: number, word: number, secs: number, offset: number, forcePlay?: boolean
+  ) => {
+    currentPlaybackSecsRef.current = secs;
+    setCurrentPlaybackSecs(secs);
+    setWordPosition((segmentStartGlobalIndices[segment] || 0) + word, segment, word, secs, true);
+    const willPlay = forcePlay ?? isPlayingRef.current;
+    const audio = audioPlayerRef.current;
+    const sameSegment = loadedAudioSegmentRef.current === segment;
+    if (audio && sameSegment && !isMutedRef.current && audio.duration && Number.isFinite(audio.duration)) {
+      isManualInterruptionRef.current = false;
+      isAudioSeekingRef.current = true;
+      if (seekClearTimerRef.current) clearTimeout(seekClearTimerRef.current);
+      const finishSeek = () => {
+        if (seekClearTimerRef.current) clearTimeout(seekClearTimerRef.current);
+        seekClearTimerRef.current = null;
+        audio.onseeked = null;
+        isAudioSeekingRef.current = false;
+      };
+      audio.onseeked = finishSeek;
+      seekClearTimerRef.current = setTimeout(finishSeek, 350);
+      const maxOffset = Math.max(0, audio.duration - (willPlay ? 0.15 : 0.01));
+      audio.currentTime = Math.max(0, Math.min(maxOffset, offset));
+      setIsPlaying(willPlay);
+      isPlayingRef.current = willPlay;
+      if (!willPlay) audio.pause();
+      else if (audio.paused) audio.play().catch(console.warn);
+      return;
+    }
+
+    isManualInterruptionRef.current = true;
+    stopCurrentAudio();
+    const restartGen = speechRequestGenRef.current;
+    seekRestartTimerRef.current = setTimeout(() => {
+      seekRestartTimerRef.current = null;
+      if (!isMountedRef.current || speechRequestGenRef.current !== restartGen) return;
+      isManualInterruptionRef.current = false;
+      isPlayingRef.current = willPlay;
+      setIsPlaying(willPlay);
+      if (willPlay) speakDialogueLineRef.current?.(segment, word);
+    }, 60);
+  }, [segmentStartGlobalIndices, setWordPosition, stopCurrentAudio]);
 
   // Navegar a una palabra global específica en el podcast
   const seekToGlobalWord = useCallback((targetGlobalIndex: number, forcePlay?: boolean) => {
@@ -1081,87 +1058,19 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
     // Calcular instante exacto usando la línea de tiempo real unificada
     const tl = segmentTimelinesRef.current[target.segmentIndex];
-    const segItem = podcast?.dialogue?.[target.segmentIndex];
-    const segWordsCount = segItem ? cleanPodcastDialogueText(segItem.text).split(/\s+/).filter(Boolean).length : 0;
-    const ratioInSeg = segWordsCount > 0 ? Math.min(0.99, target.wordIndexInSegment / segWordsCount) : 0;
-    const exactTargetSecs = tl ? tl.startSecs + ratioInSeg * tl.durationSecs : currentPlaybackSecsRef.current;
-    currentPlaybackSecsRef.current = exactTargetSecs;
-    setCurrentPlaybackSecs(exactTargetSecs);
-
-    // Actualizar estado y refs de inmediato de forma síncrona (forzar guardado por seek explícito)
-    setWordPosition(safeGlobal, target.segmentIndex, target.wordIndexInSegment, exactTargetSecs, true);
-
-    const willPlay = forcePlay !== undefined ? forcePlay : isPlayingRef.current;
-    const isSameLoadedSegment = loadedAudioSegmentRef.current === target.segmentIndex;
-
-    // Si estamos en el mismo segmento ya cargado y tenemos audio HTML5 ya disponible con duración
-    const audio = audioPlayerRef.current;
-    if (audio && isSameLoadedSegment && audio.duration && Number.isFinite(audio.duration)) {
-      const segmentWords = podcast?.dialogue[target.segmentIndex]
-        ? cleanPodcastDialogueText(podcast.dialogue[target.segmentIndex].text).split(/\s+/).filter(Boolean)
-        : [];
-      const totalWords = segmentWords.length || 1;
-      const targetTime = (target.wordIndexInSegment / totalWords) * audio.duration;
-
-      isManualInterruptionRef.current = true;
-      isAudioSeekingRef.current = true;
-
-      const finishSeek = () => {
-        audio.removeEventListener('seeked', finishSeek);
-        setTimeout(() => {
-          isAudioSeekingRef.current = false;
-          isManualInterruptionRef.current = false;
-        }, 120);
-      };
-      audio.addEventListener('seeked', finishSeek, { once: true });
-
-      audio.currentTime = Math.max(0, Math.min(audio.duration - 0.05, targetTime));
-
-      // Fallback por si 'seeked' no se dispara (ej. si currentTime ya era muy similar)
-      setTimeout(() => {
-        isAudioSeekingRef.current = false;
-        isManualInterruptionRef.current = false;
-      }, 350);
-
-      if (willPlay) {
-        setIsPlaying(true);
-        isPlayingRef.current = true;
-        if (audio.paused) {
-          audio.play().catch(console.warn);
-        }
-      } else {
-        setIsPlaying(false);
-        isPlayingRef.current = false;
-        audio.pause();
-      }
-      return;
-    }
-
-    // Si cambiamos de segmento o recargamos audio Azure Neural
-    isManualInterruptionRef.current = true;
-    stopCurrentAudio();
-    loadedAudioSegmentRef.current = -1;
-
-    setTimeout(() => {
-      isManualInterruptionRef.current = false;
-      if (willPlay) {
-        setIsPlaying(true);
-        isPlayingRef.current = true;
-        speakDialogueLineRef.current?.(target.segmentIndex, target.wordIndexInSegment);
-      } else {
-        setIsPlaying(false);
-        isPlayingRef.current = false;
-      }
-    }, 60);
-  }, [allWords, podcast?.dialogue, setWordPosition, stopCurrentAudio]);
+    const words = wordsBySegment[target.segmentIndex];
+    const ratio = words?.length ? Math.min(0.99, target.wordIndexInSegment / words.length) : 0;
+    const measured = loadedAudioSegmentRef.current === target.segmentIndex ? audioPlayerRef.current?.duration : undefined;
+    const duration = measured && Number.isFinite(measured) ? measured : (tl?.durationSecs || 0);
+    const secs = tl ? tl.startSecs + ratio * tl.durationSecs : currentPlaybackSecsRef.current;
+    seekToPosition(target.segmentIndex, target.wordIndexInSegment, secs, ratio * duration, forcePlay);
+  }, [allWords, wordsBySegment, seekToPosition]);
 
   // Navegar a un segundo específico en el podcast de forma continua y suave usando la línea de tiempo real
   const seekToTime = useCallback((targetSecs: number, forcePlay?: boolean) => {
-    if (!podcast?.dialogue || podcast.dialogue.length === 0) return;
+    if (!wordsBySegment.length) return;
     const timelines = segmentTimelinesRef.current;
     const safeSecs = Math.max(0, Math.min(totalDurationSecs, targetSecs));
-    currentPlaybackSecsRef.current = safeSecs;
-    setCurrentPlaybackSecs(safeSecs);
 
     // Encontrar qué segmento real corresponde al segundo destino
     let targetSegIdx = 0;
@@ -1178,80 +1087,11 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     const segDuration = segTl ? Math.max(0.5, segTl.durationSecs) : 15;
     const offsetInSeg = Math.max(0, safeSecs - segStartSecs);
 
-    const segWords = cleanPodcastDialogueText(podcast.dialogue[targetSegIdx].text)
-      .split(/\s+/)
-      .filter(Boolean);
-
+    const wordCount = wordsBySegment[targetSegIdx]?.length ?? 0;
     const wordRatio = Math.max(0, Math.min(0.99, offsetInSeg / segDuration));
-    const approxWordIdx = segWords.length > 0 ? Math.min(segWords.length - 1, Math.floor(wordRatio * segWords.length)) : 0;
-
-    const baseGlobal = segmentStartGlobalIndices[targetSegIdx] || 0;
-    setWordPosition(baseGlobal + approxWordIdx, targetSegIdx, approxWordIdx, safeSecs, true);
-
-    const willPlay = forcePlay !== undefined ? forcePlay : isPlayingRef.current;
-    const audio = audioPlayerRef.current;
-    const isSameLoadedSegment = loadedAudioSegmentRef.current === targetSegIdx;
-
-    if (audio && isSameLoadedSegment && audio.duration && Number.isFinite(audio.duration)) {
-      isManualInterruptionRef.current = true;
-      isAudioSeekingRef.current = true;
-
-      const finishSeek = () => {
-        audio.removeEventListener('seeked', finishSeek);
-        setTimeout(() => {
-          isAudioSeekingRef.current = false;
-          isManualInterruptionRef.current = false;
-        }, 120);
-      };
-      audio.addEventListener('seeked', finishSeek, { once: true });
-      const maxAudioOffset = willPlay ? Math.max(0, audio.duration - 0.15) : Math.max(0, audio.duration - 0.01);
-      audio.currentTime = Math.max(0, Math.min(maxAudioOffset, offsetInSeg));
-
-      if (seekClearTimerRef.current) clearTimeout(seekClearTimerRef.current);
-      const seekClearGen = speechRequestGenRef.current;
-      seekClearTimerRef.current = setTimeout(() => {
-        seekClearTimerRef.current = null;
-        if (!isMountedRef.current || speechRequestGenRef.current !== seekClearGen) return;
-        isAudioSeekingRef.current = false;
-        isManualInterruptionRef.current = false;
-      }, 350);
-
-      if (willPlay) {
-        setIsPlaying(true);
-        isPlayingRef.current = true;
-        if (isMutedRef.current) {
-          audio.pause();
-          speakDialogueLineRef.current?.(targetSegIdx, approxWordIdx);
-        } else if (audio.paused) {
-          audio.play().catch(console.warn);
-        }
-      } else {
-        setIsPlaying(false);
-        isPlayingRef.current = false;
-        audio.pause();
-      }
-      return;
-    }
-
-    isManualInterruptionRef.current = true;
-    stopCurrentAudio();
-    loadedAudioSegmentRef.current = -1;
-
-    const restartGen = speechRequestGenRef.current;
-    seekRestartTimerRef.current = setTimeout(() => {
-      seekRestartTimerRef.current = null;
-      if (!isMountedRef.current || speechRequestGenRef.current !== restartGen) return;
-      isManualInterruptionRef.current = false;
-      if (willPlay) {
-        setIsPlaying(true);
-        isPlayingRef.current = true;
-        speakDialogueLineRef.current?.(targetSegIdx, approxWordIdx);
-      } else {
-        setIsPlaying(false);
-        isPlayingRef.current = false;
-      }
-    }, 60);
-  }, [podcast?.dialogue, totalDurationSecs, segmentStartGlobalIndices, setWordPosition, stopCurrentAudio]);
+    const approxWordIdx = Math.floor(wordRatio * wordCount);
+    seekToPosition(targetSegIdx, approxWordIdx, safeSecs, offsetInSeg, forcePlay);
+  }, [wordsBySegment, totalDurationSecs, seekToPosition]);
 
   // Avanzar o retroceder segundos (ej. -10s o +10s)
   const handleSkipSeconds = useCallback((deltaSecs: number) => {
@@ -1333,11 +1173,11 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
   // Adelantar o atrasar a un segmento completo
   const handleSeek = useCallback((targetIndex: number, forcePlay?: boolean) => {
-    if (!podcast?.dialogue) return;
-    const safeIdx = Math.max(0, Math.min(podcast.dialogue.length - 1, targetIndex));
+    if (!dialogue?.length) return;
+    const safeIdx = Math.max(0, Math.min(dialogue.length - 1, targetIndex));
     const targetGlobal = segmentStartGlobalIndices[safeIdx] || 0;
     seekToGlobalWord(targetGlobal, forcePlay);
-  }, [podcast?.dialogue, segmentStartGlobalIndices, seekToGlobalWord]);
+  }, [dialogue, segmentStartGlobalIndices, seekToGlobalWord]);
 
   const handleSkipBackward = () => {
     if (currentLineIndexRef.current > 0) {
@@ -1367,9 +1207,6 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         currentPlaybackSecsRef.current,
         true
       );
-      setTimeout(() => {
-        isManualInterruptionRef.current = false;
-      }, 50);
     } else {
       if (currentLineIndexRef.current === 0 && currentWordIndexRef.current === 0 && !isMutedRef.current) {
         playIntroChime();
@@ -1379,7 +1216,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
       isManualInterruptionRef.current = false;
       speakDialogueLineRef.current?.(currentLineIndexRef.current, currentWordIndexRef.current);
     }
-  }, [stopCurrentAudio, playIntroChime]);
+  }, [stopCurrentAudio, playIntroChime, setWordPosition]);
 
   // Control de reproducción por teclado: Espacio (Play/Pausa) y Flechas (Adelantar / Retroceder 10s)
   useEffect(() => {
@@ -1439,7 +1276,10 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     setCurrentPlaybackSecs(0);
     setWordPosition(0, 0, 0, 0, true);
 
-    setTimeout(() => {
+    const restartGen = speechRequestGenRef.current;
+    seekRestartTimerRef.current = setTimeout(() => {
+      seekRestartTimerRef.current = null;
+      if (!isMountedRef.current || speechRequestGenRef.current !== restartGen) return;
       isManualInterruptionRef.current = false;
       if (isPlayingRef.current) {
         if (!isMutedRef.current) playIntroChime();
@@ -1456,29 +1296,9 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     if (audioPlayerRef.current) {
       audioPlayerRef.current.muted = nextMuted;
     }
-    if (mutedAdvanceTimerRef.current) {
-      clearTimeout(mutedAdvanceTimerRef.current);
-      mutedAdvanceTimerRef.current = null;
-    }
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-    if (seekRestartTimerRef.current) {
-      clearTimeout(seekRestartTimerRef.current);
-      seekRestartTimerRef.current = null;
-    }
-    if (seekClearTimerRef.current) {
-      clearTimeout(seekClearTimerRef.current);
-      seekClearTimerRef.current = null;
-    }
-    if (isPlayingRef.current) {
-      if (nextMuted) {
-        audioPlayerRef.current?.pause();
-        speakDialogueLineRef.current?.(currentLineIndexRef.current, currentWordIndexRef.current);
-      } else {
-        speakDialogueLineRef.current?.(currentLineIndexRef.current, currentWordIndexRef.current);
-      }
+    if (isPlayingRef.current && !isScrubbingRef.current) {
+      isManualInterruptionRef.current = false;
+      speakDialogueLineRef.current?.(currentLineIndexRef.current, currentWordIndexRef.current);
     }
   };
 
@@ -1513,28 +1333,11 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     savePodcastSettings({ orientation: activeOrientation });
 
     if (overrideOptions?.isReplacement) {
-      lastReplacementOptsRef.current = {
-        format: activeFormat,
-        duration: activeDuration,
-        orientation: activeOrientation,
-      };
-      setIsReplacingEpisode(true);
+      setReplacement({ format: activeFormat, duration: activeDuration, orientation: activeOrientation });
       setIsPlaying(false);
       isPlayingRef.current = false;
       loadedAudioSegmentRef.current = -1;
-      setRealSegmentDurations({});
       stopCurrentAudio(true);
-      try {
-        localStorage.removeItem(`thea_podcast_pos_${kit.id}`);
-        await clearAzureAudioCache();
-      } catch (err) {
-        console.warn('Error al limpiar caché de audio:', err);
-      }
-      setCurrentLineIndex(0);
-      currentLineIndexRef.current = 0;
-      setCurrentPlaybackSecs(0);
-      currentPlaybackSecsRef.current = 0;
-      setWordPosition(0, 0, 0, 0, true);
     }
 
     try {
@@ -1565,24 +1368,31 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
           duration: activeDuration,
           orientation: activeOrientation,
           previousPodcast: kit.podcast || undefined,
-          onProgress: (status) => setGenerationStatus(status),
+          onProgress: (status) => { if (isMountedRef.current) setGenerationStatus(status); },
         }
       );
-      if (generated) {
+      if (!isMountedRef.current) return;
+      if (generated?.dialogue?.length) {
         if (onUpdateKit) {
-          onUpdateKit({ ...kit, podcast: generated });
+          // Conservar la posición y la caché anterior hasta que haya un episodio válido.
+          if (overrideOptions?.isReplacement) setWordPosition(0, 0, 0, 0, true);
+          onUpdateKit({ ...currentKitRef.current, podcast: generated });
         }
         setActiveTab('player');
-        setIsReplacingEpisode(false);
-      } else if (overrideOptions?.isReplacement) {
+        setReplacement(null);
+      } else {
         setSynthesisError('No se pudo generar el nuevo episodio. Verifica tu configuración de IA e inténtalo de nuevo.');
       }
     } catch (e) {
-      console.error(e);
-      setSynthesisError(formatPodcastGenerationError(e));
+      if (isMountedRef.current) {
+        console.error(e);
+        setSynthesisError(formatPodcastGenerationError(e));
+      }
     } finally {
-      setIsGenerating(false);
-      setGenerationStatus('');
+      if (isMountedRef.current) {
+        setIsGenerating(false);
+        setGenerationStatus('');
+      }
     }
   };
 
@@ -1647,14 +1457,14 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
   const speeds = [0.75, 1, 1.25, 1.5, 2];
 
-  if (isReplacingEpisode) {
+  if (replacement) {
     const replaceFormatTitle =
-      PODCAST_FORMAT_OPTIONS.find((f) => f.id === (lastReplacementOptsRef.current?.format || selectedFormat))?.title ||
+      PODCAST_FORMAT_OPTIONS.find((f) => f.id === replacement.format)?.title ||
       'Personalizado';
-    const activeReq = parseRequestedMinutesFromOrientation(lastReplacementOptsRef.current?.orientation || orientationInput);
+    const activeReq = parseRequestedMinutesFromOrientation(replacement.orientation);
     const replaceDurationSubtitle =
       activeReq?.label ||
-      PODCAST_DURATION_OPTIONS.find((d) => d.id === (lastReplacementOptsRef.current?.duration || selectedDuration))?.subtitle ||
+      PODCAST_DURATION_OPTIONS.find((d) => d.id === replacement.duration)?.subtitle ||
       'Normal';
 
     return (
@@ -1666,13 +1476,13 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
         error={synthesisError}
         onRetry={() =>
           handleGeneratePodcast({
-            ...(lastReplacementOptsRef.current || {}),
+            ...replacement,
             isReplacement: true,
           })
         }
         onCancelRestore={() => {
           setSynthesisError(null);
-          setIsReplacingEpisode(false);
+          setReplacement(null);
         }}
       />
     );

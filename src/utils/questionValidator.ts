@@ -32,9 +32,9 @@ export function isMathOrNumericValue(text: string | null | undefined): boolean {
  * como "Opción A", "Opción B", "Literal C", "Alternativa 1", "Option A", "a)", etc.
  */
 const PLACEHOLDER_OPTION_REGEX =
-  /^(opci[oó]n|option|literal|alternativa|inciso|respuesta|choice)(\s+adicional)?\s*([a-e0-9\.\)\:\-])*$/i;
+  /^(opci[oó]n|option|literal|alternativa|inciso|respuesta|choice)(\s+adicional)?\s*([a-e0-9.):-])*$/i;
 
-const SINGLE_LETTER_REGEX = /^[a-e][\.\)\:\-]?$/i;
+const SINGLE_LETTER_REGEX = /^[a-e][.):-]?$/i;
 
 const PLACEHOLDER_MATCHING_VALUE_REGEX =
   /^(?:elemento|concepto|termino|t[eé]rmino|item|[ií]tem|definici[oó]n|descripci[oó]n|fase|etapa|fase\s+o\s+(?:etapa|componente)|propiedad|respuesta|significado|match|clave|valor|n\/a|ningun[oa]?|undefined|null)(?:\s*(?:#?\d+|[a-e]))?$/i;
@@ -62,7 +62,7 @@ function normalizeOptionDupKey(opt: string): string {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/^[.,;:!?"'()\[\]]+|[.,;:!?"'()\[\]]+$/g, '')
+    .replace(/^[.,;:!?"'()[\]]+|[.,;:!?"'()[\]]+$/g, '')
     .replace(/^(?:el|la|los|las|un|una|unos|unas)\s+/i, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -329,7 +329,7 @@ export function isValidQuestionStem(
   }
 
   // Verificación de enunciado amputado o truncado al final
-  if (/[(\[{/]\s*$/.test(unquoted)) return false;
+  if (/[([{/]\s*$/.test(unquoted)) return false;
   const endsWithMathVariable =
     isMathExerciseStem &&
     /(?:(?:valor\s+de|despeja|para|inc[oó]gnita|=)\s+[xyztkneo]|[xyztkneo]\$|\$[a-z0-9\\{}^_+\-*/\s]+\$)\s*[:?,.]*$/i.test(
@@ -636,11 +636,11 @@ export function sanitizeOptionText(raw: string | null | undefined): string {
   // Reemplazar comillas tipográficas angulares
   t = t.replace(/\u00AB/g, '"').replace(/\u00BB/g, '"');
   // Eliminar prefijos tipo "Literal A)", "Opción B:", "Alternativa 1)", "Inciso C -"
-  t = t.replace(/^(?:Literal|Opción|Opcion|Alternativa|Inciso|Respuesta)\s+[A-Ea-e0-9][:.\s-)\/]\s*/i, '');
+  t = t.replace(/^(?:Literal|Opción|Opcion|Alternativa|Inciso|Respuesta)\s+[A-Ea-e0-9][:.\s-)/]\s*/i, '');
   // Eliminar marcadores directos "(A)", "[A]", "A)", "A.", "A -", "**A)**", etc.
-  t = t.replace(/^(?:\*\*)?(?:\([A-Ea-e0-9]\)|\[[A-Ea-e0-9]\]|[A-Ea-e0-9][\).:\-])(?:\*\*)?\s+/, '');
+  t = t.replace(/^(?:\*\*)?(?:\([A-Ea-e0-9]\)|\[[A-Ea-e0-9]\]|[A-Ea-e0-9][).:-])(?:\*\*)?\s+/, '');
   // Segunda pasada por si había combinaciones como "Opción A) Texto"
-  t = t.replace(/^(?:Literal|Opción|Opcion|Alternativa|Inciso|Respuesta)\s+[A-Ea-e0-9][:.\s-)\/]\s*/i, '');
+  t = t.replace(/^(?:Literal|Opción|Opcion|Alternativa|Inciso|Respuesta)\s+[A-Ea-e0-9][:.\s-)/]\s*/i, '');
   return t.trim();
 }
 
@@ -1062,7 +1062,7 @@ export function repairQuestionStructure(q: Question): Question {
       const cleanedItems = rawItems
         .map((it: any) =>
           sanitizeOptionText(String(it || ''))
-            .replace(/^(?:Paso|Etapa|Fase)\s+\d+\s*[:.\-]\s*/i, '')
+            .replace(/^(?:Paso|Etapa|Fase)\s+\d+\s*[:.-]\s*/i, '')
             .trim()
         )
         .filter((it: string) => (it.length >= 3 || (it.length >= 1 && isMathOrNumericValue(it))) && !isPlaceholderOption(it));
@@ -1883,7 +1883,7 @@ export function detectMathExerciseDefect(q: any): string | null {
   // Ignorar subexpresiones dentro de ecuaciones de 3+ operandos (ej. "1 + 2 + 3 = 6", "2 + 3 * 4 = 14", "10 - 3 - 2 = 5")
   const arithBlob = `${markedCombined} ${String(q.explanation || '')}`;
   const arithEqRegex =
-    /(?<![a-zA-Z0-9^/*+\-\\])(\d+(?:[.,]\d+)?)\s*([+*×\-])\s*(\d+(?:[.,]\d+)?)\s*=\s*(-?\d+(?:[.,]\d+)?)(?![a-zA-Z0-9^/*+\-\\])/g;
+    /(?<![a-zA-Z0-9^/*+\-\\])(\d+(?:[.,]\d+)?)\s*([+*×-])\s*(\d+(?:[.,]\d+)?)\s*=\s*(-?\d+(?:[.,]\d+)?)(?![a-zA-Z0-9^/*+\-\\])/g;
   let arithMatch: RegExpExecArray | null;
   while ((arithMatch = arithEqRegex.exec(arithBlob)) !== null) {
     const prefixStart = Math.max(0, arithMatch.index - 24);

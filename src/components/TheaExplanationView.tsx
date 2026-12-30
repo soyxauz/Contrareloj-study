@@ -4,35 +4,10 @@ import { searchIllustrationForQuestion, extractCoreEntityTerms, type WebImageRes
 import { ZoomIn, ExternalLink, Search } from 'lucide-react';
 import { useTheme } from '../services/themeService';
 import { cleanImageBlackBackground } from '../utils/imageCleaner';
-import { isGenericBoilerplateBullet } from '../services/aiService';
+import { cleanExplanationBullet, isGenericBoilerplateBullet } from '../services/aiService';
 import { safeExternalHref, safeImageSrc } from '../utils/urlSafety';
 import { FormattedText } from './FormattedText';
-import { stripLatexToPlainText, repairJsonMangledLatex } from '../utils/mathDomainDetector';
-
-export function cleanExplanationBullet(text: string): string {
-  if (!text || typeof text !== 'string') return '';
-  const repaired = repairJsonMangledLatex(text);
-  const isDocReference = /^(?:referencia en el texto|referencia textual)[:\s*-]*/i.test(repaired.trim());
-  let cleaned = repaired
-    .replace(/^(?:desmonte del error previo|referencia en el texto|referencia textual|descarte de opciones|discriminación de distractores|fundamentación académica|explicación lógica)[:\s*-]*/gi, '')
-    .replace(/^[\s•*,\-:;"]+/, '')
-    .replace(/[\s"]+$/, '')
-    .trim();
-  // Quitar ** huérfanos solo si hay un número impar de pares **
-  const boldMarkers = cleaned.match(/\*\*/g);
-  if (boldMarkers && boldMarkers.length % 2 !== 0) {
-    cleaned = cleaned.replace(/\*{2,}/g, '');
-  }
-  if (!cleaned) return '';
-  if (isDocReference && cleaned.length < 80 && !/principio fundamental|mecanismo causal/i.test(cleaned)) {
-    return `Fundamento y marco conceptual correspondiente a ${cleaned.charAt(0).toLowerCase() + cleaned.slice(1)}.`;
-  }
-  // No alterar mayúscula si inicia con delimitador o comando LaTeX
-  if (/^[$\\]/.test(cleaned)) {
-    return cleaned;
-  }
-  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-}
+import { stripLatexToPlainText } from '../utils/mathDomainDetector';
 
 interface TheaExplanationViewProps {
   question: Question;
@@ -41,15 +16,21 @@ interface TheaExplanationViewProps {
   onZoomImage?: (asset: DocumentAsset) => void;
 }
 
-export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
+const noAssets: DocumentAsset[] = [];
+
+export const TheaExplanationView: React.FC<TheaExplanationViewProps> = props => (
+  <QuestionExplanation key={props.question.id} {...props} />
+);
+
+const QuestionExplanation: React.FC<TheaExplanationViewProps> = ({
   question,
-  kitAssets = [],
+  kitAssets = noAssets,
   kitCategory,
   onZoomImage,
 }) => {
   const { theme } = useTheme();
-  const [imageResult, setImageResult] = useState<WebImageResult | null>(null);
-  const [isImgLoaded, setIsImgLoaded] = useState(false);
+  const [image, setImage] = useState<{ term: string; category?: string; result: WebImageResult } | null>(null);
+  const [loadedUrl, setLoadedUrl] = useState('');
 
   // Extraer la respuesta correcta limpia (para usarla tanto en viñetas como en la búsqueda de imágenes)
   const correctOption = React.useMemo(() => {
@@ -201,25 +182,22 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
     return stripLatexToPlainText(question?.topic || '') || 'Concepto de estudio';
   }, [question, correctOption]);
 
-  // 3. Buscar ilustración en la web (Wikipedia / Wikimedia / Fallback con estricta pertinencia)
-  useEffect(() => {
-    let isMounted = true;
-    setIsImgLoaded(false);
+  const overview = question.googleOverview;
+  const imageResult = overview?.imageUrl ? {
+    imageUrl: overview.imageUrl,
+    sourceUrl: 'https://www.google.com/search?tbm=isch&q=' + encodeURIComponent(overview.imageSearchTerm || searchTerm),
+    caption: overview.imageCaption || searchTerm,
+    title: overview.imageCaption || searchTerm,
+    sourceName: 'Google',
+  } : image && image.term === searchTerm && image.category === kitCategory ? image.result : null;
+  const isImgLoaded = loadedUrl === imageResult?.imageUrl;
 
-    // Si la pregunta ya tiene una imagen asociada en su metadata
-    if (question?.googleOverview?.imageUrl) {
-      setImageResult({
-        imageUrl: question.googleOverview.imageUrl,
-        sourceUrl:
-          question.googleOverview.imageSearchTerm
-            ? `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(question.googleOverview.imageSearchTerm)}`
-            : `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`,
-        caption: question.googleOverview.imageCaption || searchTerm,
-        title: question.googleOverview.imageCaption || searchTerm,
-        sourceName: 'Google',
-      });
-      return;
-    }
+  useEffect(() => {
+    if (question.googleOverview?.imageUrl) return;
+    let isMounted = true;
+    const setImageResult = (result: WebImageResult | null) => {
+      if (isMounted) setImage(result ? { term: searchTerm, category: kitCategory, result } : null);
+    };
 
     const correctOpt =
       question?.options && question.correctIndex !== undefined
@@ -247,8 +225,8 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
           setImageResult(res);
           cleanImageBlackBackground(res.imageUrl).then(cleaned => {
             if (!isMounted || cleaned === res.imageUrl) return;
-            setImageResult(prev => prev ? { ...prev, imageUrl: cleaned } : null);
-          });
+            setImageResult({ ...res, imageUrl: cleaned });
+          }).catch(() => { /* Conservar la ilustración original si falla el procesamiento. */ });
         } else {
           // POLÍTICA ESTRICTA: Cero basura. Si no hay imagen web pertinente ni figura del kit vinculada,
           // no inventar imagen para que el texto tome el ancho completo limpiamente.
@@ -269,7 +247,7 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [searchTerm, question, kitAssets, bullets]);
+  }, [searchTerm, question, kitAssets, bullets, kitCategory]);
 
   const handleImageClick = () => {
     if (!onZoomImage || !imageResult?.imageUrl) return;
@@ -386,7 +364,7 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = ({
               height={240}
               loading="lazy"
               decoding="async"
-              onLoad={() => setIsImgLoaded(true)}
+              onLoad={() => setLoadedUrl(imageResult.imageUrl)}
               className="w-full h-auto max-h-[244px] object-contain rounded-xl group-hover:scale-[1.02] transition-transform duration-300 bg-white"
             />
             <div className="explanation-hover-overlay absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center rounded-2xl pointer-events-none">

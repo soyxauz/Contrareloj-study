@@ -114,7 +114,7 @@ try {
   console.log('PASS: HomeView, StudyGuideView, PracticeTestView, AskTheaView, AnalyticsView, and ImageZoomModal are SSR safe');
 
   // Verify stripEmbeddedOptionsFromStem preserves numbered premise lists and strips A-D options
-  const { stripEmbeddedOptionsFromStem } = await vite.ssrLoadModule('/src/components/QuestionPrompt.tsx');
+  const { stripEmbeddedOptionsFromStem } = await vite.ssrLoadModule('/src/utils/questionText.ts');
   const withPremises = 'Analiza las siguientes ecuaciones:\n1. x + y = 5\n2. x - y = 1\n¿Cuál es el valor de x?';
   assert.equal(stripEmbeddedOptionsFromStem(withPremises), withPremises);
   const withEmbedded = '¿Cuál es el órgano principal del sistema nervioso?\nA) Cerebro\nB) Hígado\nC) Riñón\nD) Bazo';

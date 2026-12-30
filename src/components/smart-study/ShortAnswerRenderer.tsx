@@ -109,8 +109,6 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
   const [isListening, setIsListening] = useState(false);
   const recognitionRef = useRef<InstanceType<SpeechRecognitionConstructor> | null>(null);
   const baseInputBeforeDictationRef = useRef('');
-  const latestInputRef = useRef(shortAnswerInput);
-  latestInputRef.current = shortAnswerInput;
 
   const stopDictation = () => {
     if (recognitionRef.current) {
@@ -156,7 +154,7 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
       recognition.lang = 'es-ES';
       recognition.continuous = true;
       recognition.interimResults = true;
-      baseInputBeforeDictationRef.current = latestInputRef.current.trim();
+      baseInputBeforeDictationRef.current = shortAnswerInput.trim();
 
       recognition.onresult = event => {
         let finalSeg = '';

@@ -42,7 +42,7 @@ export const ConfirmReplacePodcastModal: React.FC<ConfirmReplacePodcastModalProp
           <p className={`text-xs leading-relaxed ${
             theme === 'dark' ? 'text-zinc-400' : 'text-slate-600'
           }`}>
-            Se eliminará el episodio de podcast actual y todo su audio precalculado para generar un nuevo episodio con formato{' '}
+            Cuando el nuevo episodio esté listo, reemplazará al actual. Tendrá formato{' '}
             <span className={`font-bold ${theme === 'dark' ? 'text-zinc-200' : 'text-zinc-950'}`}>{formatTitle}</span> y duración{' '}
             <span className={`font-bold ${theme === 'dark' ? 'text-zinc-200' : 'text-zinc-950'}`}>{durationSubtitle}</span>.
           </p>

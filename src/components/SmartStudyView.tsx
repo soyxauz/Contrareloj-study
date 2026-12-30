@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback, startTransition } from 'react';
+import React, { useState, useLayoutEffect, useEffectEvent, useEffect, useMemo, useRef, useCallback, startTransition } from 'react';
 import { createPortal } from 'react-dom';
 import type { StudyKit, Question, QuestionType, StudyMode, DocumentAsset, DocumentChunk, ShortAnswerEvaluation, SmartStudyTypeFilters, RagEvidenceItem } from '../types';
 import { authService } from '../services/authService';
@@ -90,7 +90,8 @@ import {
   type QuestionSignature,
 } from '../engine/topicInterleaving';
 import { FormattedText } from './FormattedText';
-import { QuestionPrompt, stripEmbeddedOptionsFromStem } from './QuestionPrompt';
+import { QuestionPrompt } from './QuestionPrompt';
+import { stripEmbeddedOptionsFromStem } from '../utils/questionText';
 import {
   detectMathDomain,
   hasBlankPlaceholderOutsideMath,
@@ -293,7 +294,7 @@ function resolveHistoryQuestionForModal(item: StudyHistoryItem, kitQuestions: Qu
         }
       }
       const verbM = cleanLine.match(
-        /^(?:El|La|Los|Las)?\s*([A-ZÁÉÍÓÚÑ][a-záéíóúñ0-9\s\-]{2,42}?)\s+(?:se caracteriza por|se debe a|corresponde a|presenta|act[uú]a|inhibe|estimula|reduce|es un[a]?)\s+(.{8,})$/
+        /^(?:El|La|Los|Las)?\s*([A-ZÁÉÍÓÚÑ][a-záéíóúñ0-9\s-]{2,42}?)\s+(?:se caracteriza por|se debe a|corresponde a|presenta|act[uú]a|inhibe|estimula|reduce|es un[a]?)\s+(.{8,})$/
       );
       if (verbM) {
         extractedPairs.push({ term: verbM[1].trim(), definition: verbM[2].trim() });
@@ -320,7 +321,7 @@ function resolveHistoryQuestionForModal(item: StudyHistoryItem, kitQuestions: Qu
   if (inferredType === 'ordering') {
     const steps = (item.correctAnswer || '')
       .split(/\s*→\s*|\s*\n+\s*/)
-      .map(s => s.replace(/^\d+[\.\)\-:]\s*/, '').trim())
+      .map(s => s.replace(/^\d+[.):-]\s*/, '').trim())
       .filter(Boolean);
     if (steps.length >= 3) {
       return {
@@ -386,7 +387,7 @@ const parseExplanationDetails = (rawText: string) => {
  *    - Si solo tiene ['Verdadero', 'Falso'], reestructura el enunciado a una afirmación conceptual declarativa
  *      para que la evaluación de Verdadero/Falso tenga coherencia gramatical y didáctica.
  */
-export function sanitizeQuestionStructure(q: Question, allKitQuestions?: Question[]): Question {
+function sanitizeQuestionStructure(q: Question, allKitQuestions?: Question[]): Question {
   if (!q) return q;
 
   // 1. Recuperar del kit original si tenía un id mutado artificialmente (ej. tf-*, mc-*, sa-*)
@@ -410,7 +411,7 @@ export function sanitizeQuestionStructure(q: Question, allKitQuestions?: Questio
   let baseQ: Question = { ...q };
 
   if (isDiagramOrLabeling) {
-    const { imageHotspots, diagramTitle, imageWordBank, sourceAsset, etiquetas_diagrama, ...restQ } = baseQ as any;
+    const { imageHotspots, diagramTitle, imageWordBank: _imageWordBank, sourceAsset: _sourceAsset, etiquetas_diagrama, ...restQ } = baseQ as any;
     const hotspots = imageHotspots || etiquetas_diagrama;
     let cleanQuestionText = (restQ.question || '')
       .replace(/Arrastra o selecciona un cuadro de texto del banco inferior y col[oó]calo en el punto correspondiente del esquema:?/gi, '')
@@ -485,6 +486,147 @@ export function sanitizeQuestionStructure(q: Question, allKitQuestions?: Questio
 }
 
 const normalizeQId = (id: string): string => (!id ? '' : id.replace(/^(?:tf-|sa-|mc-|dd-|drag-drop-)/, ''));
+// Preparar una consulta sin modificar el kit mostrado. La carga de IndexedDB puede
+// aportar un kit distinto con material que no está en la copia ligera.
+function buildModalPayload(sourceKit: StudyKit, cleanTargetQ: Question, preferredAnswerText?: string) {
+  const resolvedType: QuestionType = cleanTargetQ.type || 'multiple-choice';
+  // Priorizar el texto original real del documento (sourceMaterials y sourceText con párrafos y páginas intactas)
+  // EXCLUYENDO studyGuideMarkdown para evitar pérdida o desfase de páginas reales en kits guardados.
+  const chunkPool: DocumentChunk[] = [];
+  const seenTexts = new Set<string>();
+
+  const addChunkSafely = (chunk: DocumentChunk) => {
+    if (!chunk || !chunk.text || chunk.text.trim().length < 20) return;
+    const normalizedPrefix = chunk.text.replace(/\s+/g, ' ').trim().slice(0, 110);
+    if (seenTexts.has(normalizedPrefix)) return;
+    seenTexts.add(normalizedPrefix);
+    chunkPool.push(chunk);
+  };
+
+  if (sourceKit.sourceMaterials && Array.isArray(sourceKit.sourceMaterials)) {
+    for (const sm of sourceKit.sourceMaterials) {
+      if (sm && sm.rawText && sm.rawText.length > 50) {
+        try {
+          chunkDocument(sm.rawText, sourceKit.assets || []).forEach(addChunkSafely);
+        } catch {}
+      }
+    }
+  }
+  if (sourceKit.sourceText && sourceKit.sourceText.length > 50) {
+    try {
+      chunkDocument(sourceKit.sourceText, sourceKit.assets || []).forEach(addChunkSafely);
+    } catch {}
+  }
+  if (sourceKit.chunks && sourceKit.chunks.length > 0) {
+    sourceKit.chunks.forEach(addChunkSafely);
+  }
+  if (cleanTargetQ.sourceChunkText) {
+    addChunkSafely({
+      id: cleanTargetQ.sourceChunkId || 'target-q-chunk',
+      chunkIndex: 0,
+      pageOrSlide: cleanTargetQ.sourcePageOrSlide,
+      text: cleanTargetQ.sourceChunkText,
+      tokenCount: Math.ceil(cleanTargetQ.sourceChunkText.length / 4),
+    });
+  }
+  if (sourceKit.questions && sourceKit.questions.length > 0) {
+    sourceKit.questions.forEach((q, idx) => {
+      if (q.sourceChunkText) {
+        addChunkSafely({
+          id: q.sourceChunkId || `q-chunk-${idx}`,
+          chunkIndex: idx,
+          pageOrSlide: q.sourcePageOrSlide,
+          text: q.sourceChunkText,
+          tokenCount: Math.ceil(q.sourceChunkText.length / 4),
+        });
+      }
+    });
+  }
+  // Solo usar la guía generada como recurso extremo si no existe ningún fragmento del material fuente original
+  if (chunkPool.length === 0 && sourceKit.studyGuideMarkdown && sourceKit.studyGuideMarkdown.length > 100) {
+    try {
+      chunkDocument(sourceKit.studyGuideMarkdown).forEach(addChunkSafely);
+    } catch {}
+  }
+
+  // Respetar el tipo completo de la pregunta para no limitar multi-select / matching / drag-drop a una sola cadena
+  let overrideAnswers: string[] | undefined = undefined;
+  if (resolvedType === 'multiple-choice' && preferredAnswerText && preferredAnswerText.trim().length > 0) {
+    overrideAnswers = [preferredAnswerText.trim()];
+  } else if (
+    resolvedType === 'multi-select' &&
+    (!Array.isArray(cleanTargetQ.correctIndices) || cleanTargetQ.correctIndices.length <= 1) &&
+    preferredAnswerText &&
+    preferredAnswerText.trim().length > 0
+  ) {
+    overrideAnswers = preferredAnswerText.split(',').map(s => s.trim()).filter(Boolean);
+  }
+
+  const evidences = resolveQuestionRagEvidences({
+    question: cleanTargetQ,
+    chunks: chunkPool,
+    assets: sourceKit.assets || [],
+    overrideAnswers,
+  });
+
+  const primary = evidences[0];
+  const resolvedPrimaryPage =
+    primary?.pageOrSlide ||
+    resolveRealPageNumber(
+      primary?.text || cleanTargetQ.sourceChunkText,
+      primary?.excerpt || cleanTargetQ.sourceExcerpt,
+      cleanTargetQ.sourcePageOrSlide,
+      chunkPool
+    ) ||
+    1;
+
+  return {
+    id: primary?.chunkId || cleanTargetQ.sourceChunkId,
+    text: primary?.text || cleanTargetQ.sourceChunkText || cleanTargetQ.explanation || '',
+    excerpt: primary?.excerpt || cleanTargetQ.sourceExcerpt || '',
+    highlightedExcerpt: primary?.highlightedExcerpt || primary?.text || '',
+    questionText: cleanTargetQ.question,
+    correctAnswerText: preferredAnswerText || '',
+    topic: cleanTargetQ.topic,
+    pageOrSlide: resolvedPrimaryPage,
+    asset: primary?.asset || cleanTargetQ.sourceAsset,
+    matchQuality: primary?.matchQuality || 'low',
+    questionType: resolvedType,
+    evidences,
+  };
+}
+
+  // Al abrir una sesión heredada no mostrar ni calificar una pregunta inválida.
+  // El mismo flujo de hidratación que atiende al banco vacío selecciona su reemplazo.
+function questionForDisplay(candidateQuestion: Question, questions: Question[]) : Question {
+    const checked = sanitizeQuestionStructure(candidateQuestion, questions);
+    if (checked.id === 'thea-placeholder-loading' || explainStrictGeneratedQuestionLogicalDefect(checked) === null) {
+      return checked;
+    }
+    return {
+      id: 'thea-placeholder-loading',
+      question: 'Cargando preguntas limpias y verificadas...',
+      options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+      correctIndex: 0,
+      explanation: 'Preparando el kit de estudio.',
+      difficulty: 'easy',
+      topic: 'General',
+      type: 'multiple-choice',
+    };
+}
+
+function historyId(timestamp: number) {
+  const token = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+  return `hist-${timestamp}-${token}`;
+}
+
+// Centralizar la validación para la sesión recuperada y para cada transición.
+// Los cambios de reloj o de borrador no deben recalcular el filtrado del banco.
+function useStudyQuestion(questions: Question[], initialize: () => Question) {
+  const [candidate, setCandidate] = useState(initialize);
+  const displayed = useMemo(() => questionForDisplay(candidate, questions), [candidate, questions]);
+  return [displayed, setCandidate] as const;
+}
 
 function formatQuotaCountdown(remainingMs: number): string {
   const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
@@ -498,7 +640,12 @@ function formatQuotaCountdown(remainingMs: number): string {
   return `${pad(minutes)}:${pad(seconds)}`;
 }
 
-export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydratingQuestions = false, onUpdateKit, onNavigate, onShareKit }) => {
+// Cambiar de usuario o de kit crea una sesión independiente, incluso al reusar la vista.
+export const SmartStudyView: React.FC<SmartStudyViewProps> = props => (
+  <SmartStudySession key={JSON.stringify([props.userId, props.kit.id])} {...props} />
+);
+
+const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydratingQuestions = false, onUpdateKit, onNavigate, onShareKit }) => {
   // Conversion automatica de preguntas obsoletas de tipo 'image-labeling' a formato conceptual
   useEffect(() => {
     const needsConversion = kit?.questions?.some(q =>
@@ -525,7 +672,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         });
       }
     }
-  }, [kit?.id]);
+  }, [kit, onUpdateKit]);
 
   // ── Session Restoration (Memoria Total en Tiempo Real) ────────────────────
   const savedSession = useMemo(() => {
@@ -670,13 +817,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const [readAloudError, setReadAloudError] = useState<string | null>(null);
 
   // ── Preguntas Reveladas Previamente en Banco ────────────────────────────
-  const [revealedQuestionIds, setRevealedQuestionIds] = useState<string[]>(() => {
+  const [revealedQuestionIds] = useState<string[]>(() => {
     return authService.getRevealedQuestionIds(userId || null, kit.id);
   });
 
-  useEffect(() => {
-    setRevealedQuestionIds(authService.getRevealedQuestionIds(userId || null, kit.id));
-  }, [userId, kit.id]);
 
   // ── Interactive Question Type States ────────────────────────────────────
   const [selectedOption, setSelectedOption] = useState<number | null>(wasPreviouslyAnswered ? null : (savedSession?.selectedOption ?? null));
@@ -692,13 +836,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const [placedChips, setPlacedChips] = useState<(string | null)[]>(wasPreviouslyAnswered ? [] : (savedSession?.placedChips || []));
   const [draggedChip, setDraggedChip] = useState<string | null>(null);
   const [dragDropChecked, setDragDropChecked] = useState(wasPreviouslyAnswered ? false : (savedSession?.dragDropChecked || false));
-  const [orderingOrder, setOrderingOrder] = useState<number[]>(wasPreviouslyAnswered ? [] : (savedSession?.orderingOrder || []));
+  const [draftOrdering, setOrderingOrder] = useState<number[]>(wasPreviouslyAnswered ? [] : (savedSession?.orderingOrder || []));
   const [orderingChecked, setOrderingChecked] = useState<boolean>(wasPreviouslyAnswered ? false : Boolean(savedSession?.orderingChecked));
   const [currentAnswerStatus, setCurrentAnswerStatus] = useState<AnswerGradeStatus | null>(null);
   const [currentAnswerScore, setCurrentAnswerScore] = useState<number | null>(null);
   const consecutiveCorrectStreakRef = useRef<number>(0);
   const skippedQuestionIdsRef = useRef<Set<string>>(new Set(Array.isArray(savedSession?.skippedQuestionIds) ? savedSession.skippedQuestionIds : []));
-  const questionStartTimeRef = useRef<number>(Date.now());
+  const questionStartTimeRef = useRef<number>(0);
   const { theme } = useTheme();
 
   // ── RAG Evidence Modal State ───────────────────────────────────────────
@@ -724,117 +868,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   const handleOpenRAGModal = (targetQ: Question, preferredAnswerText?: string) => {
     const cleanTargetQ = sanitizeQuestionStructure(targetQ, kit.questions);
-    const resolvedType: QuestionType = cleanTargetQ.type || 'multiple-choice';
     const requestId = ++ragModalRequestIdRef.current;
 
-    const buildModalPayload = (sourceKit: StudyKit) => {
-      // Priorizar el texto original real del documento (sourceMaterials y sourceText con párrafos y páginas intactas)
-      // EXCLUYENDO studyGuideMarkdown para evitar pérdida o desfase de páginas reales en kits guardados.
-      const chunkPool: DocumentChunk[] = [];
-      const seenTexts = new Set<string>();
 
-      const addChunkSafely = (chunk: DocumentChunk) => {
-        if (!chunk || !chunk.text || chunk.text.trim().length < 20) return;
-        const normalizedPrefix = chunk.text.replace(/\s+/g, ' ').trim().slice(0, 110);
-        if (seenTexts.has(normalizedPrefix)) return;
-        seenTexts.add(normalizedPrefix);
-        chunkPool.push(chunk);
-      };
-
-      if (sourceKit.sourceMaterials && Array.isArray(sourceKit.sourceMaterials)) {
-        for (const sm of sourceKit.sourceMaterials) {
-          if (sm && sm.rawText && sm.rawText.length > 50) {
-            try {
-              chunkDocument(sm.rawText, sourceKit.assets || []).forEach(addChunkSafely);
-            } catch {}
-          }
-        }
-      }
-      if (sourceKit.sourceText && sourceKit.sourceText.length > 50) {
-        try {
-          chunkDocument(sourceKit.sourceText, sourceKit.assets || []).forEach(addChunkSafely);
-        } catch {}
-      }
-      if (sourceKit.chunks && sourceKit.chunks.length > 0) {
-        sourceKit.chunks.forEach(addChunkSafely);
-      }
-      if (cleanTargetQ.sourceChunkText) {
-        addChunkSafely({
-          id: cleanTargetQ.sourceChunkId || 'target-q-chunk',
-          chunkIndex: 0,
-          pageOrSlide: cleanTargetQ.sourcePageOrSlide,
-          text: cleanTargetQ.sourceChunkText,
-          tokenCount: Math.ceil(cleanTargetQ.sourceChunkText.length / 4),
-        });
-      }
-      if (sourceKit.questions && sourceKit.questions.length > 0) {
-        sourceKit.questions.forEach((q, idx) => {
-          if (q.sourceChunkText) {
-            addChunkSafely({
-              id: q.sourceChunkId || `q-chunk-${idx}`,
-              chunkIndex: idx,
-              pageOrSlide: q.sourcePageOrSlide,
-              text: q.sourceChunkText,
-              tokenCount: Math.ceil(q.sourceChunkText.length / 4),
-            });
-          }
-        });
-      }
-      // Solo usar la guía generada como recurso extremo si no existe ningún fragmento del material fuente original
-      if (chunkPool.length === 0 && sourceKit.studyGuideMarkdown && sourceKit.studyGuideMarkdown.length > 100) {
-        try {
-          chunkDocument(sourceKit.studyGuideMarkdown).forEach(addChunkSafely);
-        } catch {}
-      }
-
-      // Respetar el tipo completo de la pregunta para no limitar multi-select / matching / drag-drop a una sola cadena
-      let overrideAnswers: string[] | undefined = undefined;
-      if (resolvedType === 'multiple-choice' && preferredAnswerText && preferredAnswerText.trim().length > 0) {
-        overrideAnswers = [preferredAnswerText.trim()];
-      } else if (
-        resolvedType === 'multi-select' &&
-        (!Array.isArray(cleanTargetQ.correctIndices) || cleanTargetQ.correctIndices.length <= 1) &&
-        preferredAnswerText &&
-        preferredAnswerText.trim().length > 0
-      ) {
-        overrideAnswers = preferredAnswerText.split(',').map(s => s.trim()).filter(Boolean);
-      }
-
-      const evidences = resolveQuestionRagEvidences({
-        question: cleanTargetQ,
-        chunks: chunkPool,
-        assets: sourceKit.assets || [],
-        overrideAnswers,
-      });
-
-      const primary = evidences[0];
-      const resolvedPrimaryPage =
-        primary?.pageOrSlide ||
-        resolveRealPageNumber(
-          primary?.text || cleanTargetQ.sourceChunkText,
-          primary?.excerpt || cleanTargetQ.sourceExcerpt,
-          cleanTargetQ.sourcePageOrSlide,
-          chunkPool
-        ) ||
-        1;
-
-      return {
-        id: primary?.chunkId || cleanTargetQ.sourceChunkId,
-        text: primary?.text || cleanTargetQ.sourceChunkText || cleanTargetQ.explanation || '',
-        excerpt: primary?.excerpt || cleanTargetQ.sourceExcerpt || '',
-        highlightedExcerpt: primary?.highlightedExcerpt || primary?.text || '',
-        questionText: cleanTargetQ.question,
-        correctAnswerText: preferredAnswerText || '',
-        topic: cleanTargetQ.topic,
-        pageOrSlide: resolvedPrimaryPage,
-        asset: primary?.asset || cleanTargetQ.sourceAsset,
-        matchQuality: primary?.matchQuality || 'low',
-        questionType: resolvedType,
-        evidences,
-      };
-    };
-
-    setModalChunk(buildModalPayload(kit));
+    setModalChunk(buildModalPayload(kit, cleanTargetQ, preferredAnswerText));
     setShowSourceModal(true);
 
     // Si en memoria aún no está el documento fuente completo (ej. fallback de localStorage), recuperarlo desde IndexedDB y recalcular
@@ -857,7 +894,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             fullMatLen > maxMatLen ||
             (fullKit.chunks?.length || 0) > (kit.chunks?.length || 0);
           if (hasBetterSource) {
-            setModalChunk(buildModalPayload(fullKit));
+            setModalChunk(buildModalPayload(fullKit, cleanTargetQ, preferredAnswerText));
           }
         })
         .catch(() => {});
@@ -905,9 +942,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const [loadingReason, setLoadingReason] = useState<'initial' | 'settings' | 'fast-advance'>('initial');
   const [loaderProgress, setLoaderProgress] = useState(0);
   const [prefetchError, setPrefetchError] = useState<string | null>(null);
-  const [quotaCooldownUntilMs, setQuotaCooldownUntilMs] = useState<number>(0);
-  const [quotaRemainingMs, setQuotaRemainingMs] = useState<number>(0);
-  const [isDailyQuotaExhausted, setIsDailyQuotaExhausted] = useState<boolean>(false);
+  const [initialQuota] = useState(() => getGroqQuotaGateStatus(false));
+  const [quotaCooldownUntilMs, setQuotaCooldownUntilMs] = useState(
+    initialQuota.allInCooldown ? initialQuota.cooldownUntilMs : 0
+  );
+  const [quotaClock, setQuotaClock] = useState(() => Date.now());
+  const [isDailyQuotaExhausted, setIsDailyQuotaExhausted] = useState(initialQuota.isDailyQuotaExhausted);
   const [targetSuccessNotice, setTargetSuccessNotice] = useState('');
   const [targetErrorNotice, setTargetErrorNotice] = useState('');
   const socraticAiCountRef = useRef<number>(0);
@@ -1032,7 +1072,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const recentSignaturesRef = useRef<QuestionSignature[]>([]);
   // Cola de reintroducción espaciada de preguntas falladas (Curva Ebbinghaus / Thea original: 4-5 de separación)
   const scheduledErrorReviewsRef = useRef<Array<{ question: Question; targetIndex: number }>>(
-    Array.isArray(savedSession?.scheduledErrorReviews) ? savedSession.scheduledErrorReviews : []
+    Array.isArray(savedSession?.scheduledErrorReviews) ? savedSession.scheduledErrorReviews.map(review => ({ ...review })) : []
   );
   // Referencia para amortiguador entre intervenciones socráticas (mínimo 3 preguntas normales entre intervenciones - A3)
   const lastSocraticTriggerIndexRef = useRef<number>(-999);
@@ -1051,7 +1091,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const explanationRef = useRef<HTMLDivElement>(null);
 
   // Candados de seguridad anti-doble clic y proteccion al avanzar preguntas
-  const lastQuestionLoadTimeRef = useRef<number>(Date.now());
+  const lastQuestionLoadTimeRef = useRef<number>(0);
   const isAdvancingRef = useRef<boolean>(false);
   const [isAdvancing, setIsAdvancing] = useState<boolean>(false);
 
@@ -1062,14 +1102,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     setExpandedHistoryItemId(prev => (prev === entryKey ? null : entryKey));
   };
 
-  useEffect(() => {
-    if (activeTab !== 'history') {
-      setExpandedHistoryItemId(null);
-    }
-  }, [activeTab]);
+  const returnToPractice = () => {
+    setExpandedHistoryItemId(null);
+    setActiveTab('practice');
+  };
 
   // ── Tracking de Preguntas Respondidas y Vistas (para rotación dinámica y generación) ──
-  const answeredQuestionIdsRef = useRef<Set<string>>((() => {
+  const [initialAnswered] = useState(() => {
     const ids = new Set<string>();
     const sessionAnswered = (savedSession as any)?.answeredQuestionIds;
     if (Array.isArray(sessionAnswered)) {
@@ -1100,7 +1139,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }
     return ids;
-  })());
+  });
+  const answeredQuestionIdsRef = useRef(new Set(initialAnswered));
 
   const isQuestionAnswered = useCallback((qId: string): boolean => {
     if (!qId) return false;
@@ -1114,7 +1154,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   }, []);
 
   // Memoria de preguntas dominadas/acertadas: una pregunta respondida correctamente no debe repetirse en este nivel
-  const correctlyAnsweredIdsRef = useRef<Set<string>>((() => {
+  const [initialCorrect] = useState(() => {
     const ids = new Set<string>();
     const sessionResetAt = (savedSession as any)?.resetAt || 0;
     const sessionAnswered = (savedSession as any)?.answeredQuestionIds;
@@ -1137,7 +1177,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }
     return ids;
-  })());
+  });
+  const correctlyAnsweredIdsRef = useRef(new Set(initialCorrect));
 
   const markQuestionAsCorrect = useCallback((qId: string) => {
     if (!qId) return;
@@ -1173,10 +1214,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   // Mapa de último turno respondido/saltado por ID para garantizar enfriamiento >= 5 turnos en falladas
   const lastAnsweredTurnByIdRef = useRef<Map<string, number>>(initialAntiRepeat.lastAnsweredTurnById);
   // Refs declaradas aquí para evitar TDZ (ReferenceError) cuando `useState<Question>` llama a `resolveNextQuestion` en kits nuevos
-  const isFirstMount = useRef(true);
   const lastQId = useRef<string>('');
   const currentQuestionRef = useRef<Question | null>(null);
-  const prevKitIdForResetRef = useRef<string>(kit.id);
 
   // Referencias y helpers de persistencia inmediata e hidratación segura
   const latestSessionRef = useRef<any>(null);
@@ -1190,7 +1229,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const hasUserInteractedRef = useRef(false);
   const pendingIdbHydrationRef = useRef(!savedSession);
   const persistedActiveQIdRef = useRef<string | null | undefined>(undefined);
-  const skipNextQuestionResetRef = useRef(false);
 
   const buildSessionSignature = useCallback((snap: {
     kitId: string;
@@ -1267,7 +1305,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     overrides?: Record<string, any>,
     options?: { source?: 'local' | 'initial_pin' }
   ) => {
-    if (!kit?.id || !latestSessionRef.current) return;
+    if (!kit.id || !latestSessionRef.current) return;
     const merged = overrides ? { ...latestSessionRef.current, ...overrides } : { ...latestSessionRef.current };
     const isPlaceholderQ = !merged.currentQuestionId || merged.currentQuestionId === 'thea-placeholder-loading';
     const hasCriticalStateOverride = Boolean(
@@ -1344,7 +1382,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     });
 
     authService.saveSmartStudySession(userId || null, kit.id, merged, { source });
-  }, [kit?.id, userId, buildSessionSignature, revealedQuestionIds.length]);
+  }, [kit.id, userId, buildSessionSignature, revealedQuestionIds.length]);
 
   const handleSelectDraftDifficulty = (selectedLvl: 1 | 2 | 3) => {
     // Solo edita el borrador del panel; no toca la sesión activa hasta pulsar "Generar y Evaluar Ahora".
@@ -1379,6 +1417,328 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         : [...prev, sectionIdx].sort((a, b) => a - b)
     );
   };
+
+
+  // ── Generación Continua de Preguntas IA (Prefetching predictivo estilo Thea con semáforo single-flight) ──
+  const isAutoGeneratingRef = useRef(false);
+  const inFlightPrefetchPromiseRef = useRef<Promise<any> | null>(null);
+  const questionTransitionAbortRef = useRef<AbortController | null>(null);
+  const pendingAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPrefetchAttemptAtRef = useRef<number>(0);
+  const prefetchStartedAtRef = useRef<number>(0);
+  const prefetchVariationSeedRef = useRef<number>(0);
+  const lastAttemptFailedWith429Ref = useRef<boolean>(false);
+  const autoBlocksGeneratedThisSessionRef = useRef<number>(0);
+  const prefetchRequestGenRef = useRef<number>(0);
+  const recentPrefetchedSectionsRef = useRef<number[]>([]);
+  const typeFiltersRef = useRef<SmartStudyTypeFilters>(typeFilters);
+  useLayoutEffect(() => { typeFiltersRef.current = typeFilters; }, [typeFilters]);
+  const checkAndPrefetchQuestionsRef = useRef<
+    (
+      activeLevel: 1 | 2 | 3,
+      activeIndex: number,
+      optionsOrForceLookahead?:
+        | boolean
+        | {
+            forceLookahead?: boolean;
+            isManualAction?: boolean;
+            bypassSpacing?: boolean;
+            bypassBuffer?: boolean;
+            overrides?: {
+              difficultyMode?: 'auto' | 'easy' | 'medium' | 'hard';
+              selectedSectionIndices?: number[];
+              typeFilters?: SmartStudyTypeFilters;
+              customDirections?: string;
+            };
+          }
+    ) => Promise<void>
+  >(async () => {});
+
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const targetedAbortRef = useRef<AbortController | null>(null);
+  const prefetchRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const readAloudReqIdRef = useRef<number>(0);
+
+  // Reiniciar contadores de sesión al cambiar de kit (sincronizando enfriamiento global de Groq si aplica)
+  // Los contadores pertenecen a la sesión. Al desmontarla, invalidar peticiones tardías.
+  useEffect(() => {
+    return () => {
+      prefetchRequestGenRef.current++;
+      ragModalRequestIdRef.current = 0;
+      inFlightPrefetchPromiseRef.current = null;
+      isAutoGeneratingRef.current = false;
+      lastPrefetchAttemptAtRef.current = 0;
+      prefetchStartedAtRef.current = 0;
+      prefetchAbortRef.current?.abort();
+      prefetchAbortRef.current = null;
+      targetedAbortRef.current?.abort();
+      targetedAbortRef.current = null;
+      if (prefetchRetryTimerRef.current !== null) {
+        clearTimeout(prefetchRetryTimerRef.current);
+        prefetchRetryTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // AbortController para cancelar audio/micro-tareas obsoletas al cambiar pregunta o dificultad
+  useEffect(() => {
+    const controller = new AbortController();
+    questionTransitionAbortRef.current?.abort();
+    questionTransitionAbortRef.current = controller;
+    return () => {
+      controller.abort();
+      if (pendingAdvanceTimerRef.current !== null) {
+        clearTimeout(pendingAdvanceTimerRef.current);
+        pendingAdvanceTimerRef.current = null;
+      }
+    };
+  }, [currentIndex, activePracticeLevel]);
+
+  const rawDocumentSections = React.useMemo(
+    () => partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description),
+    [kit.chunks, kit.sourceText, kit.description]
+  );
+
+  const documentSections = React.useMemo(
+    () =>
+      rawDocumentSections.map(sec => {
+        const rawAiTitle = kit.sectionTitles?.[sec.index];
+        const cleanAiTitle = cleanSectionTitleLabel(rawAiTitle);
+        if (cleanAiTitle.length >= 3 && !isNoisyOrGenericSectionTitle(cleanAiTitle)) {
+          return { ...sec, title: cleanAiTitle };
+        }
+        const cleanFallback = cleanSectionTitleLabel(sec.title);
+        return cleanFallback.length >= 3 ? { ...sec, title: cleanFallback } : sec;
+      }),
+    [rawDocumentSections, kit.sectionTitles]
+  );
+
+  const applySectionTitles = useEffectEvent((titles: NonNullable<StudyKit['sectionTitles']>) => {
+    onUpdateKit?.({ ...kit, sectionTitles: { ...(kit.sectionTitles || {}), ...titles } });
+  });
+  const sectionTitleAttemptsRef = useRef<Map<string, { lastAt: number; count: number }>>(new Map());
+  useEffect(() => {
+    if (!kit.id || !onUpdateKit || rawDocumentSections.length <= 1) return;
+    const allTitlesExist = rawDocumentSections.every(
+      sec => typeof kit.sectionTitles?.[sec.index] === 'string' && kit.sectionTitles[sec.index].trim().length > 0
+    );
+    if (allTitlesExist || !hasDuplicateOrGenericSectionTitles(rawDocumentSections, kit.sectionTitles)) return;
+    if (getGroqQuotaGateStatus(false).allInCooldown) return;
+    const now = Date.now();
+    const record = sectionTitleAttemptsRef.current.get(kit.id) || { lastAt: 0, count: 0 };
+    if (record.count >= 2 || now - record.lastAt < 25000) return;
+    let cancelled = false;
+    const runTitles = () => {
+      if (cancelled) return;
+      if (getGroqQuotaGateStatus(false).allInCooldown) return;
+      sectionTitleAttemptsRef.current.set(kit.id, { lastAt: Date.now(), count: record.count + 1 });
+      void generateSectionTitlesWithAI(rawDocumentSections, kit.title)
+        .then(titles => {
+          if (cancelled || !titles || Object.keys(titles).length === 0) return;
+          applySectionTitles(titles);
+        })
+        .catch(() => {});
+    };
+    const kitAgeMs = kit.createdAt ? Math.max(0, now - kit.createdAt) : Infinity;
+    if (kitAgeMs < 12000) {
+      const delayMs = 12000 - kitAgeMs;
+      const timer = setTimeout(runTitles, delayMs);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    }
+    runTitles();
+    return () => {
+      cancelled = true;
+    };
+  }, [kit.id, kit.title, kit.sectionTitles, kit.createdAt, rawDocumentSections, onUpdateKit]);
+
+  const getQuestionSectionIndex = useCallback((q: Question): number => {
+    for (const s of documentSections) {
+      if (q.sourceChunkId && s.chunks.some(c => c.id === q.sourceChunkId)) return s.index;
+      if (typeof q.sourcePageOrSlide === 'number' && typeof s.startPage === 'number' && typeof s.endPage === 'number') {
+        if (q.sourcePageOrSlide >= s.startPage && q.sourcePageOrSlide <= s.endPage) return s.index;
+      }
+      if (q.topic && s.title && isSameOrRelatedTopic(q.topic, s.title)) return s.index;
+    }
+    return 0;
+  }, [documentSections]);
+
+  // Helper para identificar preguntas de detección de concepto falso, afirmación falsa o impostor
+  const isFalseConceptQuestion = useCallback((q?: Question | null): boolean => {
+    if (!q?.question) return false;
+    return /\b(falsa|falso|falsas|incorrecta|incorrecto|incorrectas|equivocado|equivocada|equivocados|excepto|no corresponde|no pertenecen|no pertenece)\b/i.test(q.question);
+  }, []);
+
+  // Memoizar la lista conforme una sola vez por referencia de kit.questions para evitar revalidaciones redundantes
+  const compliantKitQuestions = useMemo(
+    () => filterCompliantQuestions(kit.questions || []),
+    [kit.questions]
+  );
+
+  // Refs siempre actualizadas para mezclar bloques progresivos en segundo plano sin pisar progreso concurrente
+  const kitRef = useRef(kit);
+  const compliantKitQuestionsRef = useRef(compliantKitQuestions);
+  useLayoutEffect(() => {
+    kitRef.current = kit;
+    compliantKitQuestionsRef.current = compliantKitQuestions;
+  }, [kit, compliantKitQuestions]);
+  const activeReadAloudAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const resetQuestionAnswerState = useCallback((targetQ?: Question | null) => {
+    questionStartTimeRef.current = Date.now();
+    setSelectedOption(null);
+    setSelectedMultiIndices([]);
+    setActiveMatchingTerm(null);
+    setMatchingPairsMap({});
+    setMatchingChecked(false);
+    setDragDropChecked(false);
+    setOrderingChecked(false);
+    setCurrentAnswerStatus(null);
+    setCurrentAnswerScore(null);
+    const nextBlanksCount = (targetQ?.blanksCorrect && targetQ.blanksCorrect.length > 0)
+      ? targetQ.blanksCorrect.length
+      : (targetQ?.templateSentence?.match(/\{\d+\}/g)?.length || targetQ?.question?.match(/\{\d+\}/g)?.length || 0);
+    setPlacedChips(nextBlanksCount > 0 ? new Array(nextBlanksCount).fill(null) : []);
+    if (targetQ?.type === 'ordering' && Array.isArray(targetQ.orderingItems) && targetQ.orderingItems.length >= 3) {
+      setOrderingOrder(createDeterministicDerangedOrder(targetQ.orderingItems, `${targetQ.id}_${shuffleSeed}`));
+    } else {
+      setOrderingOrder([]);
+    }
+    setShortAnswerInput('');
+    setShortAnswerEvalResult(null);
+    setIsAnswered(false);
+    setIsCurrentCorrect(null);
+    setFeedbackGiven(null);
+
+    if (activeReadAloudAudioRef.current) {
+      activeReadAloudAudioRef.current.pause();
+      activeReadAloudAudioRef.current = null;
+    }
+    readAloudReqIdRef.current += 1;
+    setActiveAzureAudioUrl(null);
+    setIsReadAloudLoading(false);
+    setIsSpeaking(false);
+    setReadAloudError(null);
+  }, [shuffleSeed]);
+
+  const [currentQ, setCurrentQuestion] = useStudyQuestion(kit.questions, () => {
+    const initialSkipped = new Set(savedSession?.skippedQuestionIds || []);
+    const isFresh = (id: string) => !initialAnswered.has(id) && !initialAnswered.has(normalizeQId(id)) &&
+      !initialCorrect.has(id) && !initialCorrect.has(normalizeQId(id)) && !initialSkipped.has(id);
+    if (savedSession?.errorQueue && savedSession.errorQueue.length > 0 && savedSession.isReinforcementMode) {
+      const sanitizedErrQ = sanitizeQuestionStructure(savedSession.errorQueue[0], kit.questions);
+      if (isQuestionCompliantWithStandard(sanitizedErrQ) && isQuestionAllowedByFilters(sanitizedErrQ, typeFilters)) {
+        return sanitizedErrQ;
+      }
+    }
+
+    const wasAnswered = Boolean(savedSession?.isAnswered);
+    const prevQId = savedSession?.currentQuestion?.id || savedSession?.currentQuestionId;
+
+    // Caso 1: La pregunta NO estaba respondida previamente.
+    // Preservar exactamente la misma pregunta válida para que el usuario pueda continuar justo donde se quedó.
+    if (
+      !wasAnswered &&
+      prevQId &&
+      prevQId !== 'thea-placeholder-loading' &&
+      isFresh(prevQId)
+    ) {
+      if (savedSession?.currentQuestion && savedSession.currentQuestion.id) {
+        const currQ = savedSession.currentQuestion;
+        const rawId = normalizeQId(currQ.id);
+        const found = kit.questions?.find(q => q.id === currQ.id) || kit.questions?.find(q => q.id === rawId);
+        const sanitizedFound = sanitizeQuestionStructure(found || currQ, kit.questions);
+        if (isQuestionCompliantWithStandard(sanitizedFound) && isQuestionAllowedByFilters(sanitizedFound, typeFilters)) {
+          return sanitizedFound;
+        }
+      }
+      if (savedSession?.currentQuestionId && kit.questions && kit.questions.length > 0) {
+        const rawId = normalizeQId(savedSession.currentQuestionId);
+        const found = kit.questions.find(q => q.id === savedSession.currentQuestionId) || kit.questions.find(q => q.id === rawId);
+        if (found) {
+          const sanitizedFound = sanitizeQuestionStructure(found, kit.questions);
+          if (isQuestionCompliantWithStandard(sanitizedFound) && isQuestionAllowedByFilters(sanitizedFound, typeFilters)) {
+            return sanitizedFound;
+          }
+        }
+      }
+    }
+
+    if (!kit.questions || kit.questions.length === 0) {
+      return {
+        id: 'thea-placeholder-loading',
+        question: 'Cargando preguntas de estudio...',
+        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+        correctIndex: 0,
+        explanation: 'Preparando el kit de estudio.',
+        difficulty: 'easy',
+        topic: 'General',
+        type: 'multiple-choice',
+      };
+    }
+    const practiceLevel = activePracticeLevel;
+    // El turno inicial también respeta las intervenciones de repaso pendientes.
+    const dueReview = currentIndex - (savedSession?.lastErrorReviewTriggerIndex ?? -999) >= 3
+      ? savedSession?.scheduledErrorReviews?.find(review =>
+          review.targetIndex <= currentIndex && review.question?.id !== prevQId &&
+          !initialSkipped.has(review.question?.id) && !initialCorrect.has(review.question?.id) &&
+          isQuestionAllowedByFilters(review.question, typeFilters) &&
+          isQuestionCompliantWithStandard(review.question)
+        )
+      : undefined;
+    if (dueReview) return sanitizeQuestionStructure(dueReview.question, kit.questions);
+    const socratic = resolveNextSocraticTarget(socraticProfile, currentIndex)?.reformulatedQuestion;
+    if (socratic && socratic.id !== prevQId && isFresh(socratic.id) &&
+        isQuestionAllowedByFilters(socratic, typeFilters) && isQuestionCompliantWithStandard(socratic)) {
+      return sanitizeQuestionStructure(socratic, kit.questions);
+    }
+    const eligible = filterQuestionsByTypeFilters(compliantKitQuestions, typeFilters)
+      .filter(q => isFresh(q.id) && q.id !== prevQId);
+    const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
+    const focused = selectedSectionIndices.length
+      ? eligible.filter(q => selectedSectionIndices.includes(getQuestionSectionIndex(q)))
+      : eligible;
+    const levelPool = focused.filter(q => (q.difficulty || 'easy') === targetDiff);
+    const pool = levelPool.length > 0 || difficultyMode !== 'auto' ? levelPool : focused;
+    if (!pool.length) {
+      return {
+        id: 'thea-placeholder-loading',
+        question: 'Sintetizando nuevas preguntas variadas del documento...',
+        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
+        correctIndex: 0,
+        explanation: 'Preparando preguntas nuevas del documento.',
+        difficulty: targetDiff,
+        topic: 'General',
+        type: 'multiple-choice',
+      };
+    }
+    const seen = new Set(savedSession?.seenQuestionIds || []);
+    const [first] = rankStudyQuestions(pool, kit.title, [], getQuestionSectionIndex, {
+      priority: q => seen.has(q.id) ? 1 : 0,
+      adjustment: q => computeConceptMasterySoftPenalty(q.topic, socraticProfile.conceptMastery, isSameOrRelatedTopic),
+    });
+    return sanitizeQuestionStructure(first, kit.questions);
+  });
+
+  const applyQuotaError = useCallback((message: string) => {
+    const gate = getGroqQuotaGateStatus(false);
+    const now = Date.now();
+    setQuotaClock(now);
+    setQuotaCooldownUntilMs(gate.cooldownUntilMs > now
+      ? gate.cooldownUntilMs : now + parseGroqCooldownDurationMs(message, 429));
+    setIsDailyQuotaExhausted(
+      gate.isDailyQuotaExhausted || /TPD|tokens per day|requests per day|RPD|daily/i.test(message)
+    );
+  }, []);
+
+  const clearQuotaPause = useCallback((targeted: boolean) => {
+    if (targeted) lastPrefetchAttemptAtRef.current = Date.now();
+    lastAttemptFailedWith429Ref.current = false;
+    setQuotaCooldownUntilMs(0);
+    setIsDailyQuotaExhausted(false);
+  }, []);
 
   const handleGenerateTargetedQuestions = async () => {
     if (isGeneratingTargeted) return;
@@ -1434,8 +1794,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         matchingFreshPool, kit.title, recentSignaturesRef.current, getQuestionSectionIndex
       );
       const instantQ = sanitizeQuestionStructure(
-        scoredFresh.find(q => q.id !== currentQuestion?.id && !seenQuestionIdsRef.current.has(q.id)) ||
-          scoredFresh.find(q => q.id !== currentQuestion?.id) ||
+        scoredFresh.find(q => q.id !== currentQ.id && !seenQuestionIdsRef.current.has(q.id)) ||
+          scoredFresh.find(q => q.id !== currentQ.id) ||
           scoredFresh[0],
         kit.questions
       );
@@ -1447,7 +1807,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       if (instantQ.type === 'ordering' && instantQ.orderingItems && instantQ.orderingItems.length >= 3) {
         setOrderingOrder(createDeterministicDerangedOrder(instantQ.orderingItems, instantQ.id));
       }
-      questionStartTimeRef.current = Date.now();
       hasUserInteractedRef.current = true;
       setCurrentQuestion(instantQ);
       lastQId.current = instantQ.id;
@@ -1718,7 +2077,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         if (firstTargetedQ.type === 'ordering' && firstTargetedQ.orderingItems && firstTargetedQ.orderingItems.length >= 3) {
           setOrderingOrder(createDeterministicDerangedOrder(firstTargetedQ.orderingItems, firstTargetedQ.id));
         }
-        questionStartTimeRef.current = Date.now();
         hasUserInteractedRef.current = true;
         setCurrentQuestion(firstTargetedQ);
         lastQId.current = firstTargetedQ.id;
@@ -1795,10 +2153,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           shuffleSeed,
         });
 
-        lastPrefetchAttemptAtRef.current = Date.now();
-        lastAttemptFailedWith429Ref.current = false;
-        setQuotaCooldownUntilMs(0);
-        setIsDailyQuotaExhausted(false);
+        clearQuotaPause(true);
         setTargetSuccessNotice(
           `Se generaron ${newCandidatesToShow.length} preguntas de Nivel ${effectiveCalibratedLevel} listas para responder.`
         );
@@ -1839,7 +2194,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         }, 3000);
       } else {
         const postGate = getGroqQuotaGateStatus(false);
-        if (postGate.allInCooldown && postGate.cooldownUntilMs > Date.now()) {
+        if (postGate.allInCooldown && postGate.shortestWaitMs > 0) {
           lastAttemptFailedWith429Ref.current = true;
           setQuotaCooldownUntilMs(postGate.cooldownUntilMs);
           setIsDailyQuotaExhausted(postGate.isDailyQuotaExhausted);
@@ -1856,212 +2211,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       const is429 = /429|tasa|cuota|rate\s*limit|tokens?\s*per|TPD|TPM|RPD|RPM|quota/i.test(msg);
       if (is429) {
         lastAttemptFailedWith429Ref.current = true;
-        const gate = getGroqQuotaGateStatus(false);
-        const waitUntil = gate.cooldownUntilMs > Date.now()
-          ? gate.cooldownUntilMs
-          : Date.now() + parseGroqCooldownDurationMs(msg, 429);
-        setQuotaCooldownUntilMs(waitUntil);
-        setIsDailyQuotaExhausted(
-          gate.isDailyQuotaExhausted || /TPD|tokens per day|requests per day|RPD|daily/i.test(msg)
-        );
+        applyQuotaError(msg);
       }
       setTargetErrorNotice(msg);
     } finally {
       setIsGeneratingTargeted(false);
     }
   };
-
-  // ── Generación Continua de Preguntas IA (Prefetching predictivo estilo Thea con semáforo single-flight) ──
-  const isAutoGeneratingRef = useRef(false);
-  const inFlightPrefetchPromiseRef = useRef<Promise<any> | null>(null);
-  const questionTransitionAbortRef = useRef<AbortController | null>(null);
-  const pendingAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastPrefetchAttemptAtRef = useRef<number>(0);
-  const prefetchStartedAtRef = useRef<number>(0);
-  const prefetchVariationSeedRef = useRef<number>(0);
-  const lastAttemptFailedWith429Ref = useRef<boolean>(false);
-  const autoBlocksGeneratedThisSessionRef = useRef<number>(0);
-  const prefetchRequestGenRef = useRef<number>(0);
-  const recentPrefetchedSectionsRef = useRef<number[]>([]);
-  const typeFiltersRef = useRef<SmartStudyTypeFilters>(typeFilters);
-  typeFiltersRef.current = typeFilters;
-  const checkAndPrefetchQuestionsRef = useRef<
-    (
-      activeLevel: 1 | 2 | 3,
-      activeIndex: number,
-      optionsOrForceLookahead?:
-        | boolean
-        | {
-            forceLookahead?: boolean;
-            isManualAction?: boolean;
-            bypassSpacing?: boolean;
-            bypassBuffer?: boolean;
-            overrides?: {
-              difficultyMode?: 'auto' | 'easy' | 'medium' | 'hard';
-              selectedSectionIndices?: number[];
-              typeFilters?: SmartStudyTypeFilters;
-              customDirections?: string;
-            };
-          }
-    ) => Promise<void>
-  >(async () => {});
-
-  const prefetchAbortRef = useRef<AbortController | null>(null);
-  const targetedAbortRef = useRef<AbortController | null>(null);
-  const prefetchRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const readAloudReqIdRef = useRef<number>(0);
-
-  // Reiniciar contadores de sesión al cambiar de kit (sincronizando enfriamiento global de Groq si aplica)
-  useEffect(() => {
-    prefetchAbortRef.current?.abort();
-    prefetchAbortRef.current = null;
-    targetedAbortRef.current?.abort();
-    targetedAbortRef.current = null;
-    if (prefetchRetryTimerRef.current !== null) {
-      clearTimeout(prefetchRetryTimerRef.current);
-      prefetchRetryTimerRef.current = null;
-    }
-    autoBlocksGeneratedThisSessionRef.current = 0;
-    lastPrefetchAttemptAtRef.current = 0;
-    prefetchStartedAtRef.current = 0;
-    prefetchVariationSeedRef.current = 0;
-    lastAttemptFailedWith429Ref.current = false;
-    if (prevKitIdForResetRef.current !== kit.id) {
-      prevKitIdForResetRef.current = kit.id;
-      recentShownRingRef.current = [];
-      lastAnsweredTurnByIdRef.current.clear();
-    }
-    socraticAiCountRef.current = 0;
-    lastSocraticAiAtRef.current = 0;
-    prefetchRequestGenRef.current += 1;
-    setPrefetchError(null);
-    setLoadingReason('initial');
-    const gate = getGroqQuotaGateStatus(false);
-    if (gate.allInCooldown && gate.cooldownUntilMs > Date.now()) {
-      setQuotaCooldownUntilMs(gate.cooldownUntilMs);
-      setIsDailyQuotaExhausted(gate.isDailyQuotaExhausted);
-    } else {
-      setQuotaCooldownUntilMs(0);
-      setIsDailyQuotaExhausted(false);
-    }
-    return () => {
-      prefetchAbortRef.current?.abort();
-      prefetchAbortRef.current = null;
-      targetedAbortRef.current?.abort();
-      targetedAbortRef.current = null;
-      if (prefetchRetryTimerRef.current !== null) {
-        clearTimeout(prefetchRetryTimerRef.current);
-        prefetchRetryTimerRef.current = null;
-      }
-    };
-  }, [kit.id]);
-
-  // AbortController para cancelar audio/micro-tareas obsoletas al cambiar pregunta o dificultad
-  useEffect(() => {
-    const controller = new AbortController();
-    questionTransitionAbortRef.current?.abort();
-    questionTransitionAbortRef.current = controller;
-    return () => {
-      controller.abort();
-      if (pendingAdvanceTimerRef.current !== null) {
-        clearTimeout(pendingAdvanceTimerRef.current);
-        pendingAdvanceTimerRef.current = null;
-      }
-    };
-  }, [currentIndex, activePracticeLevel]);
-
-  const rawDocumentSections = React.useMemo(
-    () => partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description),
-    [kit.id, kit.chunks, kit.sourceText, kit.description]
-  );
-
-  const documentSections = React.useMemo(
-    () =>
-      rawDocumentSections.map(sec => {
-        const rawAiTitle = kit.sectionTitles?.[sec.index];
-        const cleanAiTitle = cleanSectionTitleLabel(rawAiTitle);
-        if (cleanAiTitle.length >= 3 && !isNoisyOrGenericSectionTitle(cleanAiTitle)) {
-          return { ...sec, title: cleanAiTitle };
-        }
-        const cleanFallback = cleanSectionTitleLabel(sec.title);
-        return cleanFallback.length >= 3 ? { ...sec, title: cleanFallback } : sec;
-      }),
-    [rawDocumentSections, kit.sectionTitles]
-  );
-
-  const sectionTitleAttemptsRef = useRef<Map<string, { lastAt: number; count: number }>>(new Map());
-  useEffect(() => {
-    if (!kit?.id || !onUpdateKit || rawDocumentSections.length <= 1) return;
-    const allTitlesExist = rawDocumentSections.every(
-      sec => typeof kit.sectionTitles?.[sec.index] === 'string' && kit.sectionTitles[sec.index].trim().length > 0
-    );
-    if (allTitlesExist || !hasDuplicateOrGenericSectionTitles(rawDocumentSections, kit.sectionTitles)) return;
-    if (getGroqQuotaGateStatus(false).allInCooldown) return;
-    const now = Date.now();
-    const record = sectionTitleAttemptsRef.current.get(kit.id) || { lastAt: 0, count: 0 };
-    if (record.count >= 2 || now - record.lastAt < 25000) return;
-    let cancelled = false;
-    const runTitles = () => {
-      if (cancelled) return;
-      if (getGroqQuotaGateStatus(false).allInCooldown) return;
-      sectionTitleAttemptsRef.current.set(kit.id, { lastAt: Date.now(), count: record.count + 1 });
-      void generateSectionTitlesWithAI(rawDocumentSections, kit.title)
-        .then(titles => {
-          if (cancelled || !titles || Object.keys(titles).length === 0) return;
-          onUpdateKit({
-            ...kit,
-            sectionTitles: {
-              ...(kit.sectionTitles || {}),
-              ...titles,
-            },
-          });
-        })
-        .catch(() => {});
-    };
-    const kitAgeMs = kit.createdAt ? Math.max(0, now - kit.createdAt) : Infinity;
-    if (kitAgeMs < 12000) {
-      const delayMs = 12000 - kitAgeMs;
-      const timer = setTimeout(runTitles, delayMs);
-      return () => {
-        cancelled = true;
-        clearTimeout(timer);
-      };
-    }
-    runTitles();
-    return () => {
-      cancelled = true;
-    };
-  }, [kit?.id, kit?.title, kit?.sectionTitles, kit?.createdAt, rawDocumentSections, onUpdateKit]);
-
-  const getQuestionSectionIndex = useCallback((q: Question): number => {
-    for (const s of documentSections) {
-      if (q.sourceChunkId && s.chunks.some(c => c.id === q.sourceChunkId)) return s.index;
-      if (typeof q.sourcePageOrSlide === 'number' && typeof s.startPage === 'number' && typeof s.endPage === 'number') {
-        if (q.sourcePageOrSlide >= s.startPage && q.sourcePageOrSlide <= s.endPage) return s.index;
-      }
-      if (q.topic && s.title && isSameOrRelatedTopic(q.topic, s.title)) return s.index;
-    }
-    return 0;
-  }, [documentSections]);
-
-  // Helper para identificar preguntas de detección de concepto falso, afirmación falsa o impostor
-  const isFalseConceptQuestion = useCallback((q?: Question | null): boolean => {
-    if (!q?.question) return false;
-    return /\b(falsa|falso|falsas|incorrecta|incorrecto|incorrectas|equivocado|equivocada|equivocados|excepto|no corresponde|no pertenecen|no pertenece)\b/i.test(q.question);
-  }, []);
-
-  // Memoizar la lista conforme una sola vez por referencia de kit.questions para evitar revalidaciones redundantes
-  const compliantKitQuestions = useMemo(
-    () => filterCompliantQuestions(kit.questions || []),
-    [kit.questions]
-  );
-
-  // Refs siempre actualizadas para mezclar bloques progresivos en segundo plano sin pisar progreso concurrente
-  const kitRef = useRef(kit);
-  kitRef.current = kit;
-  const compliantKitQuestionsRef = useRef(compliantKitQuestions);
-  compliantKitQuestionsRef.current = compliantKitQuestions;
-
   const checkAndPrefetchQuestions = useCallback(async (
     activeLevel: 1 | 2 | 3,
     _activeIndex: number,
@@ -2381,9 +2537,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         ): { nextQuestionsAll: Question[]; remainingAfterCommit: number } => {
           const latestKit = kitRef.current;
           const latestCompliant = compliantKitQuestionsRef.current;
-          lastAttemptFailedWith429Ref.current = false;
-          setQuotaCooldownUntilMs(0);
-          setIsDailyQuotaExhausted(false);
+          clearQuotaPause(false);
           if (countAsAutoBlock && !isManualAction) {
             autoBlocksGeneratedThisSessionRef.current += 1;
           }
@@ -2436,8 +2590,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               (effectiveDifficultyMode === 'auto' ? eligibleDirectPool[0] : undefined);
             if (directCandidate) {
               const sanitizedDirect = sanitizeQuestionStructure(directCandidate, nextQuestionsAll);
-              skipNextQuestionResetRef.current = true;
-              questionStartTimeRef.current = Date.now();
               setCurrentQuestion(sanitizedDirect);
               lastQId.current = sanitizedDirect.id;
               seenQuestionIdsRef.current.add(sanitizedDirect.id);
@@ -2580,7 +2732,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           }
         } else {
           const postGate = getGroqQuotaGateStatus(false);
-          if (postGate.allInCooldown && postGate.cooldownUntilMs > Date.now()) {
+          if (postGate.allInCooldown && postGate.shortestWaitMs > 0) {
             lastAttemptFailedWith429Ref.current = true;
             setQuotaCooldownUntilMs(postGate.cooldownUntilMs);
             setIsDailyQuotaExhausted(postGate.isDailyQuotaExhausted);
@@ -2604,14 +2756,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         const is429 = /429|tasa|cuota|rate\s*limit|tokens?\s*per|TPD|TPM|RPD|RPM|quota/i.test(msg);
         lastAttemptFailedWith429Ref.current = is429;
         if (is429) {
-          const gate = getGroqQuotaGateStatus(false);
-          const waitUntil = gate.cooldownUntilMs > Date.now()
-            ? gate.cooldownUntilMs
-            : Date.now() + parseGroqCooldownDurationMs(msg, 429);
-          setQuotaCooldownUntilMs(waitUntil);
-          setIsDailyQuotaExhausted(
-            gate.isDailyQuotaExhausted || /TPD|tokens per day|requests per day|RPD|daily/i.test(msg)
-          );
+          applyQuotaError(msg);
         }
         const friendly = is429
           ? 'La API de IA está en pausa temporal por cuota. Espera unos segundos y pulsa reintentar.'
@@ -2628,9 +2773,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     inFlightPrefetchPromiseRef.current = runPromise;
     return runPromise;
-  }, [kit.id, kit.chunks, kit.sourceText, kit.title, kit.category, isHydratingQuestions, isGeneratingTargeted, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, typeFilters, kitMathProfile.isMathSuggested, onUpdateKit, getQuestionSectionIndex, isQuestionAnswered, isQuestionCorrectlyAnswered]);
+  }, [kit.id, kit.chunks, kit.sourceText, kit.title, kit.category, isHydratingQuestions, isGeneratingTargeted, documentSections, selectedSectionIndices, difficultyMode, level, socraticProfile.activeComplexityLevel, customDirections, typeFilters, kitMathProfile.isMathSuggested, onUpdateKit, getQuestionSectionIndex, isQuestionAnswered, isQuestionCorrectlyAnswered, recordQuestionShown, resetQuestionAnswerState, setCurrentQuestion, clearQuotaPause, applyQuotaError]);
 
-  checkAndPrefetchQuestionsRef.current = checkAndPrefetchQuestions;
+  useLayoutEffect(() => {
+    checkAndPrefetchQuestionsRef.current = checkAndPrefetchQuestions;
+  }, [checkAndPrefetchQuestions]);
 
   // Disparar verificación y precarga continua cuando cambia el kit, nivel o avance de pregunta.
   // No incluye `showConfigDrawer` en deps para que abrir y pulsar Cancelar/X jamás dispare llamadas.
@@ -2654,7 +2801,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     void checkAndPrefetchQuestionsRef.current(activePracticeLevel, currentIndex, {
       isManualAction: false,
     });
-  }, [kit.id, activePracticeLevel, currentIndex, isGeneratingTargeted]);
+  }, [kit.id, activePracticeLevel, currentIndex, isGeneratingTargeted, showConfigDrawer, selectedSectionIndices, getQuestionSectionIndex, isQuestionAnswered, isQuestionCorrectlyAnswered]);
 
   // Pre-calentar en segundo plano el SIGUIENTE nivel solo con presupuesto/espaciado estricto
   useEffect(() => {
@@ -2693,12 +2840,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     return 'multipleChoice';
   }, []);
 
-  const adaptQuestionToCategory = useCallback((baseQ: Question, _targetCat: keyof SmartStudyTypeFilters): Question => {
-    if (!baseQ) return baseQ;
-    return sanitizeQuestionStructure(baseQ, kit.questions);
-  }, [kit.questions]);
-
-  const isInitializingQuestionRef = useRef(true);
 
   // Helper determinista para resolver la siguiente pregunta al avanzar sin repeticiones inmediatas
   const resolveNextQuestion = useCallback((
@@ -2708,7 +2849,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     queue: Question[],
     excludeQuestionId?: string
   ): Question => {
-    const pureInit = isInitializingQuestionRef.current;
     const effectiveExcludeId =
       excludeQuestionId ||
       (lastQId.current && lastQId.current !== 'thea-placeholder-loading' ? lastQId.current : undefined);
@@ -2725,30 +2865,28 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     // Helper interno para sellar y registrar la firma de la pregunta elegida (Intercalado Thea Engine)
     const finalizeQuestionSelection = (q: Question): Question => {
       const sanitized = sanitizeQuestionStructure(q, kit.questions);
-      if (!pureInit) {
-        seenQuestionIdsRef.current.add(sanitized.id);
-        recordQuestionShown(sanitized.id);
-        const subtopic = deriveGranularSubtopic(sanitized, kit.title);
-        const stemTokens = extractQuestionStemTokens(sanitized, kit.title);
-        const allTokens = extractQuestionSemanticTokens(sanitized, kit.title);
+      seenQuestionIdsRef.current.add(sanitized.id);
+      recordQuestionShown(sanitized.id);
+      const subtopic = deriveGranularSubtopic(sanitized, kit.title);
+      const stemTokens = extractQuestionStemTokens(sanitized, kit.title);
+      const allTokens = extractQuestionSemanticTokens(sanitized, kit.title);
 
-        recentSignaturesRef.current = [
-          ...recentSignaturesRef.current.slice(-12),
-          {
-            id: sanitized.id,
-            topic: sanitized.topic || 'General',
-            subtopic,
-            stemTokens,
-            allTokens,
-            sourceChunkId: sanitized.sourceChunkId,
-            sectionIndex: getQuestionSectionIndex(sanitized),
-            pageOrSlide: sanitized.sourcePageOrSlide,
-          }
-        ];
-
-        if (sanitized.topic) {
-          recentTopicsRef.current = [...recentTopicsRef.current.slice(-6), normalizeTopicKey(sanitized.topic)];
+      recentSignaturesRef.current = [
+        ...recentSignaturesRef.current.slice(-12),
+        {
+          id: sanitized.id,
+          topic: sanitized.topic || 'General',
+          subtopic,
+          stemTokens,
+          allTokens,
+          sourceChunkId: sanitized.sourceChunkId,
+          sectionIndex: getQuestionSectionIndex(sanitized),
+          pageOrSlide: sanitized.sourcePageOrSlide,
         }
+      ];
+
+      if (sanitized.topic) {
+        recentTopicsRef.current = [...recentTopicsRef.current.slice(-6), normalizeTopicKey(sanitized.topic)];
       }
       return sanitized;
     };
@@ -2919,15 +3057,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         targetCat = candidatesToPick[Math.floor(Math.random() * candidatesToPick.length)];
       }
     }
-    if (!pureInit) {
-      recentCategoriesRef.current = [...recentCategoriesRef.current.slice(-5), targetCat];
-    }
+    recentCategoriesRef.current = [...recentCategoriesRef.current.slice(-5), targetCat];
 
     const compliantKit = filterCompliantQuestions(kit.questions);
     if (compliantKit.length === 0) {
-      if (!pureInit) {
-        void checkAndPrefetchQuestions(targetLevel, targetIndex, false);
-      }
+      void checkAndPrefetchQuestionsRef.current(targetLevel, targetIndex, false);
       return {
         id: 'thea-placeholder-loading',
         question: 'Cargando preguntas limpias y verificadas...',
@@ -3033,7 +3167,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     // Si targetCat era 'trueFalse' y el nivel carece de preguntas nativas de Verdadero/Falso:
     // Disparar en segundo plano la generación predictiva para incorporar preguntas legítimas de V/F al kit
     if (targetCat === 'trueFalse' && !pool.some(q => getCategoryForQuestion(q) === 'trueFalse')) {
-      checkAndPrefetchQuestions(targetLevel, targetIndex);
+      checkAndPrefetchQuestionsRef.current(targetLevel, targetIndex);
     }
 
     // Prioridad 2: Buscar cualquier no respondida ni acertada del nivel que coincida con ALGUNA de las categorías activas
@@ -3069,7 +3203,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     // Prioridad 3: Si se agotaron las preguntas sin responder del nivel activo, disparar recarga en
     // segundo plano y servir de puente otra pregunta sin responder (nunca repetida) del mismo kit,
     // priorizando la dificultad más cercana al nivel activo para evitar la pantalla de carga.
-    checkAndPrefetchQuestions(targetLevel, targetIndex, true);
+    checkAndPrefetchQuestionsRef.current(targetLevel, targetIndex, true);
     {
       const diffRank = (d?: string): number => (d === 'hard' ? 3 : d === 'medium' ? 2 : 1);
       const unmasteredAnywhere = compliantKit.filter(
@@ -3152,7 +3286,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     // 4.2. Cuando ya no quedan preguntas inéditas ni falladas elegibles tras >= 5 turnos:
     // esperar limpiamente al nuevo lote rápido de IA (nunca hacer ping-pong Q1<->Q2).
     if (fallbackPool.length === 0) {
-      checkAndPrefetchQuestions(targetLevel, targetIndex, true);
+      checkAndPrefetchQuestionsRef.current(targetLevel, targetIndex, true);
       return {
         id: 'thea-placeholder-loading',
         question: allowedInKit.length === 0
@@ -3168,7 +3302,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     }
 
     // Disparar recarga en segundo plano sin abrir el modal de "Nivel Superado" hasta cumplir el objetivo real del nivel
-    checkAndPrefetchQuestions(targetLevel, targetIndex, true);
+    checkAndPrefetchQuestionsRef.current(targetLevel, targetIndex, true);
 
     // En modo fijo, si se agotaron las preguntas de esta dificultad mientras carga el nuevo lote, esperar al lote fresco en vez de repetir
     if (isFixedDifficulty && allowedInPool.length === 0) {
@@ -3198,7 +3332,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         skippedQuestionIdsRef.current
       )
     ) {
-      checkAndPrefetchQuestions(targetLevel, targetIndex, true);
+      checkAndPrefetchQuestionsRef.current(targetLevel, targetIndex, true);
       return {
         id: 'thea-placeholder-loading',
         question: 'Sintetizando nuevas preguntas variadas del documento...',
@@ -3225,132 +3359,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       ) || nonSameFallback[0];
 
     return finalizeQuestionSelection(bestCandidate);
-  }, [kit.questions, kit.title, difficultyMode, socraticProfile, typeFilters, selectedSectionIndices, isCategoryAllowed, getCategoryForQuestion, getQuestionSectionIndex, adaptQuestionToCategory, isFalseConceptQuestion, checkAndPrefetchQuestions, isQuestionAnswered, isQuestionCorrectlyAnswered, recordQuestionShown]);
+  }, [kit.questions, kit.title, difficultyMode, socraticProfile, typeFilters, selectedSectionIndices, isCategoryAllowed, getCategoryForQuestion, getQuestionSectionIndex, isFalseConceptQuestion, isQuestionAnswered, isQuestionCorrectlyAnswered, recordQuestionShown]);
 
   // Pregunta activa fijada en estado: NUNCA cambia por efectos secundarios en segundo plano
-  const [currentQuestion, setCurrentQuestion] = useState<Question>(() => {
-    if (savedSession?.errorQueue && savedSession.errorQueue.length > 0 && savedSession.isReinforcementMode) {
-      const sanitizedErrQ = sanitizeQuestionStructure(savedSession.errorQueue[0], kit.questions);
-      if (isQuestionCompliantWithStandard(sanitizedErrQ) && isQuestionAllowedByFilters(sanitizedErrQ, typeFilters)) {
-        return sanitizedErrQ;
-      }
-    }
-
-    const wasAnswered = Boolean(savedSession?.isAnswered);
-    const prevQId = savedSession?.currentQuestion?.id || savedSession?.currentQuestionId;
-
-    // Caso 1: La pregunta NO estaba respondida previamente.
-    // Preservar exactamente la misma pregunta válida para que el usuario pueda continuar justo donde se quedó.
-    if (
-      !wasAnswered &&
-      prevQId &&
-      prevQId !== 'thea-placeholder-loading' &&
-      !isQuestionAnswered(prevQId) &&
-      !isQuestionCorrectlyAnswered(prevQId) &&
-      !skippedQuestionIdsRef.current.has(prevQId)
-    ) {
-      if (savedSession?.currentQuestion && savedSession.currentQuestion.id) {
-        const currQ = savedSession.currentQuestion;
-        const rawId = normalizeQId(currQ.id);
-        const found = kit.questions?.find(q => q.id === currQ.id) || kit.questions?.find(q => q.id === rawId);
-        const sanitizedFound = sanitizeQuestionStructure(found || currQ, kit.questions);
-        if (isQuestionCompliantWithStandard(sanitizedFound) && isQuestionAllowedByFilters(sanitizedFound, typeFilters)) {
-          return sanitizedFound;
-        }
-      }
-      if (savedSession?.currentQuestionId && kit.questions && kit.questions.length > 0) {
-        const rawId = normalizeQId(savedSession.currentQuestionId);
-        const found = kit.questions.find(q => q.id === savedSession.currentQuestionId) || kit.questions.find(q => q.id === rawId);
-        if (found) {
-          const sanitizedFound = sanitizeQuestionStructure(found, kit.questions);
-          if (isQuestionCompliantWithStandard(sanitizedFound) && isQuestionAllowedByFilters(sanitizedFound, typeFilters)) {
-            return sanitizedFound;
-          }
-        }
-      }
-    }
-
-    if (!kit.questions || kit.questions.length === 0) {
-      return {
-        id: 'thea-placeholder-loading',
-        question: 'Cargando preguntas de estudio...',
-        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
-        correctIndex: 0,
-        explanation: 'Preparando el kit de estudio.',
-        difficulty: 'easy',
-        topic: 'General',
-        type: 'multiple-choice',
-      };
-    }
-
-    const practiceLevel = (savedSession as any)?.activePracticeLevel || (savedSession?.level as 1 | 2 | 3) || 1;
-
-    // Caso 2: Si ya estaba respondida o la pregunta en caché no cumple el estándar de calidad, avanzar a una pregunta válida
-    isInitializingQuestionRef.current = true;
-    let nextQ: Question;
-    try {
-      nextQ = resolveNextQuestion(
-        practiceLevel,
-        (savedSession?.currentIndex || 0) + (wasAnswered ? 1 : 0),
-        false,
-        [],
-        prevQId
-      );
-    } finally {
-      isInitializingQuestionRef.current = false;
-    }
-    if (nextQ && nextQ.id !== 'thea-placeholder-loading' && isQuestionCompliantWithStandard(nextQ) && isQuestionAllowedByFilters(nextQ, typeFilters)) {
-      return sanitizeQuestionStructure(nextQ, kit.questions);
-    }
-
-    const compliantAll = filterQuestionsByTypeFilters(filterCompliantQuestions(kit.questions), typeFilters);
-    if (compliantAll.length === 0) {
-      return {
-        id: 'thea-placeholder-loading',
-        question: kit.questions?.length ? 'Generando preguntas del tipo seleccionado...' : 'Cargando preguntas limpias y verificadas...',
-        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
-        correctIndex: 0,
-        explanation: 'Preparando el kit de estudio.',
-        difficulty: 'easy',
-        topic: 'General',
-        type: 'multiple-choice',
-      };
-    }
-    const baseSource = compliantAll;
-    const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
-    const isFixedInitDiff = difficultyMode !== 'auto';
-    const sectionFilteredBase =
-      selectedSectionIndices.length > 0
-        ? baseSource.filter(q => selectedSectionIndices.includes(getQuestionSectionIndex(q)))
-        : baseSource;
-    const pool = sectionFilteredBase.filter(q => (q.difficulty || 'easy') === targetDiff);
-    const finalPool = pool.length > 0 ? pool : (isFixedInitDiff ? [] : sectionFilteredBase);
-    const activeCategories: (keyof SmartStudyTypeFilters)[] = (
-      ['multipleChoice', 'shortAnswer', 'trueFalse', 'practical'] as (keyof SmartStudyTypeFilters)[]
-    ).filter(cat => typeFilters[cat]);
-    const safeActiveCategories = activeCategories.length > 0 ? activeCategories : (['multipleChoice'] as (keyof SmartStudyTypeFilters)[]);
-
-    // Aleatorio puro no respondido desde el primer segundo; si todo está respondido, esperar nuevo bloque
-    const unansPool = finalPool.filter(
-      q => !isQuestionAnswered(q.id) && !skippedQuestionIdsRef.current.has(q.id)
-    );
-    if (unansPool.length === 0) {
-      return {
-        id: 'thea-placeholder-loading',
-        question: 'Sintetizando nuevas preguntas variadas del documento...',
-        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
-        correctIndex: 0,
-        explanation: 'Preparando preguntas nuevas del documento.',
-        difficulty: targetDiff,
-        topic: 'General',
-        type: 'multiple-choice',
-      };
-    }
-    const randomCat = safeActiveCategories[Math.floor(Math.random() * safeActiveCategories.length)];
-    const matchingCatQ = unansPool.find(q => getCategoryForQuestion(q) === randomCat);
-    const raw = matchingCatQ || unansPool[Math.floor(Math.random() * unansPool.length)];
-    return sanitizeQuestionStructure(raw, kit.questions);
-  });
 
   const purgedKitReplenishRef = useRef<string>('');
   const purgedKitCheckedRef = useRef<string>('');
@@ -3387,40 +3398,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       purgedKitReplenishRef.current = kit.id;
       void checkAndPrefetchQuestions(activePracticeLevel, 0, { isManualAction: false });
     }
-  }, [kit.id, isHydratingQuestions, kit.questions, kit.sourceText, kit.chunks, kit.sourceMaterials, compliantKitQuestions, onUpdateKit, activePracticeLevel, checkAndPrefetchQuestions]);
+  }, [kit, isHydratingQuestions, compliantKitQuestions, onUpdateKit, activePracticeLevel, checkAndPrefetchQuestions]);
 
-  // Auto-reemplazar cualquier pregunta activa inválida heredada de caché antigua
-  useEffect(() => {
-    if (!currentQuestion || currentQuestion.id === 'thea-placeholder-loading') return;
-    if (explainStrictGeneratedQuestionLogicalDefect(currentQuestion) === null) return;
-
-    const compliantCount = compliantKitQuestions.length;
-    if (compliantCount > 0) {
-      const replacement = resolveNextQuestion(activePracticeLevel, currentIndex, false, [], currentQuestion.id);
-      if (replacement && replacement.id !== currentQuestion.id) {
-        skipNextQuestionResetRef.current = true;
-        setCurrentQuestion(replacement);
-      }
-    } else {
-      skipNextQuestionResetRef.current = true;
-      setCurrentQuestion({
-        id: 'thea-placeholder-loading',
-        question: 'Cargando preguntas limpias y verificadas...',
-        options: ['Cargando material...', 'Sintetizando conceptos...', 'Generando alternativas...', 'Preparando opciones...'],
-        correctIndex: 0,
-        explanation: 'Preparando el kit de estudio.',
-        difficulty: 'easy',
-        topic: 'General',
-        type: 'multiple-choice',
-      });
-      void checkAndPrefetchQuestions(activePracticeLevel, 0, false);
-    }
-  }, [currentQuestion, kit.questions, activePracticeLevel, currentIndex, resolveNextQuestion, checkAndPrefetchQuestions]);
 
   // Hidratar pregunta activa si el kit llega asíncronamente con preguntas completas
   useEffect(() => {
     if (kit.questions && kit.questions.length > 0) {
-      if (!currentQuestion || currentQuestion.id === 'thea-placeholder-loading') {
+      if (!currentQ || currentQ.id === 'thea-placeholder-loading') {
         const wasAnswered = Boolean(savedSession?.isAnswered);
         const prevQId = savedSession?.currentQuestion?.id || savedSession?.currentQuestionId;
 
@@ -3445,7 +3429,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               isQuestionCompliantWithStandard(sanitizedMatched) &&
               isQuestionAllowedByFilters(sanitizedMatched, typeFilters)
             ) {
-              skipNextQuestionResetRef.current = true;
               setCurrentQuestion(sanitizedMatched);
               return;
             }
@@ -3462,7 +3445,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                 isQuestionCompliantWithStandard(sanitizedFound) &&
                 isQuestionAllowedByFilters(sanitizedFound, typeFilters)
               ) {
-                skipNextQuestionResetRef.current = true;
                 setCurrentQuestion(sanitizedFound);
                 return;
               }
@@ -3488,7 +3470,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           isQuestionAllowedByFilters(nextQ, typeFilters)
         ) {
           const sanitizedNext = sanitizeQuestionStructure(nextQ, kit.questions);
-          skipNextQuestionResetRef.current = true;
           setCurrentQuestion(sanitizedNext);
           lastQId.current = sanitizedNext.id;
           recordQuestionShown(sanitizedNext.id);
@@ -3516,7 +3497,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         );
         if (unans) {
           const sanitized = sanitizeQuestionStructure(unans, kit.questions);
-          skipNextQuestionResetRef.current = true;
           setCurrentQuestion(sanitized);
           lastQId.current = sanitized.id;
           recordQuestionShown(sanitized.id);
@@ -3524,57 +3504,44 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         }
       }
     }
-  }, [kit.questions, currentQuestion?.id, activePracticeLevel, level, typeFilters]);
+  }, [kit.questions, currentQ, activePracticeLevel, level, typeFilters, savedSession, currentIndex, selectedSectionIndices, difficultyMode, getQuestionSectionIndex, isQuestionAnswered, isQuestionCorrectlyAnswered, resolveNextQuestion, recordQuestionShown, resetQuestionAnswerState, setCurrentQuestion]);
 
   // Si la pregunta actual restaurada o cargada era de tipo image-labeling o esquema con etiquetas, sanitizar de inmediato
-  useEffect(() => {
-    if (currentQuestion) {
-      const isBad =
-        currentQuestion.type === 'image-labeling' ||
-        Boolean((currentQuestion as any).imageHotspots) ||
-        Boolean((currentQuestion as any).etiquetas_diagrama) ||
-        Boolean((currentQuestion as any).imageWordBank) ||
-        Boolean((currentQuestion as any).diagramTitle) ||
-        /cuadro de texto del banco|punto correspondiente del esquema|ubica las etapas del algoritmo terap[eé]utico para la diabetes tipo 2|esquema de terapia escalonada dm2/i.test(currentQuestion.question || '') ||
-        Boolean(currentQuestion.sourceAsset && (
-          (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('capítulo') ||
-          (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('capitulo') ||
-          (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('sección') ||
-          (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('seccion') ||
-          (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('metabolismo') ||
-          (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('fármaco') ||
-          (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('farmaco') ||
-          (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('página') ||
-          (currentQuestion.sourceAsset.caption || '').toLowerCase().includes('pagina') ||
-          (currentQuestion.sourceAsset as any).type === 'page'
-        ));
-      if (isBad) {
-        setCurrentQuestion(sanitizeQuestionStructure(currentQuestion, kit.questions));
-      }
-    }
-  }, [currentQuestion?.id, currentQuestion?.type, kit.questions]);
-
-  currentQuestionRef.current = currentQuestion;
-
-  const currentQ: Question = useMemo(() => {
-    return sanitizeQuestionStructure(currentQuestion, kit.questions);
-  }, [currentQuestion]);
-  if (!lastQId.current && currentQ?.id) {
+  useLayoutEffect(() => {
+    currentQuestionRef.current = currentQ;
+  }, [currentQ]);
+  useLayoutEffect(() => {
+    const startedAt = Date.now();
+    lastQuestionLoadTimeRef.current = startedAt;
+    questionStartTimeRef.current = startedAt;
     lastQId.current = currentQ.id;
-  }
+    if (currentQ.id !== 'thea-placeholder-loading') seenQuestionIdsRef.current.add(currentQ.id);
+  }, [currentQ.id]);
 
   const isLoaderVisible = isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading';
-  const isQuotaPaused = quotaCooldownUntilMs > Date.now() && quotaRemainingMs > 0;
-
-  // Sincronizar enfriamiento global de Groq al entrar en la pantalla de carga o espera
+  const quotaRemainingMs = Math.max(0, quotaCooldownUntilMs - quotaClock);
+  const isQuotaPaused = quotaRemainingMs > 0;
+  // Las cuotas pueden cambiar en otra vista o pestaña mientras esperamos.
   useEffect(() => {
     if (!isLoaderVisible) return;
-    const gate = getGroqQuotaGateStatus(false);
-    if (gate.allInCooldown && gate.cooldownUntilMs > Date.now()) {
-      setQuotaCooldownUntilMs(prev => Math.max(prev, gate.cooldownUntilMs));
-      setIsDailyQuotaExhausted(gate.isDailyQuotaExhausted);
-    }
-  }, [isLoaderVisible, kit.id]);
+    const readQuota = () => {
+      const gate = getGroqQuotaGateStatus(false);
+      const now = Date.now();
+      if (gate.allInCooldown && gate.cooldownUntilMs > now) {
+        setQuotaClock(now);
+        setQuotaCooldownUntilMs(prev => Math.max(prev, gate.cooldownUntilMs));
+        setIsDailyQuotaExhausted(gate.isDailyQuotaExhausted);
+      }
+    };
+    const frame = requestAnimationFrame(readQuota);
+    window.addEventListener('storage', readQuota);
+    window.addEventListener('focus', readQuota);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('storage', readQuota);
+      window.removeEventListener('focus', readQuota);
+    };
+  }, [isLoaderVisible]);
 
   // Watchdog anti-bloqueo cuando estamos en 'thea-placeholder-loading':
   // sincroniza pausa por cuota (A3), respeta el tope automático de sesión o reintenta tras enfriamiento de 8s.
@@ -3589,12 +3556,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       return;
     }
 
-    const gate = getGroqQuotaGateStatus(false);
-    if (gate.allInCooldown && gate.cooldownUntilMs > Date.now()) {
-      setQuotaCooldownUntilMs(prev => Math.max(prev, gate.cooldownUntilMs));
-      setIsDailyQuotaExhausted(gate.isDailyQuotaExhausted);
-      return;
-    }
 
     const targetWaitMs = lastAttemptFailedWith429Ref.current ? 8100 : 1800;
     const elapsedSinceLast =
@@ -3623,43 +3584,29 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   // Cuenta regresiva en vivo estilo OutOfQuestionsView (setTimeout + requestAnimationFrame, 0 jank)
   useEffect(() => {
-    if (quotaCooldownUntilMs <= Date.now()) {
-      setQuotaRemainingMs(0);
-      return;
-    }
-    let rafId: number | null = null;
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    let cancelled = false;
-
+    if (!quotaCooldownUntilMs) return;
+    let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
-      if (cancelled) return;
-      const remaining = Math.max(0, quotaCooldownUntilMs - Date.now());
-      setQuotaRemainingMs(remaining);
+      const now = Date.now();
+      setQuotaClock(now);
+      const remaining = quotaCooldownUntilMs - now;
       if (remaining <= 0) {
         setQuotaCooldownUntilMs(0);
         setIsDailyQuotaExhausted(false);
-        return;
+      } else {
+        timer = setTimeout(tick, remaining % 1000 || 1000);
       }
-      const msToNextSecond = remaining % 1000 || 1000;
-      timeoutId = setTimeout(() => {
-        rafId = requestAnimationFrame(tick);
-      }, Math.min(1000, msToNextSecond));
     };
-
-    tick();
+    const frame = requestAnimationFrame(tick);
     return () => {
-      cancelled = true;
-      if (timeoutId !== null) clearTimeout(timeoutId);
-      if (rafId !== null) cancelAnimationFrame(rafId);
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
     };
   }, [quotaCooldownUntilMs]);
 
   // Progreso orbital suave 0% -> 94% (máximo 99% hasta resolver) acelerado por GPU
   useEffect(() => {
     if (!isLoaderVisible || isQuotaPaused || (prefetchError && !isGeneratingTargeted && !isPrefetching)) {
-      if (!isLoaderVisible) {
-        setLoaderProgress(0);
-      }
       return;
     }
     let rafId = 0;
@@ -3678,11 +3625,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         const tail = 1 - Math.exp(-(elapsedSec - 10.5) / 14);
         pct = 94 + 5 * tail;
       }
-      setLoaderProgress(Math.min(99, pct));
-      rafId = requestAnimationFrame(step);
+      const displayed = Math.max(2, Math.min(99, Math.round(pct)));
+      setLoaderProgress(displayed);
+      if (displayed < 99) rafId = requestAnimationFrame(step);
     };
 
-    setLoaderProgress(2);
     rafId = requestAnimationFrame(step);
     return () => {
       cancelAnimationFrame(rafId);
@@ -3709,7 +3656,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           }) &&
           isQuestionAllowedByFilters(nextQ, typeFilters)
         ) {
-          skipNextQuestionResetRef.current = true;
           setCurrentQuestion(nextQ);
           lastQId.current = nextQ.id;
           recordQuestionShown(nextQ.id);
@@ -3725,7 +3671,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     const alt = resolveNextQuestion(activePracticeLevel, currentIndex, false, [], currentQ.id);
     if (alt && alt.id !== 'thea-placeholder-loading' && alt.id !== currentQ.id && isQuestionAllowedByFilters(alt, typeFilters)) {
-      skipNextQuestionResetRef.current = true;
       setCurrentQuestion(alt);
       resetQuestionAnswerState(alt);
     } else if (compliantAllowed.length > 0) {
@@ -3741,11 +3686,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       );
       if (candidate) {
         const sanitized = sanitizeQuestionStructure(candidate, kit.questions);
-        skipNextQuestionResetRef.current = true;
         setCurrentQuestion(sanitized);
         resetQuestionAnswerState(sanitized);
       } else {
-        skipNextQuestionResetRef.current = true;
         setCurrentQuestion({
           id: 'thea-placeholder-loading',
           question: 'Generando preguntas del tipo seleccionado...',
@@ -3759,7 +3702,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
       }
     } else {
-      skipNextQuestionResetRef.current = true;
       setCurrentQuestion({
         id: 'thea-placeholder-loading',
         question: 'Generando preguntas del tipo seleccionado...',
@@ -3772,24 +3714,22 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       });
       void checkAndPrefetchQuestions(activePracticeLevel, currentIndex, true);
     }
-  }, [typeFilters, isGeneratingTargeted, currentQ, isAnswered, kit.questions, activePracticeLevel, currentIndex, resolveNextQuestion, checkAndPrefetchQuestions, isQuestionAnswered]);
+  }, [typeFilters, isGeneratingTargeted, currentQ, isAnswered, kit.questions, activePracticeLevel, currentIndex, resolveNextQuestion, checkAndPrefetchQuestions, isQuestionAnswered, difficultyMode, compliantKitQuestions, showConfigDrawer, selectedSectionIndices, recordQuestionShown, getQuestionSectionIndex, isQuestionCorrectlyAnswered, resetQuestionAnswerState, setCurrentQuestion]);
 
   // Carga bajo demanda ultra-ligera de imagen especifica si la pregunta actual la requiere (cero consumo de RAM en kits)
-  const [activeAssetDataUrl, setActiveAssetDataUrl] = useState<string | null>(null);
+  const [loadedAsset, setLoadedAsset] = useState<{ id: string; dataUrl: string } | null>(null);
+  const assetId = currentQ.sourceAsset?.id;
+  const embeddedAsset = currentQ.sourceAsset?.dataUrl;
+  const activeAssetDataUrl = embeddedAsset || (loadedAsset && loadedAsset.id === assetId ? loadedAsset.dataUrl : null);
 
   useEffect(() => {
-    let isCancelled = false;
-    if (currentQ?.sourceAsset?.id && !currentQ.sourceAsset.dataUrl) {
-      getAssetById(currentQ.sourceAsset.id).then(a => {
-        if (!isCancelled && a?.dataUrl) {
-          setActiveAssetDataUrl(a.dataUrl);
-        }
-      }).catch(() => {});
-    } else {
-      setActiveAssetDataUrl(currentQ?.sourceAsset?.dataUrl || null);
-    }
-    return () => { isCancelled = true; };
-  }, [currentQ?.id, currentQ?.sourceAsset?.id, currentQ?.sourceAsset?.dataUrl]);
+    if (!assetId || embeddedAsset) return;
+    let cancelled = false;
+    getAssetById(assetId).then(asset => {
+      if (!cancelled && asset?.dataUrl) setLoadedAsset({ id: assetId, dataUrl: asset.dataUrl });
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [assetId, embeddedAsset]);
 
   // Regla estricta para adjuntar imágenes a las preguntas individuales
   const isImageStrictlyNecessary = (q: Question): boolean => {
@@ -3824,10 +3764,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     return /\b(según el esquema|en la figura|observa la imagen|en el gráfico|diagrama adjunto|tabla adjunta|en la tabla|en la imagen|como se muestra en la figura|ilustrado en el esquema)\b/i.test(combined);
   };
 
-  const isCurrentQRevealed = useMemo(() => {
-    if (!currentQ?.id) return false;
-    return revealedQuestionIds.includes(currentQ.id);
-  }, [currentQ?.id, revealedQuestionIds]);
+  const isCurrentQRevealed = revealedQuestionIds.includes(currentQ.id);
 
   // ── Drag & Drop Resiliency & Normalized State ─────────────────────────────
   const effectiveTemplateSentence = useMemo(() => {
@@ -3838,7 +3775,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       return currentQ.question;
     }
     return currentQ?.templateSentence || undefined;
-  }, [currentQ?.templateSentence, currentQ?.question]);
+  }, [currentQ]);
 
   const effectiveBlanksCorrect = useMemo(() => {
     const numSlots = effectiveTemplateSentence
@@ -3867,7 +3804,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     }
 
     return blanks;
-  }, [currentQ?.blanksCorrect, effectiveTemplateSentence, currentQ?.wordBank]);
+  }, [currentQ, effectiveTemplateSentence]);
 
   const effectiveWordBank = useMemo(() => {
     const bank = Array.isArray(currentQ?.wordBank) ? [...currentQ.wordBank] : [];
@@ -3913,7 +3850,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }
     return bank;
-  }, [currentQ?.wordBank, effectiveBlanksCorrect, effectiveTemplateSentence]);
+  }, [currentQ, effectiveBlanksCorrect, effectiveTemplateSentence]);
 
   const qType = useMemo(() => {
     const baseType = currentQ?.type || 'multiple-choice';
@@ -3939,7 +3876,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       return 'multiple-choice';
     }
     return baseType;
-  }, [currentQ?.type, currentQ?.options, currentQ?.matchingPairs, currentQ?.orderingItems, effectiveTemplateSentence, effectiveBlanksCorrect]);
+  }, [currentQ, effectiveTemplateSentence, effectiveBlanksCorrect]);
 
   // ── Distribución Equitativa y Aleatoria de Opciones (Misma probabilidad del 25% para cada opción) ──
   const { safeOptions, safeCorrectIndex, safeCorrectIndices } = useMemo(() => {
@@ -4012,18 +3949,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     // Hash determinista uniforme por pregunta para que sea estable en cada render de esa pregunta
     // pero con distribución matemática equitativa del 25% entre los 4 slots (0, 1, 2, 3)
-    let targetSlot = 0;
-    if (currentQ.id) {
-      let hash = 0;
-      const key = `thea_slot_dist_${currentQ.id}_${kit?.id || 'default'}`;
-      for (let i = 0; i < key.length; i++) {
-        hash = (hash << 5) - hash + key.charCodeAt(i);
-        hash |= 0;
-      }
-      targetSlot = Math.abs(hash) % 4; // 0, 1, 2, 3 con idéntica probabilidad del 25%
-    } else {
-      targetSlot = Math.floor(Math.random() * 4);
-    }
+    // Incluso en documentos heredados sin ID, conservar la posición de la respuesta al renderizar.
+    let hash = 0;
+    const key = `thea_slot_dist_${currentQ.id || currentQ.question}_${kit.id || 'default'}`;
+    for (let i = 0; i < key.length; i++) hash = ((hash << 5) - hash + key.charCodeAt(i)) | 0;
+    const targetSlot = Math.abs(hash) % 4;
 
     const finalOptions: string[] = new Array(4);
     finalOptions[targetSlot] = correctOptionText;
@@ -4041,193 +3971,119 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       safeCorrectIndex: targetSlot,
       safeCorrectIndices: [targetSlot],
     };
-  }, [currentQ?.id, currentQ?.options, currentQ?.correctIndex, currentQ?.correctIndices, qType, kit?.id]);
+  }, [currentQ, qType, kit.id]);
 
-  // Guard against initial mount or placeholder/IDB hydration wiping restored question state (refs hoisted above to prevent TDZ)
-
-  useEffect(() => {
-    if (!currentQ) return;
-
-    if (isFirstMount.current) {
-      isFirstMount.current = false;
-      lastQId.current = currentQ?.id || '';
-      lastQuestionLoadTimeRef.current = Date.now();
-      return;
+  const orderingOrder = useMemo(() => {
+    if (qType !== 'ordering' || !currentQ.orderingItems || currentQ.orderingItems.length < 3) return draftOrdering;
+    const size = currentQ.orderingItems.length;
+    if (draftOrdering.length === size && new Set(draftOrdering).size === size &&
+        draftOrdering.every(index => Number.isInteger(index) && index >= 0 && index < size)) {
+      return draftOrdering;
     }
+    return createDeterministicDerangedOrder(currentQ.orderingItems, `${currentQ.id}_${shuffleSeed}`);
+  }, [currentQ, draftOrdering, qType, shuffleSeed]);
 
-    if (skipNextQuestionResetRef.current) {
-      skipNextQuestionResetRef.current = false;
-      lastQId.current = currentQ?.id || '';
-      lastQuestionLoadTimeRef.current = Date.now();
-      if (currentQ?.id && currentQ.id !== 'thea-placeholder-loading') {
-        seenQuestionIdsRef.current.add(currentQ.id);
-      }
-      return;
-    }
-
-    if (
-      lastQId.current === 'thea-placeholder-loading' &&
+  const sessionSignatureRef = useRef('');
+  useLayoutEffect(() => {
+    const initialSavedQId = savedSession?.currentQuestion?.id || savedSession?.currentQuestionId || '';
+    const didResumeSavedUnanswered = Boolean(
+      savedSession &&
+      !savedSession.isAnswered &&
+      initialSavedQId &&
+      initialSavedQId !== 'thea-placeholder-loading' &&
       currentQ?.id &&
-      currentQ.id !== 'thea-placeholder-loading'
-    ) {
-      lastQId.current = currentQ.id;
-      lastQuestionLoadTimeRef.current = Date.now();
-      seenQuestionIdsRef.current.add(currentQ.id);
-      return;
+      (currentQ.id === initialSavedQId || normalizeQId(currentQ.id) === normalizeQId(initialSavedQId))
+    );
+    if (persistedActiveQIdRef.current === undefined) {
+      persistedActiveQIdRef.current = didResumeSavedUnanswered ? currentQ.id : null;
     }
 
-    // Si el ID de la pregunta no cambio, no resetear para preservar respuestas en curso
-    if (lastQId.current === currentQ?.id) {
-      return;
-    }
+    sessionSignatureRef.current = buildSessionSignature({
+      kitId: kit.id,
+      currentIndex,
+      level,
+      activePracticeLevel,
+      currentQuestionId: currentQ?.id,
+      isAnswered,
+      isCurrentCorrect,
+      levelCorrectCount: currentLevelCorrect,
+      questionsAnsweredTotal,
+      errorQueueLength: errorQueue.length,
+      isReinforcementMode,
+      answeredCount: answeredQuestionIdsRef.current.size,
+      revealedCount: revealedQuestionIds.length,
+      selectedOption,
+      selectedMultiIndices,
+      matchingPairsMap,
+      matchingChecked,
+      placedChips,
+      dragDropChecked,
+      orderingOrder,
+      orderingChecked,
+      shortAnswerInput,
+      difficultyMode,
+      selectedSectionIndices,
+      customDirections,
+      activeTab,
+      historyFilter,
+      historyLevelFilter,
+      shuffleSeed,
+    });
 
-    lastQId.current = currentQ?.id || '';
-    lastQuestionLoadTimeRef.current = Date.now();
-
-    if (currentQ?.id) {
-      seenQuestionIdsRef.current.add(currentQ.id);
-    }
-    questionStartTimeRef.current = Date.now();
-    setSelectedOption(null);
-    setSelectedMultiIndices([]);
-    setActiveMatchingTerm(null);
-    setMatchingPairsMap({});
-    setMatchingChecked(false);
-    setDragDropChecked(false);
-    setOrderingChecked(false);
-    setCurrentAnswerStatus(null);
-    setCurrentAnswerScore(null);
-    setShortAnswerInput('');
-    setShortAnswerEvalResult(null);
-
-    if (effectiveBlanksCorrect.length > 0) {
-      setPlacedChips(new Array(effectiveBlanksCorrect.length).fill(null));
-    } else {
-      setPlacedChips([]);
-    }
-
-    if (currentQ?.type === 'ordering' && Array.isArray(currentQ.orderingItems) && currentQ.orderingItems.length >= 3) {
-      setOrderingOrder(createDeterministicDerangedOrder(currentQ.orderingItems, currentQ.id));
-    } else {
-      setOrderingOrder([]);
-    }
-
-    setIsAnswered(false);
-    setIsCurrentCorrect(null);
-  }, [currentQ?.id, currentQ?.type, currentQ?.orderingItems, effectiveBlanksCorrect.length]);
-
-  useEffect(() => {
-    if (
-      qType === 'ordering' &&
-      Array.isArray(currentQ?.orderingItems) &&
-      currentQ.orderingItems.length >= 3 &&
-      orderingOrder.length !== currentQ.orderingItems.length
-    ) {
-      setOrderingOrder(createDeterministicDerangedOrder(currentQ.orderingItems, `${currentQ.id}_${shuffleSeed}`));
-    }
-  }, [qType, currentQ?.id, currentQ?.orderingItems, orderingOrder.length, shuffleSeed]);
-
-  const initialSavedQId = savedSession?.currentQuestion?.id || savedSession?.currentQuestionId || '';
-  const didResumeSavedUnanswered = Boolean(
-    savedSession &&
-    !savedSession.isAnswered &&
-    initialSavedQId &&
-    initialSavedQId !== 'thea-placeholder-loading' &&
-    currentQ?.id &&
-    (currentQ.id === initialSavedQId || normalizeQId(currentQ.id) === normalizeQId(initialSavedQId))
-  );
-  if (persistedActiveQIdRef.current === undefined) {
-    persistedActiveQIdRef.current = didResumeSavedUnanswered ? currentQ.id : null;
-  }
-
-  const currentSessionSignature = buildSessionSignature({
-    kitId: kit.id,
-    currentIndex,
-    level,
-    activePracticeLevel,
-    currentQuestionId: currentQ?.id,
-    isAnswered,
-    isCurrentCorrect,
-    levelCorrectCount: currentLevelCorrect,
-    questionsAnsweredTotal,
-    errorQueueLength: errorQueue.length,
-    isReinforcementMode,
-    answeredCount: answeredQuestionIdsRef.current.size,
-    revealedCount: revealedQuestionIds.length,
-    selectedOption,
-    selectedMultiIndices,
-    matchingPairsMap,
-    matchingChecked,
-    placedChips,
-    dragDropChecked,
-    orderingOrder,
-    orderingChecked,
-    shortAnswerInput,
-    difficultyMode,
-    selectedSectionIndices,
-    customDirections,
-    activeTab,
-    historyFilter,
-    historyLevelFilter,
-    shuffleSeed,
+    latestSessionRef.current = {
+      currentIndex,
+      level,
+      activePracticeLevel,
+      currentQuestionId: currentQ?.id,
+      currentQuestion: currentQ,
+      shortAnswerInput,
+      levelCorrectCount: currentLevelCorrect,
+      levelCorrectCounts,
+      errorQueue,
+      scheduledErrorReviews: scheduledErrorReviewsRef.current,
+      lastErrorReviewTriggerIndex: lastErrorReviewTriggerIndexRef.current,
+      isReinforcementMode,
+      selectedOption,
+      selectedMultiIndices,
+      matchingPairsMap,
+      matchingChecked,
+      placedChips,
+      dragDropChecked,
+      orderingOrder,
+      orderingChecked,
+      difficultyMode,
+      selectedSectionIndices,
+      customDirections,
+      skippedQuestionIds: Array.from(skippedQuestionIdsRef.current).slice(-120),
+      isAnswered,
+      isCurrentCorrect,
+      activeTab,
+      history: history.slice(0, 50),
+      studyTotals,
+      historyFilter,
+      historyLevelFilter,
+      questionsAnsweredTotal,
+      totalErrorsReinforced,
+      socraticProfile,
+      revealedQuestionIds,
+      seenQuestionIds: Array.from(seenQuestionIdsRef.current).slice(-100),
+      answeredQuestionIds: Array.from(answeredQuestionIdsRef.current),
+      lastUpdated: sessionTimestampRef.current || Date.now(),
+      ...(resetAtRef.current > 0 ? { resetAt: resetAtRef.current } : {}),
+      shuffleSeed,
+    };
   });
 
-  latestSessionRef.current = {
-    currentIndex,
-    level,
-    activePracticeLevel,
-    currentQuestionId: currentQ?.id,
-    currentQuestion: currentQ,
-    shortAnswerInput,
-    levelCorrectCount: currentLevelCorrect,
-    levelCorrectCounts,
-    errorQueue,
-    scheduledErrorReviews: scheduledErrorReviewsRef.current,
-    lastErrorReviewTriggerIndex: lastErrorReviewTriggerIndexRef.current,
-    isReinforcementMode,
-    selectedOption,
-    selectedMultiIndices,
-    matchingPairsMap,
-    matchingChecked,
-    placedChips,
-    dragDropChecked,
-    orderingOrder,
-    orderingChecked,
-    difficultyMode,
-    selectedSectionIndices,
-    customDirections,
-    skippedQuestionIds: Array.from(skippedQuestionIdsRef.current).slice(-120),
-    isAnswered,
-    isCurrentCorrect,
-    activeTab,
-    history: history.slice(0, 50),
-    studyTotals,
-    historyFilter,
-    historyLevelFilter,
-    questionsAnsweredTotal,
-    totalErrorsReinforced,
-    socraticProfile,
-    revealedQuestionIds,
-    seenQuestionIds: Array.from(seenQuestionIdsRef.current).slice(-100),
-    answeredQuestionIds: Array.from(answeredQuestionIdsRef.current),
-    lastUpdated: sessionTimestampRef.current || Date.now(),
-    ...(resetAtRef.current > 0 ? { resetAt: resetAtRef.current } : {}),
-    shuffleSeed,
-  };
-
   // Hidratar sesión desde IndexedDB si localStorage aún no la tenía o estaba desactualizado
-  useEffect(() => {
-    let isCancelled = false;
-    pendingIdbHydrationRef.current = !savedSession;
-
-    authService.restoreSmartStudySessionAsync(userId || null, kit.id).then((idbSession) => {
+  const applyRestoredSession = useEffectEvent((idbSession: Awaited<ReturnType<typeof authService.restoreSmartStudySessionAsync>>) => {
       pendingIdbHydrationRef.current = false;
-      if (isCancelled || hasUserInteractedRef.current) return;
+      if (hasUserInteractedRef.current) return;
 
       const currentSavedAt = sessionTimestampRef.current || 0;
       const shouldHydrate = Boolean(
         idbSession &&
-        (!savedSession || (idbSession.lastUpdated || 0) > currentSavedAt)
+        (!savedSession || (idbSession.resetAt || 0) > resetAtRef.current ||
+          ((idbSession.resetAt || 0) === resetAtRef.current && (idbSession.lastUpdated || 0) > currentSavedAt))
       );
 
       if (shouldHydrate && idbSession) {
@@ -4381,7 +4237,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             ? idbSession.selectedMultiIndices.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0)
             : [];
           const restoredIdx = idbSession.currentIndex || 0;
-          skipNextQuestionResetRef.current = true;
           setCurrentQuestion(resolvedQ);
           lastQId.current = resolvedQ.id;
           setCurrentIndex(restoredIdx);
@@ -4438,7 +4293,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             kit.questions
           );
           if (nextUnans && nextUnans.id !== 'thea-placeholder-loading' && isQuestionAllowedByFilters(nextUnans, typeFilters)) {
-            skipNextQuestionResetRef.current = true;
             setCurrentQuestion(nextUnans);
             lastQId.current = nextUnans.id;
             setCurrentIndex(nextIdx);
@@ -4492,14 +4346,18 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       ) {
         persistSessionSnapshot(undefined, { source: 'initial_pin' });
       }
-    }).catch(() => {
-      pendingIdbHydrationRef.current = false;
-    });
+  });
 
-    return () => {
-      isCancelled = true;
-    };
-  }, [userId, kit.id]);
+  useEffect(() => {
+    let cancelled = false;
+    pendingIdbHydrationRef.current = !savedSession;
+    authService.restoreSmartStudySessionAsync(userId || null, kit.id).then(session => {
+      if (!cancelled) applyRestoredSession(session);
+    }).catch(() => {
+      if (!cancelled) pendingIdbHydrationRef.current = false;
+    });
+    return () => { cancelled = true; };
+  }, [userId, kit.id, savedSession]);
 
   // Sincronización reactiva en tiempo real ante eventos remotos de Google Drive
   useEffect(() => {
@@ -4510,10 +4368,26 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       if (hasUserInteractedRef.current || isAnswered) return;
 
       const remoteSession = authService.getSmartStudySession(userId || null, kit.id);
-      if (!remoteSession || (remoteSession.lastUpdated || 0) <= (sessionTimestampRef.current || 0)) return;
+      if (!remoteSession || (remoteSession.resetAt || 0) < resetAtRef.current) return;
+      if ((remoteSession.resetAt || 0) > resetAtRef.current) {
+        resetAtRef.current = remoteSession.resetAt!;
+        answeredQuestionIdsRef.current = new Set(remoteSession.answeredQuestionIds || []);
+        correctlyAnsweredIdsRef.current = new Set(remoteSession.history.filter(h =>
+          h.isCorrect && (h.timestampEpoch || 0) > resetAtRef.current).map(h => h.questionId));
+        seenQuestionIdsRef.current = new Set(remoteSession.seenQuestionIds || []);
+        skippedQuestionIdsRef.current = new Set(remoteSession.skippedQuestionIds || []);
+        setErrorQueue(remoteSession.errorQueue || []);
+        setIsReinforcementMode(!!remoteSession.isReinforcementMode);
+        setTotalErrorsReinforced(remoteSession.totalErrorsReinforced || 0);
+        const remoteLevel = remoteSession.activePracticeLevel || remoteSession.level || 1;
+        const practiceLevel = remoteLevel >= 3 ? 3 : remoteLevel === 2 ? 2 : 1;
+        setActivePracticeLevel(practiceLevel);
+        setTargetLevel(practiceLevel);
+        setCurrentIndex(remoteSession.currentIndex || 0);
+      } else if ((remoteSession.lastUpdated || 0) <= (sessionTimestampRef.current || 0)) return;
 
       if (Array.isArray(remoteSession.scheduledErrorReviews)) {
-        scheduledErrorReviewsRef.current = remoteSession.scheduledErrorReviews;
+        scheduledErrorReviewsRef.current = remoteSession.scheduledErrorReviews.map(review => ({ ...review }));
       }
       if (typeof remoteSession.lastErrorReviewTriggerIndex === 'number') {
         lastErrorReviewTriggerIndexRef.current = remoteSession.lastErrorReviewTriggerIndex;
@@ -4596,6 +4470,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
   // ── Auto-Save Session Memory (debounce corto de 250ms + fijado inmediato de pregunta activa sin guardar) ──
   useEffect(() => {
+    const currentSessionSignature = sessionSignatureRef.current;
     if (!kit?.questions || kit.questions.length === 0 || !currentQ || currentQ.id === 'thea-placeholder-loading') {
       return;
     }
@@ -4631,19 +4506,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       }
     }, 250);
 
-    return () => {
-      if (autoSaveTimerRef.current) {
-        clearTimeout(autoSaveTimerRef.current);
-      }
-    };
   }, [
     userId,
     kit.id,
-    kit.questions?.length,
+    kit.questions,
     currentIndex,
     level,
     activePracticeLevel,
-    currentQ?.id,
+    currentQ,
     currentLevelCorrect,
     isAnswered,
     isCurrentCorrect,
@@ -4666,7 +4536,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     historyFilter,
     historyLevelFilter,
     shuffleSeed,
-    currentSessionSignature,
+    errorQueue.length, isReinforcementMode,
     persistSessionSnapshot,
   ]);
 
@@ -4681,7 +4551,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     // PRNG determinista basado en el ID de la pregunta, kit y shuffleSeed
     let hash = 0;
-    const seedKey = `thea_derange_${currentQ?.id || 'default'}_${kit?.id || 'default'}_${shuffleSeed}`;
+    const seedKey = `thea_derange_${currentQ?.id || 'default'}_${kit.id || 'default'}_${shuffleSeed}`;
     for (let i = 0; i < seedKey.length; i++) {
       hash = (hash << 5) - hash + seedKey.charCodeAt(i);
       hash |= 0;
@@ -4710,7 +4580,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     // Para cualquier n >= 2, un desplazamiento de 1 a n-1 nunca deja un elemento en su índice original
     const shift = 1 + (Math.abs(hash) % (n - 1));
     return originalDefs.map((_, i) => originalDefs[(i + shift) % n]);
-  }, [currentQ?.id, currentQ?.matchingPairs, kit?.id, shuffleSeed]);
+  }, [currentQ, kit.id, shuffleSeed]);
 
   // Fórmula compacta de emparejamientos correctos (ej: "1:3, 2:1, 3:2")
   const correctMatchingFormula = useMemo(() => {
@@ -4719,13 +4589,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       const rightIdx = shuffledDefinitions.findIndex(d => d === p.definition);
       return `${leftIdx + 1}:${rightIdx >= 0 ? rightIdx + 1 : '?'}`;
     }).join(', ');
-  }, [currentQ?.matchingPairs, shuffledDefinitions]);
+  }, [currentQ, shuffledDefinitions]);
 
   // Subtema granular representativo de la pregunta activa (deducido con Thea Topic Interleaving Engine)
   const currentSubtopic = useMemo(() => {
     if (!currentQ) return '';
-    return deriveGranularSubtopic(currentQ, kit?.title);
-  }, [currentQ, kit?.title]);
+    return deriveGranularSubtopic(currentQ, kit.title);
+  }, [currentQ, kit.title]);
 
   // Sincronizar URL jerárquica con el navegador (/smartStudy/:kitId?st=:subtopicToken)
   useEffect(() => {
@@ -4809,7 +4679,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const nowEpoch = Date.now();
     // Guardar en el Historial de Preguntas
     const historyItem: StudyHistoryItem = {
-      id: `hist-${nowEpoch}-${Math.random().toString(36).slice(2, 6)}`,
+      id: historyId(nowEpoch),
       questionId: currentQ.id,
       questionText: stripEmbeddedOptionsFromStem(currentQ.question),
       topic: currentQ.topic || 'Conceptos Clave',
@@ -5347,6 +5217,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       actionType: 'give-up',
     });
   };
+  const advanceLockTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (advanceLockTimer.current !== null) clearTimeout(advanceLockTimer.current);
+  }, []);
+  const beginAdvance = useCallback((isSkip: boolean) => {
+    const now = Date.now();
+    if (isAdvancingRef.current || (isSkip && now - lastQuestionLoadTimeRef.current < 650)) return null;
+    isAdvancingRef.current = true;
+    setIsAdvancing(true);
+    lastQuestionLoadTimeRef.current = now;
+    advanceLockTimer.current = setTimeout(() => {
+      advanceLockTimer.current = null;
+      isAdvancingRef.current = false;
+      setIsAdvancing(false);
+    }, 600);
+    return now;
+  }, []);
 
   /**
    * "Saltar" (Skip real estilo Thea): avanza de inmediato sin penalizar precisión,
@@ -5354,17 +5241,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
    */
   const handleSkipQuestion = () => {
     if (isAnswered || isGeneratingTargeted || isEvaluatingShortAnswer || currentQ.id === 'thea-placeholder-loading') return;
-    if (Date.now() - lastQuestionLoadTimeRef.current < 650 || isAdvancingRef.current) {
-      return;
-    }
-
-    isAdvancingRef.current = true;
-    setIsAdvancing(true);
-    lastQuestionLoadTimeRef.current = Date.now();
-    setTimeout(() => {
-      isAdvancingRef.current = false;
-      setIsAdvancing(false);
-    }, 600);
+    const nowEpoch = beginAdvance(true);
+    if (nowEpoch === null) return;
 
     const correctAns = resolveCanonicalAnswerText();
     if (currentQ?.id) {
@@ -5372,9 +5250,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       lastAnsweredTurnByIdRef.current.set(currentQ.id, currentIndex);
     }
 
-    const nowEpoch = Date.now();
     const skipEntry: StudyHistoryItem = {
-      id: `hist-${nowEpoch}-${Math.random().toString(36).slice(2, 6)}`,
+      id: historyId(nowEpoch),
       questionId: currentQ.id,
       questionText: stripEmbeddedOptionsFromStem(currentQ.question),
       topic: currentQ.topic || 'Conceptos Clave',
@@ -5475,42 +5352,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   };
 
   /** Reinicia únicamente los estados locales de respuesta al cambiar o avanzar de pregunta. */
-  const resetQuestionAnswerState = (targetQ?: Question | null) => {
-    questionStartTimeRef.current = Date.now();
-    setSelectedOption(null);
-    setSelectedMultiIndices([]);
-    setActiveMatchingTerm(null);
-    setMatchingPairsMap({});
-    setMatchingChecked(false);
-    setDragDropChecked(false);
-    setOrderingChecked(false);
-    setCurrentAnswerStatus(null);
-    setCurrentAnswerScore(null);
-    const nextBlanksCount = (targetQ?.blanksCorrect && targetQ.blanksCorrect.length > 0)
-      ? targetQ.blanksCorrect.length
-      : (targetQ?.templateSentence?.match(/\{\d+\}/g)?.length || targetQ?.question?.match(/\{\d+\}/g)?.length || 0);
-    setPlacedChips(nextBlanksCount > 0 ? new Array(nextBlanksCount).fill(null) : []);
-    if (targetQ?.type === 'ordering' && Array.isArray(targetQ.orderingItems) && targetQ.orderingItems.length >= 3) {
-      setOrderingOrder(createDeterministicDerangedOrder(targetQ.orderingItems, `${targetQ.id}_${shuffleSeed}`));
-    } else {
-      setOrderingOrder([]);
-    }
-    setShortAnswerInput('');
-    setShortAnswerEvalResult(null);
-    setIsAnswered(false);
-    setIsCurrentCorrect(null);
-    setFeedbackGiven(null);
-
-    if (activeReadAloudAudioRef.current) {
-      activeReadAloudAudioRef.current.pause();
-      activeReadAloudAudioRef.current = null;
-    }
-    readAloudReqIdRef.current += 1;
-    setActiveAzureAudioUrl(null);
-    setIsReadAloudLoading(false);
-    setIsSpeaking(false);
-    setReadAloudError(null);
-  };
 
   /** Persiste de forma atómica y síncrona la transición a la siguiente pregunta o nivel. */
   const commitTransitionSession = (
@@ -5568,24 +5409,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   const handleNext = () => {
     if (isAdvancingRef.current || isGeneratingTargeted || currentQ.id === 'thea-placeholder-loading') return;
 
-    // Si la pregunta aún no está respondida y se pulsa el botón "Saltar pregunta", responderla automáticamente
     if (!isAnswered) {
-      // Evitar salto accidental por doble clic rápido residual al avanzar
-      if (Date.now() - lastQuestionLoadTimeRef.current < 650) {
-        return;
-      }
       handleSkipQuestion();
       return;
     }
-
-    // Activar candado de avance para prevenir dobles ejecuciones
-    isAdvancingRef.current = true;
-    setIsAdvancing(true);
-    lastQuestionLoadTimeRef.current = Date.now();
-    setTimeout(() => {
-      isAdvancingRef.current = false;
-      setIsAdvancing(false);
-    }, 600);
+    if (beginAdvance(false) === null) return;
 
     let nextQ: Question = currentQ;
     let nextSavedLevel = level;
@@ -5794,6 +5622,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     hasUserInteractedRef.current = true;
     const now = Date.now();
     resetAtRef.current = now;
+    setQuestionsAnsweredTotal(0);
+    setTotalErrorsReinforced(0);
     const freshProfile = createInitialSocraticProfile(kit.id, kit.questions);
     setStudyTotals({ answered: 0, correct: 0, questionIds: [] });
     setSocraticProfile(freshProfile);
@@ -5827,6 +5657,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         completedSocraticIds: [],
         socraticProfile: freshProfile,
         studyTotals: { answered: 0, correct: 0, questionIds: [] },
+        questionsAnsweredTotal: 0,
+        totalErrorsReinforced: 0,
         isReinforcementMode: false,
         isAnswered: false,
         isCurrentCorrect: null,
@@ -5934,7 +5766,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     setTargetErrorNotice('');
     setIsReinforcementMode(false);
     hasUserInteractedRef.current = true;
-    skipNextQuestionResetRef.current = true;
     setCurrentQuestion(sanitized);
     lastQId.current = sanitized.id;
     recordQuestionShown(sanitized.id);
@@ -5946,9 +5777,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       setActivePracticeLevel(nextDifficultyLevel);
       setTargetLevel(nextDifficultyLevel);
     }
-  }, [activePracticeLevel, difficultyMode, getCategoryForQuestion]);
+  }, [activePracticeLevel, difficultyMode, getCategoryForQuestion, recordQuestionShown, resetQuestionAnswerState, setCurrentQuestion]);
 
-  const activeReadAloudAudioRef = useRef<HTMLAudioElement | null>(null);
   const memoizedKitAssets = useMemo(() => kit.assets || [], [kit.assets]);
 
   const stopReadAloud = useCallback(() => {
@@ -5980,19 +5810,18 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     const signal = questionTransitionAbortRef.current?.signal;
     const speechText = sanitizeMathForSpeech(text);
     // Crear/reutilizar el elemento Audio dentro del gesto del usuario para iOS/Safari
-    const audio = activeReadAloudAudioRef.current || new Audio();
-    activeReadAloudAudioRef.current = audio;
     setIsReadAloudLoading(true);
     setIsSpeaking(true);
     try {
       const url = await synthesizeAzureEdgeSpeech(speechText || text, 'es-ES-ElviraNeural');
-      if (signal?.aborted || reqId !== readAloudReqIdRef.current) {
+      if (reqId !== readAloudReqIdRef.current) return;
+      if (signal?.aborted) {
         setIsReadAloudLoading(false);
         setIsSpeaking(false);
         return;
       }
+      const audio = new Audio(url);
       setActiveAzureAudioUrl(url);
-      audio.src = url;
       setIsReadAloudLoading(false);
       audio.onended = () => {
         if (reqId !== readAloudReqIdRef.current) return;
@@ -6008,6 +5837,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         activeReadAloudAudioRef.current = null;
         setReadAloudError('No se pudo reproducir el audio con Azure Neural. Verifica tu conexión e inténtalo de nuevo.');
       };
+      activeReadAloudAudioRef.current = audio;
       await audio.play();
     } catch (e) {
       if (signal?.aborted || reqId !== readAloudReqIdRef.current) return;
@@ -6448,7 +6278,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           {/* Header de Historial con botón de retorno a la práctica */}
           <div className="flex items-center justify-between pb-4 border-b border-white/[0.08] flex-wrap gap-3">
             <button
-              onClick={() => setActiveTab('practice')}
+              onClick={returnToPractice}
               className="active-press px-4 sm:px-5 py-2 rounded-xl bg-white text-zinc-950 font-bold text-xs sm:text-sm flex items-center gap-2 transition-colors duration-150 cursor-pointer shadow-md hover:bg-zinc-200"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -6565,7 +6395,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                   : 'Prueba cambiando los filtros seleccionados arriba para revisar otras respuestas.'}
               </p>
               <button
-                onClick={() => setActiveTab('practice')}
+                onClick={returnToPractice}
                 className="px-6 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-sm inline-flex items-center gap-2 transition-[transform,background-color] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] shadow-md"
               >
                 <Target className="w-4 h-4" />
@@ -7779,7 +7609,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               </button>
               <button
                 type="button"
-                onClick={handleSkipQuestion}
+                onClick={() => handleSkipQuestion()}
                 disabled={isAdvancing || isLoaderVisible || isEvaluatingShortAnswer}
                 title="Saltar pregunta ahora sin afectar tu precisión ni estadísticas"
                 className={`active-press justify-center px-5 sm:px-6 py-2.5 rounded-full font-medium text-xs sm:text-[13px] transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2 cursor-pointer border ${
@@ -7799,7 +7629,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           ) : (
             <button
               type="button"
-              onClick={handleNext}
+              onClick={() => handleNext()}
               disabled={isAdvancing || isLoaderVisible || isEvaluatingShortAnswer}
               title="Avanzar a la siguiente pregunta"
               className={`active-press w-full sm:w-auto justify-center px-8 sm:px-10 py-2.5 sm:py-3 rounded-full font-semibold text-sm sm:text-[15px] transition-[background-color,border-color,transform,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] flex items-center gap-2.5 cursor-pointer max-w-full min-w-0 ${
@@ -8680,7 +8510,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             </button>
             <button
               type="button"
-              onClick={handleGenerateTargetedQuestions}
+              onClick={() => void handleGenerateTargetedQuestions()}
               disabled={isGeneratingTargeted}
               className="flex-1 flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700/90 border border-slate-700 hover:border-slate-600 text-white font-bold text-xs sm:text-sm shadow-md transition-[transform,background-color,border-color,opacity] duration-150 ease-out cursor-pointer disabled:opacity-60 active:scale-[0.985]"
             >

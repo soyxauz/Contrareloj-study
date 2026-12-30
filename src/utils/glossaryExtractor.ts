@@ -90,7 +90,7 @@ const NORMALIZED_EXCLUDED_TERMS = new Set(Array.from(EXCLUDED_TERMS, t => normal
  * Valida si un término califica como concepto académico real (descarta palabras cotidianas como "necesidad").
  */
 function isValidConceptTerm(term: string, source: 'flashcard' | 'guide' = 'guide'): boolean {
-  const clean = term.trim().replace(/^[:\s\-\–—*•#]+|[:\s\-\–—*•#]+$/g, '');
+  const clean = term.trim().replace(/^[:\s\-–—*•#]+|[:\s\-–—*•#]+$/g, '');
   const norm = normalizeTermKey(clean);
 
   if (clean.length < 3 || clean.length > 50) return false;
@@ -128,7 +128,7 @@ function isValidConceptTerm(term: string, source: 'flashcard' | 'guide' = 'guide
  */
 function cleanDefinitionSentence(rawDef: string): string {
   let def = rawDef.replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
-  def = def.replace(/^[:\s\-\–—•]+/, '').trim();
+  def = def.replace(/^[:\s\-–—•]+/, '').trim();
 
   // 1. Si contiene fórmulas KaTeX ($...$ o $$...$$), preservar la integridad de los delimitadores
   // Buscar cortes naturales en puntos de oración (. seguido de espacio y mayúscula o fin)
@@ -213,7 +213,7 @@ export function extractGlossaryConcepts(kit: StudyKit, markdownText?: string): G
     const bulletOrQuoteRegex = /(?:^|\n)\s*[-*•>]+\s+\*\*([A-Za-z0-9ÁÉÍÓÚáéíóúñÑüÜ\s/(),.-]{3,45}?)(?::\*\*|\*\*\s*:|\*\*\s+[—–-]\s+)\s*([^\n]+)/g;
     let match: RegExpExecArray | null;
     while ((match = bulletOrQuoteRegex.exec(text)) !== null) {
-      const cleanTerm = match[1].trim().replace(/^[:\s\-]+|[:\s\-]+$/g, '');
+      const cleanTerm = match[1].trim().replace(/^[:\s-]+|[:\s-]+$/g, '');
       const rawDef = match[2].trim();
 
       if (isValidConceptTerm(cleanTerm, 'guide') && rawDef.length >= 15) {
@@ -232,7 +232,7 @@ export function extractGlossaryConcepts(kit: StudyKit, markdownText?: string): G
     // Patrón B: Subtítulos de Definición ("#### Definición del Continuo de Repeticiones\nEs el modelo...")
     const defHeaderRegex = /(?:^|\n)#{2,4}\s+Definici[oó]n\s+(?:de\s+la|del|de\s+los|de\s+las|de)\s+([A-Za-z0-9ÁÉÍÓÚáéíóúñÑüÜ\s]{3,45})\s*\n+([A-ZÁÉÍÓÚ][^\n]{15,})/gi;
     while ((match = defHeaderRegex.exec(text)) !== null) {
-      const cleanTerm = match[1].trim().replace(/^[:\s\-]+|[:\s\-]+$/g, '');
+      const cleanTerm = match[1].trim().replace(/^[:\s-]+|[:\s-]+$/g, '');
       const rawDef = match[2].trim();
 
       if (isValidConceptTerm(cleanTerm, 'guide') && rawDef.length >= 15) {

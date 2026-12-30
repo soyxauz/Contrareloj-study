@@ -4,6 +4,7 @@
  * sin listas enumeradas ni fragmentos truncados, preservando íntegras las fórmulas
  * matemáticas y comandos LaTeX delimitados por $...$ / $$...$$ para KaTeX.
  */
+import type { Flashcard } from '../../types';
 import { repairJsonMangledLatex, splitTextAndMathSegments } from '../../utils/mathDomainDetector';
 
 function cleanPlainTextSymbols(str: string): string {
@@ -22,12 +23,12 @@ function cleanPlainTextSymbols(str: string): string {
            .replace(/\bCa\^\{?2\+\}?/g, 'Ca²⁺')
            .replace(/\\*text\{Mg\}\^\{?2\+\}?/gi, 'Mg²⁺')
            .replace(/\bMg\^\{?2\+\}?/g, 'Mg²⁺')
-           .replace(/\\*text\{Cl\}\^\{?\-?\}?/gi, 'Cl⁻')
-           .replace(/\bCl\^\{?\-?\}?/g, 'Cl⁻')
+           .replace(/\\*text\{Cl\}\^\{?-?\}?/gi, 'Cl⁻')
+           .replace(/\bCl\^\{?-?\}?/g, 'Cl⁻')
            .replace(/\\*text\{H\}\^\{?\+?\}?/gi, 'H⁺')
            .replace(/\bH\^\{?\+?\}?/g, 'H⁺')
-           .replace(/\\*text\{HCO\}_3\^\{?\-?\}?/gi, 'HCO₃⁻')
-           .replace(/\bHCO_3\^\{?\-?\}?/g, 'HCO₃⁻')
+           .replace(/\\*text\{HCO\}_3\^\{?-?\}?/gi, 'HCO₃⁻')
+           .replace(/\bHCO_3\^\{?-?\}?/g, 'HCO₃⁻')
            .replace(/\bO_2\b/g, 'O₂')
            .replace(/\bCO_2\b/g, 'CO₂');
 
@@ -68,7 +69,7 @@ function cleanPlainTextSymbols(str: string): string {
 
   // 5. Superíndices y subíndices numéricos simples
   res = res.replace(/\^\{\+?\}/g, '⁺')
-           .replace(/\^\{\-?\}/g, '⁻')
+           .replace(/\^\{-?\}/g, '⁻')
            .replace(/\^2\b/g, '²')
            .replace(/\^3\b/g, '³')
            .replace(/_1\b/g, '₁')
@@ -278,4 +279,22 @@ export function maskTermInDefinition(term: string, definition: string): string {
   }
 
   return res || definition;
+}
+
+export const getCardTerm = (c: Flashcard): string =>
+  cleanConceptTerm(c.term || (c as any).frontText || '', c.type === 'question');
+export const getCardDef = (c: Flashcard): string => cleanConceptDefinition(c.definition || (c as any).backText || '');
+
+export function appendUniqueFlashcards(current: Flashcard[], generated: Flashcard[]): Flashcard[] {
+  const normalize = (card: Flashcard) => getCardTerm(card).trim().toLowerCase().replace(/\s+/g, ' ');
+  const terms = new Set(current.map(normalize));
+  const ids = new Set(current.map(card => card.id));
+  const added = generated.filter(card => {
+    const term = normalize(card);
+    if (!term || !card.definition.trim() || terms.has(term) || ids.has(card.id)) return false;
+    terms.add(term);
+    ids.add(card.id);
+    return true;
+  });
+  return [...current, ...added];
 }
