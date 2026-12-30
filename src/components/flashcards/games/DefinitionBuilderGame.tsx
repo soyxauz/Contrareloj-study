@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import type { Flashcard } from '../../../types';
 import { ArrowLeft, CheckSquare, RotateCcw, Trophy } from 'lucide-react';
 import confetti from 'canvas-confetti';
@@ -268,6 +268,17 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
   const [multiplier, setMultiplier] = useState(1);
   const [gameOver, setGameOver] = useState(false);
   const [masteredTerms, setMasteredTerms] = useState<string[]>([]);
+  const usedCardIdsRef = useRef<Set<string>>(new Set());
+  const roundTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (roundTimerRef.current) {
+        clearTimeout(roundTimerRef.current);
+        roundTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Round specific state
   const [currentCard, setCurrentCard] = useState<Flashcard | null>(null);
@@ -505,13 +516,18 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
       setMultiplier(nextMultiplier);
 
       const currentTerm = currentCard ? getCardTerm(currentCard) : '';
+      if (currentCard?.id) {
+        usedCardIdsRef.current.add(currentCard.id);
+      }
       const updatedMastered = currentTerm ? [...masteredTerms, currentTerm] : masteredTerms;
       if (currentTerm) {
         setMasteredTerms(updatedMastered);
       }
 
       // Progress to next round after delay
-      setTimeout(() => {
+      if (roundTimerRef.current) clearTimeout(roundTimerRef.current);
+      roundTimerRef.current = setTimeout(() => {
+        roundTimerRef.current = null;
         if (currentRound + 1 >= TOTAL_ROUNDS) {
           setGameOver(true);
           confetti({
@@ -525,7 +541,7 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
         } else {
           const nextR = currentRound + 1;
           setCurrentRound(nextR);
-          setupRound(nextR, new Set(updatedMastered));
+          setupRound(nextR, new Set(usedCardIdsRef.current));
         }
       }, 900);
     } else {
@@ -538,6 +554,11 @@ export const DefinitionBuilderGame: React.FC<DefinitionBuilderGameProps> = ({
 
   const handleRestart = () => {
     gameAudio.playTap();
+    if (roundTimerRef.current) {
+      clearTimeout(roundTimerRef.current);
+      roundTimerRef.current = null;
+    }
+    usedCardIdsRef.current.clear();
     setCurrentRound(0);
     setScore(0);
     setMultiplier(1);

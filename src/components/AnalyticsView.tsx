@@ -26,6 +26,7 @@ import { FlameIcon } from './ui/FlameIcon';
 import { authService } from '../services/authService';
 import { FormattedText } from './FormattedText';
 import { QuestionPrompt } from './QuestionPrompt';
+import { useTheme } from '../services/themeService';
 
 interface AnalyticsViewProps {
   currentKit?: StudyKit;
@@ -45,6 +46,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   onNavigateToSmartStudy,
   kit: fallbackKit,
 }) => {
+  const { theme } = useTheme();
   // Resolver libro activo y lista de libros
   const effectiveCurrentKit = currentKit || fallbackKit;
   const kits = useMemo(() => {
@@ -102,22 +104,41 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return found || effectiveCurrentKit || kits[0];
   }, [kits, selectedKitId, effectiveCurrentKit]);
 
+  const [statsVersion, setStatsVersion] = useState(0);
+  useEffect(() => {
+    const bump = () => setStatsVersion(v => v + 1);
+    window.addEventListener('thea_session_saved', bump);
+    window.addEventListener('thea_flashcard_saved', bump);
+    window.addEventListener('thea_progress_synced', bump);
+    return () => {
+      window.removeEventListener('thea_session_saved', bump);
+      window.removeEventListener('thea_flashcard_saved', bump);
+      window.removeEventListener('thea_progress_synced', bump);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (effectiveCurrentKit?.id && effectiveCurrentKit.id !== selectedKitId && !kits.some(k => k.id === selectedKitId)) {
+      setSelectedKitId(effectiveCurrentKit.id);
+    }
+  }, [effectiveCurrentKit?.id, kits, selectedKitId]);
+
   // Calcular estadísticas reales del libro activo
   const bookStats: BookStats | null = useMemo(() => {
     if (!activeKit) return null;
     return getBookRealStats(activeKit, userId);
-  }, [activeKit, userId]);
+  }, [activeKit, userId, statsVersion]);
 
   // Calcular estadísticas globales de todos los libros
   const globalStats = useMemo(() => {
     return getGlobalRealStats(kits, userId);
-  }, [kits, userId]);
+  }, [kits, userId, statsVersion]);
 
   // Sesión en tiempo real del libro activo
   const session = useMemo(() => {
     if (!activeKit) return null;
     return authService.getSmartStudySession(userId, activeKit.id);
-  }, [activeKit, userId]);
+  }, [activeKit, userId, statsVersion]);
 
   const historyItems = useMemo(() => {
     if (!session || !session.history || !Array.isArray(session.history)) return [];
@@ -216,14 +237,26 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
 
         {/* Selector de Vista: Detalle por Libro vs Resumen Global */}
-        <div className="w-full sm:w-auto flex items-center p-1 rounded-xl bg-white/[0.025] border border-white/[0.08] shrink-0 shadow-sm">
+        <div className={`w-full sm:w-auto flex items-center p-1 rounded-xl border shrink-0 shadow-sm ${
+          theme === 'dark'
+            ? 'bg-white/[0.025] border-white/[0.08]'
+            : theme === 'kitty'
+            ? 'bg-pink-50 border-pink-200'
+            : 'bg-slate-100 border-slate-200'
+        }`}>
           <button
             type="button"
             onClick={() => setViewMode('book')}
-            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer active:scale-95 ${
+            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-[transform,background-color,color,border-color] duration-150 cursor-pointer active:scale-95 ${
               viewMode === 'book'
-                ? 'bg-white/10 text-white border border-white/10 shadow-sm'
-                : 'text-zinc-400 hover:text-white'
+                ? theme === 'dark'
+                  ? 'bg-white/10 text-white border border-white/10 shadow-sm'
+                  : theme === 'kitty'
+                  ? 'bg-white text-pink-950 border border-pink-300 shadow-sm'
+                  : 'bg-white text-slate-900 border border-slate-300 shadow-sm'
+                : theme === 'dark'
+                ? 'text-zinc-400 hover:text-white'
+                : 'text-slate-600 hover:text-slate-950'
             }`}
           >
             <BookOpen className="w-4 h-4" />
@@ -232,10 +265,16 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <button
             type="button"
             onClick={() => setViewMode('global')}
-            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer active:scale-95 ${
+            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-[transform,background-color,color,border-color] duration-150 cursor-pointer active:scale-95 ${
               viewMode === 'global'
-                ? 'bg-white/10 text-white border border-white/10 shadow-sm'
-                : 'text-zinc-400 hover:text-white'
+                ? theme === 'dark'
+                  ? 'bg-white/10 text-white border border-white/10 shadow-sm'
+                  : theme === 'kitty'
+                  ? 'bg-white text-pink-950 border border-pink-300 shadow-sm'
+                  : 'bg-white text-slate-900 border border-slate-300 shadow-sm'
+                : theme === 'dark'
+                ? 'text-zinc-400 hover:text-white'
+                : 'text-slate-600 hover:text-slate-950'
             }`}
           >
             <TrendingUp className="w-4 h-4" />
@@ -265,10 +304,16 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         setSelectedKitId(k.id);
                         if (onSelectKit) onSelectKit(k);
                       }}
-                      className={`flex items-center gap-2.5 px-4 py-2.5 rounded-2xl border text-left shrink-0 transition-all cursor-pointer active:scale-[0.985] ${
+                      className={`flex items-center gap-2.5 px-4 py-2.5 rounded-2xl border text-left shrink-0 transition-[transform,background-color,border-color,color] duration-150 cursor-pointer active:scale-[0.985] ${
                         isSelected
-                          ? 'bg-white/[0.08] border-white/30 shadow-md text-white'
-                          : 'bg-white/[0.025] border-white/[0.08] text-zinc-400 hover:border-white/20 hover:text-zinc-200'
+                          ? theme === 'dark'
+                            ? 'bg-white/[0.08] border-white/30 shadow-md text-white'
+                            : theme === 'kitty'
+                            ? 'bg-pink-100 border-pink-400 shadow-sm text-pink-950'
+                            : 'bg-violet-50 border-violet-400 shadow-sm text-slate-900'
+                          : theme === 'dark'
+                          ? 'bg-white/[0.025] border-white/[0.08] text-zinc-400 hover:border-white/20 hover:text-zinc-200'
+                          : 'bg-white/80 border-slate-200 text-slate-600 hover:border-slate-300 hover:text-slate-900'
                       }`}
                     >
                       <div className={`w-7 h-7 rounded-lg bg-gradient-to-br ${k.color} flex items-center justify-center text-white shrink-0 shadow-xs text-xs font-bold`}>
@@ -658,14 +703,26 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             <span className="text-[10px] text-slate-500 font-mono">
                               Nivel {item.level || 1} • {item.difficulty || 'media'}
                             </span>
-                            {item.timestamp && (
-                              <span className="text-[10px] text-slate-500">
-                                {new Date(item.timestamp).toLocaleDateString('es-ES', {
-                                  day: '2-digit',
-                                  month: 'short',
-                                  hour: '2-digit',
-                                  minute: '2-digit'
-                                })}
+                            {(item.timestampEpoch || item.timestamp) && (
+                              <span className="text-[10px] text-slate-500 tabular-nums">
+                                {typeof item.timestampEpoch === 'number' && Number.isFinite(item.timestampEpoch)
+                                  ? new Date(item.timestampEpoch).toLocaleDateString('es-ES', {
+                                      day: '2-digit',
+                                      month: 'short',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })
+                                  : (() => {
+                                      const d = item.timestamp ? new Date(item.timestamp) : null;
+                                      return d && !isNaN(d.getTime())
+                                        ? d.toLocaleDateString('es-ES', {
+                                            day: '2-digit',
+                                            month: 'short',
+                                            hour: '2-digit',
+                                            minute: '2-digit',
+                                          })
+                                        : item.timestamp;
+                                    })()}
                               </span>
                             )}
                           </div>
@@ -798,7 +855,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 <div className="space-y-4">
                   {filteredBankQuestions.map((q, idx) => {
                     const relatedHistory = session?.history?.filter(h => h.questionId === q.id || h.questionText === q.question) || [];
-                    const lastAttempt = relatedHistory.length > 0 ? relatedHistory[relatedHistory.length - 1] : null;
+                    // `session.history` está ordenado más reciente primero -> índice 0 es el último intento real
+                    const lastAttempt = relatedHistory.length > 0 ? relatedHistory[0] : null;
                     const isSolved = Boolean(lastAttempt);
                     const isRevealed = revealedIds.includes(q.id);
                     const isUnlocked = isSolved || isRevealed;
@@ -951,32 +1009,32 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           {/* Banner de KPIs Globales */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             <div className="p-4 rounded-2xl bg-thea-surface border border-thea-border">
-              <span className="text-[11px] text-slate-400 font-semibold block mb-1">Libros Totales</span>
-              <div className="text-2xl font-black text-white">{globalStats.totalBooks}</div>
-              <span className="text-[10px] text-violet-400 font-medium">En biblioteca</span>
+              <span className={`text-[11px] font-semibold block mb-1 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>Libros Totales</span>
+              <div className={`text-2xl font-black tabular-nums ${theme === 'dark' ? 'text-white' : theme === 'kitty' ? 'text-pink-950' : 'text-slate-900'}`}>{globalStats.totalBooks}</div>
+              <span className={`text-[10px] font-medium ${theme === 'dark' ? 'text-violet-400' : theme === 'kitty' ? 'text-pink-700' : 'text-violet-700'}`}>En biblioteca</span>
             </div>
 
             <div className="p-4 rounded-2xl bg-thea-surface border border-thea-border">
-              <span className="text-[11px] text-slate-400 font-semibold block mb-1">Racha Real</span>
-              <div className="text-2xl font-black text-orange-400 flex items-center gap-1">
-                <FlameIcon className="w-5 h-5 text-orange-400 shrink-0" />
+              <span className={`text-[11px] font-semibold block mb-1 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>Racha Real</span>
+              <div className={`text-2xl font-black flex items-center gap-1 tabular-nums ${theme === 'dark' ? 'text-orange-400' : 'text-orange-600'}`}>
+                <FlameIcon className={`w-5 h-5 shrink-0 ${theme === 'dark' ? 'text-orange-400' : 'text-orange-600'}`} />
                 <span>{globalStats.realStreakDays} {globalStats.realStreakDays === 1 ? 'día' : 'días'}</span>
               </div>
-              <span className="text-[10px] text-slate-400 font-medium">Actividad continua</span>
+              <span className={`text-[10px] font-medium ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>Actividad continua</span>
             </div>
 
             <div className="p-4 rounded-2xl bg-thea-surface border border-thea-border">
-              <span className="text-[11px] text-slate-400 font-semibold block mb-1">Preguntas Globales</span>
-              <div className="text-2xl font-black text-white">{globalStats.totalQuestions}</div>
-              <span className="text-[10px] text-emerald-400 font-medium">{globalStats.totalAnswered} respondidas</span>
+              <span className={`text-[11px] font-semibold block mb-1 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>Preguntas Globales</span>
+              <div className={`text-2xl font-black tabular-nums ${theme === 'dark' ? 'text-white' : theme === 'kitty' ? 'text-pink-950' : 'text-slate-900'}`}>{globalStats.totalQuestions}</div>
+              <span className={`text-[10px] font-medium tabular-nums ${theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700'}`}>{globalStats.totalAnswered} respondidas</span>
             </div>
 
             <div className="p-4 rounded-2xl bg-thea-surface border border-thea-border">
-              <span className="text-[11px] text-slate-400 font-semibold block mb-1">Precisión General</span>
-              <div className="text-2xl font-black text-amber-400">
+              <span className={`text-[11px] font-semibold block mb-1 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>Precisión General</span>
+              <div className={`text-2xl font-black tabular-nums ${theme === 'dark' ? 'text-amber-400' : 'text-amber-700'}`}>
                 {globalStats.totalAnswered > 0 ? `${globalStats.overallAccuracy}%` : '—'}
               </div>
-              <span className="text-[10px] text-slate-400 font-medium">{globalStats.totalCorrect} aciertos</span>
+              <span className={`text-[10px] font-medium tabular-nums ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>{globalStats.totalCorrect} aciertos</span>
             </div>
 
             <div className="p-4 rounded-2xl bg-thea-surface border border-thea-border">

@@ -59,8 +59,26 @@ export function safeImageSrc(raw: unknown): string | undefined {
 
   if (SAFE_SVG_DATA_REGEX.test(trimmed)) {
     try {
-      const decoded = decodeURIComponent(trimmed);
-      if (/<script\b|<foreignObject\b|\bon[a-z]+\s*=|javascript:/i.test(decoded)) {
+      let decoded = '';
+      const commaIdx = trimmed.indexOf(',');
+      if (commaIdx === -1) return undefined;
+      const meta = trimmed.slice(0, commaIdx).toLowerCase();
+      const payload = trimmed.slice(commaIdx + 1);
+      if (meta.includes(';base64')) {
+        const cleanB64 = payload.replace(/\s+/g, '');
+        if (typeof atob === 'function') {
+          const bin = atob(cleanB64);
+          const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+          decoded = new TextDecoder('utf-8').decode(bytes);
+        } else if (typeof Buffer !== 'undefined') {
+          decoded = Buffer.from(cleanB64, 'base64').toString('utf8');
+        } else {
+          return undefined;
+        }
+      } else {
+        decoded = decodeURIComponent(payload);
+      }
+      if (/<script\b|<foreignObject\b|<iframe\b|<object\b|<embed\b|\bon[a-z]+\s*=|javascript:|xlink:href\s*=\s*["']?\s*javascript:/i.test(decoded)) {
         return undefined;
       }
       return trimmed;

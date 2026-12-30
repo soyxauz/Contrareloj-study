@@ -2095,42 +2095,40 @@ async function extractContentFromPDF(
 /**
  * Extracts text content from a YouTube URL.
  */
-export async function extractFromYouTube(url: string): Promise<{ text: string; title: string }> {
+export async function extractFromYouTube(
+  url: string,
+  signal?: AbortSignal
+): Promise<{ text: string; title: string }> {
   const idMatch = url.match(/(?:v=|\/shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
   if (!idMatch) throw new Error('URL de YouTube no válida. Asegúrate de pegar el enlace completo del video.');
 
   const videoId = idMatch[1];
 
-  try {
-    const [noembedResult, transcriptResult] = await Promise.allSettled([
-      fetch(`https://noembed.com/embed?url=https://www.youtube.com/watch?v=${videoId}`).then(r => r.json()),
-      fetch(`https://yt-transcript-api.vercel.app/api?videoId=${videoId}`).then(async r => r.ok ? r.json() : null),
-    ]);
+  const [noembedResult, transcriptResult] = await Promise.allSettled([
+    fetch(`https://noembed.com/embed?url=https://www.youtube.com/watch?v=${videoId}`, { signal }).then(r => r.json()),
+    fetch(`https://yt-transcript-api.vercel.app/api?videoId=${videoId}`, { signal }).then(async r => r.ok ? r.json() : null),
+  ]);
 
-    let title = `Video YouTube ${videoId}`;
-    if (noembedResult.status === 'fulfilled' && noembedResult.value?.title) {
-      title = noembedResult.value.title;
-    }
-
-    if (transcriptResult.status === 'fulfilled' && Array.isArray(transcriptResult.value) && transcriptResult.value.length > 0) {
-      const text = transcriptResult.value.map((t: { text: string }) => t.text).join(' ');
-      const clean = sanitizeExtractedText(text);
-      if (clean.length > 50) {
-        return { text: clean, title };
-      }
-    }
-
-    return {
-      title,
-      text: `El video de YouTube "${title}" aborda los temas descritos en su presentación.\n\n` +
-            `Para generar preguntas exactas sobre el contenido del video, copia la transcripción o subtítulos de YouTube y pégalos en la pestaña "Texto / Notas".`,
-    };
-  } catch {
-    return {
-      title: `Video YouTube`,
-      text: `Material proveniente del video de YouTube (${url}). Pega la transcripción o notas para generar materiales completos.`,
-    };
+  if (signal?.aborted) {
+    throw new DOMException('Extracción cancelada', 'AbortError');
   }
+
+  let title = `Video YouTube ${videoId}`;
+  if (noembedResult.status === 'fulfilled' && noembedResult.value?.title) {
+    title = noembedResult.value.title;
+  }
+
+  if (transcriptResult.status === 'fulfilled' && Array.isArray(transcriptResult.value) && transcriptResult.value.length > 0) {
+    const text = transcriptResult.value.map((t: { text: string }) => t.text).join(' ');
+    const clean = sanitizeExtractedText(text);
+    if (clean.length > 50) {
+      return { text: clean, title };
+    }
+  }
+
+  throw new Error(
+    `No se pudo obtener la transcripción automática del video "${title}". Copia los subtítulos de YouTube y pégalos en la pestaña "Texto / Notas".`
+  );
 }
 
 async function loadBoundedZip(
@@ -2519,6 +2517,22 @@ async function extractTextFromPptx(
         const xmlStr = await slideEntry.async('string');
         const slideLines: string[] = [];
 
+        const decodeXmlEntities = (raw: string): string =>
+          raw
+            .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+              const code = parseInt(hex, 16);
+              return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+            })
+            .replace(/&#(\d+);/g, (_m, dec) => {
+              const code = parseInt(dec, 10);
+              return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+            })
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .replace(/&apos;/g, "'")
+            .replace(/&amp;/g, '&');
+
         // A. Extraer por párrafos (<a:p>)
         const pRegex = /<(?:\w+:)?p\b[^>]*>([\s\S]*?)<\/(?:\w+:)?p>/gi;
         let pMatch;
@@ -2528,7 +2542,7 @@ async function extractTextFromPptx(
           let tMatch;
           const lineParts: string[] = [];
           while ((tMatch = tRegex.exec(pInner)) !== null) {
-            const txt = tMatch[1].trim();
+            const txt = decodeXmlEntities(tMatch[1]).trim();
             if (txt) lineParts.push(txt);
           }
           const line = lineParts.join(' ').trim();
@@ -2542,7 +2556,7 @@ async function extractTextFromPptx(
           const tAllRegex = /<(?:\w+:)?t\b[^>]*>([^<]*)<\/(?:\w+:)?t>/gi;
           let tMatch;
           while ((tMatch = tAllRegex.exec(xmlStr)) !== null) {
-            const txt = tMatch[1].trim();
+            const txt = decodeXmlEntities(tMatch[1]).trim();
             if (txt && !slideLines.includes(txt)) {
               slideLines.push(txt);
             }
@@ -2559,7 +2573,7 @@ async function extractTextFromPptx(
             const noteParts: string[] = [];
             let nMatch;
             while ((nMatch = tNotesRegex.exec(notesXml)) !== null) {
-              const txt = nMatch[1].trim();
+              const txt = decodeXmlEntities(nMatch[1]).trim();
               if (txt && txt !== String(slideNum) && !/^diapositiva\s+\d+$/i.test(txt)) {
                 noteParts.push(txt);
               }
@@ -2578,6 +2592,7 @@ async function extractTextFromPptx(
 
         return {
           index: i + 1,
+          slideNum,
           fullSlideText,
           slideLinesText: slideLines.join(' '),
         };
@@ -2586,8 +2601,10 @@ async function extractTextFromPptx(
 
     const slideTextByNum = new Map<number, string>();
     const slideTextMap = new Map<number, string>();
+    const slideNumToPresentationIndex = new Map<number, number>();
     for (const item of parsedSlides) {
       if (!item) continue;
+      slideNumToPresentationIndex.set(item.slideNum, item.index);
       if (item.fullSlideText) {
         slideTextByNum.set(item.index, item.fullSlideText);
       }
@@ -2627,7 +2644,10 @@ async function extractTextFromPptx(
       processedSignatures.add(sig);
 
       const dataUrl = `data:${m.mime};base64,${m.b64}`;
-      const assignedSlide = slideImageMap.get(m.fileNameOnly) || Math.min(assets.length + 1, orderedSlidePaths.length);
+      const rawSlideNum = slideImageMap.get(m.fileNameOnly);
+      const assignedSlide = (rawSlideNum !== undefined ? slideNumToPresentationIndex.get(rawSlideNum) : undefined)
+        || rawSlideNum
+        || Math.min(assets.length + 1, orderedSlidePaths.length);
       const nearbyText = slideTextMap.get(assignedSlide) || `Diapositiva ${assignedSlide}`;
 
       assets.push({
@@ -2790,11 +2810,18 @@ async function extractContentFromExcel(file: File): Promise<{ text: string; asse
             const cellValues: string[] = [];
             for (const cell of cells) {
               const type = cell.getAttribute('t');
-              const valNode = cell.getElementsByTagName('v')[0];
-              let val = valNode ? (valNode.textContent || '').trim() : '';
-              if (type === 's' && val) {
-                const idx = parseInt(val, 10);
-                val = sharedStrings[idx] || val;
+              let val = '';
+              if (type === 'inlineStr') {
+                const isNode = cell.getElementsByTagName('is')[0];
+                const tNodes = isNode ? Array.from(isNode.getElementsByTagName('t')) : Array.from(cell.getElementsByTagName('t'));
+                val = tNodes.map(t => t.textContent || '').join('').trim();
+              } else {
+                const valNode = cell.getElementsByTagName('v')[0];
+                val = valNode ? (valNode.textContent || '').trim() : '';
+                if (type === 's' && val) {
+                  const idx = parseInt(val, 10);
+                  val = sharedStrings[idx] || val;
+                }
               }
               if (val) cellValues.push(val);
             }
@@ -3191,7 +3218,10 @@ function extractTextFromRtf(rawRtf: string): string {
  * Extrae contenido legible de cualquier URL utilizando Jina AI Reader como motor principal
  * con fallback inteligente a proxy CORS y limpieza profunda de HTML.
  */
-export async function extractFromURL(url: string): Promise<{ text: string; title: string }> {
+export async function extractFromURL(
+  url: string,
+  externalSignal?: AbortSignal
+): Promise<{ text: string; title: string }> {
   let cleanUrl = url.trim();
   if (!/^https?:\/\//i.test(cleanUrl)) {
     cleanUrl = `https://${cleanUrl}`;
@@ -3204,6 +3234,8 @@ export async function extractFromURL(url: string): Promise<{ text: string; title
   try {
     const jinaUrl = `https://r.jina.ai/${cleanUrl}`;
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
     const timeout = setTimeout(() => controller.abort(), 9000);
 
     const res = await fetch(jinaUrl, {
@@ -3213,6 +3245,7 @@ export async function extractFromURL(url: string): Promise<{ text: string; title
       signal: controller.signal,
     });
     clearTimeout(timeout);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
 
     if (res.ok) {
       const markdown = await res.text();

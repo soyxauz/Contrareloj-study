@@ -278,24 +278,42 @@ export const MatchingGame: React.FC<MatchingGameProps> = ({
       {/* Game Won Modal */}
       {gameWon && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-fadeIn">
-          <div className="w-full max-w-md p-6 sm:p-8 rounded-3xl bg-[#140e2b] border border-white/[0.12] shadow-2xl text-center flex flex-col items-center">
-            <div className="w-16 h-16 rounded-full bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center mb-4 text-emerald-400">
+          <div className={`w-full max-w-md p-6 sm:p-8 rounded-3xl border shadow-2xl text-center flex flex-col items-center ${
+            theme === 'kitty'
+              ? 'bg-[#FFF5F9] border-pink-200 text-pink-950'
+              : theme === 'light'
+              ? 'bg-white border-slate-200 text-slate-900'
+              : 'bg-[#140e2b] border-white/[0.12] text-white'
+          }`}>
+            <div className={`w-16 h-16 rounded-full border flex items-center justify-center mb-4 ${
+              theme === 'dark'
+                ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-400'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-600'
+            }`}>
               <Trophy className="w-8 h-8" />
             </div>
-            <h3 className="text-2xl font-bold text-white mb-2 tracking-tight">¡Excelente Memoria!</h3>
-            <p className="text-sm text-slate-300 mb-6">
+            <h3 className={`text-2xl font-bold mb-2 tracking-tight ${theme === 'dark' ? 'text-white' : theme === 'kitty' ? 'text-pink-950' : 'text-slate-900'}`}>
+              ¡Excelente Memoria!
+            </h3>
+            <p className={`text-sm mb-6 ${theme === 'dark' ? 'text-slate-300' : theme === 'kitty' ? 'text-pink-800' : 'text-slate-600'}`}>
               Emparejaste todos los términos con sus definiciones correspondientes.
             </p>
 
-            <div className="w-full py-4 px-6 rounded-2xl bg-white/[0.04] border border-white/[0.08] mb-6 flex justify-around tabular-nums">
+            <div className={`w-full py-4 px-6 rounded-2xl border mb-6 flex justify-around tabular-nums ${
+              theme === 'kitty'
+                ? 'bg-pink-50 border-pink-200'
+                : theme === 'light'
+                ? 'bg-slate-50 border-slate-200'
+                : 'bg-white/[0.04] border-white/[0.08]'
+            }`}>
               <div>
-                <span className="text-[11px] uppercase tracking-wider text-slate-400 block mb-0.5">Puntuación</span>
-                <span className="text-2xl font-extrabold text-emerald-400">{currentScore}</span>
+                <span className={`text-[11px] uppercase tracking-wider block mb-0.5 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-500'}`}>Puntuación</span>
+                <span className={`text-2xl font-extrabold ${theme === 'dark' ? 'text-emerald-400' : 'text-emerald-700'}`}>{currentScore}</span>
               </div>
-              <div className="w-px bg-white/10" />
+              <div className={`w-px ${theme === 'dark' ? 'bg-white/10' : 'bg-slate-200'}`} />
               <div>
-                <span className="text-[11px] uppercase tracking-wider text-slate-400 block mb-0.5">Fallos</span>
-                <span className="text-2xl font-extrabold text-rose-300">{mistakes}</span>
+                <span className={`text-[11px] uppercase tracking-wider block mb-0.5 ${theme === 'dark' ? 'text-slate-400' : 'text-slate-500'}`}>Fallos</span>
+                <span className={`text-2xl font-extrabold ${theme === 'dark' ? 'text-rose-300' : 'text-rose-700'}`}>{mistakes}</span>
               </div>
             </div>
 

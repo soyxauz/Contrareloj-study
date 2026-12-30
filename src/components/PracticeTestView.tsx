@@ -54,6 +54,8 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
   const [shortAnswerEvals, setShortAnswerEvals] = useState<Record<number, ShortAnswerEvaluation>>({});
   const [manualOverrides, setManualOverrides] = useState<Record<number, boolean>>({});
   const examAbortRef = useRef<AbortController | null>(null);
+  const isMountedRef = useRef(true);
+  const isFinishingRef = useRef(false);
 
   const isWaitingForInFlightBatch =
     testState === 'taking' &&
@@ -61,7 +63,9 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
     currentIdx >= activeTestQuestions.length;
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       examAbortRef.current?.abort();
       examAbortRef.current = null;
     };
@@ -72,15 +76,17 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
     handleFinishTestRef.current = handleFinishTest;
   });
 
-  // Temporizador de cuenta regresiva (pausa automáticamente si el usuario alcanza un bloque en vuelo)
+  // Temporizador de cuenta regresiva (pausa automáticamente si el usuario alcanza un bloque en vuelo o está calificando)
   useEffect(() => {
-    if (testState !== 'taking' || isWaitingForInFlightBatch) return;
+    if (testState !== 'taking' || isWaitingForInFlightBatch || isEvaluatingAnswers) return;
     const timer = setInterval(() => {
       setSecondsRemaining(prev => {
         if (prev <= 1) {
           clearInterval(timer);
           setTimeout(() => {
-            handleFinishTestRef.current();
+            if (isMountedRef.current) {
+              handleFinishTestRef.current();
+            }
           }, 0);
           return 0;
         }
@@ -88,7 +94,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [testState, isWaitingForInFlightBatch]);
+  }, [testState, isWaitingForInFlightBatch, isEvaluatingAnswers]);
 
   const handleStartTest = async () => {
     examAbortRef.current?.abort();
@@ -198,8 +204,9 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
               setExamBatchError('Se cargaron las preguntas disponibles; no se pudieron obtener bloques adicionales por cuota temporal.');
             }
           } finally {
-            if (!controller.signal.aborted) {
+            if (!controller.signal.aborted && isMountedRef.current) {
               setIsHydratingMoreExamQuestions(false);
+              setCurrentIdx(prev => Math.min(prev, Math.max(0, accumulated.length - 1)));
             }
           }
         })();
@@ -222,14 +229,18 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
         return;
       }
       const usableCount = Math.min(questionCount, pool.length);
+      const mcDependentStemRegex = /\b(?:cu[aá]l(?:es)?\s+de\s+las\s+siguientes|cu[aá]l\s+de\s+los\s+siguientes|seleccione\s+la\s+opci[oó]n|qu[eé]\s+alternativa|cu[aá]l\s+opci[oó]n|todas\s+las\s+anteriores|ninguna\s+de\s+las\s+anteriores)\b/i;
       const fallbackList: Question[] = [];
       for (let i = 0; i < usableCount; i++) {
         const base = pool[i];
         const canBeMc = Array.isArray(base.options) && base.options.length >= 2;
+        const requiresMcStem = mcDependentStemRegex.test(base.question || '');
         const isShort =
-          formatPreference === 'short-answer' ||
-          !canBeMc ||
-          (formatPreference === 'all' && i % 2 === 1);
+          !requiresMcStem && (
+            formatPreference === 'short-answer' ||
+            !canBeMc ||
+            (formatPreference === 'all' && i % 2 === 1)
+          );
         const safeAnswerText = canBeMc
           ? base.options![Math.min(Math.max(0, base.correctIndex ?? 0), base.options!.length - 1)]
           : (base.idealAnswer || base.explanation || '');
@@ -259,6 +270,8 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
   };
 
   const handleFinishTest = async () => {
+    if (isFinishingRef.current) return;
+    isFinishingRef.current = true;
     examAbortRef.current?.abort();
     setIsHydratingMoreExamQuestions(false);
     setIsEvaluatingAnswers(true);
@@ -270,6 +283,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
         .map((q, idx) => ({ q, idx }))
         .filter(item => item.q.type === 'short-answer');
       for (let i = 0; i < shortTasks.length; i += 2) {
+        if (!isMountedRef.current) return;
         const batch = shortTasks.slice(i, i + 2);
         await Promise.all(
           batch.map(async ({ q, idx }) => {
@@ -286,17 +300,22 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
           })
         );
       }
-      setShortAnswerEvals(evals);
+      if (isMountedRef.current) {
+        setShortAnswerEvals(evals);
+      }
     } catch (err) {
       console.warn('[handleFinishTest] Error evaluando respuestas abiertas:', err);
     } finally {
-      setIsEvaluatingAnswers(false);
-      setTestState('results');
-      confetti({
-        particleCount: 100,
-        spread: 70,
-        origin: { y: 0.6 },
-      });
+      isFinishingRef.current = false;
+      if (isMountedRef.current) {
+        setIsEvaluatingAnswers(false);
+        setTestState('results');
+        confetti({
+          particleCount: 100,
+          spread: 70,
+          origin: { y: 0.6 },
+        });
+      }
     }
   };
 
@@ -356,38 +375,56 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
               <button
                 type="button"
                 onClick={() => setFormatPreference('all')}
-                className={`active-press p-3.5 rounded-2xl border text-left transition-all ${
+                className={`active-press p-3.5 rounded-2xl border text-left transition-[transform,background-color,border-color,color] duration-150 ${
                   formatPreference === 'all'
-                    ? 'bg-white/[0.12] border-white/25 text-white shadow-sm ring-1 ring-white/15'
-                    : 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                    ? theme === 'dark'
+                      ? 'bg-white/[0.12] border-white/25 text-white shadow-sm ring-1 ring-white/15'
+                      : theme === 'kitty'
+                      ? 'bg-pink-100 border-pink-400 text-pink-950 shadow-sm ring-1 ring-pink-300'
+                      : 'bg-violet-50 border-violet-400 text-violet-950 shadow-sm ring-1 ring-violet-300'
+                    : theme === 'dark'
+                    ? 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                    : 'bg-white/70 border-slate-200 text-slate-700 hover:text-zinc-950 hover:border-slate-300'
                 }`}
               >
                 <div className="text-xs font-bold mb-0.5">Formato Mixto</div>
-                <div className="text-[11px] opacity-70">Opción Múltiple + Abiertas Cortas</div>
+                <div className="text-[11px] opacity-75">Opción Múltiple + Abiertas Cortas</div>
               </button>
               <button
                 type="button"
                 onClick={() => setFormatPreference('multiple-choice')}
-                className={`active-press p-3.5 rounded-2xl border text-left transition-all ${
+                className={`active-press p-3.5 rounded-2xl border text-left transition-[transform,background-color,border-color,color] duration-150 ${
                   formatPreference === 'multiple-choice'
-                    ? 'bg-white/[0.12] border-white/25 text-white shadow-sm ring-1 ring-white/15'
-                    : 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                    ? theme === 'dark'
+                      ? 'bg-white/[0.12] border-white/25 text-white shadow-sm ring-1 ring-white/15'
+                      : theme === 'kitty'
+                      ? 'bg-pink-100 border-pink-400 text-pink-950 shadow-sm ring-1 ring-pink-300'
+                      : 'bg-violet-50 border-violet-400 text-violet-950 shadow-sm ring-1 ring-violet-300'
+                    : theme === 'dark'
+                    ? 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                    : 'bg-white/70 border-slate-200 text-slate-700 hover:text-zinc-950 hover:border-slate-300'
                 }`}
               >
                 <div className="text-xs font-bold mb-0.5">Solo Opción Múltiple</div>
-                <div className="text-[11px] opacity-70">4 alternativas con discriminación fina</div>
+                <div className="text-[11px] opacity-75">4 alternativas con discriminación fina</div>
               </button>
               <button
                 type="button"
                 onClick={() => setFormatPreference('short-answer')}
-                className={`active-press p-3.5 rounded-2xl border text-left transition-all ${
+                className={`active-press p-3.5 rounded-2xl border text-left transition-[transform,background-color,border-color,color] duration-150 ${
                   formatPreference === 'short-answer'
-                    ? 'bg-white/[0.12] border-white/25 text-white shadow-sm ring-1 ring-white/15'
-                    : 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                    ? theme === 'dark'
+                      ? 'bg-white/[0.12] border-white/25 text-white shadow-sm ring-1 ring-white/15'
+                      : theme === 'kitty'
+                      ? 'bg-pink-100 border-pink-400 text-pink-950 shadow-sm ring-1 ring-pink-300'
+                      : 'bg-violet-50 border-violet-400 text-violet-950 shadow-sm ring-1 ring-violet-300'
+                    : theme === 'dark'
+                    ? 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                    : 'bg-white/70 border-slate-200 text-slate-700 hover:text-zinc-950 hover:border-slate-300'
                 }`}
               >
                 <div className="text-xs font-bold mb-0.5">Respuestas Abiertas Cortas</div>
-                <div className="text-[11px] opacity-70">Evaluación conceptual con IA</div>
+                <div className="text-[11px] opacity-75">Evaluación conceptual con IA</div>
               </button>
             </div>
           </div>
@@ -405,10 +442,16 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                   key={count}
                   type="button"
                   onClick={() => setQuestionCount(count)}
-                  className={`active-press py-3 rounded-2xl border text-sm font-semibold transition-all tabular-nums ${
+                  className={`active-press py-3 rounded-2xl border text-sm font-semibold transition-[transform,background-color,border-color,color] duration-150 tabular-nums ${
                     questionCount === count
-                      ? 'bg-white text-zinc-950 font-bold border-white shadow-md'
-                      : 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                      ? theme === 'dark'
+                        ? 'bg-white text-zinc-950 font-bold border-white shadow-md'
+                        : theme === 'kitty'
+                        ? 'bg-pink-500 text-white font-bold border-pink-500 shadow-md'
+                        : 'bg-zinc-900 text-white font-bold border-zinc-900 shadow-md'
+                      : theme === 'dark'
+                      ? 'bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06]'
+                      : 'bg-white/70 border-slate-200 text-slate-700 hover:text-zinc-950 hover:border-slate-300'
                   }`}
                 >
                   {count}
@@ -505,6 +548,46 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Volver a la pregunta anterior</span>
           </button>
+        </div>
+      )}
+      {testState === 'taking' && !currentQ && !isWaitingForInFlightBatch && activeTestQuestions.length > 0 && (
+        <div className={`border rounded-3xl p-8 text-center space-y-4 ${
+          theme === 'dark'
+            ? 'bg-white/[0.025] border-white/[0.08]'
+            : theme === 'kitty'
+            ? 'bg-[#FFF5F9] border-pink-200'
+            : 'bg-white border-slate-200'
+        }`}>
+          <h3 className={`text-base font-bold ${theme === 'dark' ? 'text-white' : 'text-zinc-900'}`}>
+            Has llegado al final de las preguntas disponibles
+          </h3>
+          <p className={`text-xs ${theme === 'dark' ? 'text-slate-400' : 'text-slate-600'}`}>
+            {examBatchError || `Respondiste o revisaste las ${activeTestQuestions.length} preguntas cargadas.`}
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setCurrentIdx(Math.max(0, activeTestQuestions.length - 1))}
+              className={`active-press inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+                theme === 'dark'
+                  ? 'bg-white/[0.06] hover:bg-white/[0.12] border-white/[0.12] text-white'
+                  : 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-900'
+              }`}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Ver última pregunta</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleFinishTest}
+              disabled={isEvaluatingAnswers}
+              className={`active-press inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-white text-xs font-bold shadow-md cursor-pointer disabled:opacity-50 ${
+                theme === 'kitty' ? 'bg-pink-500 hover:bg-pink-600' : 'bg-rose-600 hover:bg-rose-700'
+              }`}
+            >
+              <span>Finalizar y Calificar Examen</span>
+            </button>
+          </div>
         </div>
       )}
       {testState === 'taking' && currentQ && (
@@ -754,7 +837,11 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
 
             <div className="inline-flex items-center gap-3 px-6 py-3 rounded-2xl bg-thea-surfaceLight border border-thea-border text-2xl font-black text-amber-300">
               <span>Puntaje: {scorePercent}%</span>
-              <span className="text-xs px-2.5 py-1 rounded-lg bg-emerald-950 text-emerald-400 border border-emerald-500/30">
+              <span className={`text-xs px-2.5 py-1 rounded-lg border font-bold ${
+                theme === 'dark'
+                  ? 'bg-emerald-950 text-emerald-400 border-emerald-500/30'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-300'
+              }`}>
                 {scorePercent >= 80 ? 'EXCELENTE (A+)' : scorePercent >= 60 ? 'APROBADO (B)' : 'NECESITA REPASO'}
               </span>
             </div>
@@ -787,10 +874,14 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
               return (
                 <div
                   key={idx}
-                  className={`p-5 rounded-2xl border transition-all ${
+                  className={`p-5 rounded-2xl border transition-colors ${
                     correct
-                      ? 'bg-emerald-950/20 border-emerald-500/30'
-                      : 'bg-rose-950/20 border-rose-500/30'
+                      ? theme === 'dark'
+                        ? 'bg-emerald-950/20 border-emerald-500/30'
+                        : 'bg-emerald-50/70 border-emerald-200'
+                      : theme === 'dark'
+                      ? 'bg-rose-950/20 border-rose-500/30'
+                      : 'bg-rose-50/70 border-rose-200'
                   }`}
                 >
                   <div className="flex items-center justify-between mb-2">
@@ -826,10 +917,14 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-bold text-slate-300">Similitud Conceptual:</span>
                           <span
-                            className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold border ${
+                            className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold border tabular-nums ${
                               shortEval.similarity >= 65
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                                ? theme === 'dark'
+                                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                  : 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                                : theme === 'dark'
+                                ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                                : 'bg-rose-100 text-rose-900 border-rose-300'
                             }`}
                           >
                             {shortEval.similarity}%
@@ -849,10 +944,10 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                           </span>
                         </div>
                         <div className="pt-2 border-t border-thea-border/60">
-                          <span className="font-semibold text-emerald-400 block mb-0.5">
+                          <span className={`font-semibold block mb-0.5 ${theme === 'dark' ? 'text-emerald-400' : 'text-emerald-800'}`}>
                             Respuesta modelo esperada:
                           </span>
-                          <span className="text-emerald-200">
+                          <span className={theme === 'dark' ? 'text-emerald-200' : 'text-emerald-950'}>
                             <FormattedText
                               text={q.idealAnswer || q.explanation || ''}
                               inlineOnly={!(q.idealAnswer || q.explanation || '').includes('$$') && !(q.idealAnswer || q.explanation || '').includes('\n')}

@@ -75,6 +75,15 @@ export const TermBuilderGame: React.FC<TermBuilderGameProps> = ({
   const [hintsRemaining, setHintsRemaining] = useState(3);
   const [gameOver, setGameOver] = useState(false);
   const [termsCompleted, setTermsCompleted] = useState<string[]>([]);
+  const completedCardIdsRef = useRef<Set<string>>(new Set());
+  const roundTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  useEffect(() => {
+    return () => {
+      roundTimersRef.current.forEach(t => clearTimeout(t));
+      roundTimersRef.current = [];
+    };
+  }, []);
 
   // Referencias para evitar cierres obsoletos (stale closures) en el temporizador
   const scoreRef = useRef(0);
@@ -235,16 +244,19 @@ export const TermBuilderGame: React.FC<TermBuilderGameProps> = ({
       const targetTerm = getCardTerm(currentCard);
       const newCompleted = [...termsCompleted, targetTerm];
       setTermsCompleted(newCompleted);
+      if (currentCard?.id) completedCardIdsRef.current.add(currentCard.id);
 
-      setTimeout(() => {
-        loadNewTerm(new Set(newCompleted));
+      const tId = setTimeout(() => {
+        loadNewTerm(new Set(completedCardIdsRef.current));
       }, 500);
+      roundTimersRef.current.push(tId);
     } else if (assembledStr.length >= targetStr.length && assembledStr !== targetStr) {
       // Wrong term assembled: penalizar puntuación por equivocación
       gameAudio.playError();
       setScore(prev => Math.max(0, prev - 40));
       setShakeBuilder(true);
-      setTimeout(() => setShakeBuilder(false), 500);
+      const tShake = setTimeout(() => setShakeBuilder(false), 500);
+      roundTimersRef.current.push(tShake);
     }
   };
 

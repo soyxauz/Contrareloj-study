@@ -122,27 +122,64 @@ async function runTests() {
       assert.match(setCookie, /Secure/);
     }
 
-    // 3. /token POST cuando Google omite refresh_token pero el navegador ya tenía cookie
+    // 3a. /token POST cuando Google omite refresh_token y la cookie coincide con el mismo Google `sub` -> reutiliza cookie
     {
-      globalThis.fetch = (async () => ({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          access_token: 'ya29.test_access_2',
-          expires_in: 3600,
-        }),
-      })) as any;
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).includes('userinfo')) {
+          return { ok: true, status: 200, json: async () => ({ sub: 'google-sub-alice' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: 'ya29.test_access_2',
+            expires_in: 3600,
+          }),
+        };
+      }) as any;
 
       const req = createMockReq('POST', {
-        cookie: 'thea_gdrive_rt=1%2F%2Fexisting_rt',
+        cookie: 'thea_gdrive_rt=1%2F%2Fexisting_rt; thea_gdrive_rt_sub=google-sub-alice',
         body: { code: '4/test-auth-code-2', redirect_uri: 'postmessage' },
       });
       const res = createMockRes();
       await tokenHandler(req, res);
       assert.equal(res.statusCode, 200);
       assert.equal(res.body.has_refresh_token, true);
-      const setCookie = String(res.headers['set-cookie'] || '');
+      const setCookie = Array.isArray(res.headers['set-cookie'])
+        ? res.headers['set-cookie'].join('; ')
+        : String(res.headers['set-cookie'] || '');
       assert.match(setCookie, /Max-Age=15552000/);
+    }
+
+    // 3b. /token POST con otra cuenta Google (distinto `sub`) o sin `thea_gdrive_rt_sub` -> NO secuestra el refresh_token ajeno
+    {
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).includes('userinfo')) {
+          return { ok: true, status: 200, json: async () => ({ sub: 'google-sub-bob' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: 'ya29.test_access_bob',
+            expires_in: 3600,
+          }),
+        };
+      }) as any;
+
+      const req = createMockReq('POST', {
+        cookie: 'thea_gdrive_rt=1%2F%2Fexisting_rt; thea_gdrive_rt_sub=google-sub-alice',
+        body: { code: '4/test-auth-code-bob', redirect_uri: 'postmessage' },
+      });
+      const res = createMockRes();
+      await tokenHandler(req, res);
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body.has_refresh_token, false);
+      const setCookie = Array.isArray(res.headers['set-cookie'])
+        ? res.headers['set-cookie'].join('; ')
+        : String(res.headers['set-cookie'] || '');
+      assert.match(setCookie, /Max-Age=0/);
     }
 
     // 4. /token POST cuando ni Google ni cookie tienen refresh_token -> no miente sobre cookie

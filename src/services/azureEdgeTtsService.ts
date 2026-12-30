@@ -113,6 +113,7 @@ const STORE_NAME = 'azure_edge_audio_cache';
 const MAX_ACTIVE_AUDIO_URLS = 24;
 const memoryAudioUrlCache = new Map<string, string>();
 let activePlaybackUrl: string | null = null;
+const protectedPlaybackUrls = new Set<string>();
 const audioDurationCache = new Map<string, number>();
 const ongoingRequests = new Map<string, Promise<string>>();
 const ongoingDurationRequests = new Map<string, Promise<number>>();
@@ -121,6 +122,30 @@ const ongoingBlobFetches = new Map<string, Promise<Blob>>();
 /** Marca la URL actualmente en reproducción para protegerla del desalojo LRU en RAM. */
 export function setActiveAzureAudioUrl(url: string | null): void {
   activePlaybackUrl = url || null;
+}
+
+/** Protege explícitamente una URL de audio (ej. pre-cargada o en pausa reciente) contra revocación no forzada. */
+export function protectAzureAudioUrl(url: string | null): void {
+  if (!url) return;
+  protectedPlaybackUrls.add(url);
+}
+
+/** Libera la protección explícita de una URL de audio. */
+export function releaseAzureAudioUrl(url: string | null): void {
+  if (!url) return;
+  protectedPlaybackUrls.delete(url);
+  if (activePlaybackUrl === url) {
+    activePlaybackUrl = null;
+  }
+}
+
+/** Indica si existe una URL activa o protegida actualmente en reproducción. */
+export function hasActiveAzureAudioPlayback(): boolean {
+  return Boolean(activePlaybackUrl || protectedPlaybackUrls.size > 0);
+}
+
+function isUrlProtected(url: string): boolean {
+  return url === activePlaybackUrl || protectedPlaybackUrls.has(url);
 }
 
 function cleanTtsText(text: string): string {
@@ -186,14 +211,14 @@ function registerAudioUrl(cacheKey: string, url: string): void {
   } else if (memoryAudioUrlCache.size >= MAX_ACTIVE_AUDIO_URLS) {
     let keyToEvict: string | undefined;
     for (const [k, v] of memoryAudioUrlCache.entries()) {
-      if (v !== activePlaybackUrl) {
+      if (!isUrlProtected(v)) {
         keyToEvict = k;
         break;
       }
     }
     if (keyToEvict !== undefined) {
       const evictedUrl = memoryAudioUrlCache.get(keyToEvict);
-      if (evictedUrl && evictedUrl !== activePlaybackUrl) {
+      if (evictedUrl && !isUrlProtected(evictedUrl)) {
         try {
           URL.revokeObjectURL(evictedUrl);
         } catch {}
@@ -205,15 +230,28 @@ function registerAudioUrl(cacheKey: string, url: string): void {
 }
 
 /**
- * Revoca y libera inmediatamente todos los Object URLs de audio activos en la memoria RAM.
+ * Revoca y libera los Object URLs de audio en memoria RAM.
+ * Cuando `force === false` (cambio de pestaña), preserva las URLs activas o protegidas para evitar cortar audio en reproducción.
  */
-export function revokeAllAzureAudioUrls(): void {
-  for (const url of memoryAudioUrlCache.values()) {
+export function revokeAllAzureAudioUrls(force = false): void {
+  if (force) {
+    activePlaybackUrl = null;
+    protectedPlaybackUrls.clear();
+    for (const url of memoryAudioUrlCache.values()) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }
+    memoryAudioUrlCache.clear();
+    return;
+  }
+  for (const [key, url] of Array.from(memoryAudioUrlCache.entries())) {
+    if (isUrlProtected(url)) continue;
     try {
       URL.revokeObjectURL(url);
     } catch {}
+    memoryAudioUrlCache.delete(key);
   }
-  memoryAudioUrlCache.clear();
 }
 
 /**
@@ -625,7 +663,7 @@ export function preloadEntireAzurePodcast(
  * Limpia la memoria y la base de datos de audio cacheado.
  */
 export async function clearAzureAudioCache(): Promise<void> {
-  revokeAllAzureAudioUrls();
+  revokeAllAzureAudioUrls(true);
   audioDurationCache.clear();
   const db = await getAudioDatabase();
   if (!db || !db.objectStoreNames.contains(STORE_NAME)) return;

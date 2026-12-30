@@ -1114,9 +1114,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   // Memoria de preguntas dominadas/acertadas: una pregunta respondida correctamente no debe repetirse en este nivel
   const correctlyAnsweredIdsRef = useRef<Set<string>>((() => {
     const ids = new Set<string>();
+    const sessionResetAt = (savedSession as any)?.resetAt || 0;
+    const sessionAnswered = (savedSession as any)?.answeredQuestionIds;
     if (savedSession?.history && Array.isArray(savedSession.history)) {
       for (const h of savedSession.history) {
         if (h && (h.isCorrect || h.correct) && h.questionId) {
+          const hEpoch = typeof h.timestampEpoch === 'number' ? h.timestampEpoch : 0;
+          if (sessionResetAt > 0 && hEpoch > 0 && hEpoch < sessionResetAt) continue;
+          if (sessionResetAt > 0 && hEpoch === 0 && Array.isArray(sessionAnswered) && sessionAnswered.length === 0) continue;
           ids.add(h.questionId);
           ids.add(normalizeQId(h.questionId));
         }
@@ -1262,7 +1267,31 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   ) => {
     if (!kit?.id || !latestSessionRef.current) return;
     const merged = overrides ? { ...latestSessionRef.current, ...overrides } : { ...latestSessionRef.current };
-    if (!merged.currentQuestionId || merged.currentQuestionId === 'thea-placeholder-loading') return;
+    const isPlaceholderQ = !merged.currentQuestionId || merged.currentQuestionId === 'thea-placeholder-loading';
+    const hasCriticalStateOverride = Boolean(
+      overrides && (
+        'resetAt' in overrides ||
+        'level' in overrides ||
+        'levelCorrectCount' in overrides ||
+        'levelCorrectCounts' in overrides ||
+        'skippedQuestionIds' in overrides ||
+        'errorQueue' in overrides ||
+        'isReinforcementMode' in overrides ||
+        'difficultyMode' in overrides
+      )
+    );
+    if (isPlaceholderQ) {
+      if (!hasCriticalStateOverride) return;
+      const prevNonPlaceholder =
+        latestSessionRef.current?.currentQuestionId &&
+        latestSessionRef.current.currentQuestionId !== 'thea-placeholder-loading'
+          ? latestSessionRef.current.currentQuestionId
+          : undefined;
+      merged.currentQuestionId = 'resetAt' in (overrides || {}) ? undefined : prevNonPlaceholder;
+      if (merged.currentQuestion?.id === 'thea-placeholder-loading') {
+        merged.currentQuestion = undefined;
+      }
+    }
 
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
@@ -2345,7 +2374,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         await new Promise((resolve) => setTimeout(resolve, 0));
         if (kitRef.current.id !== requestKitId || prefetchRequestGenRef.current !== requestGen) return;
 
-        const prepareFreshCandidates = (rawBatch: Question[], desiredCount: number): Question[] => {
+        const prepareFreshCandidates = (
+          rawBatch: Question[],
+          desiredCount: number,
+          extraExistingQuestions: Question[] = []
+        ): Question[] => {
           const typeOk = filterQuestionsByTypeFilters(rawBatch, effectiveTypeFilters);
           if (typeOk.length === 0) return [];
           const latestKitSnap = kitRef.current;
@@ -2356,7 +2389,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
               attachQuestionRagMetadata(q, latestChunksSnap, latestAssetsSnap);
             }
           }
-          return mergeFreshGeneratedQuestions(typeOk, compliantKitQuestionsRef.current, {
+          const combinedExisting = extraExistingQuestions.length > 0
+            ? [...compliantKitQuestionsRef.current, ...extraExistingQuestions]
+            : compliantKitQuestionsRef.current;
+          return mergeFreshGeneratedQuestions(typeOk, combinedExisting, {
             kitTitle: latestKitSnap.title,
             targetDifficulty: targetDiff,
             eligibleAcademicChunkIds,
@@ -2390,6 +2426,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           ) {
             return { nextQuestionsAll: latestCompliant, remainingAfterCommit: unseenInPoolCount };
           }
+          // Actualizar refs sincrónicamente ANTES de startTransition para que rescueRaw/siguientes commits no sobrescriban ni dupliquen fresh
+          compliantKitQuestionsRef.current = nextQuestionsAll;
+          kitRef.current = {
+            ...latestKit,
+            targetTopic: undefined,
+            questions: nextQuestionsAll,
+          };
           startTransition(() => {
             onUpdateKit?.({
               ...latestKit,
@@ -2524,7 +2567,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             }
           ).catch(() => []);
           if (kitRef.current.id !== requestKitId || prefetchRequestGenRef.current !== requestGen) return;
-          const rescueFresh = prepareFreshCandidates(rescueRaw, rescueCount);
+          const rescueFresh = prepareFreshCandidates(rescueRaw, rescueCount, committedAny ? [] : fresh);
           if (rescueFresh.length > 0) {
             if (committedAny && onUpdateKit) {
               const res2 = commitFreshQuestionsNow(rescueFresh, false);
@@ -4333,6 +4376,26 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           }
         }
         answeredQuestionIdsRef.current = restoredAnswered;
+        const restoredCorrect = new Set<string>();
+        if (Array.isArray(idbSession.history)) {
+          idbSession.history.forEach((h: any) => {
+            if (h && (h.isCorrect || h.correct) && h.questionId) {
+              const hEpoch = typeof h.timestampEpoch === 'number' ? h.timestampEpoch : 0;
+              if (restoredResetAt > 0 && hEpoch > 0 && hEpoch < restoredResetAt) return;
+              if (restoredResetAt > 0 && hEpoch === 0 && Array.isArray(idbAns) && idbAns.length === 0) return;
+              restoredCorrect.add(h.questionId);
+              restoredCorrect.add(normalizeQId(h.questionId));
+            }
+          });
+        }
+        if (idbSession.isAnswered && (idbSession as any)?.isCurrentCorrect) {
+          const lastCorrectQId = idbSession.currentQuestion?.id || idbSession.currentQuestionId;
+          if (lastCorrectQId) {
+            restoredCorrect.add(lastCorrectQId);
+            restoredCorrect.add(normalizeQId(lastCorrectQId));
+          }
+        }
+        correctlyAnsweredIdsRef.current = restoredCorrect;
 
         if (Array.isArray((idbSession as any).seenQuestionIds) || idbSession.currentQuestionId) {
           seenQuestionIdsRef.current = new Set([
@@ -5071,6 +5134,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   // ── Manejadores de Preguntas Abiertas Cortas (Short Answer) ───────────────
   const handleSubmitShortAnswer = async () => {
     if (isAnswered || !shortAnswerInput.trim() || isEvaluatingShortAnswer) return;
+    const reqKitId = kitRef.current.id;
+    const reqQId = currentQ.id;
+    const submittedText = shortAnswerInput.trim();
     setIsEvaluatingShortAnswer(true);
 
     try {
@@ -5080,12 +5146,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         'Respuesta modelo del profesor';
 
       const evalResult = await evaluateShortAnswer(
-        shortAnswerInput,
+        submittedText,
         ideal,
         currentQ.question,
         currentQ.rubric,
         currentQ.acceptableAnswers
       );
+      if (kitRef.current.id !== reqKitId || currentQuestionRef.current?.id !== reqQId) return;
       setShortAnswerEvalResult(evalResult);
 
       const saStatus = classifyShortAnswerStatus(evalResult);
@@ -5095,17 +5162,21 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         confetti({ particleCount: 75, spread: 60, origin: { y: 0.6 } });
       }
 
-      markQuestionResult(saStatus === 'correct', shortAnswerInput.trim(), ideal, null, {
+      markQuestionResult(saStatus === 'correct', submittedText, ideal, null, {
         score: saScore,
         status: saStatus,
         actionType: 'answer',
       });
     } catch (err) {
+      if (kitRef.current.id !== reqKitId || currentQuestionRef.current?.id !== reqQId) return;
       console.warn('[handleSubmitShortAnswer] Error evaluando respuesta con IA:', err);
-      markQuestionResult(true, shortAnswerInput.trim(), currentQ.idealAnswer || currentQ.explanation, null, {
-        score: 1,
-        status: 'correct',
-        actionType: 'answer',
+      setShortAnswerEvalResult({
+        similarity: 0,
+        isCorrect: false,
+        score: 0,
+        feedback: 'No se pudo conectar con la IA para evaluar tu respuesta. Intenta enviarla de nuevo en unos segundos.',
+        keyPointsCovered: [],
+        keyPointsMissed: ['Evaluación pendiente por error de conexión'],
       });
     } finally {
       setIsEvaluatingShortAnswer(false);
@@ -5515,7 +5586,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       explanation: currentQ.explanation || 'Pregunta saltada para repasar más adelante.',
       timestamp: new Date(nowEpoch).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       timestampEpoch: nowEpoch,
-      attemptNumber: history.length + 1,
+      attemptNumber: questionsAnsweredTotal + 1,
       level,
       questionSnapshot: { ...currentQ, type: qType },
     };
@@ -5645,6 +5716,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       level: number;
       activePracticeLevel: 1 | 2 | 3;
       levelCorrectCount: number;
+      levelCorrectCounts?: Record<number, number>;
       errorQueue: Question[];
       isReinforcementMode: boolean;
       answeredQuestionIds: string[];
@@ -5679,7 +5751,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
       isCurrentCorrect: null,
       shortAnswerInput: '',
       levelCorrectCount: overrides.levelCorrectCount,
-      levelCorrectCounts,
+      levelCorrectCounts: overrides.levelCorrectCounts ?? levelCorrectCounts,
       errorQueue: overrides.errorQueue,
       isReinforcementMode: overrides.isReinforcementMode,
       history: history.slice(0, 50),
@@ -5754,10 +5826,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
           nextSavedErrorQueue = remainingQueue;
           setErrorQueue(remainingQueue);
           if (remainingQueue.length === 0 || allowedRemaining.length === 0) {
-            nextSavedReinforcement = remainingQueue.length > 0;
+            nextSavedReinforcement = false;
+            setIsReinforcementMode(false);
             const nextIdx = currentIndex + 1;
             nextSavedIndex = nextIdx;
-            if (remainingQueue.length === 0) setIsReinforcementMode(false);
             setCurrentIndex(nextIdx);
             nextQ = resolveNextQuestion(activePracticeLevel, nextIdx, false, [], currentQ.id);
             checkAndPrefetchQuestions(activePracticeLevel, nextIdx);
@@ -5868,6 +5940,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     setLevelUpBanner('');
 
     answeredQuestionIdsRef.current.clear();
+    correctlyAnsweredIdsRef.current.clear();
+    seenQuestionIdsRef.current.clear();
+    skippedQuestionIdsRef.current.clear();
     completedSocraticIdsRef.current.clear();
     lastAnsweredTurnByIdRef.current.clear();
     recentShownRingRef.current = [];
@@ -5877,7 +5952,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
 
     const firstQ = resolveNextQuestion(1, 0, false, []);
     setCurrentQuestion(firstQ);
-    lastQId.current = firstQ.id;
+    if (firstQ.id !== 'thea-placeholder-loading') {
+      lastQId.current = firstQ.id;
+      seenQuestionIdsRef.current.add(firstQ.id);
+    }
 
     // Limpieza incondicional de respuestas activas
     setSelectedOption(null);
@@ -5891,7 +5969,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     setOrderingChecked(false);
     setCurrentAnswerStatus(null);
     setCurrentAnswerScore(null);
-    skippedQuestionIdsRef.current.clear();
     consecutiveCorrectStreakRef.current = 0;
     setShortAnswerInput('');
     setShortAnswerEvalResult(null);
@@ -5962,6 +6039,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
     setCurrentIndex(0);
 
     answeredQuestionIdsRef.current.clear();
+    correctlyAnsweredIdsRef.current.clear();
+    seenQuestionIdsRef.current.clear();
+    skippedQuestionIdsRef.current.clear();
     completedSocraticIdsRef.current.clear();
     lastAnsweredTurnByIdRef.current.clear();
     recentShownRingRef.current = [];
@@ -5978,6 +6058,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
         level: nextLevel,
         activePracticeLevel: nextPracticeLvl,
         levelCorrectCount: nextCount,
+        levelCorrectCounts: nextCounts,
         errorQueue: [],
         isReinforcementMode: false,
         answeredQuestionIds: [],
@@ -6051,6 +6132,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
   }, [activePracticeLevel, difficultyMode, getCategoryForQuestion]);
 
   const activeReadAloudAudioRef = useRef<HTMLAudioElement | null>(null);
+  const memoizedKitAssets = useMemo(() => kit.assets || [], [kit.assets]);
 
   const stopReadAloud = useCallback(() => {
     readAloudReqIdRef.current += 1;
@@ -6880,7 +6962,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
                         <div className="my-2">
                           <TheaExplanationView
                             question={explanationQuestion}
-                            kitAssets={kit.assets || []}
+                            kitAssets={memoizedKitAssets}
                             kitCategory={kit.category}
                             onZoomImage={(asset) => setZoomAsset(asset)}
                           />
@@ -8062,7 +8144,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({ kit, userId, isH
             {/* Componente réplica exacta Thea: 3 viñetas limpias + imagen con Crédito: Enlace a la fuente */}
             <TheaExplanationView
               question={currentQ}
-              kitAssets={kit.assets || []}
+              kitAssets={memoizedKitAssets}
               kitCategory={kit.category}
               onZoomImage={(asset) => setZoomAsset(asset)}
             />

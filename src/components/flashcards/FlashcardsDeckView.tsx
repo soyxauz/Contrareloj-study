@@ -28,9 +28,38 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
   const [deck, setDeck] = useState<Flashcard[]>(cards);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [isFlipped, setIsFlipped] = useState(false);
+  const autoAdvanceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    setDeck(cards);
+    return () => {
+      if (autoAdvanceTimerRef.current) {
+        clearTimeout(autoAdvanceTimerRef.current);
+        autoAdvanceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setDeck(prevDeck => {
+      if (prevDeck.length === 0) return cards;
+      const incomingById = new Map(cards.map(c => [c.id, c]));
+      const updatedExisting: Flashcard[] = [];
+      const seenIds = new Set<string>();
+      for (const item of prevDeck) {
+        const match = incomingById.get(item.id);
+        if (match) {
+          updatedExisting.push(match);
+          seenIds.add(item.id);
+        }
+      }
+      for (const c of cards) {
+        if (!seenIds.has(c.id)) {
+          updatedExisting.push(c);
+        }
+      }
+      return updatedExisting;
+    });
+    setCurrentIdx(prev => (cards.length === 0 ? 0 : Math.min(prev, cards.length - 1)));
   }, [cards]);
 
   const currentCard = deck[currentIdx] || null;
@@ -88,8 +117,13 @@ export const FlashcardsDeckView: React.FC<FlashcardsDeckViewProps> = ({
     onUpdateMastery(currentCard.id, level);
 
     // Auto advance to next card after brief moment
+    if (autoAdvanceTimerRef.current) {
+      clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
     if (currentIdx < deck.length - 1) {
-      setTimeout(() => {
+      autoAdvanceTimerRef.current = setTimeout(() => {
+        autoAdvanceTimerRef.current = null;
         handleNext();
       }, 250);
     }

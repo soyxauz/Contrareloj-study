@@ -21,17 +21,25 @@ export interface QuestionPromptProps {
  */
 export function stripEmbeddedOptionsFromStem(stem: string): string {
   if (!stem) return '';
-  // Patrón para el inicio de un bloque de opciones (A, a, 1, etc.)
-  // Permite saltos de línea o fin de signo de puntuación con espacio
-  // y soporte para negritas tipo **A)** o **[A]**
-  const optStartPattern = /(?:(?:\r?\n)+|(?<=[?.!])\s+)(?:\*\*)?(?:\([Aa1]\)|\[[Aa1]\]|[Aa1][\).:\-])(?:\*\*)?\s+/;
-  const optMatch = stem.search(optStartPattern);
-  if (optMatch !== -1) {
-    const candidateTail = stem.slice(optMatch);
-    // Verificar que el bloque realmente contenga al menos una segunda opción subsecuente (B, b, 2)
-    const hasSecondOption = /(?:(?:\r?\n)+|\s+)(?:\*\*)?(?:\([Bb2]\)|\[[Bb2]\]|[Bb2][\).:\-])(?:\*\*)?\s+/.test(candidateTail);
-    if (hasSecondOption) {
-      return stem.slice(0, optMatch).trim();
+  // 1. Recortar únicamente bloques alfabéticos de opciones (A) ... B) ... [C) ...])
+  const alphaOptStart = /(?:(?:\r?\n)+|(?<=[?.!:])\s+)(?:\*\*)?(?:\([Aa]\)|\[[Aa]\]|[Aa][\).:\-])(?:\*\*)?\s+/;
+  const alphaMatch = stem.search(alphaOptStart);
+  if (alphaMatch !== -1) {
+    const candidateTail = stem.slice(alphaMatch);
+    const hasSecondAlpha = /(?:(?:\r?\n)+|\s+)(?:\*\*)?(?:\([Bb]\)|\[[Bb]\]|[Bb][\).:\-])(?:\*\*)?\s+/.test(candidateTail);
+    if (hasSecondAlpha) {
+      return stem.slice(0, alphaMatch).trim();
+    }
+  }
+  // 2. Bloques numéricos (1) ... 2) ...) SOLO si están estrictamente al final sin pregunta posterior (`¿` o `?`)
+  const numOptStart = /(?:(?:\r?\n)+|(?<=[?.!:])\s+)(?:\*\*)?(?:\(1\)|\[1\]|1[\).:\-])(?:\*\*)?\s+/;
+  const numMatch = stem.search(numOptStart);
+  if (numMatch !== -1) {
+    const candidateTail = stem.slice(numMatch);
+    const hasSecondNum = /(?:(?:\r?\n)+|\s+)(?:\*\*)?(?:\(2\)|\[2\]|2[\).:\-])(?:\*\*)?\s+/.test(candidateTail);
+    const hasTrailingQuestion = /[¿?]/.test(candidateTail) || /\b(?:cu[aá]l|qu[eé]|ordena|seleccione|indique|identifica)\b/i.test(candidateTail.split('\n').slice(-1)[0] || '');
+    if (hasSecondNum && !hasTrailingQuestion) {
+      return stem.slice(0, numMatch).trim();
     }
   }
   return stem.trim();

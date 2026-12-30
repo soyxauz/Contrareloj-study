@@ -82,6 +82,22 @@ try {
     'Brand-new kit with a valid easy question must NOT show loading placeholder'
   );
   console.log('PASS: SmartStudyView renders a brand-new kit (savedSession=null) with zero TDZ crash');
+
+  // Verify ShareKitModal SSR safety (no document ReferenceError)
+  const { ShareKitModal } = await vite.ssrLoadModule('/src/components/ShareKitModal.tsx');
+  const shareHtml = renderToStaticMarkup(
+    React.createElement(ShareKitModal, { isOpen: true, onClose: () => {}, kit: freshKit })
+  );
+  assert.equal(shareHtml, '', 'ShareKitModal must safely render empty string in SSR when document is undefined');
+  console.log('PASS: ShareKitModal renders safely in SSR without document ReferenceError');
+
+  // Verify stripEmbeddedOptionsFromStem preserves numbered premise lists and strips A-D options
+  const { stripEmbeddedOptionsFromStem } = await vite.ssrLoadModule('/src/components/QuestionPrompt.tsx');
+  const withPremises = 'Analiza las siguientes ecuaciones:\n1. x + y = 5\n2. x - y = 1\n¿Cuál es el valor de x?';
+  assert.equal(stripEmbeddedOptionsFromStem(withPremises), withPremises);
+  const withEmbedded = '¿Cuál es el órgano principal del sistema nervioso?\nA) Cerebro\nB) Hígado\nC) Riñón\nD) Bazo';
+  assert.equal(stripEmbeddedOptionsFromStem(withEmbedded), '¿Cuál es el órgano principal del sistema nervioso?');
+  console.log('PASS: stripEmbeddedOptionsFromStem preserves numbered premises and strips embedded A-D options');
 } finally {
   await vite.close();
 }

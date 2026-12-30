@@ -247,9 +247,27 @@ export async function compressAssetToBinaryBlob(
 
         const toBinary = (mime: string, q: number): Promise<CompressedBinaryAsset | null> =>
           new Promise((res) => {
-            if (typeof canvas.toBlob === 'function') {
-              canvas.toBlob(
+            // Para JPEG, pintar fondo blanco detrás de PNG con transparencia para evitar fondos negros
+            let targetCanvas = canvas;
+            if (mime === 'image/jpeg') {
+              const jpegCanvas = document.createElement('canvas');
+              jpegCanvas.width = targetW;
+              jpegCanvas.height = targetH;
+              const jctx = jpegCanvas.getContext('2d');
+              if (jctx) {
+                jctx.fillStyle = '#ffffff';
+                jctx.fillRect(0, 0, targetW, targetH);
+                jctx.drawImage(canvas, 0, 0);
+                targetCanvas = jpegCanvas;
+              }
+            }
+            if (typeof targetCanvas.toBlob === 'function') {
+              targetCanvas.toBlob(
                 async (blob) => {
+                  if (targetCanvas !== canvas) {
+                    targetCanvas.width = 0;
+                    targetCanvas.height = 0;
+                  }
                   if (!blob || blob.size === 0) {
                     res(null);
                     return;
@@ -269,9 +287,17 @@ export async function compressAssetToBinaryBlob(
               );
             } else {
               try {
-                const candidate = decodeDataUrlToBinary(canvas.toDataURL(mime, q));
+                const candidate = decodeDataUrlToBinary(targetCanvas.toDataURL(mime, q));
+                if (targetCanvas !== canvas) {
+                  targetCanvas.width = 0;
+                  targetCanvas.height = 0;
+                }
                 res(candidate ? { ...candidate, width: targetW, height: targetH } : null);
               } catch {
+                if (targetCanvas !== canvas) {
+                  targetCanvas.width = 0;
+                  targetCanvas.height = 0;
+                }
                 res(null);
               }
             }

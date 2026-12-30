@@ -7,6 +7,7 @@ const getBuiltInClientId = (): string => {
 };
 
 const REFRESH_COOKIE_NAME = 'thea_gdrive_rt';
+const REFRESH_SUB_COOKIE_NAME = 'thea_gdrive_rt_sub';
 const REFRESH_COOKIE_MAX_AGE = 15552000;
 
 const buildRefreshCookieHeader = (token: string, isSecure: boolean): string => {
@@ -14,8 +15,15 @@ const buildRefreshCookieHeader = (token: string, isSecure: boolean): string => {
   return `${REFRESH_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/api/auth/google; Max-Age=${REFRESH_COOKIE_MAX_AGE}; Expires=${expiresAt}; SameSite=Lax${isSecure ? '; Secure' : ''}`;
 };
 
-const buildClearRefreshCookieHeader = (isSecure: boolean): string =>
-  `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+const buildRefreshSubCookieHeader = (sub: string, isSecure: boolean): string => {
+  const expiresAt = new Date(Date.now() + REFRESH_COOKIE_MAX_AGE * 1000).toUTCString();
+  return `${REFRESH_SUB_COOKIE_NAME}=${encodeURIComponent(sub)}; HttpOnly; Path=/api/auth/google; Max-Age=${REFRESH_COOKIE_MAX_AGE}; Expires=${expiresAt}; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+};
+
+const buildClearRefreshCookieHeader = (isSecure: boolean): string[] => [
+  `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`,
+  `${REFRESH_SUB_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`,
+];
 
 const parseCookie = (cookieHeader: string, name: string): string => {
   for (const part of cookieHeader.split(';')) {
@@ -37,15 +45,20 @@ const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
-    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    const isProd = process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
+    const extraOrigins = String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (extraOrigins.includes(parsed.origin)) return true;
+    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || (!isProd && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')))) {
       return true;
     }
     if (parsed.protocol === 'https:') {
       if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
-      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
       if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
     }
-    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    if (!isProd && parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
       return true;
     }
   } catch {
@@ -87,8 +100,12 @@ export default async function handler(req: any, res: any) {
 
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};
-    const cookieToken = parseCookie(String(req.headers?.cookie || ''), REFRESH_COOKIE_NAME);
-    const refreshToken = String(cookieToken || body.refresh_token || '').trim();
+    const cookieHeader = String(req.headers?.cookie || '');
+    const cookieToken = parseCookie(cookieHeader, REFRESH_COOKIE_NAME).trim();
+    const cookieSub = parseCookie(cookieHeader, REFRESH_SUB_COOKIE_NAME).trim();
+    // Solo permitir migración de body.refresh_token cuando la petición tiene Origin permitido y NO existe cookie HttpOnly
+    const canAcceptLegacyBody = Boolean(origin && isAllowedOrigin(origin, reqHost));
+    const refreshToken = String(cookieToken || (canAcceptLegacyBody ? body.refresh_token : '') || '').trim();
 
     const clientId = String(
       process.env.GOOGLE_CLIENT_ID ||
@@ -167,7 +184,11 @@ export default async function handler(req: any, res: any) {
 
     const nextRt = String(data.refresh_token || refreshToken).trim();
     if (nextRt) {
-      res.setHeader('Set-Cookie', buildRefreshCookieHeader(nextRt, isSecure));
+      const cookies = [buildRefreshCookieHeader(nextRt, isSecure)];
+      if (cookieSub) {
+        cookies.push(buildRefreshSubCookieHeader(cookieSub, isSecure));
+      }
+      res.setHeader('Set-Cookie', cookies);
     }
 
     res.status(200).json({

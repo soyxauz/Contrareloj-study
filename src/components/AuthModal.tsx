@@ -41,13 +41,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
+  const handledAuthRef = React.useRef(false);
+
   useEffect(() => {
     if (isOpen) {
+      handledAuthRef.current = false;
       googleDriveService.preloadGsi().catch(() => {});
     }
   }, [isOpen]);
 
   if (!isOpen) return null;
+
+  const completeAuthOnce = (user: User, kits: StudyKit[] | null) => {
+    if (handledAuthRef.current) return;
+    handledAuthRef.current = true;
+    onAuthSuccess(user, kits);
+    onClose();
+  };
 
   const handleGoogleLogin = async () => {
     setError(null);
@@ -64,12 +74,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setIsGoogleLoading(true);
     try {
       const res = await googleDriveService.loginAndSync((fastUser, fastKits) => {
-        onAuthSuccess(fastUser, fastKits);
-        onClose();
+        completeAuthOnce(fastUser, fastKits);
       }, false);
       if (res.user) {
-        onAuthSuccess(res.user, res.kits);
-        onClose();
+        completeAuthOnce(res.user, res.kits);
       }
     } catch (err: any) {
       if (err?.message === 'CLIENT_ID_MISSING') {

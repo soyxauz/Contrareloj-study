@@ -232,7 +232,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       } else if (activeTab === 'youtube') {
         setProcessStep('Extrayendo transcripción del video...');
         if (!youtubeURL.trim()) throw new Error('Pega la URL del video de YouTube.');
-        const yt = await extractFromYouTube(youtubeURL);
+        const yt = await extractFromYouTube(youtubeURL, controller.signal);
         rawText = yt.text;
         if (!autoTitle) autoTitle = yt.title;
       } else if (activeTab === 'file') {
@@ -276,7 +276,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       } else if (activeTab === 'link') {
         setProcessStep('Rastreando y leyendo página web con Jina AI...');
         if (!linkURL.trim()) throw new Error('Pega la URL de la página web.');
-        const urlData = await extractFromURL(linkURL);
+        const urlData = await extractFromURL(linkURL, controller.signal);
         rawText = urlData.text;
         if (!autoTitle) autoTitle = urlData.title;
       }
@@ -301,7 +301,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
         }
       );
 
-      if (uploadedMaterials.length > 0) {
+      if (activeTab === 'file' && uploadedMaterials.length > 0) {
         processed.kit.sourceMaterials = uploadedMaterials.map(m => ({
           id: m.id,
           name: m.file.name,
@@ -378,18 +378,6 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
     });
 
     try {
-      const extractedItems: {
-        id: string;
-        file: File;
-        text: string;
-        assets: DocumentAsset[];
-        title: string;
-        size: number;
-        ocrUsed?: boolean;
-        ocrPagesCount?: number;
-        ocrWarning?: string;
-      }[] = [];
-
       for (let idx = 0; idx < filesToProcess.length; idx++) {
         const file = filesToProcess[idx];
         const prefix = filesToProcess.length > 1 ? `[${idx + 1}/${filesToProcess.length}] ` : '';
@@ -403,7 +391,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
             });
           },
         });
-        extractedItems.push({
+        const newItem = {
           id: `mat-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
           file,
           text: data.text,
@@ -413,16 +401,16 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
           ocrUsed: data.ocrUsed,
           ocrPagesCount: data.ocrPagesCount,
           ocrWarning: data.ocrWarning,
+        };
+        // Confirmar cada archivo de forma incremental para no perder archivos 1..N-1 si el N falla o se cancela
+        setUploadedMaterials(prev => {
+          const next = [...prev, newItem].slice(0, MAX_UPLOADED_FILES);
+          if (!isTitleManuallyEdited && next.length === 1) {
+            setTitle(next[0].title);
+          }
+          return next;
         });
       }
-
-      setUploadedMaterials(prev => {
-        const next = [...prev, ...extractedItems].slice(0, MAX_UPLOADED_FILES);
-        if (!isTitleManuallyEdited && next.length > 0) {
-          setTitle(next[0].title);
-        }
-        return next;
-      });
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setFileExtractError('Lectura de archivos cancelada.');
@@ -720,10 +708,16 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id)}
-            className={`flex flex-col items-center justify-center gap-2 p-3 sm:p-3.5 rounded-xl border transition-all shrink-0 min-w-[105px] sm:min-w-0 cursor-pointer active:scale-[0.985] ${
+            className={`flex flex-col items-center justify-center gap-2 p-3 sm:p-3.5 rounded-xl border transition-[transform,background-color,border-color,color] duration-150 shrink-0 min-w-[105px] sm:min-w-0 cursor-pointer active:scale-[0.985] ${
               activeTab === tab.id
-                ? 'bg-white/10 border-white/20 text-white shadow-sm font-semibold'
-                : 'bg-white/[0.025] border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]'
+                ? theme === 'dark'
+                  ? 'bg-white/10 border-white/20 text-white shadow-sm font-semibold'
+                  : theme === 'kitty'
+                  ? 'bg-pink-100 border-pink-400 text-pink-950 shadow-sm font-semibold'
+                  : 'bg-zinc-900 border-zinc-900 text-white shadow-sm font-semibold'
+                : theme === 'dark'
+                ? 'bg-white/[0.025] border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]'
+                : 'bg-white border-slate-200 text-slate-700 hover:text-zinc-950 hover:bg-slate-50'
             }`}
           >
             {tab.icon}
@@ -796,13 +790,14 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
                     type="button"
                     onClick={() => {
                       setTopicQuery(sug);
-                      if (sug.includes('antibióticos') || sug.includes('Krebs') || sug.includes('neuronal')) {
+                      const sugLow = sug.toLowerCase();
+                      if (sugLow.includes('antibióticos') || sugLow.includes('krebs') || sugLow.includes('neuronal')) {
                         setTopicFocus('Ciencias Médicas');
-                      } else if (sug.includes('contratos') || sug.includes('penal')) {
+                      } else if (sugLow.includes('contratos') || sugLow.includes('penal')) {
                         setTopicFocus('Derecho');
-                      } else if (sug.includes('cuántica')) {
+                      } else if (sugLow.includes('cuántica')) {
                         setTopicFocus('Ciencias Básicas');
-                      } else if (sug.includes('Algoritmos')) {
+                      } else if (sugLow.includes('algoritmos')) {
                         setTopicFocus('Ingeniería / Tecnología');
                       }
                     }}

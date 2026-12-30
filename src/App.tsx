@@ -11,11 +11,14 @@ import {
   recordDeletedKitIds,
   getDeletedKitIds,
   purgeAssetMemoryCache,
+  clearAllStoredAssets,
+  clearInMemoryStorageCaches,
   stripAssetDataUrlsFromKit,
   cleanOrphanAssetsFromIndexedDB,
   safeLocalStorageSetItem,
   unrecordDeletedKitId,
 } from './services/storageService';
+import { clearActiveGlobalStatsSnapshot } from './services/statsService';
 import { purgeImageCleanerCache } from './utils/imageCleaner';
 import { recoverAndPurgeCorruptedKeys } from './utils/storageKeys';
 import { revokeAllAzureAudioUrls } from './services/azureEdgeTtsService';
@@ -136,6 +139,12 @@ interface AppHistoryState {
 }
 
 export const App: React.FC = () => {
+  // Refs frescas para eliminar stale closures en popstate y sincronización
+  const currentModeRef = useRef<StudyMode>('home');
+  const currentKitRef = useRef<StudyKit | null>(null);
+  const currentUserRef = useRef<User | null>(null);
+  const isImportingSharedKitRef = useRef<boolean>(false);
+
   // User Authentication & Google Drive Auth Gate State
   const [isDriveLinked, setIsDriveLinked] = useState<boolean>(() => googleDriveService.isLinked());
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
@@ -359,6 +368,8 @@ export const App: React.FC = () => {
 
     // Timeout de seguridad ampliado (90s) para kits con múltiples partes ZIP de imágenes e IA inicial
     const safetyTimer = setTimeout(() => {
+      activeImportKeyRef.current = null;
+      isImportingSharedKitRef.current = false;
       setIsImportingSharedKit(false);
       setImportProgressText('');
       clearPendingShareIntent();
@@ -403,6 +414,8 @@ export const App: React.FC = () => {
         setSharedPayload(null);
       } finally {
         clearTimeout(safetyTimer);
+        activeImportKeyRef.current = null;
+        isImportingSharedKitRef.current = false;
         setIsImportingSharedKit(false);
         setImportProgressText('');
       }
@@ -410,6 +423,7 @@ export const App: React.FC = () => {
 
     return () => {
       clearTimeout(safetyTimer);
+      activeImportKeyRef.current = null;
     };
   }, [sharedFileId, sharedPayload, currentUser?.id, isDriveLinked, completeKitImport]);
 
@@ -769,16 +783,25 @@ export const App: React.FC = () => {
     if (currentUser?.id) {
       googleDriveService.flushAllPendingSyncs(currentUser.id);
     }
-    // Revocar activamente audios y encolar purga de memoria con retención de 15 segundos
+    // Revocar activamente audios no protegidos y encolar purga de memoria con retención de 15 segundos
     if (mode !== currentMode) {
       if (modeCleanupTimerRef.current) {
         clearTimeout(modeCleanupTimerRef.current);
       }
+      const nextMode = mode;
       modeCleanupTimerRef.current = setTimeout(() => {
+        modeCleanupTimerRef.current = null;
         purgeAssetMemoryCache();
         purgeImageCleanerCache();
-        revokeAllAzureAudioUrls();
-        revokeAllPodcastAudioUrls();
+        if (
+          nextMode !== 'podcast' &&
+          nextMode !== 'study-guide' &&
+          nextMode !== 'oral-lesson' &&
+          nextMode !== 'smart-study'
+        ) {
+          revokeAllAzureAudioUrls(false);
+          revokeAllPodcastAudioUrls();
+        }
       }, 15000);
 
       if (mode !== 'images') {
@@ -815,11 +838,35 @@ export const App: React.FC = () => {
     handleSelectMode(mode, true);
   };
 
+  // Mantener refs actualizadas para popstate y efectos asíncronos
+  useEffect(() => {
+    currentModeRef.current = currentMode;
+  }, [currentMode]);
+  useEffect(() => {
+    currentKitRef.current = currentKit;
+  }, [currentKit]);
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+  useEffect(() => {
+    isImportingSharedKitRef.current = isImportingSharedKit;
+  }, [isImportingSharedKit]);
+
+  // Limpiar timer pendiente de purga al desmontar la app
+  useEffect(() => {
+    return () => {
+      if (modeCleanupTimerRef.current) {
+        clearTimeout(modeCleanupTimerRef.current);
+        modeCleanupTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Integración completa con botones Atrás y Adelante del navegador (HTML5 History API)
   useEffect(() => {
     const initialState: AppHistoryState = {
-      mode: currentMode,
-      kitId: currentKit?.id || null,
+      mode: currentModeRef.current,
+      kitId: currentKitRef.current?.id || null,
       modal: null,
     };
     if (!window.history.state || window.history.state?.modal) {
@@ -837,11 +884,7 @@ export const App: React.FC = () => {
         setShowAuthModal(false);
         setShowGoogleDriveModal(false);
         const resolved = resolveStudyModeFromPathname(window.location.pathname);
-        if (resolved === 'smart-study' || resolved === 'study-guide') {
-          handleSelectMode(resolved, false);
-        } else {
-          setCurrentMode(resolved);
-        }
+        setCurrentMode(resolved);
         return;
       }
 
@@ -861,7 +904,7 @@ export const App: React.FC = () => {
           setCurrentKit(activeSlim);
           safeLocalStorageSetItem(STORAGE_CURRENT_KIT_KEY, targetId);
           if (activeSlim._isRamSlimmed || (!activeSlim.chunks?.length && (activeSlim.sourceText?.length || 0) <= 350)) {
-            const activeUserId = authService.getCurrentUser()?.id || null;
+            const activeUserId = currentUserRef.current?.id || authService.getCurrentUser()?.id || null;
             authService.getFullKitAsync(activeUserId, targetId).then(fullMatch => {
               if (!fullMatch || latestSelectedKitIdRef.current !== targetId) return;
               setCurrentKit(prev => (prev && prev.id === targetId ? mergeKitsByUpdatedAt([prev], [fullMatch])[0] || fullMatch : prev));
@@ -872,9 +915,12 @@ export const App: React.FC = () => {
         });
       }
 
-      // Sincronizar modo sin duplicar entrada en el historial
+      // Sincronizar modo sin duplicar entrada en el historial ni capturar cierres obsoletos
       if (state.mode) {
-        handleSelectMode(state.mode, false);
+        if (currentUserRef.current?.id) {
+          googleDriveService.flushAllPendingSyncs(currentUserRef.current.id);
+        }
+        setCurrentMode(state.mode);
       }
     };
 
@@ -951,9 +997,11 @@ export const App: React.FC = () => {
 
     const targetUserId = currentUser.id;
     const timer = setTimeout(() => {
+      if (isImportingSharedKitRef.current) return;
       if (lastStartupSyncUserRef.current === targetUserId) return;
       lastStartupSyncUserRef.current = targetUserId;
       googleDriveService.autoSyncOnStartup(targetUserId).then((pulled) => {
+        if (isImportingSharedKitRef.current) return;
         if (pulled && Array.isArray(pulled)) {
           const delIds = getDeletedKitIds();
           const clean = pulled.filter(k => !isCorruptedKit(k) && !delIds.has(k.id));
@@ -1230,6 +1278,25 @@ export const App: React.FC = () => {
       googleDriveService.disconnect();
       authService.logout();
       authService.clearGuestData();
+      revokeAllAzureAudioUrls(true);
+      revokeAllPodcastAudioUrls();
+      clearInMemoryStorageCaches();
+      clearAllStoredAssets().catch(() => {});
+      clearActiveGlobalStatsSnapshot();
+      if (typeof localStorage !== 'undefined') {
+        try {
+          localStorage.removeItem('thea_deleted_kit_tombstones');
+          localStorage.removeItem('thea_deleted_kit_ids');
+          const keysToRemove: string[] = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith('thea_podcast_pos_')) {
+              keysToRemove.push(k);
+            }
+          }
+          keysToRemove.forEach(k => localStorage.removeItem(k));
+        } catch {}
+      }
       if (prevUserId) {
         // Las API keys quedan respaldadas en Google Drive y se borran incondicionalmente del navegador al cerrar sesión
         authService.clearUserAISettings(prevUserId);
@@ -1266,7 +1333,7 @@ export const App: React.FC = () => {
     if (currentKit && currentKit.id !== kit.id) {
       purgeAssetMemoryCache();
       purgeImageCleanerCache();
-      revokeAllAzureAudioUrls();
+      revokeAllAzureAudioUrls(false);
       revokeAllPodcastAudioUrls();
     }
 
@@ -1388,8 +1455,10 @@ export const App: React.FC = () => {
     hydrationControllersRef.current.get(kitId)?.abort();
     hydrationControllersRef.current.delete(kitId);
     const targetKit = kits.find(k => k.id === kitId);
+    const activeUid = currentUser ? currentUser.id : null;
     recordDeletedKitId(kitId, targetKit?.updatedAt);
-    authService.removeFlashcardProgress(currentUser ? currentUser.id : null, kitId);
+    authService.removeFlashcardProgress(activeUid, kitId);
+    authService.clearSmartStudySession(activeUid, kitId);
     const updated = kits.filter(k => k.id !== kitId);
     setKits(updated);
     try {
@@ -1415,6 +1484,13 @@ export const App: React.FC = () => {
 
   const handleDeleteKitsBatch = (kitIds: string[]) => {
     const idSet = new Set(kitIds);
+    const activeUid = currentUser ? currentUser.id : null;
+    for (const id of kitIds) {
+      hydrationControllersRef.current.get(id)?.abort();
+      hydrationControllersRef.current.delete(id);
+      authService.removeFlashcardProgress(activeUid, id);
+      authService.clearSmartStudySession(activeUid, id);
+    }
     const maxUpdatedAt = kits.reduce((max, k) => (idSet.has(k.id) ? Math.max(max, k.updatedAt || 0) : max), 0);
     recordDeletedKitIds(kitIds, maxUpdatedAt);
     const updated = kits.filter(k => !idSet.has(k.id));
@@ -1547,7 +1623,10 @@ export const App: React.FC = () => {
 
       {/* Main Mode View - always scrollable whenever content exceeds screen height */}
       <main className={`w-full max-w-full overflow-x-hidden min-w-0 flex-1 min-h-0 flex flex-col ${isScreenFittingMode ? 'overflow-y-auto p-0 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] md:pb-4' : 'overflow-y-auto pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] md:pb-12'}`}>
-        <ViewErrorBoundary onReset={() => setCurrentMode('home')}>
+        <ViewErrorBoundary
+          key={`${currentKit?.id || 'none'}-${currentMode}`}
+          onReset={() => handleSelectMode('home', true)}
+        >
         {currentMode === 'home' && (
           <React.Suspense fallback={<ViewLoadingFallback />}>
             <HomeView
@@ -1609,6 +1688,8 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => {
+                activeImportKeyRef.current = null;
+                isImportingSharedKitRef.current = false;
                 clearPendingShareIntent();
                 setIsImportingSharedKit(false);
                 setImportProgressText('');
@@ -1808,7 +1889,7 @@ export const App: React.FC = () => {
 
       {/* Notificación Toast Flotante */}
       {toastNotification && (
-        <div className="fixed bottom-6 right-6 z-[99999] bg-zinc-900/95 text-white border border-white/10 px-4 py-3 rounded-2xl shadow-2xl flex items-center gap-2.5 backdrop-blur-xl animate-fadeIn">
+        <div className="fixed bottom-20 md:bottom-6 right-4 md:right-6 z-[99999] bg-zinc-900/95 text-white border border-white/10 px-4 py-3 rounded-2xl shadow-2xl flex items-center gap-2.5 backdrop-blur-xl animate-fadeIn">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span className="text-xs font-semibold">{toastNotification}</span>
         </div>
@@ -1816,7 +1897,7 @@ export const App: React.FC = () => {
 
       {/* Banner de Descarga e Importación Activa de Kit Compartido */}
       {isImportingSharedKit && (
-        <div className={`fixed top-4 left-1/2 -translate-x-1/2 z-[99999] px-5 py-2.5 rounded-full shadow-2xl flex items-center gap-3 backdrop-blur-xl animate-fadeIn text-xs font-bold transition-all ${
+        <div className={`fixed top-[calc(1rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-[99999] px-5 py-2.5 rounded-full shadow-2xl flex items-center gap-3 backdrop-blur-xl animate-fadeIn text-xs font-bold transition-[transform,opacity] duration-200 max-w-[calc(100vw-2rem)] ${
           theme === 'kitty'
             ? 'bg-pink-100/98 border-2 border-pink-500 text-pink-900 shadow-[0_8px_30px_rgba(236,72,153,0.35)]'
             : theme === 'light'
@@ -1834,6 +1915,8 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => {
+              activeImportKeyRef.current = null;
+              isImportingSharedKitRef.current = false;
               clearPendingShareIntent();
               setIsImportingSharedKit(false);
               setImportProgressText('');

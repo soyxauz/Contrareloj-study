@@ -271,8 +271,8 @@ export function buildStudyGuidePrintHtml(options: BuildStudyGuidePrintHtmlOption
       color: #181215 !important;
     }
 
-    /* Forzar contraste legible claro sobre cualquier clase oscura heredada */
-    .guide-body * {
+    /* Forzar contraste legible claro sobre cualquier clase oscura heredada sin dañar KaTeX */
+    .guide-body *:not(.katex):not(.katex *) {
       color: inherit;
       background-color: transparent !important;
       border-color: #d8cfd4 !important;
@@ -357,8 +357,6 @@ export function buildStudyGuidePrintHtml(options: BuildStudyGuidePrintHtmlOption
       border-collapse: collapse;
       margin: 0.85em 0 1.1em 0;
       font-size: 9pt;
-      break-inside: avoid;
-      page-break-inside: avoid;
     }
 
     .guide-body thead {
@@ -410,7 +408,7 @@ export function buildStudyGuidePrintHtml(options: BuildStudyGuidePrintHtmlOption
       page-break-inside: avoid;
     }
 
-    .guide-body svg {
+    .guide-body svg:not(.katex svg) {
       max-width: 100%;
       height: auto;
     }
@@ -643,11 +641,11 @@ export async function exportStudyGuideToPdf(options: ExportStudyGuidePdfOptions)
         win.focus();
         win.print();
 
-        // Fallback en navegadores que no emiten afterprint al cancelar
+        // Fallback seguro (120s) para navegadores que no emiten afterprint al cancelar sin cortar el diálogo de impresión
         setTimeout(() => {
           cleanup();
           resolve();
-        }, 12000);
+        }, 120000);
       } catch (err) {
         cleanup();
         reject(err);

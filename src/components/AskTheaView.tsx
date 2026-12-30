@@ -46,6 +46,16 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
   const [isTyping, setIsTyping] = useState(false);
 
   const endRef = useRef<HTMLDivElement>(null);
+  const requestIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      requestIdRef.current += 1;
+    };
+  }, [kit.id]);
 
   const quickPrompts = [
     { text: 'Explícame los conceptos clave de este tema', icon: <Lightbulb className="w-3.5 h-3.5 text-amber-400" /> },
@@ -77,12 +87,15 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
     setInput('');
     setIsTyping(true);
 
+    const currentReqId = ++requestIdRef.current;
     let replyText: string;
     try {
       replyText = await askTheaAI(trimmed, kit, previousHistory, 'auto');
     } catch {
       replyText = `He analizado tu material de estudio sobre "${kit.title}". ¿Podrías reformular tu consulta o indicar qué concepto específico deseas revisar?`;
     }
+
+    if (!isMountedRef.current || requestIdRef.current !== currentReqId) return;
 
     setMessages((prev) => [
       ...prev,
@@ -97,6 +110,8 @@ export const AskTheaView: React.FC<AskTheaViewProps> = ({
   };
 
   const clearConversation = () => {
+    requestIdRef.current += 1;
+    setIsTyping(false);
     setMessages([messages[0]]);
   };
 

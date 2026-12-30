@@ -695,34 +695,6 @@ export const authService = {
         best = guestBest;
       }
 
-      // Fallback difuso: buscar la sesión válida más reciente que coincida con el sufijo del kit
-      if (!best && typeof localStorage !== 'undefined') {
-        const suffix = `_${kitId}`;
-        for (const [cacheKey, cachedSession] of inMemorySessionCache.entries()) {
-          if (
-            cacheKey.startsWith('thea_ss_mem_') &&
-            cacheKey.endsWith(suffix) &&
-            !isCorruptedStorageKey(cacheKey) &&
-            cachedSession &&
-            isSessionNewerOrBetter(cachedSession, best)
-          ) {
-            best = sanitizeSmartStudySession(cachedSession) || cachedSession;
-          }
-        }
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k && k.startsWith('thea_ss_mem_') && k.endsWith(suffix) && !isCorruptedStorageKey(k)) {
-            const candidate = readLocalStorageSmartStudySession(k);
-            if (candidate && isSessionNewerOrBetter(candidate, best)) {
-              best = candidate;
-            }
-          }
-        }
-        if (best) {
-          inMemorySessionCache.set(userKey, best);
-        }
-      }
-
       if (!best) return null;
       const sanitized = sanitizeSmartStudySession(best);
       if (sanitized) {
@@ -1116,27 +1088,55 @@ export const authService = {
     const incomingClearlyNewer = incomingLastUpdated > localLastUpdated + 2000;
     const localClearlyNewer = localLastUpdated > incomingLastUpdated + 2000;
 
-    const mergedL1 = incomingClearlyNewer && incomingResetAt > 0
-      ? (sanitizedIncoming.levelCorrectCounts?.[1] || 0)
-      : Math.min(25, Math.max(localSession.levelCorrectCounts?.[1] || 0, sanitizedIncoming.levelCorrectCounts?.[1] || 0));
-    const mergedL2 = incomingClearlyNewer && incomingResetAt > 0
-      ? (sanitizedIncoming.levelCorrectCounts?.[2] || 0)
-      : Math.min(25, Math.max(localSession.levelCorrectCounts?.[2] || 0, sanitizedIncoming.levelCorrectCounts?.[2] || 0));
-    const mergedL3 = incomingClearlyNewer && incomingResetAt > 0
-      ? (sanitizedIncoming.levelCorrectCounts?.[3] || 0)
-      : Math.min(25, Math.max(localSession.levelCorrectCounts?.[3] || 0, sanitizedIncoming.levelCorrectCounts?.[3] || 0));
+    const mergedLevelCorrectCounts: Record<number, number> = {};
+    const allLevelKeys = new Set<number>([1, 2, 3]);
+    for (const k of Object.keys(localSession.levelCorrectCounts || {})) {
+      const num = Number(k);
+      if (Number.isInteger(num) && num >= 1) allLevelKeys.add(num);
+    }
+    for (const k of Object.keys(sanitizedIncoming.levelCorrectCounts || {})) {
+      const num = Number(k);
+      if (Number.isInteger(num) && num >= 1) allLevelKeys.add(num);
+    }
+    const localRawLevel = Math.max(1, Number(localSession.level || 1));
+    const incomingRawLevel = Math.max(1, Number(sanitizedIncoming.level || 1));
+    if (localRawLevel >= 1) allLevelKeys.add(localRawLevel);
+    if (incomingRawLevel >= 1) allLevelKeys.add(incomingRawLevel);
 
-    let finalLevel: 1 | 2 | 3 = 1;
-    let finalCurrentCount = mergedL1;
+    for (const lv of Array.from(allLevelKeys).sort((a, b) => a - b)) {
+      const lvLocal = localSession.levelCorrectCounts?.[lv] || 0;
+      const lvIn = sanitizedIncoming.levelCorrectCounts?.[lv] || 0;
+      mergedLevelCorrectCounts[lv] = incomingClearlyNewer && incomingResetAt > 0
+        ? Math.min(25, lvIn)
+        : Math.min(25, Math.max(lvLocal, lvIn));
+    }
+
+    const mergedL1 = mergedLevelCorrectCounts[1] || 0;
+    const mergedL2 = mergedLevelCorrectCounts[2] || 0;
+
+    let finalLevel = 1;
     if (mergedL1 >= 25) {
       if (mergedL2 >= 25) {
         finalLevel = 3;
-        finalCurrentCount = mergedL3;
+        let probeLv = 3;
+        while ((mergedLevelCorrectCounts[probeLv] || 0) >= 25 && probeLv < 99) {
+          probeLv += 1;
+          finalLevel = probeLv;
+        }
       } else {
         finalLevel = 2;
-        finalCurrentCount = mergedL2;
       }
     }
+    const highestExplicitLevel = incomingClearlyNewer && incomingResetAt > 0
+      ? incomingRawLevel
+      : Math.max(localRawLevel, incomingRawLevel);
+    if (highestExplicitLevel > finalLevel) {
+      finalLevel = highestExplicitLevel;
+    }
+    if (mergedLevelCorrectCounts[finalLevel] === undefined) {
+      mergedLevelCorrectCounts[finalLevel] = 0;
+    }
+    const finalCurrentCount = mergedLevelCorrectCounts[finalLevel] || 0;
 
     const mergedRevealed = Array.from(new Set([
       ...(localSession.revealedQuestionIds || []),
@@ -1208,20 +1208,16 @@ export const authService = {
 
     const mergedSession: SmartStudySessionState = {
       ...activeContext,
-      level: finalLevel,
+      level: finalLevel as any,
       levelCorrectCount: finalCurrentCount,
-      levelCorrectCounts: {
-        1: mergedL1,
-        2: finalLevel >= 2 ? mergedL2 : 0,
-        3: finalLevel === 3 ? mergedL3 : 0,
-      },
+      levelCorrectCounts: mergedLevelCorrectCounts,
       revealedQuestionIds: mergedRevealed,
       answeredQuestionIds: mergedAnsweredIds,
       history: mergedHistory.slice(0, 50),
       questionsAnsweredTotal: Math.max(
         localSession.questionsAnsweredTotal || 0,
         sanitizedIncoming.questionsAnsweredTotal || 0,
-        mergedL1 + mergedL2 + mergedL3,
+        Object.values(mergedLevelCorrectCounts).reduce((acc, v) => acc + (v || 0), 0),
         mergedHistory.length
       ),
       lastUpdated: Math.max(localLastUpdated, incomingLastUpdated),

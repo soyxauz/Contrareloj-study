@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import type { StudyKit, StudyMode, User } from '../types';
 import {
   Home,
@@ -9,6 +9,7 @@ import {
   Cloud,
 } from 'lucide-react';
 import { googleDriveService } from '../services/googleDriveService';
+import { isAIWorking } from '../services/aiService';
 import { useTheme } from '../services/themeService';
 
 interface MobileBottomNavProps {
@@ -31,7 +32,21 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   currentKit,
 }) => {
   const { theme } = useTheme();
-  const isDriveConnected = !!googleDriveService.getState().userEmail;
+  const [isDriveConnected, setIsDriveConnected] = useState<boolean>(() => Boolean(googleDriveService.getState().userEmail));
+  const [aiWorking, setAiWorking] = useState<boolean>(() => isAIWorking());
+
+  useEffect(() => {
+    const unsub = googleDriveService.subscribe((st) => {
+      setIsDriveConnected(Boolean(st.userEmail));
+    });
+    const timer = setInterval(() => {
+      setAiWorking(isAIWorking());
+    }, 1000);
+    return () => {
+      unsub();
+      clearInterval(timer);
+    };
+  }, []);
   const activeDotClass = theme === 'kitty' ? 'bg-pink-500' : theme === 'light' ? 'bg-rose-600' : 'bg-white';
   const activeTabText = theme === 'dark' ? 'text-white font-semibold' : theme === 'kitty' ? 'text-pink-950 font-semibold' : 'text-zinc-950 font-semibold';
   const idleTabText = theme === 'dark' ? 'text-slate-400 hover:text-slate-200' : theme === 'kitty' ? 'text-pink-700/80 hover:text-pink-950' : 'text-slate-600 hover:text-zinc-950';
@@ -128,7 +143,9 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         >
           <div className="relative">
             <Bot className="w-5 h-5" />
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/90 shadow-sm absolute -top-0.5 -right-0.5" />
+            <span className={`w-1.5 h-1.5 rounded-full shadow-sm absolute -top-0.5 -right-0.5 ${
+              aiWorking ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400/90'
+            }`} />
           </div>
           <span className="text-[10px] mt-1 tracking-tight">IA Engine</span>
         </button>

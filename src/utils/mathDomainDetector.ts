@@ -838,9 +838,17 @@ function normalizeMathExprToAscii(raw: string): string {
     .replace(/⁸/g, '^8')
     .replace(/⁹/g, '^9');
 
-  // Coma decimal (0,5 -> 0.5) sin romper separadores de miles evidentes (1,000 -> 1000)
-  s = s.replace(/\b(\d{1,3}),(\d{3})(?!\d)\b/g, '$1$2');
+  // Coma decimal (0,125 -> 0.125; 0,5 -> 0.5) sin romper separadores de miles evidentes (1,000 -> 1000)
+  s = s.replace(/\b([1-9]\d{0,2}),(\d{3})(?!\d)\b/g, '$1$2');
   s = s.replace(/(\d),(\d+)/g, '$1.$2');
+
+  // Proteger notación científica (1e-5, 2.5E+3, 3e4) antes de insertar multiplicación implícita
+  const sciTokens: string[] = [];
+  s = s.replace(/\b(\d+(?:\.\d+)?)[eE]([+-]?\d+)\b/g, (full) => {
+    const token = `__SCI_${sciTokens.length}__`;
+    sciTokens.push(full.toLowerCase());
+    return token;
+  });
 
   // Porcentaje simple: 50% -> (50/100)
   s = s.replace(/(\d+(?:\.\d+)?)\s*\\%/g, '(($1)/100)');
@@ -866,6 +874,11 @@ function normalizeMathExprToAscii(raw: string): string {
   s = s.replace(/(?<![a-zA-Z])(pi)([a-zA-Z])(?![a-zA-Z])/g, '$1*$2');
   s = s.replace(/(?<![a-zA-Z])([a-zA-Z])(pi)(?![a-zA-Z])/g, '$1*$2');
 
+  // Restaurar notación científica protegida (sin multiplicar por 'e')
+  if (sciTokens.length > 0) {
+    s = s.replace(/__SCI_(\d+)__/g, (_m, idxStr) => sciTokens[Number(idxStr)] || _m);
+  }
+
   return s.toLowerCase();
 }
 
@@ -890,6 +903,24 @@ function tokenizeMathExpr(expr: string): Token[] | null {
         if (dotCount > 1) return null;
         numStr += expr[i];
         i++;
+      }
+      if (i < expr.length && (expr[i] === 'e' || expr[i] === 'E')) {
+        let expLook = i + 1;
+        if (expLook < expr.length && (expr[expLook] === '+' || expr[expLook] === '-')) {
+          expLook++;
+        }
+        if (expLook < expr.length && /\d/.test(expr[expLook])) {
+          numStr += expr[i];
+          i++;
+          if (expr[i] === '+' || expr[i] === '-') {
+            numStr += expr[i];
+            i++;
+          }
+          while (i < expr.length && /\d/.test(expr[i])) {
+            numStr += expr[i];
+            i++;
+          }
+        }
       }
       const val = Number(numStr);
       if (!Number.isFinite(val)) return null;
@@ -1071,12 +1102,12 @@ export function parseSafeNumericExpression(raw: string): number | null {
 }
 
 function stripLeadingVariableAssignment(expr: string): string {
-  // Permite comparar "x = 5" con "5" o "f'(x) = 2x" con "2x"
+  // Permite comparar "x = 5" con "5", "f(x) = 2x" (normalizado como "f*(x)") o "f'(x) = 2x" con "2x"
   const eqIdx = expr.indexOf('=');
   if (eqIdx > 0 && eqIdx < expr.length - 1 && expr.indexOf('=', eqIdx + 1) === -1) {
     const lhs = expr.slice(0, eqIdx).trim();
     const rhs = expr.slice(eqIdx + 1).trim();
-    if (/^[a-z](?:'*\([a-z]\))?$/i.test(lhs)) {
+    if (/^[a-z](?:'*\*?\([a-z]\))?$/i.test(lhs)) {
       return rhs;
     }
   }

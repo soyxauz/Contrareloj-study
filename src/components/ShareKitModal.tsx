@@ -71,7 +71,7 @@ export const ShareKitModal: React.FC<ShareKitModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
-  if (!isOpen || !kit) return null;
+  if (!isOpen || !kit || typeof document === 'undefined') return null;
 
   const isLight = theme === 'light';
   const isKitty = theme === 'kitty';

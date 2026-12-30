@@ -1770,7 +1770,7 @@ export const googleDriveService = {
                 client_id: clientId,
                 scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email',
                 ux_mode: 'popup',
-                prompt: serverlessStatus.hasRefreshCookie ? 'select_account' : 'select_account consent',
+                prompt: 'select_account consent',
                 include_granted_scopes: true,
                 callback: async (response: any) => {
                   if (isResolved) return;
@@ -1991,12 +1991,13 @@ export const googleDriveService = {
    * Busca o crea una carpeta en Google Drive por nombre.
    */
   async getOrCreateFolder(token: string, folderName: string, parentFolderId?: string): Promise<string> {
-    let q = `mimeType = 'application/vnd.google-apps.folder' and name = '${folderName}' and trashed = false`;
+    const escDriveQuery = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    let q = `mimeType = 'application/vnd.google-apps.folder' and name = '${escDriveQuery(folderName)}' and trashed = false`;
     if (folderName === DRIVE_ROOT_FOLDER && !parentFolderId) {
-      q = `mimeType = 'application/vnd.google-apps.folder' and (name = '${DRIVE_ROOT_FOLDER}' or name = '${LEGACY_DRIVE_ROOT_FOLDER}') and trashed = false`;
+      q = `mimeType = 'application/vnd.google-apps.folder' and (name = '${escDriveQuery(DRIVE_ROOT_FOLDER)}' or name = '${escDriveQuery(LEGACY_DRIVE_ROOT_FOLDER)}') and trashed = false`;
     }
     if (parentFolderId) {
-      q += ` and '${parentFolderId}' in parents`;
+      q += ` and '${escDriveQuery(parentFolderId)}' in parents`;
     }
 
     const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`;
@@ -2045,7 +2046,8 @@ export const googleDriveService = {
    * Busca un archivo por nombre dentro de una carpeta específica.
    */
   async findFileInFolder(token: string, folderId: string, fileName: string): Promise<{ id: string; name: string } | null> {
-    const q = `name = '${fileName}' and '${folderId}' in parents and trashed = false`;
+    const escDriveQuery = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const q = `name = '${escDriveQuery(fileName)}' and '${escDriveQuery(folderId)}' in parents and trashed = false`;
     const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`;
     const res = await fetch(searchUrl, {
       headers: { Authorization: `Bearer ${token}` },
@@ -2963,7 +2965,7 @@ export const googleDriveService = {
 
         const now = Date.now();
         const remoteMaxMs = getMaxModifiedTimeMs(rootFiles);
-        setRemoteWatermark(userId, Math.max(remoteMaxMs, latestUploadedServerModifiedMs, now));
+        setRemoteWatermark(userId, Math.max(remoteMaxMs, latestUploadedServerModifiedMs > 0 ? latestUploadedServerModifiedMs - 2000 : 0));
         safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
         saveSessionItem(STORAGE_LAST_SYNC_KEY, now.toString()).catch(() => {});
         try {
@@ -3302,8 +3304,27 @@ export const googleDriveService = {
 
       authService.markKitsSyncedWithDrive(userId, driveMergedKits.map(k => k.id));
 
-      // 2. Comprobación incremental de activos visuales (omite listar assets/ si todos ya están confirmados en esta sesión):
-      const allLocalAssetKeys = await getAllStoredAssetKeys();
+      // 2. Comprobación incremental de activos visuales estrictamente acotada a los IDs referenciados por `driveMergedKits`
+      // (jamás subir activos residuales de otra cuenta presentes en IndexedDB):
+      const referencedAssetIds = new Set<string>();
+      for (const k of driveMergedKits) {
+        if (Array.isArray(k.assets)) {
+          for (const a of k.assets) {
+            if (a?.id) referencedAssetIds.add(a.id);
+          }
+        }
+        if (Array.isArray(k.questions)) {
+          for (const q of k.questions) {
+            if (q?.sourceAsset?.id) referencedAssetIds.add(q.sourceAsset.id);
+          }
+        }
+        if (Array.isArray(k.flashcards)) {
+          for (const fc of k.flashcards) {
+            if (fc?.sourceAsset?.id) referencedAssetIds.add(fc.sourceAsset.id);
+          }
+        }
+      }
+      const allLocalAssetKeys = (await getAllStoredAssetKeys()).filter(key => referencedAssetIds.has(key));
       const uncheckedKeys = allLocalAssetKeys.filter(key => !knownUploadedDriveAssetIds.has(key));
       let uploadedCount = 0;
       let totalAssetsKnown = knownUploadedDriveAssetIds.size;
@@ -3359,7 +3380,9 @@ export const googleDriveService = {
       }
 
       const now = Date.now();
-      setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs, now));
+      if (latestUploadedServerModifiedMs > 0) {
+        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+      }
       safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
       saveSessionItem(STORAGE_LAST_SYNC_KEY, now.toString()).catch(() => {});
       updateState({
@@ -3607,7 +3630,9 @@ export const googleDriveService = {
 
       setStoredSyncDigest('kits', userId, computeKitsDigest(driveMergedKits, mergedTombstones));
       const now = Date.now();
-      setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs, now));
+      if (latestUploadedServerModifiedMs > 0) {
+        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+      }
       safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
       saveSessionItem(STORAGE_LAST_SYNC_KEY, now.toString()).catch(() => {});
       authService.markKitsSyncedWithDrive(userId, driveMergedKits.map(k => k.id));
@@ -3843,7 +3868,9 @@ export const googleDriveService = {
       await this.uploadOrUpdateJson(token, rootFolderId, userProgressFileName, userProgressPayload);
 
       setStoredSyncDigest('progress', userId, finalDigest);
-      setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs, now));
+      if (latestUploadedServerModifiedMs > 0) {
+        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+      }
       safeLocalStorageSetItem(STORAGE_LAST_SYNC_KEY, now.toString());
       updateState({
         status: 'synced',
@@ -3975,7 +4002,9 @@ export const googleDriveService = {
 
       await this.uploadOrUpdateJson(token, rootFolderId, userMateriasFileName, uploadPayload);
       setStoredSyncDigest('materias', userId, computeMateriasDigest(mergedState.materias, mergedState.deletedMaterias));
-      setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs, now));
+      if (latestUploadedServerModifiedMs > 0) {
+        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+      }
       updateState({ status: 'synced', lastSyncTime: now, errorMessage: null });
       console.log('[GoogleDriveService] Materias y colores sincronizados con Google Drive inmediatamente.');
     } catch (e: any) {
@@ -4161,8 +4190,9 @@ export const googleDriveService = {
       if (mergeRes.positionsUpdated && typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('contrareloj_podcast_position_synced', { detail: { userId } }));
       }
-      const now = Date.now();
-      setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs, now));
+      if (latestUploadedServerModifiedMs > 0) {
+        setRemoteWatermark(userId, Math.max(getRemoteWatermark(userId), latestUploadedServerModifiedMs - 2000));
+      }
       return true;
     } catch (e) {
       console.warn('[GoogleDriveService] Error sincronizando podcasts con Drive:', e);
@@ -4278,7 +4308,10 @@ export const googleDriveService = {
               const partBytes = packed.parts[idx];
               const partName = `contrareloj_shared_assets_${kit.id}_p${idx + 1}.zip`;
               const partFileId = await this.uploadOrUpdateBinary(token, sharedFolderId, partName, partBytes, 'application/zip');
-              await this.setFilePublicReadable(token, partFileId);
+              const partPublicOk = await this.setFilePublicReadable(token, partFileId);
+              if (!partPublicOk) {
+                throw new Error('Tu cuenta de Google Workspace bloqueó el acceso público para el paquete de imágenes compartidas.');
+              }
               assetPackFileIds[idx] = partFileId;
               uploadedParts++;
               onProgress?.(`Subiendo paquete de imágenes (${uploadedParts}/${packed.parts.length})...`);
@@ -4309,13 +4342,19 @@ export const googleDriveService = {
     };
 
     const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest)).length;
+    if (manifestBytes > 4 * 1024 * 1024) {
+      throw new Error('El manifiesto del kit supera el límite de 4 MB para enlaces compartidos. Usa la exportación local .crkit.');
+    }
     const fileName = `contrareloj_shared_kit_${kit.id}.json`;
 
     onProgress?.('Subiendo manifiesto ligero del kit...');
     const fileId = await this.uploadOrUpdateJson(token, sharedFolderId, fileName, manifest);
 
     onProgress?.('Habilitando acceso público al enlace...');
-    await this.setFilePublicReadable(token, fileId);
+    const manifestPublicOk = await this.setFilePublicReadable(token, fileId);
+    if (!manifestPublicOk) {
+      throw new Error('Google Drive no permitió habilitar lectura pública para este enlace (posible restricción de Google Workspace). Usa la exportación offline .crkit.');
+    }
 
     // 5. Registrar manifiesto en caché del proxy para resolución instantánea
     onProgress?.('Sincronizando enlace corto rápido...');

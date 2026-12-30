@@ -2,6 +2,7 @@ const ALLOWED_HOSTS = new Set([
   'api.groq.com',
   'api.x.ai',
   'grok.com',
+  'ollama.com',
   'generativelanguage.googleapis.com',
   'api.cerebras.ai',
   'api.mistral.ai',
@@ -26,15 +27,20 @@ const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
-    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    const isProd = process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
+    const extraOrigins = String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (extraOrigins.includes(parsed.origin)) return true;
+    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || (!isProd && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')))) {
       return true;
     }
     if (parsed.protocol === 'https:') {
       if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
-      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
       if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
     }
-    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    if (!isProd && parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
       return true;
     }
   } catch {
@@ -109,8 +115,8 @@ export default async function handler(req: any, res: any) {
 
     const safeMethod = String(method || 'POST').toUpperCase() === 'GET' ? 'GET' : 'POST';
     const cleanHeaders: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'content-type': 'application/json',
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     };
 
     if (headers && typeof headers === 'object' && !Array.isArray(headers)) {

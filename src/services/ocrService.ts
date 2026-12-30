@@ -184,7 +184,8 @@ export async function terminateOcrWorker(): Promise<void> {
 async function createConfiguredWorker(
   tess: TesseractModule,
   langs: string[],
-  useLocalAssets: boolean
+  useLocalAssets: boolean,
+  signal?: AbortSignal
 ): Promise<TesseractWorker> {
   const { OEM, PSM } = tess;
 
@@ -244,6 +245,10 @@ async function createConfiguredWorker(
       };
 
   const workerPromise = tess.createWorker(langs, OEM.LSTM_ONLY, options);
+  const onAbort = () => {
+    workerPromise.then((lateWorker) => lateWorker?.terminate?.()).catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
   let worker: TesseractWorker;
   try {
     worker = await withTimeout(
@@ -251,9 +256,12 @@ async function createConfiguredWorker(
       OCR_OPERATION_TIMEOUT_MS,
       'Tiempo de espera agotado al inicializar el motor OCR.'
     );
+    throwIfAborted(signal);
   } catch (err) {
     workerPromise.then((lateWorker) => lateWorker?.terminate?.()).catch(() => {});
     throw err;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 
   try {
@@ -305,7 +313,7 @@ async function getOrCreateOcrWorker(langs: string[], signal?: AbortSignal): Prom
     for (const attempt of attempts) {
       throwIfAborted(signal);
       try {
-        worker = await createConfiguredWorker(tess, attempt.attemptLangs, attempt.local);
+        worker = await createConfiguredWorker(tess, attempt.attemptLangs, attempt.local, signal);
         break;
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {

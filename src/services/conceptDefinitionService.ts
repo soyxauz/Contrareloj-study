@@ -134,13 +134,10 @@ function getMemoryCache(): Record<string, string> {
 const MAX_DEFINITION_CACHE_ENTRIES = 400;
 
 function isLikelyBiomedicalOrSportCategory(scopeCategory?: string): boolean {
-  if (!scopeCategory || !scopeCategory.trim()) return true;
+  if (!scopeCategory || !scopeCategory.trim()) return false;
   const norm = normalizeConceptKey(scopeCategory);
-  if (norm === 'general') return true;
-  if (/(?:matemat|calculo|algebra|geometr|topolog|fisic|estadist|derech|jurid|econom|financ|histor|filosof|literat|programac|informatic|computac|ingenier|arquitect|psicolog|sociolog|quimic)/.test(norm)) {
-    return false;
-  }
-  return true;
+  if (norm === 'general') return false;
+  return /(?:medicin|clinic|patolog|fisiolog|anatom|embriolog|histolog|bioquimic|biolog|farmac|inmunolog|microbiolog|enfermer|salud|odontolog|nutric|deport|entrenamient|biomecan|kinesiolog|rehabilit|cirug|pediatr|ginecolog|neurolog|cardiolog|oncolog|psiquiatr|genet|celul)/.test(norm);
 }
 
 function buildScopedConceptKey(term: string, scopeCategory?: string): string {
@@ -290,5 +287,6 @@ REGLAS ESTRICTAS:
     console.warn('[conceptDefinitionService] No se pudo conectar a la IA, usando fallback:', err);
   }
 
-  return getAccurateDefinitionSync(term, contextSnippet, scopeCategory);
+  // Nunca devolver literalmente el fragmento crudo de la guía cuando la IA falla
+  return `No se pudo obtener una definición externa para "${term}" en este momento. Intenta de nuevo en unos segundos.`;
 }

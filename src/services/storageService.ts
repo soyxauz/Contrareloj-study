@@ -37,6 +37,35 @@ export function purgeAssetMemoryCache(): void {
 }
 
 /**
+ * Limpia todas las cachés en memoria RAM de StorageService (activos, firmas y maestría).
+ */
+export function clearInMemoryStorageCaches(): void {
+  assetMemoryCache.clear();
+  persistedKitSignatureMap.clear();
+  fcMasteryCache.clear();
+}
+
+/**
+ * Elimina todos los activos binarios almacenados en IndexedDB (usado al cerrar sesión para aislar cuentas).
+ */
+export async function clearAllStoredAssets(): Promise<void> {
+  assetMemoryCache.clear();
+  const db = await getDatabase();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(ASSET_STORE, 'readwrite');
+      tx.objectStore(ASSET_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
  * Inicializa o recupera la conexión a la base de datos IndexedDB.
  */
 function getDatabase(): Promise<IDBDatabase | null> {
@@ -61,14 +90,29 @@ function getDatabase(): Promise<IDBDatabase | null> {
       };
 
       request.onsuccess = () => {
-        resolve(request.result);
+        const db = request.result;
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          dbPromise = null;
+        };
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+
+      request.onblocked = () => {
+        dbPromise = null;
+        resolve(null);
       };
 
       request.onerror = (err) => {
+        dbPromise = null;
         console.warn('[StorageService] Error al inicializar IndexedDB:', err);
         resolve(null);
       };
     } catch (e) {
+      dbPromise = null;
       console.warn('[StorageService] Fallo al abrir IndexedDB:', e);
       resolve(null);
     }
@@ -1371,38 +1415,52 @@ function getSavedFlashcardMasteryInfo(
     const cleanKey = cardKey.trim();
     const lowerKey = cleanKey.toLowerCase();
 
-    // 1. Revisar si tenemos el mapa de este kit en caché reciente (< 2.5s)
-    const cached = fcMasteryCache.get(kitId);
+    // 1. Determinar el usuario activo para aislar la lectura de maestría de flashcards por cuenta
+    let activeUid = 'guest';
+    try {
+      const sessionRaw = localStorage.getItem('thea_auth_session');
+      if (sessionRaw) {
+        const parsedSession = JSON.parse(sessionRaw);
+        if (parsedSession && typeof parsedSession.userId === 'string' && parsedSession.userId.trim()) {
+          activeUid = parsedSession.userId.trim();
+        }
+      }
+    } catch {}
+    const scopedCacheKey = `${activeUid}::${kitId}`;
+
+    // 2. Revisar si tenemos el mapa de este kit/usuario en caché reciente (< 2.5s)
+    const cached = fcMasteryCache.get(scopedCacheKey);
     if (cached && (Date.now() - cached.timestamp < 2500)) {
       const m = cached.map;
       const hit = m[cardKey] || m[cleanKey] || m[lowerKey] || null;
       return hit ? { mastery: hit, updatedAt: cached.updatedAt } : null;
     }
 
-    // 2. Si no está en caché, buscar la clave directamente
+    // 3. Leer únicamente la clave del usuario activo (jamás cruzar con otras cuentas `usr_g_*`)
     let foundMap: Record<string, any> | null = null;
     let foundUpdatedAt = 0;
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && k.includes('_fc_mem_') && k.endsWith(`_${kitId}`)) {
-        const raw = localStorage.getItem(k);
-        if (raw) {
-          try {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object' && parsed.masteryMap) {
-              const ts = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
-              if (!foundMap || ts >= foundUpdatedAt) {
-                foundMap = parsed.masteryMap;
-                foundUpdatedAt = ts;
-              }
+    const candidateKeys = activeUid === 'guest'
+      ? [`thea_fc_mem_guest_${kitId}`]
+      : [`thea_fc_mem_${activeUid}_${kitId}`, `thea_fc_mem_guest_${kitId}`];
+    for (const k of candidateKeys) {
+      const raw = localStorage.getItem(k);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && parsed.masteryMap) {
+            const ts = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
+            if (!foundMap || ts > foundUpdatedAt) {
+              foundMap = parsed.masteryMap;
+              foundUpdatedAt = ts;
             }
-          } catch {}
-        }
+          }
+        } catch {}
       }
+      if (foundMap && k !== `thea_fc_mem_guest_${kitId}`) break;
     }
 
     if (foundMap) {
-      fcMasteryCache.set(kitId, { map: foundMap, updatedAt: foundUpdatedAt, timestamp: Date.now() });
+      fcMasteryCache.set(scopedCacheKey, { map: foundMap, updatedAt: foundUpdatedAt, timestamp: Date.now() });
       const hit = foundMap[cardKey] || foundMap[cleanKey] || foundMap[lowerKey] || null;
       return hit ? { mastery: hit, updatedAt: foundUpdatedAt } : null;
     }
@@ -1545,7 +1603,11 @@ export function mergeKitsByUpdatedAt(
 
     // En activos, los binarios pesados residen exclusivamente en IndexedDB.
     // En la memoria de React solo se mantienen los metadatos ligeros (id, nombre, pie de figura).
-    const candidateAssets = (kit.assets && kit.assets.length > 0)
+    // Respetar vaciado intencional cuando el kit entrante es estrictamente más reciente y declara explícitamente assets: [].
+    const incomingExplicitlyClearedAssets = Array.isArray(kit.assets) && kit.assets.length === 0 && incomingTime > existingTime && !kit._isRamSlimmed;
+    const candidateAssets = incomingExplicitlyClearedAssets
+      ? []
+      : (kit.assets && kit.assets.length > 0)
       ? ((existing.assets && existing.assets.length > kit.assets.length && existingTime > incomingTime) ? existing.assets : kit.assets)
       : (existing.assets || []);
 
@@ -1565,11 +1627,17 @@ export function mergeKitsByUpdatedAt(
       };
     });
 
-    const mergedGuide = (kit.studyGuideMarkdown && kit.studyGuideMarkdown.length > 0)
+    const incomingExplicitlyClearedGuide = kit.studyGuideMarkdown === '' && incomingTime > existingTime && !kit._isRamSlimmed;
+    const mergedGuide = incomingExplicitlyClearedGuide
+      ? ''
+      : (kit.studyGuideMarkdown && kit.studyGuideMarkdown.length > 0)
       ? ((incomingTime >= existingTime || !existing.studyGuideMarkdown) ? kit.studyGuideMarkdown : existing.studyGuideMarkdown)
       : (existing.studyGuideMarkdown || '');
 
-    const mergedPodcast = selectMergedPodcast(existing.podcast, kit.podcast, existingTime, incomingTime);
+    const incomingExplicitlyClearedPodcast = kit.podcast === null && incomingTime > existingTime && !kit._isRamSlimmed;
+    const mergedPodcast: PodcastEpisode | null = incomingExplicitlyClearedPodcast
+      ? null
+      : selectMergedPodcast(existing.podcast, kit.podcast, existingTime, incomingTime);
 
     const existingSourceLen = existing.sourceText?.length || 0;
     const incomingSourceLen = kit.sourceText?.length || 0;

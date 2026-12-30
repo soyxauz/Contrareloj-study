@@ -301,6 +301,26 @@ export const HomeView: React.FC<HomeViewProps> = ({
   // Estados y funciones de Selección y Operaciones en Lote
   const [isSelectionMode, setIsSelectionMode] = React.useState<boolean>(false);
   const [selectedKitIds, setSelectedKitIds] = React.useState<Set<string>>(new Set());
+
+  // Limpiar selecciones batch que queden ocultas al cambiar el filtro de materia
+  React.useEffect(() => {
+    if (selectedMateria === 'all') return;
+    setSelectedKitIds(prev => {
+      if (prev.size === 0) return prev;
+      const visibleIds = new Set(
+        kits
+          .filter(k => (k.category || 'General') === selectedMateria)
+          .map(k => k.id)
+      );
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visibleIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [selectedMateria, kits]);
   const [showBatchMateriaModal, setShowBatchMateriaModal] = React.useState<boolean>(false);
   const [showBatchDeleteModal, setShowBatchDeleteModal] = React.useState<boolean>(false);
   const [batchSelectedMateria, setBatchSelectedMateria] = React.useState<string>('');
@@ -1430,7 +1450,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
 
       {/* ── Barra Flotante de Acciones en Lote (Portal) ── */}
       {isSelectionMode && createPortal(
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 w-[95%] max-w-xl bg-thea-surface border border-thea-border rounded-2xl shadow-2xl p-3 sm:p-4 flex items-center justify-between gap-3 animate-slideUp">
+        <div className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[95%] max-w-xl bg-thea-surface border border-thea-border rounded-2xl shadow-2xl p-3 sm:p-4 flex items-center justify-between gap-3 animate-slideUp">
           <div className="flex items-center gap-2.5 sm:gap-3">
             <div className="w-8 h-8 rounded-xl bg-violet-600/25 border border-violet-500/40 flex items-center justify-center text-violet-300 font-bold text-xs shrink-0">
               {selectedKitIds.size}
@@ -1474,7 +1494,7 @@ const KIT_ICON_COMPONENTS: Record<string, React.ComponentType<{ className?: stri
               type="button"
               disabled={selectedKitIds.size === 0}
               onClick={() => setShowBatchDeleteModal(true)}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-300 hover:text-white disabled:opacity-40 disabled:hover:bg-rose-600/20 disabled:hover:text-rose-300 font-semibold text-xs transition-all cursor-pointer"
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-200 hover:text-white disabled:opacity-40 disabled:hover:bg-rose-600/20 disabled:hover:text-rose-200 font-semibold text-xs transition-colors cursor-pointer"
               title="Eliminar libros seleccionados"
             >
               <Trash2 className="w-3.5 h-3.5" />

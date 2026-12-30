@@ -248,19 +248,27 @@ export async function startWhisperRecording(opts: WhisperMicOptions): Promise<Wh
   }
 
   const mimeType = pickMimeType();
-  const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+  let recorder: MediaRecorder;
+  let audioCtx: AudioContext;
+  let source: MediaStreamAudioSourceNode;
+  let analyser: AnalyserNode;
+  try {
+    recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    const AudioCtx: typeof AudioContext = (window as any).AudioContext || (window as any).webkitAudioContext;
+    audioCtx = new AudioCtx();
+    source = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    source.connect(analyser);
+  } catch (initErr) {
+    stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+    try { await audioCtx!?.close?.(); } catch {}
+    throw initErr instanceof Error ? initErr : new Error('No se pudo inicializar el grabador de audio.');
+  }
   const chunks: Blob[] = [];
   recorder.ondataavailable = e => {
     if (e.data && e.data.size > 0) chunks.push(e.data);
   };
-
-  // ── VAD por volumen ──
-  const AudioCtx: typeof AudioContext = (window as any).AudioContext || (window as any).webkitAudioContext;
-  const audioCtx = new AudioCtx();
-  const source = audioCtx.createMediaStreamSource(stream);
-  const analyser = audioCtx.createAnalyser();
-  analyser.fftSize = 1024;
-  source.connect(analyser);
   const buf = new Uint8Array(analyser.fftSize);
 
   const silenceMs = opts.silenceMs ?? 1400;

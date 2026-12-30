@@ -271,8 +271,9 @@ export const OralLessonView: React.FC<OralLessonViewProps> = ({
           return;
         }
 
-        // 2. Si el micrófono está escuchando: no hacer nada (se auto-transcribe por silencio al terminar de hablar)
+        // 2. Si el micrófono está escuchando: detener y enviar a transcribir manualmente
         if (listeningRef.current) {
+          stopListeningRef.current(true);
           return;
         }
 
@@ -1435,8 +1436,14 @@ Reglas obligatorias estrictas:
                   key={m.id}
                   className={`p-3 rounded-xl text-xs leading-relaxed ${
                     m.sender === 'thea'
-                      ? 'bg-thea-surfaceLight/70 border border-thea-border/60 text-slate-200'
-                      : 'bg-violet-600/25 border border-violet-500/30 text-violet-100 ml-4'
+                      ? theme === 'dark'
+                        ? 'bg-thea-surfaceLight/70 border border-thea-border/60 text-slate-200'
+                        : 'bg-slate-50 border border-slate-200 text-slate-800'
+                      : theme === 'dark'
+                      ? 'bg-violet-600/25 border border-violet-500/30 text-violet-100 ml-4'
+                      : theme === 'kitty'
+                      ? 'bg-pink-100 border border-pink-300 text-pink-950 ml-4'
+                      : 'bg-violet-50 border border-violet-300 text-violet-950 ml-4'
                   }`}
                 >
                   <div className="flex items-center justify-between text-[10px] font-bold text-slate-400 mb-1">

@@ -212,6 +212,10 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
       );
 
       const allOk = results.every(r => r.res.success);
+      const anyOk = results.some(r => r.res.success);
+      if (anyOk) {
+        setRotationSummary(getGroqKeyRotationStatus());
+      }
       const summaryLines = results.map(r =>
         `${r.label}: ${r.res.success ? 'Conectada' : r.res.message}`
       );

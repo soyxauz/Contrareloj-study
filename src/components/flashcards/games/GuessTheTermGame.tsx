@@ -450,7 +450,7 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
 
               let cardBg = '';
               if (isEliminated) {
-                cardBg = 'opacity-35 line-through pointer-events-none ' + (theme === 'dark' ? 'bg-[#120c24]/50 border-white/[0.04] text-slate-500' : 'bg-slate-100 border-slate-200 text-slate-400');
+                cardBg = 'opacity-45 line-through ' + (theme === 'dark' ? 'bg-[#120c24]/50 border-white/[0.04] text-slate-500' : 'bg-slate-100 border-slate-200 text-slate-400');
               } else if (isSelectingAnswer) {
                 cardBg = theme === 'kitty'
                   ? 'bg-pink-100 border-2 border-pink-500 text-pink-950 shadow-md ring-2 ring-pink-300 hover:scale-[1.02]'
@@ -480,7 +480,7 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
                     type="button"
                     title={isEliminated ? 'Reactivar opción' : 'Descartar opción'}
                     onClick={(e) => toggleCardElimination(card.id, e)}
-                    className={`absolute top-2.5 right-2.5 p-1 rounded-full transition-colors cursor-pointer ${
+                    className={`pointer-events-auto absolute top-2.5 right-2.5 p-1 rounded-full transition-colors cursor-pointer z-10 ${
                       theme === 'kitty'
                         ? 'text-pink-400 hover:text-pink-700 hover:bg-pink-100'
                         : theme === 'light'
@@ -492,7 +492,7 @@ export const GuessTheTermGame: React.FC<GuessTheTermGameProps> = ({
                   </button>
 
                   {/* Card Content: Term or Definition */}
-                  <div className="pr-6 mt-1 flex items-center justify-center flex-1 text-center w-full">
+                  <div className={`pr-6 mt-1 flex items-center justify-center flex-1 text-center w-full ${isEliminated ? 'pointer-events-none' : ''}`}>
                     <div className={`font-semibold leading-snug w-full ${
                       showDefinitions
                         ? theme === 'kitty'

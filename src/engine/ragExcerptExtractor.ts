@@ -1,4 +1,5 @@
 import type { DocumentAsset, DocumentChunk, Question, RagEvidenceItem } from '../types';
+import { fillTemplateBlanksOutsideMath } from '../utils/mathDomainDetector';
 
 /**
  * Motor de Extracción RAG de Alta Precisión
@@ -2000,13 +2001,30 @@ export function resolveQuestionRagEvidences(params: {
     ];
   }
 
-  // ── 4. DRAG-DROP: Reconstruir oración completa + tokens obligatorios de blanksCorrect ──
+  // ── 4. ORDERING: Anclar en los pasos ordenados (`orderingItems`) ──
+  if (qType === 'ordering') {
+    const items = Array.isArray(question.orderingItems) ? question.orderingItems.filter(Boolean) : [];
+    const joinedSteps = items.join(' → ');
+    const stepTokens = extractMeaningfulTokens(items.join(' '));
+    return [
+      resolveSingleEvidence({
+        label: items.length > 0 ? `Secuencia correcta (${items.length} pasos)` : undefined,
+        queryText: `${question.topic || ''} ${question.question || ''} ${items.join(' ')}`,
+        answerText: `${joinedSteps} ${question.explanation || ''}`.trim(),
+        concept: question.topic,
+        exactCitation: question.sourceExcerpt,
+        preferredChunkId: question.sourceChunkId,
+        requiredTokens: stepTokens.size > 0 ? stepTokens : undefined,
+        fallbackPage: question.sourcePageOrSlide,
+      }),
+    ];
+  }
+
+  // ── 5. DRAG-DROP: Reconstruir oración completa + tokens obligatorios de blanksCorrect ──
   if (qType === 'drag-drop') {
     const blanks = Array.isArray(question.blanksCorrect) ? question.blanksCorrect.filter(Boolean) : [];
-    let completed = question.templateSentence || question.question || '';
-    blanks.forEach((b, idx) => {
-      completed = completed.replace(new RegExp(`\\{${idx}\\}`, 'g'), b);
-    });
+    const baseTemplate = question.templateSentence || question.question || '';
+    const completed = fillTemplateBlanksOutsideMath(baseTemplate, blanks);
     const reqTokens = extractMeaningfulTokens(blanks.join(' '));
     const mainItem = resolveSingleEvidence({
       label: blanks.length > 0 ? `Términos clave completados: ${blanks.join(' · ')}` : undefined,

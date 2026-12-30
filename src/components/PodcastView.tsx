@@ -174,6 +174,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
   const playbackSpeedRef = useRef(playbackSpeed);
   const isMutedRef = useRef(isMuted);
   const isManualInterruptionRef = useRef(false);
+  const speechRequestGenRef = useRef(0);
   const isMountedRef = useRef(true);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const mutedAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -385,6 +386,7 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
   // Detener de forma limpia y unificada la reproducción de audio HTML5 (Azure Neural)
   const stopCurrentAudio = useCallback((dismantle: boolean = false) => {
+    speechRequestGenRef.current += 1;
     if (mutedAdvanceTimerRef.current) {
       clearTimeout(mutedAdvanceTimerRef.current);
       mutedAdvanceTimerRef.current = null;
@@ -705,24 +707,45 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     setCurrentPlaybackSecs(exactInitSecs);
     setWordPosition(baseGlobal + safeWordIdx, index, safeWordIdx, exactInitSecs);
 
+    const reqGen = ++speechRequestGenRef.current;
     if (isMutedRef.current) {
       if (mutedAdvanceTimerRef.current) {
         clearTimeout(mutedAdvanceTimerRef.current);
         mutedAdvanceTimerRef.current = null;
       }
       const remainingWords = rawWords.slice(safeWordIdx);
-      const durationMs = Math.max(
+      const estTotalMs = Math.max(
         1500,
         Math.round((estimateTurnDurationSecs(remainingWords.join(' ')) * 1000) / playbackSpeedRef.current)
       );
+      const startWallMs = Date.now();
+      const startSegSecs = exactInitSecs;
+      const endSegSecs = tlInit ? tlInit.startSecs + tlInit.durationSecs : startSegSecs + estTotalMs / 1000;
       setIsAudioActive(true);
-      mutedAdvanceTimerRef.current = setTimeout(() => {
-        mutedAdvanceTimerRef.current = null;
-        setIsAudioActive(false);
-        if (isMountedRef.current && isPlayingRef.current && !isManualInterruptionRef.current) {
-          advanceToNextLine(index);
+      const tickMuted = () => {
+        if (!isMountedRef.current || !isPlayingRef.current || isManualInterruptionRef.current || speechRequestGenRef.current !== reqGen || !isMutedRef.current) {
+          mutedAdvanceTimerRef.current = null;
+          return;
         }
-      }, durationMs);
+        const elapsedMs = Date.now() - startWallMs;
+        const frac = Math.min(1, elapsedMs / estTotalMs);
+        const curSecs = startSegSecs + (endSegSecs - startSegSecs) * frac;
+        currentPlaybackSecsRef.current = curSecs;
+        setCurrentPlaybackSecs(curSecs);
+        const nextWordIdx = Math.min(
+          rawWords.length - 1,
+          safeWordIdx + Math.floor(frac * Math.max(1, remainingWords.length))
+        );
+        setWordPosition(baseGlobal + nextWordIdx, index, nextWordIdx, curSecs);
+        if (frac >= 1) {
+          mutedAdvanceTimerRef.current = null;
+          setIsAudioActive(false);
+          advanceToNextLine(index);
+          return;
+        }
+        mutedAdvanceTimerRef.current = setTimeout(tickMuted, 120);
+      };
+      mutedAdvanceTimerRef.current = setTimeout(tickMuted, 120);
       return;
     }
 
@@ -730,27 +753,29 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     const targetVoice = getAzureVoiceForSpeaker(item.speaker, edgeSofiaVoice, edgeMateoVoice);
 
       try {
-        let audio: HTMLAudioElement;
         let audioUrl: string;
+        // Reutilizar SIEMPRE la instancia `audioPlayerRef.current` desbloqueada por el gesto del usuario (fix autoplay iOS/Safari)
+        if (!audioPlayerRef.current) {
+          audioPlayerRef.current = new Audio();
+          audioPlayerRef.current.preload = 'auto';
+        }
+        const audio = audioPlayerRef.current;
 
-        // Si ya teníamos este segmento pre-cargado en memoria, usar el elemento Audio directamente (0ms latencia)
-        if (preloadedNextAudioRef.current && preloadedNextAudioRef.current.index === index) {
-          audio = preloadedNextAudioRef.current.audio;
-          audioUrl = audio.src;
+        if (preloadedNextAudioRef.current && preloadedNextAudioRef.current.index === index && preloadedNextAudioRef.current.audio.src) {
+          audioUrl = preloadedNextAudioRef.current.audio.src;
           preloadedNextAudioRef.current = null;
         } else {
           setIsSynthesizing(true);
           audioUrl = await synthesizeAzureEdgeSpeech(cleanText, targetVoice);
           setIsSynthesizing(false);
 
-          if (!isMountedRef.current || !isPlayingRef.current || isManualInterruptionRef.current) {
+          if (!isMountedRef.current || !isPlayingRef.current || isManualInterruptionRef.current || speechRequestGenRef.current !== reqGen) {
             return;
           }
+        }
 
-          audio = audioPlayerRef.current || new Audio();
-          if (audio.src !== audioUrl) {
-            audio.src = audioUrl;
-          }
+        if (audio.src !== audioUrl) {
+          audio.src = audioUrl;
         }
 
         audioPlayerRef.current = audio;
@@ -1367,14 +1392,14 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
 
     setTimeout(() => {
       isManualInterruptionRef.current = false;
-      if (isPlayingRef.current && !isMutedRef.current) {
-        playIntroChime();
+      if (isPlayingRef.current) {
+        if (!isMutedRef.current) playIntroChime();
         speakDialogueLineRef.current?.(0, 0);
       }
     }, 60);
   };
 
-  // Alternar silencio sin reiniciar posición ni parar innecesariamente en audio HTML5
+  // Alternar silencio; al quitar silencio durante reproducción, sintetizar y reproducir el turno activo de inmediato
   const handleToggleMute = () => {
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
@@ -1382,10 +1407,24 @@ export const PodcastView: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) =>
     if (audioPlayerRef.current) {
       audioPlayerRef.current.muted = nextMuted;
     }
+    if (mutedAdvanceTimerRef.current) {
+      clearTimeout(mutedAdvanceTimerRef.current);
+      mutedAdvanceTimerRef.current = null;
+    }
+    if (isPlayingRef.current) {
+      if (nextMuted) {
+        audioPlayerRef.current?.pause();
+        speakDialogueLineRef.current?.(currentLineIndexRef.current, currentWordIndexRef.current);
+      } else {
+        speakDialogueLineRef.current?.(currentLineIndexRef.current, currentWordIndexRef.current);
+      }
+    }
   };
 
   const handleCloseVoiceModal = () => {
     stopCurrentAudio(true);
+    isPlayingRef.current = false;
+    setIsPlaying(false);
     loadedAudioSegmentRef.current = -1;
     setIsTestingVoice(false);
     setShowVoiceModal(false);

@@ -2,6 +2,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse
 import asyncio
 import json
+import os
 import re
 import sys
 import edge_tts
@@ -21,16 +22,18 @@ def is_allowed_origin(origin: str, req_host: str) -> bool:
     try:
         parsed = urlparse(origin)
         host = (parsed.hostname or '').lower()
-        if req_host and parsed.netloc == req_host and (parsed.scheme == 'https' or host in ('localhost', '127.0.0.1')):
+        is_prod = os.environ.get('VERCEL_ENV') == 'production' or os.environ.get('NODE_ENV') == 'production'
+        extra_origins = [o.strip() for o in os.environ.get('ALLOWED_ORIGINS', '').split(',') if o.strip()]
+        if origin in extra_origins:
+            return True
+        if req_host and parsed.netloc == req_host and (parsed.scheme == 'https' or (not is_prod and host in ('localhost', '127.0.0.1'))):
             return True
         if parsed.scheme == 'https':
             if host == 'contrareloj-study-ynjt.vercel.app':
                 return True
-            if re.fullmatch(r'contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app', host):
-                return True
             if host in ('contrareloj.study', 'www.contrareloj.study'):
                 return True
-        if parsed.scheme == 'http' and host in ('localhost', '127.0.0.1'):
+        if not is_prod and parsed.scheme == 'http' and host in ('localhost', '127.0.0.1'):
             return True
     except Exception:
         return False

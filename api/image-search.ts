@@ -2,15 +2,20 @@ const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
-    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    const isProd = process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
+    const extraOrigins = String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (extraOrigins.includes(parsed.origin)) return true;
+    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || (!isProd && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')))) {
       return true;
     }
     if (parsed.protocol === 'https:') {
       if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
-      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
       if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
     }
-    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    if (!isProd && parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
       return true;
     }
   } catch {
@@ -128,6 +133,78 @@ export default async function handler(req: any, res: any) {
         }
       }
     }
+
+    // Fallback 1: Wikimedia Commons API (imágenes educativas reales, CC/dominio público, fiable desde Vercel)
+    try {
+      const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=12&gsrsearch=${encodeURIComponent(query)}&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1200&format=json`;
+      const wikiRes = await fetch(wikiUrl, {
+        headers: { 'User-Agent': 'ContraRelojStudy/1.0 (https://contrareloj-study-ynjt.vercel.app)' },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (wikiRes.ok) {
+        const wikiData: any = await wikiRes.json();
+        const pages = Object.values(wikiData?.query?.pages || {}) as any[];
+        const wikiResults = pages
+          .map((p: any) => {
+            const info = p?.imageinfo?.[0];
+            if (!info) return null;
+            const mime = String(info.mime || '').toLowerCase();
+            if (!/^image\/(jpeg|png|webp)$/.test(mime)) return null;
+            if ((info.width || 0) < 250 || (info.height || 0) < 180) return null;
+            const imgUrl = safeWebUrl(info.thumburl || info.url, '');
+            if (!imgUrl || !imgUrl.startsWith('https://')) return null;
+            const pageUrl = safeWebUrl(info.descriptionurl || info.url, imgUrl);
+            const cleanTitle = String(p.title || query).replace(/^File:/i, '').replace(/\.[^/.]+$/, '').replace(/_/g, ' ').slice(0, 200);
+            return {
+              imageUrl: imgUrl,
+              sourceUrl: pageUrl,
+              title: cleanTitle,
+              caption: cleanTitle,
+              sourceName: 'commons.wikimedia.org',
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => Boolean(item))
+          .slice(0, 6);
+        if (wikiResults.length > 0) {
+          res.status(200).json({ results: wikiResults });
+          return;
+        }
+      }
+    } catch {}
+
+    // Fallback 2: Wikipedia ES pageimages
+    try {
+      const wpUrl = `https://es.wikipedia.org/w/api.php?action=query&generator=search&gsrlimit=8&gsrsearch=${encodeURIComponent(query)}&prop=pageimages|info&piprop=thumbnail&pithumbsize=1000&inprop=url&format=json`;
+      const wpRes = await fetch(wpUrl, {
+        headers: { 'User-Agent': 'ContraRelojStudy/1.0 (https://contrareloj-study-ynjt.vercel.app)' },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (wpRes.ok) {
+        const wpData: any = await wpRes.json();
+        const pages = Object.values(wpData?.query?.pages || {}) as any[];
+        const wpResults = pages
+          .map((p: any) => {
+            const thumb = p?.thumbnail?.source;
+            if (!thumb || typeof thumb !== 'string' || !thumb.startsWith('https://')) return null;
+            if (/\.svg/i.test(thumb)) return null;
+            const title = String(p.title || query).slice(0, 200);
+            const pageUrl = safeWebUrl(p.fullurl, thumb);
+            return {
+              imageUrl: thumb,
+              sourceUrl: pageUrl,
+              title,
+              caption: title,
+              sourceName: 'es.wikipedia.org',
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => Boolean(item))
+          .slice(0, 6);
+        if (wpResults.length > 0) {
+          res.status(200).json({ results: wpResults });
+          return;
+        }
+      }
+    } catch {}
 
     res.status(200).json({ results: [] });
   } catch (err: unknown) {

@@ -7,6 +7,7 @@ const getBuiltInClientId = (): string => {
 };
 
 const REFRESH_COOKIE_NAME = 'thea_gdrive_rt';
+const REFRESH_SUB_COOKIE_NAME = 'thea_gdrive_rt_sub';
 const REFRESH_COOKIE_MAX_AGE = 15552000;
 
 const parseCookie = (cookieHeader: string, name: string): string => {
@@ -30,22 +31,62 @@ const buildRefreshCookieHeader = (token: string, isSecure: boolean): string => {
   return `${REFRESH_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/api/auth/google; Max-Age=${REFRESH_COOKIE_MAX_AGE}; Expires=${expiresAt}; SameSite=Lax${isSecure ? '; Secure' : ''}`;
 };
 
-const buildClearRefreshCookieHeader = (isSecure: boolean): string =>
-  `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+const buildRefreshSubCookieHeader = (sub: string, isSecure: boolean): string => {
+  const expiresAt = new Date(Date.now() + REFRESH_COOKIE_MAX_AGE * 1000).toUTCString();
+  return `${REFRESH_SUB_COOKIE_NAME}=${encodeURIComponent(sub)}; HttpOnly; Path=/api/auth/google; Max-Age=${REFRESH_COOKIE_MAX_AGE}; Expires=${expiresAt}; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+};
+
+const buildClearRefreshCookieHeader = (isSecure: boolean): string[] => [
+  `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`,
+  `${REFRESH_SUB_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`,
+];
+
+const resolveGoogleSubject = async (accessToken: string, idToken?: string): Promise<string> => {
+  if (idToken && typeof idToken === 'string') {
+    const parts = idToken.split('.');
+    if (parts.length >= 2) {
+      try {
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+        if (typeof payload?.sub === 'string' && payload.sub.trim()) {
+          return payload.sub.trim();
+        }
+      } catch {}
+    }
+  }
+  if (!accessToken) return '';
+  try {
+    const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!infoRes.ok) return '';
+    const info: any = await infoRes.json();
+    return typeof info?.sub === 'string' ? info.sub.trim() : '';
+  } catch {
+    return '';
+  }
+};
 
 const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
-    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    const isProd = process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
+    const extraOrigins = String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (extraOrigins.includes(parsed.origin)) return true;
+    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || (!isProd && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')))) {
       return true;
     }
     if (parsed.protocol === 'https:') {
       if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
-      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
       if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
     }
-    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    if (!isProd && parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
       return true;
     }
   } catch {
@@ -164,12 +205,30 @@ export default async function handler(req: any, res: any) {
       return;
     }
 
-    const existingCookieRt = parseCookie(String(req.headers?.cookie || ''), REFRESH_COOKIE_NAME).trim();
-    const effectiveRt = String(data.refresh_token || existingCookieRt || '').trim();
-    const hasRefresh = Boolean(effectiveRt);
-    if (effectiveRt) {
-      res.setHeader('Set-Cookie', buildRefreshCookieHeader(effectiveRt, isSecure));
+    const cookieHeader = String(req.headers?.cookie || '');
+    const existingCookieRt = parseCookie(cookieHeader, REFRESH_COOKIE_NAME).trim();
+    const existingCookieSub = parseCookie(cookieHeader, REFRESH_SUB_COOKIE_NAME).trim();
+    const currentSub = await resolveGoogleSubject(String(data.access_token || ''), data.id_token);
+
+    let effectiveRt = '';
+    if (typeof data.refresh_token === 'string' && data.refresh_token.trim()) {
+      effectiveRt = data.refresh_token.trim();
+      const cookies = [buildRefreshCookieHeader(effectiveRt, isSecure)];
+      if (currentSub) {
+        cookies.push(buildRefreshSubCookieHeader(currentSub, isSecure));
+      }
+      res.setHeader('Set-Cookie', cookies);
+    } else if (existingCookieRt && currentSub && existingCookieSub && currentSub === existingCookieSub) {
+      effectiveRt = existingCookieRt;
+      res.setHeader('Set-Cookie', [
+        buildRefreshCookieHeader(effectiveRt, isSecure),
+        buildRefreshSubCookieHeader(currentSub, isSecure),
+      ]);
+    } else if (existingCookieRt) {
+      // Cuenta distinta o sin verificación de identidad `sub`: jamás reutilizar el refresh token previo
+      res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(isSecure));
     }
+    const hasRefresh = Boolean(effectiveRt);
 
     res.status(200).json({
       success: true,

@@ -489,12 +489,45 @@ export function saveGlobalStatsSnapshot(
     safeLocalStorageSetItem(key, serialized);
     safeLocalStorageSetItem(SNAPSHOT_ACTIVE_KEY, serialized);
 
-    // 2. Respaldo en cookie de 365 dias para garantizar lectura sincrona antes del inicio de JS
+    // 2. Respaldo en cookie compacta (< 1 KB) de 365 dias con flag Secure en HTTPS
     try {
-      document.cookie = `${key}=${encodeURIComponent(serialized)}; path=/; max-age=31536000; SameSite=Lax`;
-      document.cookie = `${SNAPSHOT_ACTIVE_KEY}=${encodeURIComponent(serialized)}; path=/; max-age=31536000; SameSite=Lax`;
+      const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+      const secureAttr = isHttps ? '; Secure' : '';
+      const compactSnap = {
+        totalBooks: snap.totalBooks,
+        totalQuestions: snap.totalQuestions,
+        totalAnswered: snap.totalAnswered,
+        totalCorrect: snap.totalCorrect,
+        overallAccuracy: snap.overallAccuracy,
+        totalFlashcards: snap.totalFlashcards,
+        totalFlashcardsMastered: snap.totalFlashcardsMastered,
+        realStreakDays: snap.realStreakDays,
+        activeBooksCount: snap.activeBooksCount,
+        updatedAt: snap.updatedAt,
+      };
+      const compactEncoded = encodeURIComponent(JSON.stringify(compactSnap));
+      if (compactEncoded.length < 3200) {
+        document.cookie = `${key}=${compactEncoded}; path=/; max-age=31536000; SameSite=Lax${secureAttr}`;
+        document.cookie = `${SNAPSHOT_ACTIVE_KEY}=${compactEncoded}; path=/; max-age=31536000; SameSite=Lax${secureAttr}`;
+      }
     } catch {}
   } catch {}
+}
+
+/**
+ * Limpia el snapshot global activo de localStorage y cookie (usado al cerrar sesión para aislar cuentas).
+ */
+export function clearActiveGlobalStatsSnapshot(): void {
+  if (typeof localStorage !== 'undefined') {
+    try { localStorage.removeItem(SNAPSHOT_ACTIVE_KEY); } catch {}
+  }
+  if (typeof document !== 'undefined') {
+    try {
+      const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+      const secureAttr = isHttps ? '; Secure' : '';
+      document.cookie = `${SNAPSHOT_ACTIVE_KEY}=; path=/; max-age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${secureAttr}`;
+    } catch {}
+  }
 }
 
 /**
@@ -610,9 +643,19 @@ export function getGlobalRealStats(kits: StudyKit[], userId: string | null = nul
     }
   }
 
-  const overallAccuracy = totalAnswered > 0
-    ? Math.round((totalCorrect / totalAnswered) * 1000) / 10
-    : (isColdStart ? (cachedSnap?.overallAccuracy || 0) : 0);
+  const overallAccuracy = (() => {
+    const weightedDenominator = booksSummary.reduce((acc, b, idx) => {
+      const hLen = sessions[idx]?.history?.length || 0;
+      return acc + (hLen > 0 ? hLen : b.questionsAnswered);
+    }, 0);
+    if (weightedDenominator > 0) {
+      return Math.round((totalCorrect / weightedDenominator) * 1000) / 10;
+    }
+    if (totalAnswered > 0) {
+      return Math.round((totalCorrect / totalAnswered) * 1000) / 10;
+    }
+    return isColdStart ? (cachedSnap?.overallAccuracy || 0) : 0;
+  })();
 
   const result: GlobalStats = {
     totalBooks: isColdStart ? Math.max(totalBooks, cachedSnap?.totalBooks || 0) : totalBooks,

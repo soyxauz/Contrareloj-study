@@ -391,17 +391,21 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
   // Generate more AI Flashcards button
   const handleAddMoreFlashcards = async () => {
+    const requestKitId = kitRef.current.id;
     setIsGeneratingMore(true);
     try {
-      const existingTerms = [...cards.map(getCardTerm), ...archivedCards.map(getCardTerm)];
-      const source = kit.sourceText || kit.description;
+      const currentKitSnap = kitRef.current;
+      const existingTerms = [...cardsRef.current.map(getCardTerm), ...archivedCards.map(getCardTerm)];
+      const source = currentKitSnap.sourceText || currentKitSnap.description;
       const additional = await generateAdditionalAIFlashcards(
         source,
-        kit.title,
-        kit.category,
+        currentKitSnap.title,
+        currentKitSnap.category,
         existingTerms,
         10
       );
+
+      if (kitRef.current.id !== requestKitId) return;
 
       if (additional.length > 0) {
         const wasTemp = isTemporaryFallbackCardsRef.current;
@@ -414,16 +418,19 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
           term: cleanConceptTerm(getCardTerm(c)),
           definition: cleanConceptDefinition(getCardDef(c)),
         }));
-        const nextCards = wasTemp ? cleaned : [...cards, ...cleaned];
+        const nextCards = wasTemp ? cleaned : [...cardsRef.current, ...cleaned];
         setCards(nextCards);
         persistChanges(nextCards);
         showNotification(`¡Éxito! Se añadieron ${cleaned.length} flashcards generadas con IA.`);
       }
     } catch (e) {
+      if (kitRef.current.id !== requestKitId) return;
       console.error(e);
       showNotification('Error al generar más flashcards con IA.');
     } finally {
-      setIsGeneratingMore(false);
+      if (kitRef.current.id === requestKitId) {
+        setIsGeneratingMore(false);
+      }
     }
   };
 

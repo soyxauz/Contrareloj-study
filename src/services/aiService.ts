@@ -128,9 +128,17 @@ export const AI_PRESETS: AIPreset[] = [
 /** Modelo de respaldo para Groq cuando el principal da límite de tasa (429) o error de servidor (5xx) */
 const GROQ_FALLBACK_MODEL = 'openai/gpt-oss-20b';
 
-/** Detecta claves conocidas expiradas o revocadas de Groq */
-export const isRevokedGroqKey = (k?: string | null): boolean =>
-  !k || k === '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';
+/** Detecta claves conocidas expiradas o revocadas de Groq sin incluir literales de clave en el bundle */
+export const isRevokedGroqKey = (k?: string | null): boolean => {
+  if (!k) return true;
+  const trimmed = k.trim();
+  if (!trimmed) return true;
+  return (
+    trimmed.length === 56 &&
+    trimmed.startsWith('gsk_m7vc3L11') &&
+    trimmed.endsWith('liaVlYOtSw')
+  );
+};
 
 /** Las cuentas nuevas y sesiones cerradas siempre inician con ambas API keys completamente vacías. */
 export const DEFAULT_GENERAL_GROQ_KEY = '';
@@ -1565,12 +1573,20 @@ function compactMessagesForTokenCap(
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
   maxUserChars = 22000
 ): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> {
+  const userIndices = messages
+    .map((m, idx) => (m.role === 'user' && m.content ? idx : -1))
+    .filter(idx => idx >= 0);
+  if (userIndices.length === 0) return messages;
+  const totalUserChars = userIndices.reduce((sum, idx) => sum + (messages[idx].content?.length || 0), 0);
+  if (totalUserChars <= maxUserChars) return messages;
+
+  const perUserBudget = Math.max(400, Math.floor(maxUserChars / userIndices.length));
   return messages.map((m) => {
-    if (m.role !== 'user' || !m.content || m.content.length <= maxUserChars) {
+    if (m.role !== 'user' || !m.content || m.content.length <= perUserBudget) {
       return m;
     }
-    const head = Math.floor(maxUserChars * 0.65);
-    const tail = maxUserChars - head;
+    const head = Math.floor(perUserBudget * 0.65);
+    const tail = perUserBudget - head;
     return {
       ...m,
       content: `${m.content.slice(0, head)}\n\n[... contenido intermedio condensado para límite de tokens ...]\n\n${m.content.slice(-tail)}`,
@@ -2410,9 +2426,18 @@ export function getGroqKeyRotationStatus(): GroqRotationSummary {
   const genModels = buildRoleModelStatuses(generalKey, now);
   const oralModels = buildRoleModelStatuses(oralKey, now);
 
-  // Estado efectivo de API 1 (Qwen/GPT-OSS general) y API 2 (Respaldo + Whisper STT exclusivo en API 2)
+  // Estado efectivo de API 1 (Qwen/GPT-OSS general) y API 2 (Qwen/GPT-OSS respaldo + Whisper STT exclusivo en API 2)
   const generalPrimaryCd = getGroqKeyCooldownInfo(generalKey, GROQ_PRIMARY_MODEL, now);
+  const oralPrimaryCd = getGroqKeyCooldownInfo(oralKey, GROQ_PRIMARY_MODEL, now);
+  const oralSecondaryCd = getGroqKeyCooldownInfo(oralKey, GROQ_SECONDARY_MODEL, now);
   const oralWhisperCd = getGroqKeyCooldownInfo(oralKey, GROQ_WHISPER_MODEL, now);
+  const oralAnyTextOrWhisperCd =
+    oralPrimaryCd.isInCooldown || oralSecondaryCd.isInCooldown || oralWhisperCd.isInCooldown;
+  const oralEffectiveCd = oralWhisperCd.isInCooldown
+    ? oralWhisperCd
+    : oralPrimaryCd.isInCooldown
+      ? oralPrimaryCd
+      : oralSecondaryCd;
 
   const generalActive = pickActiveGroqRoute('general', GROQ_PRIMARY_MODEL);
   const whisperActive = pickActiveGroqKey('oral', undefined, GROQ_WHISPER_MODEL);
@@ -2447,10 +2472,10 @@ export function getGroqKeyRotationStatus(): GroqRotationSummary {
     oral: {
       role: 'oral',
       hasKey: Boolean(oralKey),
-      isInCooldown: Boolean(oralKey && oralWhisperCd.isInCooldown),
-      cooldownRemainingMs: oralWhisperCd.remainingMs,
-      cooldownUntilMs: oralWhisperCd.untilMs,
-      reason: oralWhisperCd.reason,
+      isInCooldown: Boolean(oralKey && oralAnyTextOrWhisperCd),
+      cooldownRemainingMs: oralEffectiveCd.remainingMs,
+      cooldownUntilMs: oralEffectiveCd.untilMs,
+      reason: oralEffectiveCd.reason,
       isEffectiveActiveForGeneral: Boolean(oralKey && !generalActive.allInCooldown && generalActive.route.apiKey === oralKey),
       isEffectiveActiveForOral: Boolean(oralKey && !whisperActive.allInCooldown && whisperActive.apiKey === oralKey),
       isActingAsBackupFor: oralIsBackupForGeneral ? 'general' : null,
@@ -2710,7 +2735,7 @@ export function fitMessagesToGroqTpmBudget(
 
   return {
     messages: fittedMessages,
-    maxTokens: typeof maxTokens === 'number' ? boundedMaxTokens : maxTokens,
+    maxTokens: boundedMaxTokens,
   };
 }
 
@@ -3031,7 +3056,15 @@ async function executeGroqAwareCompletion(
           await waitAbortable(100);
         }
 
-        const compactLimit = sameRouteRetryIdx === 0 ? 14000 : 8000;
+        const currentUserTotalChars = Array.isArray(currentBody['messages'])
+          ? (currentBody['messages'] as Array<{ role?: string; content?: string }>)
+              .filter(m => m.role === 'user')
+              .reduce((sum, m) => sum + (m.content?.length || 0), 0)
+          : 0;
+        const baseFittedChars = currentUserTotalChars > 0 ? currentUserTotalChars : 14000;
+        const compactLimit = sameRouteRetryIdx === 0
+          ? Math.max(2200, Math.min(14000, Math.floor(baseFittedChars * 0.72)))
+          : Math.max(1600, Math.min(8000, Math.floor(baseFittedChars * 0.5)));
         const shouldCompactInput = failedStatus === 413 || (!limitInfo.isOutputLimit && limitInfo.limit !== null);
 
         currentBody = {
@@ -3095,6 +3128,15 @@ async function executeGroqAwareCompletion(
       }
     }
 
+    if (isGroqEndpoint && (response.status >= 500 || response.status === 404)) {
+      const nextRoute = selectNextGroqRoute(candidateRoutes, triedRouteKeys);
+      if (nextRoute) {
+        console.warn(`[aiService] Cascada Groq (${preferredRole}) Paso ${activeRoute.stage}/${activeRoute.totalStages} (${activeRoute.roleLabel} · ${activeModel}) recibió HTTP ${response.status}; avanzando a Paso ${nextRoute.stage}/${nextRoute.totalStages} (${nextRoute.roleLabel} · ${nextRoute.model}).`);
+        activeRoute = nextRoute;
+        continue;
+      }
+    }
+
     // Respaldo de emergencia 5xx solo si el modelo actual es gpt-oss-120b y no hay otra ruta en la cascada
     if (
       response.status >= 500 &&
@@ -3111,7 +3153,6 @@ async function executeGroqAwareCompletion(
         const choice = json.choices?.[0];
         const rawContent =
           choice?.message?.content ||
-          choice?.message?.reasoning ||
           choice?.text ||
           '';
         return {
@@ -3162,7 +3203,6 @@ async function executeGroqAwareCompletion(
         const choice = json.choices?.[0];
         const rawContent =
           choice?.message?.content ||
-          choice?.message?.reasoning ||
           choice?.text ||
           '';
         return {
@@ -4771,7 +4811,8 @@ export function sliceChunkWindowCleanly(
       } else if (mathEnd.start > start + 24) {
         end = mathEnd.start;
       } else {
-        end = mathEnd.start;
+        // Evitar colapso `end = start` ("......") cuando un bloque matemático largo comienza en `start`
+        end = Math.min(source.length, Math.max(mathEnd.end, start + safeWinLen));
       }
     }
 
@@ -4803,13 +4844,16 @@ export function sliceChunkWindowCleanly(
 
   let inner = source.slice(start, end).trim();
 
-  // Garantía dura final: nunca dejar un delimitador '$' sin pareja en la ventana recortada
-  const countUnescapedDollars = (s: string) => (s.match(/(?<!\\)\$/g) || []).length;
-  if (countUnescapedDollars(inner) % 2 !== 0) {
+  // Garantía dura final: nunca dejar un delimitador '$' LaTeX real sin pareja (ignorando montos monetarios como "$250")
+  const hasRealLatexDelimiter = (s: string) => {
+    const cleaned = s.replace(/(?<!\\)\$\s?\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?(?=\s|$|[,.;:!?)\]])/g, '');
+    return (cleaned.match(/(?<!\\)\$/g) || []).length % 2 !== 0;
+  };
+  if (hasRealLatexDelimiter(inner)) {
     const lastDollar = inner.search(/(?<!\\)\$(?!.*(?<!\\)\$)/);
-    if (lastDollar > 20) {
+    if (lastDollar > 20 && !/^\$\s?\d/.test(inner.slice(lastDollar))) {
       inner = inner.slice(0, lastDollar).trim();
-    } else if (lastDollar >= 0) {
+    } else if (lastDollar >= 0 && !/^\$\s?\d/.test(inner.slice(lastDollar))) {
       inner = inner.replace(/(?<!\\)\$/, '').trim();
     }
   }
@@ -4824,9 +4868,9 @@ export function sliceChunkWindowCleanly(
       inner = inner.slice(0, sp);
     }
     inner = inner.trim();
-    if (countUnescapedDollars(inner) % 2 !== 0) {
+    if (hasRealLatexDelimiter(inner)) {
       const lastDollar = inner.search(/(?<!\\)\$(?!.*(?<!\\)\$)/);
-      if (lastDollar >= 0) {
+      if (lastDollar >= 0 && !/^\$\s?\d/.test(inner.slice(lastDollar))) {
         inner = inner.slice(0, lastDollar).trim();
       }
     }
@@ -7495,7 +7539,24 @@ export async function generateAIPedagogicalQuestions(
   });
   const mathDirective = buildMathPromptDirective(mathProfile, 'smart-study');
   if (mathProfile.isMathSuggested && sourceRepresentation.length > 4000) {
-    sourceRepresentation = sliceChunkWindowCleanly(sourceRepresentation, 0, 4000);
+    // Si usamos `slotPlan` con bloques `[chk-i]`, compactar proporcionalmente cada bloque para NO amputar los últimos slots (ej. `[chk-7]`)
+    if (hasSlotPlan && sourceRepresentation.includes('\n\n---\n\n')) {
+      const blocks = sourceRepresentation.split('\n\n---\n\n');
+      const sepTotal = Math.max(0, blocks.length - 1) * 7;
+      const perBlockBudget = Math.max(220, Math.floor((4000 - sepTotal) / Math.max(1, blocks.length)));
+      sourceRepresentation = blocks.map(b => {
+        if (b.length <= perBlockBudget) return b;
+        const headerEnd = b.indexOf('\n');
+        if (headerEnd > 0 && headerEnd < 180) {
+          const header = b.slice(0, headerEnd + 1);
+          const bodyBudget = Math.max(120, perBlockBudget - header.length);
+          return header + sliceChunkWindowCleanly(b.slice(headerEnd + 1), 0, bodyBudget);
+        }
+        return sliceChunkWindowCleanly(b, 0, perBlockBudget);
+      }).join('\n\n---\n\n');
+    } else {
+      sourceRepresentation = sliceChunkWindowCleanly(sourceRepresentation, 0, 4000);
+    }
   }
 
   const systemPrompt = `Motor pedagógico ContraReloj Study. Genera preguntas académicas precisas, variadas y fieles al material.
@@ -8658,6 +8719,7 @@ Responde ÚNICAMENTE con un JSON con la estructura:
 
   const userPrompt = `Material ("${title}" - ${category}):\n\n${sourceSnippet.slice(0, 8000)}\n\nGenera las ${count} flashcards calibradas (${focusTopic ? `Enfoque: "${focusTopic}", ` : ''}100% en español):`;
 
+  const fcMathProfile = detectMathDomain({ title, category, sampleText: sourceSnippet });
   if (settings.enabled) {
     try {
       const res = await queryAICompletion(
@@ -8665,20 +8727,27 @@ Responde ÚNICAMENTE con un JSON con la estructura:
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt }
         ],
-        true
+        true,
+        undefined,
+        { disableStrictJsonObject: fcMathProfile.isMathSuggested }
       );
       const parsed = safeParseAIJSON<any>(res);
       if (parsed && Array.isArray(parsed.flashcards) && parsed.flashcards.length > 0) {
-        return parsed.flashcards.map((f: { term: string; definition: string; type?: 'concept' | 'question' }, i: number) => {
-          const isQ = f.type === 'question' || /^\s*¿|\?\s*$/.test(f.term);
-          return {
-            id: `fc-calibrated-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-            term: f.term,
-            definition: f.definition,
-            mastery: 'to-learn' as const,
-            type: isQ ? ('question' as const) : ('concept' as const),
-          };
-        });
+        return parsed.flashcards
+          .map((f: any, i: number) => {
+            const term = repairJsonMangledLatex(String(f?.term ?? '')).trim();
+            const definition = repairJsonMangledLatex(String(f?.definition ?? '')).trim();
+            if (!term || !definition) return null;
+            const isQ = f?.type === 'question' || /^\s*¿|\?\s*$/.test(term);
+            return {
+              id: `fc-calibrated-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+              term,
+              definition,
+              mastery: 'to-learn' as const,
+              type: isQ ? ('question' as const) : ('concept' as const),
+            };
+          })
+          .filter((item: any): item is NonNullable<typeof item> => Boolean(item));
       }
     } catch (e) {
       console.warn('[Flashcards Targeted AI] Error generando flashcards calibradas con IA:', e);
@@ -8762,25 +8831,31 @@ Responde ÚNICAMENTE con un JSON con la estructura:
 
     const parsed = safeParseAIJSON<any>(res);
     if (parsed && Array.isArray(parsed.cases) && parsed.cases.length > 0) {
+        const normTerm = (s: string) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
         return parsed.cases.map((c: any, idx: number) => {
-          const target = targetCards[idx]?.term || c.targetTerm;
+          const cTermNorm = normTerm(c.targetTerm || '');
+          const matchedCard = (cTermNorm && targetCards.find(tc => normTerm(tc.term) === cTermNorm)) || targetCards[idx];
+          const target = matchedCard?.term || String(c.targetTerm || '').trim();
           let opts: string[] = Array.isArray(c.options) ? c.options.map((o: any) => String(o).trim()) : [];
-          // Garantizar que la correcta esté y que no haya placeholders
+          // Garantizar que la correcta esté y que no haya placeholders ni alternativas genéricas
           opts = opts.filter(o => o && !/^(opci[oó]n|alternativa|respuesta)\s+[a-d0-9]/i.test(o));
-          if (!opts.includes(target)) {
+          if (target && !opts.some(o => normTerm(o) === normTerm(target))) {
             opts.unshift(target);
           }
-          // Asegurar 4 opciones
-          while (opts.length < 4) {
-            const extra = allAvailableTerms.find(t => !opts.includes(t)) || `Alternativa ${opts.length + 1}`;
-            opts.push(extra);
+          // Asegurar distractores reales desde las tarjetas del kit (sin placeholders "Alternativa N")
+          const distractorPool = Array.from(new Set(allAvailableTerms.filter(t => t && normTerm(t) !== normTerm(target))));
+          for (const extra of distractorPool) {
+            if (opts.length >= 4) break;
+            if (!opts.some(o => normTerm(o) === normTerm(extra))) {
+              opts.push(extra);
+            }
           }
-          opts = opts.slice(0, 4).sort(() => Math.random() - 0.5);
+          opts = Array.from(new Set(opts)).slice(0, 4).sort(() => Math.random() - 0.5);
 
           return {
-            id: c.id || targetCards[idx]?.id || `guess-case-ai-${idx}`,
+            id: c.id || matchedCard?.id || `guess-case-ai-${idx}`,
             targetTerm: target,
-            fullDefinition: targetCards[idx]?.definition || '',
+            fullDefinition: matchedCard?.definition || '',
             clues: Array.isArray(c.clues) && c.clues.length === 4
               ? c.clues
               : [
@@ -9246,7 +9321,7 @@ export async function generateAIStudyGuide(
   onProgress?: (message: string, percent: number) => void
 ): Promise<string> {
   const settings = getAISettings();
-  const cleanInput = (rawText || '').trim();
+  const cleanInput = stripNonAcademicSlideNoise((rawText || '').trim());
   const langDetection = detectDocumentLanguage(cleanInput);
   const translationDirective = getSpanishTranslationDirective(langDetection.detectedLanguage);
 
@@ -11506,13 +11581,23 @@ export async function evaluateShortAnswer(
   }
 
   // Comprobación rápida de coincidencia idéntica o sinónimo directo
+  const hasMathSignOrOperator = (t: string): boolean =>
+    /[+\-*/=<>≤≥≠^√%.,±×÷]/.test(t) || /\\[a-zA-Z]+/.test(t) || (/\d/.test(t) && /[\-+*/^()<>≤≥≠=.,]/.test(t));
+
   const normalizeText = (t: string) =>
     t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
 
   const normUser = normalizeText(trimmedUser);
   const normIdeal = normalizeText(trimmedIdeal);
+  const userHasMathOps = hasMathSignOrOperator(trimmedUser);
+  const idealHasMathOps = hasMathSignOrOperator(trimmedIdeal);
 
-  if (normUser === normIdeal || (acceptableAnswers && acceptableAnswers.some(a => normalizeText(a) === normUser))) {
+  if (
+    !userHasMathOps &&
+    !idealHasMathOps &&
+    normUser.length > 0 &&
+    (normUser === normIdeal || (acceptableAnswers && acceptableAnswers.some(a => !hasMathSignOrOperator(a) && normalizeText(a) === normUser)))
+  ) {
     return {
       similarity: 100,
       isCorrect: true,
@@ -12023,7 +12108,12 @@ Redacta las ${effectiveBatchCount} preguntas en formato JSON estricto:`;
     if (parsed && Array.isArray(parsed.preguntas) && parsed.preguntas.length > 0) {
       const mappedQuestions = parsed.preguntas.map((p: any, idx: number): Question => {
         const rawType = String(p.tipo || '').toLowerCase();
-        const isShort = rawType.includes('short') || rawType.includes('abierta') || formatPreference === 'short-answer';
+        const isShort =
+          formatPreference === 'short-answer'
+            ? true
+            : formatPreference === 'multiple-choice'
+              ? false
+              : (rawType.includes('short') || rawType.includes('abierta'));
         const type: Question['type'] = isShort ? 'short-answer' : 'multiple-choice';
 
         let opts: string[] = Array.isArray(p.opciones) && p.opciones.length >= 2
@@ -12032,8 +12122,14 @@ Redacta las ${effectiveBatchCount} preguntas en formato JSON estricto:`;
             ? Object.values(p.opciones).map((o: unknown) => repairJsonMangledLatex(String(o || '')).trim()).filter(Boolean)
             : [];
 
-        const rawKey = p.respuesta_correcta ?? p.indice_correcto ?? p.correctIndex ?? 0;
-        let correctIdx = opts.length > 0 ? parseCorrectIndex(rawKey, opts, 'multiple-choice') : 0;
+        const rawKey = p.respuesta_correcta ?? p.indice_correcto ?? p.correctIndex ?? -1;
+        let correctIdx = opts.length > 0 ? parseCorrectIndex(rawKey === -1 ? 0 : rawKey, opts, 'multiple-choice') : 0;
+        if (typeof rawKey === 'string' && /^[a-dA-D]$/.test(rawKey.trim()) && opts.length > 0) {
+          const letterIdx = rawKey.trim().toUpperCase().charCodeAt(0) - 65;
+          if (letterIdx >= 0 && letterIdx < opts.length) {
+            correctIdx = letterIdx;
+          }
+        }
         if (!isShort && opts.length >= 3) {
           const shuffled = shuffleOptionsWithEqualProbability(opts, correctIdx);
           opts = shuffled.options;

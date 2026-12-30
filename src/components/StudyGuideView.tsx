@@ -78,7 +78,7 @@ export const DEPTH_OPTIONS: Array<{
 ];
 import { generateAIStudyGuide, editAIStudyGuideWithSmartEdit, stripExecutiveSummaryPreamble } from '../services/aiService';
 import { FormattedText } from './FormattedText';
-import { synthesizeAzureEdgeSpeech, prefetchAzureEdgeSpeech } from '../services/azureEdgeTtsService';
+import { synthesizeAzureEdgeSpeech, prefetchAzureEdgeSpeech, protectAzureAudioUrl, releaseAzureAudioUrl, setActiveAzureAudioUrl } from '../services/azureEdgeTtsService';
 import { getAssetById } from '../services/storageService';
 import { StudyGuideScanner } from './StudyGuideScanner';
 import { useTheme } from '../services/themeService';
@@ -438,11 +438,20 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     return sentences;
   };
 
+  const audioRequestGenRef = useRef(0);
+  const currentActiveAudioUrlRef = useRef<string | null>(null);
+
   const stopAudio = () => {
     audioStopRequestedRef.current = true;
+    audioRequestGenRef.current += 1;
+    if (currentActiveAudioUrlRef.current) {
+      releaseAzureAudioUrl(currentActiveAudioUrlRef.current);
+      currentActiveAudioUrlRef.current = null;
+    }
     if (activeAudioRef.current) {
+      activeAudioRef.current.onended = null;
+      activeAudioRef.current.onerror = null;
       activeAudioRef.current.pause();
-      activeAudioRef.current = null;
     }
     setIsSpeaking(false);
     setIsAudioLoading(false);
@@ -451,6 +460,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
   useEffect(() => {
     return () => {
       stopAudio();
+      activeAudioRef.current = null;
     };
   }, []);
 
@@ -465,45 +475,55 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
     if (sentences.length === 0) return;
 
     audioStopRequestedRef.current = false;
+    const reqGen = ++audioRequestGenRef.current;
     setIsAudioLoading(true);
     setIsSpeaking(true);
 
-    // Voz exclusiva de Microsoft Azure Edge Neural (femenina de Colombia: Salomé)
+    // Reutilizar siempre el mismo HTMLAudioElement desbloqueado por el gesto del usuario (fix autoplay iOS/Safari)
+    if (!activeAudioRef.current) {
+      activeAudioRef.current = new Audio();
+      activeAudioRef.current.preload = 'auto';
+    }
+    const player = activeAudioRef.current;
     const voice = 'es-CO-SalomeNeural';
 
     const failAzurePlayback = (message: string) => {
-      if (audioStopRequestedRef.current) return;
-      activeAudioRef.current = null;
+      if (audioStopRequestedRef.current || audioRequestGenRef.current !== reqGen) return;
+      if (currentActiveAudioUrlRef.current) {
+        releaseAzureAudioUrl(currentActiveAudioUrlRef.current);
+        currentActiveAudioUrlRef.current = null;
+      }
       setIsAudioLoading(false);
       setIsSpeaking(false);
       setAudioError(message);
     };
 
     try {
-      // 1. Esperar a que Microsoft Azure Neural sintetice la primera frase (con reintentos automáticos integrados)
       const firstUrl = await synthesizeAzureEdgeSpeech(sentences[0], voice);
-      if (audioStopRequestedRef.current) return;
+      if (audioStopRequestedRef.current || audioRequestGenRef.current !== reqGen) return;
 
-      const firstAudio = new Audio(firstUrl);
-      activeAudioRef.current = firstAudio;
+      if (currentActiveAudioUrlRef.current && currentActiveAudioUrlRef.current !== firstUrl) {
+        releaseAzureAudioUrl(currentActiveAudioUrlRef.current);
+      }
+      currentActiveAudioUrlRef.current = firstUrl;
+      protectAzureAudioUrl(firstUrl);
+      setActiveAzureAudioUrl(firstUrl);
       setIsAudioLoading(false);
 
-      // Pre-cargar la segunda y tercera frase concurrentemente en segundo plano
-      if (sentences.length > 1) {
-        prefetchAzureEdgeSpeech(sentences[1], voice);
-      }
-      if (sentences.length > 2) {
-        prefetchAzureEdgeSpeech(sentences[2], voice);
-      }
+      if (sentences.length > 1) prefetchAzureEdgeSpeech(sentences[1], voice);
+      if (sentences.length > 2) prefetchAzureEdgeSpeech(sentences[2], voice);
 
       let currentSentenceIdx = 0;
 
       const playNextSentence = async () => {
-        if (audioStopRequestedRef.current) return;
+        if (audioStopRequestedRef.current || audioRequestGenRef.current !== reqGen) return;
         currentSentenceIdx++;
         if (currentSentenceIdx >= sentences.length) {
+          if (currentActiveAudioUrlRef.current) {
+            releaseAzureAudioUrl(currentActiveAudioUrlRef.current);
+            currentActiveAudioUrlRef.current = null;
+          }
           setIsSpeaking(false);
-          activeAudioRef.current = null;
           return;
         }
 
@@ -514,23 +534,29 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
 
         try {
           const nextUrl = await synthesizeAzureEdgeSpeech(sentences[currentSentenceIdx], voice);
-          if (audioStopRequestedRef.current) return;
+          if (audioStopRequestedRef.current || audioRequestGenRef.current !== reqGen) return;
 
-          const nextAudio = new Audio(nextUrl);
-          activeAudioRef.current = nextAudio;
-          nextAudio.onended = playNextSentence;
-          nextAudio.onerror = () =>
+          if (currentActiveAudioUrlRef.current && currentActiveAudioUrlRef.current !== nextUrl) {
+            releaseAzureAudioUrl(currentActiveAudioUrlRef.current);
+          }
+          currentActiveAudioUrlRef.current = nextUrl;
+          protectAzureAudioUrl(nextUrl);
+          setActiveAzureAudioUrl(nextUrl);
+          player.src = nextUrl;
+          player.onended = playNextSentence;
+          player.onerror = () =>
             failAzurePlayback('Se interrumpió el audio con Azure Neural. Verifica tu conexión para reintentar.');
-          await nextAudio.play();
+          await player.play();
         } catch {
           failAzurePlayback('Se interrumpió el audio con Azure Neural. Verifica tu conexión para reintentar.');
         }
       };
 
-      firstAudio.onended = playNextSentence;
-      firstAudio.onerror = () =>
+      player.src = firstUrl;
+      player.onended = playNextSentence;
+      player.onerror = () =>
         failAzurePlayback('No se pudo reproducir el audio con Azure Neural. Verifica tu conexión para reintentar.');
-      await firstAudio.play();
+      await player.play();
     } catch {
       failAzurePlayback('No se pudo cargar el audio con Azure Neural. Verifica tu conexión e inténtalo de nuevo.');
     }
@@ -1073,6 +1099,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({ kit, onUpdateKit
               {/* Globo emergente / Popover interactivo con la definición del concepto */}
               {activeConceptData && (
                 <ConceptPopover
+                  key={activeConceptData.concept.term}
                   concept={activeConceptData.concept}
                   targetRect={activeConceptData.rect}
                   category={currentKitState.category}

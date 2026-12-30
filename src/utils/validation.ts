@@ -59,10 +59,27 @@ export function validateOralApiKey(key: string, isOptional = false): ValidationR
 }
 
 /**
- * Valida el formato de una API Key de Groq o Grok (compatible con ambos)
+ * Valida el formato de una API Key estrictamente para Groq (solo prefijo "gsk_")
  */
 export function validateGroqApiKey(key: string, isOptional = false): ValidationResult {
-  return validateOralApiKey(key, isOptional);
+  const trimmed = key.trim();
+  if (!trimmed) {
+    if (isOptional) return { isValid: true };
+    return { isValid: false, error: 'La API Key de Groq no puede estar vacía.' };
+  }
+  if (!trimmed.startsWith('gsk_')) {
+    return {
+      isValid: false,
+      error: 'Los endpoints de Groq requieren una clave de Groq (prefijo "gsk_"), no xAI/Grok.',
+    };
+  }
+  if (trimmed.length < 25) {
+    return { isValid: false, error: 'La clave ingresada es demasiado corta (mínimo 25 caracteres).' };
+  }
+  if (!/^gsk_[A-Za-z0-9_-]+$/.test(trimmed)) {
+    return { isValid: false, error: 'La clave contiene caracteres no válidos.' };
+  }
+  return { isValid: true };
 }
 
 /**

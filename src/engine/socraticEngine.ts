@@ -265,34 +265,40 @@ export function updateSocraticProfileOnAnswer(
   const isFastFluency = isCorrect && typeof options?.timeSpentSeconds === 'number' && options.timeSpentSeconds <= 10;
 
   // Si la pregunta respondida era una reformulación socrática, marcarla como completada
+  // Filtrando únicamente intervenciones pendientes para que la 2ª repetición del mismo tema también se complete
   if (question.isSocraticReformulation) {
     if (isCorrect) {
       nextProfile.totalErrorsRecovered = profile.totalErrorsRecovered + 1;
-      newStatus = 'mastered';
     }
-    const intIdx = nextProfile.interventions.findIndex(
-      i =>
-        (i.reformulatedQuestion && i.reformulatedQuestion.id === question.id) ||
-        i.originalQuestionId === question.originalFailedQuestionId ||
-        isSameOrRelatedTopic(i.concept, question.topic)
+    let intIdx = nextProfile.interventions.findIndex(
+      i => i.status !== 'completed' && Boolean(i.reformulatedQuestion && i.reformulatedQuestion.id === question.id)
     );
+    if (intIdx === -1 && question.originalFailedQuestionId) {
+      intIdx = nextProfile.interventions.findIndex(
+        i => i.status !== 'completed' && i.originalQuestionId === question.originalFailedQuestionId
+      );
+    }
+    if (intIdx === -1) {
+      intIdx = nextProfile.interventions.findIndex(
+        i => i.status !== 'completed' && isSameOrRelatedTopic(i.concept, question.topic)
+      );
+    }
     if (intIdx !== -1) {
       nextProfile.interventions[intIdx] = {
         ...nextProfile.interventions[intIdx],
         status: 'completed',
       };
     }
-  } else if (isCorrect) {
-    if (newMasteryScore >= 0.75) {
-      newStatus = 'mastered';
-    } else {
-      newStatus = 'learning';
-    }
   }
 
   if (isCorrect) {
     nextProfile.consecutiveCorrect = profile.consecutiveCorrect + 1;
     newMasteryScore = Math.min(1.0, currentMastery.mastery + (isFastFluency ? 0.30 : 0.25));
+    if (question.isSocraticReformulation || newMasteryScore >= 0.75) {
+      newStatus = 'mastered';
+    } else {
+      newStatus = 'learning';
+    }
 
     // Elevación dinámica de complejidad en tiempo real
     if (

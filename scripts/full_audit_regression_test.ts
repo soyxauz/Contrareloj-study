@@ -320,7 +320,7 @@ run('sanitizePodcastText verbalizes LaTeX fractions, CO2, degrees, and pipes', (
   const cleaned = sanitizePodcastText(raw);
   assert.equal(cleaned.includes('\\frac'), false);
   assert.equal(cleaned.includes('|'), false);
-  assert.match(cleaned, /sobre/i);
+  assert.match(cleaned, /(?:sobre|entre)/i);
   assert.match(cleaned, /grados Celsius/i);
   assert.match(cleaned, /ce o dos/i);
 });
@@ -514,14 +514,14 @@ run('chunkDocument splits oversized continuous text without double newlines into
   assert.equal(uniqueIds.size, chunks.length);
 });
 
-run('buildGroqCascadeRoutes prioritizes gpt-oss-120b when preferHighOutput is true', () => {
+run('buildGroqCascadeRoutes prioritizes Qwen first across Groq cascade', () => {
   const defaultRoutes = buildGroqCascadeRoutes('general', GROQ_PRIMARY_MODEL, 'gsk_testkey_1234567890abcdef', false);
   const highOutputRoutes = buildGroqCascadeRoutes('general', GROQ_PRIMARY_MODEL, 'gsk_testkey_1234567890abcdef', true);
   assert.ok(defaultRoutes.length >= 2);
   assert.ok(highOutputRoutes.length >= 2);
   assert.equal(defaultRoutes[0].model, GROQ_PRIMARY_MODEL);
-  assert.equal(highOutputRoutes[0].model, GROQ_SECONDARY_MODEL);
-  assert.equal(highOutputRoutes[highOutputRoutes.length - 1].model, GROQ_PRIMARY_MODEL);
+  assert.equal(highOutputRoutes[0].model, GROQ_PRIMARY_MODEL);
+  assert.ok(highOutputRoutes.some(r => r.model === GROQ_SECONDARY_MODEL));
 });
 
 run('fitMessagesToGroqTpmBudget clamps oversized gpt-oss-120b payload under 7300 total tokens', () => {

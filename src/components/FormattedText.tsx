@@ -469,7 +469,7 @@ export const FormattedText: React.FC<FormattedTextProps> = React.memo(({
     };
 
     const renderMarkdownTextSegment = (textSeg: string, segIdx: number, segAllowGlossary: boolean = allowGlossary) => {
-      const mdRegex = /(\*\*[\s\S]+?\*\*|__[\s\S]+?__|`[^`]+`|\*[^*]+?\*|_([^_]+)_|\[([^\]]+)\]\(([^)]+)\))/g;
+      const mdRegex = /(\*\*[\s\S]+?\*\*|__[\s\S]+?__|`[^`]+`|\*[^*]+?\*|(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])|\[([^\]]+)\]\(([^)]+)\))/g;
       let lastIndex = 0;
       let match: RegExpExecArray | null;
 

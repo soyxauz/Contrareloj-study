@@ -1517,10 +1517,14 @@ export function detectClinicalMathDefect(q: any): string | null {
   }
 
   // 3. Validar divisiones explícitas declaradas ("A / B = C") en pregunta, respuesta y explicación
+  // Ignorar subexpresiones dentro de operaciones compuestas de 3+ operandos (ej. "3 * 4 / 2 = 6" o "1 + 4 / 2 = 3")
   const combinedMath = `${stem} ${isNegativeStem ? '' : answerTexts.join(' ')} ${normalizeLogicText(String(q.explanation || ''))}`;
-  const divEqRegex = /\b(\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)\s*=\s*(\d+(?:[.,]\d+)?)\b/g;
+  const divEqRegex = /\b(\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)\s*=\s*(-?\d+(?:[.,]\d+)?)\b/g;
   let eqMatch: RegExpExecArray | null;
   while ((eqMatch = divEqRegex.exec(combinedMath)) !== null) {
+    const prefixStart = Math.max(0, eqMatch.index - 24);
+    const prefix = combinedMath.slice(prefixStart, eqMatch.index).trimEnd();
+    if (/[+\-*/×÷^(\\]$/.test(prefix)) continue;
     const num = parseNumericLiteral(eqMatch[1]);
     const den = parseNumericLiteral(eqMatch[2]);
     const stated = parseNumericLiteral(eqMatch[3]);
@@ -1876,11 +1880,15 @@ export function detectMathExerciseDefect(q: any): string | null {
   }
 
   // 3. Aritmética binaria explícita contradictoria en explicación o respuesta marcada (ej. "6 * 4 = 20", "3 + 5 = 12")
+  // Ignorar subexpresiones dentro de ecuaciones de 3+ operandos (ej. "1 + 2 + 3 = 6", "2 + 3 * 4 = 14", "10 - 3 - 2 = 5")
   const arithBlob = `${markedCombined} ${String(q.explanation || '')}`;
   const arithEqRegex =
     /(?<![a-zA-Z0-9^/*+\-\\])(\d+(?:[.,]\d+)?)\s*([+*×\-])\s*(\d+(?:[.,]\d+)?)\s*=\s*(-?\d+(?:[.,]\d+)?)(?![a-zA-Z0-9^/*+\-\\])/g;
   let arithMatch: RegExpExecArray | null;
   while ((arithMatch = arithEqRegex.exec(arithBlob)) !== null) {
+    const prefixStart = Math.max(0, arithMatch.index - 24);
+    const prefix = arithBlob.slice(prefixStart, arithMatch.index).trimEnd();
+    if (/[+\-*/×÷^(\\]$/.test(prefix)) continue;
     const a = parseNumericLiteral(arithMatch[1]);
     const op = arithMatch[2];
     const b = parseNumericLiteral(arithMatch[3]);

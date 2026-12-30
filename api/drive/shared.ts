@@ -52,19 +52,86 @@ const getCachedBinary = (fileId: string): Buffer | null => {
   return entry.bytes;
 };
 
+const isAllowedGoogleDownloadUrl = (urlStr: string): boolean => {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'https:' || u.username || u.password) return false;
+    const h = u.hostname.toLowerCase();
+    return (
+      h === 'drive.google.com' ||
+      h === 'drive.usercontent.google.com' ||
+      h.endsWith('.googleusercontent.com')
+    );
+  } catch {
+    return false;
+  }
+};
+
+const extractCookiePairs = (rawSetCookie: string): string => {
+  if (!rawSetCookie) return '';
+  const attrs = new Set(['path', 'domain', 'expires', 'max-age', 'samesite', 'secure', 'httponly', 'priority', 'partitioned']);
+  const pairs: string[] = [];
+  for (const seg of rawSetCookie.split(/,(?=[^;,=]+=)/)) {
+    const firstPart = seg.split(';')[0]?.trim();
+    if (!firstPart || !firstPart.includes('=')) continue;
+    const key = firstPart.slice(0, firstPart.indexOf('=')).trim().toLowerCase();
+    if (!attrs.has(key)) {
+      pairs.push(firstPart);
+    }
+  }
+  return pairs.join('; ');
+};
+
+const readResponseBytesCapped = async (response: Response, maxBytes: number): Promise<Buffer | null> => {
+  const lenHeader = response.headers.get('content-length');
+  if (lenHeader) {
+    const declaredLen = parseInt(lenHeader, 10);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      return null;
+    }
+  }
+  const body = response.body;
+  if (!body || typeof body.getReader !== 'function') {
+    const ab = await response.arrayBuffer();
+    if (ab.byteLength > maxBytes) return null;
+    return Buffer.from(ab);
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        return null;
+      }
+      chunks.push(value);
+    }
+  }
+  return Buffer.concat(chunks.map(c => Buffer.from(c)), total);
+};
+
 const isAllowedOrigin = (origin: string, reqHost: string): boolean => {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
-    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    const isProd = process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
+    const extraOrigins = String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (extraOrigins.includes(parsed.origin)) return true;
+    if (reqHost && parsed.host === reqHost && (parsed.protocol === 'https:' || (!isProd && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')))) {
       return true;
     }
     if (parsed.protocol === 'https:') {
       if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
-      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
       if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
     }
-    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    if (!isProd && parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
       return true;
     }
   } catch {
@@ -243,9 +310,8 @@ export default async function handler(req: any, res: any) {
 
     const sendZipIfValid = async (response: Response): Promise<boolean> => {
       if (!response.ok) return false;
-      const ab = await response.arrayBuffer();
-      const buf = Buffer.from(ab);
-      if (!isValidZipBytes(buf)) return false;
+      const buf = await readResponseBytesCapped(response, MAX_KIT_BYTES);
+      if (!buf || !isValidZipBytes(buf)) return false;
       setCachedBinary(fileId, buf);
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Length', String(buf.length));
@@ -259,15 +325,25 @@ export default async function handler(req: any, res: any) {
     try {
       const r1 = await fetch(`https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`, {
         headers: { 'User-Agent': userAgent },
-        redirect: 'follow',
+        redirect: 'manual',
         signal: AbortSignal.timeout(12000),
       });
-      if (await sendZipIfValid(r1)) return;
+      const loc1 = r1.headers.get('location');
+      if (loc1 && isAllowedGoogleDownloadUrl(loc1)) {
+        const r1Redir = await fetch(loc1, {
+          headers: { 'User-Agent': userAgent },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(12000),
+        });
+        if (await sendZipIfValid(r1Redir)) return;
+      } else if (await sendZipIfValid(r1)) {
+        return;
+      }
     } catch (e1) {
       console.warn('[api/drive/shared] Binario intento 1 (usercontent) falló:', e1);
     }
 
-    // 2. drive.google.com/uc con redirección manual
+    // 2. drive.google.com/uc con redirección manual y validación estricta de host Google
     try {
       const r2 = await fetch(`https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`, {
         headers: { 'User-Agent': userAgent },
@@ -275,11 +351,11 @@ export default async function handler(req: any, res: any) {
         signal: AbortSignal.timeout(12000),
       });
       const loc = r2.headers.get('location');
-      const cookie = r2.headers.get('set-cookie') || '';
-      if (loc) {
+      const cookie = extractCookiePairs(r2.headers.get('set-cookie') || '');
+      if (loc && isAllowedGoogleDownloadUrl(loc)) {
         const r2Redir = await fetch(loc, {
-          headers: { 'User-Agent': userAgent, Cookie: cookie },
-          redirect: 'follow',
+          headers: { 'User-Agent': userAgent, ...(cookie ? { Cookie: cookie } : {}) },
+          redirect: 'manual',
           signal: AbortSignal.timeout(12000),
         });
         if (await sendZipIfValid(r2Redir)) return;
@@ -347,20 +423,21 @@ export default async function handler(req: any, res: any) {
     });
 
     const location = resp1.headers.get('location');
-    const setCookie = resp1.headers.get('set-cookie') || '';
+    const setCookie = extractCookiePairs(resp1.headers.get('set-cookie') || '');
 
-    if (location) {
+    if (location && isAllowedGoogleDownloadUrl(location)) {
       const respRedirect = await fetch(location, {
         headers: {
           'User-Agent': userAgent,
-          'Cookie': setCookie,
+          ...(setCookie ? { 'Cookie': setCookie } : {}),
         },
-        redirect: 'follow',
+        redirect: 'manual',
         signal: AbortSignal.timeout(4500),
       });
 
       if (respRedirect.ok) {
-        const json = tryParseSharedJson(await respRedirect.text());
+        const jsonBuf = await readResponseBytesCapped(respRedirect, MAX_KIT_BYTES);
+        const json = jsonBuf ? tryParseSharedJson(jsonBuf.toString('utf8')) : null;
         if (json) {
           setCachedKit(fileId, json);
           res.setHeader('Content-Type', 'application/json');
@@ -371,7 +448,8 @@ export default async function handler(req: any, res: any) {
         }
       }
     } else if (resp1.ok) {
-      const json1 = tryParseSharedJson(await resp1.text());
+      const buf1 = await readResponseBytesCapped(resp1, MAX_KIT_BYTES);
+      const json1 = buf1 ? tryParseSharedJson(buf1.toString('utf8')) : null;
       if (json1) {
         setCachedKit(fileId, json1);
         res.setHeader('Content-Type', 'application/json');

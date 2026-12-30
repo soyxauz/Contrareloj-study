@@ -14,6 +14,7 @@ const getBuiltInClientId = (): string => {
 };
 
 const REFRESH_COOKIE_NAME = 'thea_gdrive_rt';
+const REFRESH_SUB_COOKIE_NAME = 'thea_gdrive_rt_sub';
 const REFRESH_COOKIE_MAX_AGE = 15552000;
 
 function buildDevRefreshCookieHeader(token: string, isSecure: boolean): string {
@@ -21,8 +22,44 @@ function buildDevRefreshCookieHeader(token: string, isSecure: boolean): string {
   return `${REFRESH_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Path=/api/auth/google; Max-Age=${REFRESH_COOKIE_MAX_AGE}; Expires=${expiresAt}; SameSite=Lax${isSecure ? '; Secure' : ''}`;
 }
 
-function buildDevClearRefreshCookieHeader(isSecure: boolean): string {
-  return `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+function buildDevRefreshSubCookieHeader(sub: string, isSecure: boolean): string {
+  const expiresAt = new Date(Date.now() + REFRESH_COOKIE_MAX_AGE * 1000).toUTCString();
+  return `${REFRESH_SUB_COOKIE_NAME}=${encodeURIComponent(sub)}; HttpOnly; Path=/api/auth/google; Max-Age=${REFRESH_COOKIE_MAX_AGE}; Expires=${expiresAt}; SameSite=Lax${isSecure ? '; Secure' : ''}`;
+}
+
+function buildDevClearRefreshCookieHeader(isSecure: boolean): string[] {
+  return [
+    `${REFRESH_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`,
+    `${REFRESH_SUB_COOKIE_NAME}=; HttpOnly; Path=/api/auth/google; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? '; Secure' : ''}`,
+  ];
+}
+
+async function resolveDevGoogleSubject(accessToken: string, idToken?: string): Promise<string> {
+  if (idToken && typeof idToken === 'string') {
+    const parts = idToken.split('.');
+    if (parts.length >= 2) {
+      try {
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+        if (typeof payload?.sub === 'string' && payload.sub.trim()) {
+          return payload.sub.trim();
+        }
+      } catch {}
+    }
+  }
+  if (!accessToken) return '';
+  try {
+    const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!infoRes.ok) return '';
+    const info: any = await infoRes.json();
+    return typeof info?.sub === 'string' ? info.sub.trim() : '';
+  } catch {
+    return '';
+  }
 }
 const MAX_PROXY_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 200;
@@ -32,6 +69,7 @@ const ALLOWED_AI_HOSTS = new Set([
   'api.groq.com',
   'api.x.ai',
   'grok.com',
+  'ollama.com',
   'generativelanguage.googleapis.com',
   'api.openai.com',
   'api.anthropic.com',
@@ -64,7 +102,6 @@ function isAllowedDevOrigin(origin: string, reqHost: string): boolean {
     }
     if (parsed.protocol === 'https:') {
       if (parsed.hostname === 'contrareloj-study-ynjt.vercel.app') return true;
-      if (/^contrareloj-study(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(parsed.hostname)) return true;
       if (/^(?:www\.)?contrareloj\.study$/i.test(parsed.hostname)) return true;
     }
   } catch {
@@ -324,10 +361,25 @@ function googleAuthPlugin(env: Record<string, string>): Plugin {
               return;
             }
 
-            const existingCookieRt = parseCookieValue(String(req.headers.cookie || ''), REFRESH_COOKIE_NAME).trim();
-            const effectiveRt = String(resJson.refresh_token || existingCookieRt || '').trim();
-            if (effectiveRt) {
-              res.setHeader('Set-Cookie', buildDevRefreshCookieHeader(effectiveRt, isSecure));
+            const cookieHeader = String(req.headers.cookie || '');
+            const existingCookieRt = parseCookieValue(cookieHeader, REFRESH_COOKIE_NAME).trim();
+            const existingCookieSub = parseCookieValue(cookieHeader, REFRESH_SUB_COOKIE_NAME).trim();
+            const currentSub = await resolveDevGoogleSubject(String(resJson.access_token || ''), resJson.id_token);
+
+            let effectiveRt = '';
+            if (typeof resJson.refresh_token === 'string' && resJson.refresh_token.trim()) {
+              effectiveRt = resJson.refresh_token.trim();
+              const cookies = [buildDevRefreshCookieHeader(effectiveRt, isSecure)];
+              if (currentSub) cookies.push(buildDevRefreshSubCookieHeader(currentSub, isSecure));
+              res.setHeader('Set-Cookie', cookies);
+            } else if (existingCookieRt && currentSub && existingCookieSub && currentSub === existingCookieSub) {
+              effectiveRt = existingCookieRt;
+              res.setHeader('Set-Cookie', [
+                buildDevRefreshCookieHeader(effectiveRt, isSecure),
+                buildDevRefreshSubCookieHeader(currentSub, isSecure),
+              ]);
+            } else if (existingCookieRt) {
+              res.setHeader('Set-Cookie', buildDevClearRefreshCookieHeader(isSecure));
             }
 
             res.statusCode = 200;
@@ -526,7 +578,7 @@ function aiProxyPlugin(): Plugin {
 
           const safeMethod = String(method || 'POST').toUpperCase() === 'GET' ? 'GET' : 'POST';
           const cleanHeaders: Record<string, string> = {
-            'Content-Type': 'application/json',
+            'content-type': 'application/json',
           };
           if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
             for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {

@@ -170,7 +170,7 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     return () => {
       isMounted = false;
     };
-  }, [assets, visibleIdsKey]);
+  }, [assets, visibleIdsKey, pageDataUrls]);
 
   // Garantizar fondo blanco puro (#ffffff) eliminando fondos negros de transparencia JPEG solo en la página visible
   const cleanedIdsRef = useRef<Set<string>>(new Set());
@@ -435,7 +435,22 @@ export const ImagesGalleryView: React.FC<ImagesGalleryViewProps> = ({ kit, onUpd
     const local = await getAssetById(target.id);
     if (local?.dataUrl) {
       setSelectedAsset({ ...target, dataUrl: local.dataUrl });
+      return;
     }
+    // Si la imagen no está en disco local (ej. en otra página de la galería), descargarla desde Drive
+    setSelectedAsset(target);
+    try {
+      const driveMap = await googleDriveService.prioritizeAssetsDownload([target.id]);
+      const downloaded = driveMap.get(target.id);
+      if (downloaded?.dataUrl) {
+        setSelectedAsset(prev => (prev?.id === target.id ? { ...target, dataUrl: downloaded.dataUrl } : prev));
+        setPageDataUrls(prev => {
+          const next = new Map(prev);
+          next.set(target.id, downloaded.dataUrl!);
+          return next;
+        });
+      }
+    } catch {}
   };
 
   const handlePrev = () => {

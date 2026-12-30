@@ -64,6 +64,9 @@ export function isProtectedStorageKey(k: string): boolean {
     k === 'thea_current_kit_id' ||
     k === 'thea_currentkit_id' ||
     k === 'thea_deleted_kit_ids' ||
+    k === 'thea_deleted_kit_tombstones' ||
+    k.startsWith('thea_deleted_materias_') ||
+    k.startsWith('thea_drive_remote_watermark_') ||
     k.startsWith('thea_ollama_') ||
     k.startsWith('thea_groq_') ||
     k.startsWith('thea_grok_') ||
@@ -209,9 +212,13 @@ function openTheaStorageDB(onReady: (db: IDBDatabase) => void): void {
       } catch {}
     };
     req.onsuccess = () => {
+      const db = req.result;
       try {
-        onReady(req.result);
+        onReady(db);
       } catch {}
+      setTimeout(() => {
+        try { db.close(); } catch {}
+      }, 2000);
     };
   } catch {}
 }
