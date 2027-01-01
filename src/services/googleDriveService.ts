@@ -1,4 +1,5 @@
 import type { StudyKit, DocumentAsset, User, PodcastEpisode, PodcastSettings, SmartStudySessionState, FlashcardProgressState } from '../types';
+import { openPodcastArchive, uploadPodcastArchive } from './podcastArchive';
 import { authService } from './authService';
 import { flashcardProgressService } from './flashcardProgressService';
 import {
@@ -12,6 +13,7 @@ import {
   isCorruptedKit,
   mergeKitsByUpdatedAt,
   selectMergedPodcast,
+  hasPodcastAudio,
   getDeletedKitTombstones,
   restoreDeletedKitTombstonesAsync,
   mergeDeletedKitTombstones,
@@ -570,6 +572,7 @@ function computeKitsDigest(kits: StudyKit[], tombstones?: Record<string, number>
         fcStates,
         k.studyGuideMarkdown?.length || k._studyGuideLength || 0,
         k.podcast?.id || '',
+        k.podcast?.audio?.sha256 || '',
         k.podcast?.updatedAt || 0,
         k.podcast?.dialogue?.length || k._podcastDialogueCount || 0,
         k.assets?.length || 0,
@@ -585,6 +588,7 @@ function computeKitsDigest(kits: StudyKit[], tombstones?: Record<string, number>
 }
 
 interface CloudPodcastPosition {
+  episodeId?: string;
   lineIndex: number;
   wordIndexInSegment: number;
   globalIndex: number;
@@ -593,6 +597,7 @@ interface CloudPodcastPosition {
 }
 
 interface CloudPodcastsPayload {
+  archivedAudio?: string[];
   version: number;
   updatedAt: number;
   userId: string;
@@ -609,6 +614,7 @@ function kitsHaveMeaningfulDifference(beforeKits: StudyKit[], afterKits: StudyKi
     const bk = beforeMap.get(ak.id);
     if (!bk) return true;
     return (
+      ak.podcast?.audio?.sha256 !== bk.podcast?.audio?.sha256 ||
       (ak.podcast?.id || '') !== (bk.podcast?.id || '') ||
       (ak.podcast?.dialogue?.length || ak._podcastDialogueCount || 0) !== (bk.podcast?.dialogue?.length || bk._podcastDialogueCount || 0) ||
       (ak.podcast?.updatedAt || 0) !== (bk.podcast?.updatedAt || 0) ||
@@ -624,12 +630,6 @@ function readLocalPodcastPositions(kitIds: string[]): Record<string, CloudPodcas
   const positions: Record<string, CloudPodcastPosition> = {};
   if (typeof localStorage === 'undefined') return positions;
   const ids = new Set<string>(kitIds);
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
-    if (key && key.startsWith('thea_podcast_pos_')) {
-      ids.add(key.slice('thea_podcast_pos_'.length));
-    }
-  }
   for (const kitId of ids) {
     try {
       const raw = localStorage.getItem(`thea_podcast_pos_${kitId}`);
@@ -637,6 +637,7 @@ function readLocalPodcastPositions(kitIds: string[]): Record<string, CloudPodcas
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.lineIndex === 'number') {
         positions[kitId] = {
+          episodeId: parsed.episodeId,
           lineIndex: parsed.lineIndex,
           wordIndexInSegment: Number(parsed.wordIndexInSegment || 0),
           globalIndex: Number(parsed.globalIndex || 0),
@@ -658,7 +659,7 @@ function buildLocalPodcastsPayload(userId: string, kits: StudyKit[]): CloudPodca
     if (kit.podcast && Array.isArray(kit.podcast.dialogue) && kit.podcast.dialogue.length > 0) {
       episodes[kit.id] = {
         ...kit.podcast,
-        updatedAt: kit.podcast.updatedAt || kit.updatedAt || Date.now(),
+        updatedAt: kit.podcast.updatedAt || kit.updatedAt || kit.createdAt || 0,
       };
     }
   }
@@ -701,6 +702,8 @@ function mergeCloudPodcastsPayload(
     if (
       !curEp ||
       curEp.id !== bestEp.id ||
+      curEp.audio?.sha256 !== bestEp.audio?.sha256 ||
+      curEp.dialogue?.some((turn, i) => turn.text !== bestEp.dialogue[i]?.text) ||
       (curEp.dialogue?.length || 0) !== (bestEp.dialogue?.length || 0) ||
       (bestEp.updatedAt || 0) > (curEp.updatedAt || 0)
     ) {
@@ -714,17 +717,25 @@ function mergeCloudPodcastsPayload(
   });
 
   const mergedPositions: Record<string, CloudPodcastPosition> = { ...localPayload.positions };
+  for (const [id, position] of Object.entries(mergedPositions)) {
+    const episodeId = position.episodeId || localPayload.episodes[id]?.id;
+    if (episodeId && episodeId !== mergedEpisodes[id]?.id) delete mergedPositions[id];
+    else position.episodeId = episodeId;
+  }
   let positionsUpdated = false;
   for (const [kitId, remPos] of Object.entries(remotePositions)) {
     if (!remPos || typeof remPos.lineIndex !== 'number') continue;
+    const episodeId = remPos.episodeId || remoteEpisodes[kitId]?.id;
+    if (!episodeId && mergedEpisodes[kitId] && remPos.updatedAt < (mergedEpisodes[kitId].updatedAt || 0)) continue;
+    if (episodeId && episodeId !== mergedEpisodes[kitId]?.id) continue;
     const locPos = mergedPositions[kitId];
     const remTs = typeof remPos.updatedAt === 'number' ? remPos.updatedAt : 0;
     const locTs = typeof locPos?.updatedAt === 'number' ? locPos.updatedAt : 0;
     if (!locPos || remTs > locTs) {
-      mergedPositions[kitId] = remPos;
+      mergedPositions[kitId] = { ...remPos, episodeId };
       positionsUpdated = true;
       try {
-        safeLocalStorageSetItem(`thea_podcast_pos_${kitId}`, JSON.stringify(remPos));
+        safeLocalStorageSetItem(`thea_podcast_pos_${kitId}`, JSON.stringify(mergedPositions[kitId]));
       } catch {}
     }
   }
@@ -740,6 +751,54 @@ function mergeCloudPodcastsPayload(
     },
     positionsUpdated,
   };
+}
+
+// La sincronización general y la de posición comparten el mismo archivo.
+const podcastWrites = new Map<string, Promise<unknown>>();
+
+function writePodcastBackup(userId: string, token: string, folder: string, kits: StudyKit[]) {
+  const generation = driveSessionGeneration;
+  const checkAccount = () => {
+    if (generation !== driveSessionGeneration || !isActiveDriveUser(userId)) {
+      throw new Error('La cuenta de Drive cambió mientras se guardaba el pódcast.');
+    }
+  };
+  const previous = podcastWrites.get(userId) || Promise.resolve();
+  const pending = previous.catch(() => {}).then(async () => {
+    checkAccount();
+    const drive = googleDriveService;
+    const name = 'thea_podcasts_' + userId + '.json';
+    const file = await drive.findFileInFolder(token, folder, name);
+    const remote = file ? await readSyncFile<CloudPodcastsPayload>(token, file) : null;
+    if (remote?.userId && remote.userId !== userId) throw new Error('Cuenta de pódcast incorrecta.');
+    checkAccount();
+    const result = mergeCloudPodcastsPayload(userId, kits, remote);
+    const confirmed = new Set(remote?.archivedAudio || []);
+    const archived = new Set<string>();
+    let audioFolder: string | undefined;
+    for (const ep of Object.values(result.mergedPayload.episodes)) {
+      if (!ep.audio || !hasPodcastAudio(ep)) continue;
+      const id = ep.audio.sha256;
+      if (!confirmed.has(id) && !archived.has(id)) {
+        audioFolder ||= await drive.getOrCreateFolder(token, 'podcast_audio', folder);
+        const target = audioFolder;
+        await uploadPodcastArchive(ep.audio, (part, bytes) => {
+          checkAccount();
+          return drive.uploadOrUpdateBinary(token, target, part, bytes, 'application/octet-stream');
+        });
+      }
+      archived.add(id);
+    }
+    checkAccount();
+    result.mergedPayload.archivedAudio = [...archived];
+    await drive.uploadOrUpdateJson(token, folder, name, result.mergedPayload, file?.id);
+    checkAccount();
+    return result;
+  });
+  podcastWrites.set(userId, pending);
+  return pending.finally(() => {
+    if (podcastWrites.get(userId) === pending) podcastWrites.delete(userId);
+  });
 }
 
 function computeMateriasDigest(
@@ -885,7 +944,13 @@ async function readSyncFile<T>(token: string, file: DriveFile): Promise<T> {
   } else if (name.startsWith('thea_progress')) {
     valid = valid && ['sessions', 'flashcards', 'revealedQuestions', 'theme'].some(k => k in (raw as object));
   } else if (name.startsWith('thea_podcasts_')) {
-    valid = valid && ('episodes' in (raw as object) || 'positions' in (raw as object));
+    const data = raw as CloudPodcastsPayload;
+    valid = valid && (!data.userId || name === 'thea_podcasts_' + data.userId + '.json') &&
+      (!!data.episodes || !!data.positions) &&
+      (data.episodes === undefined || (!!data.episodes && typeof data.episodes === 'object' &&
+        !Array.isArray(data.episodes) && Object.values(data.episodes).every(ep =>
+          ep && Array.isArray(ep.dialogue) && ep.dialogue.every(line => line && typeof line.text === 'string')))) &&
+      (!data.archivedAudio || Array.isArray(data.archivedAudio));
   } else {
     valid = valid && !Array.isArray(raw);
   }
@@ -2292,16 +2357,22 @@ export const googleDriveService = {
       mimeType,
     };
 
-    const form = new FormData();
-    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json; charset=UTF-8' }));
-    form.append('file', payloadBlob, fileName);
+    // Drive espera multipart/related, con metadatos antes de los bytes sin codificar.
+    const boundary = 'drive_' + crypto.randomUUID();
+    const body = new Blob([
+      '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',
+      JSON.stringify(metadata),
+      '\r\n--' + boundary + '\r\nContent-Type: ' + mimeType + '\r\n\r\n',
+      payloadBlob, '\r\n--' + boundary + '--\r\n',
+    ]);
 
     const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
+        'Content-Type': 'multipart/related; boundary=' + boundary,
       },
-      body: form,
+      body,
     });
 
     if (!res.ok) {
@@ -2752,8 +2823,7 @@ export const googleDriveService = {
         const usersFile = rootFilesMap.get('thea_auth_users.json');
         const aiSettingsFile = rootFilesMap.get('thea_ai_settings.json');
         const userPodcastsFileName = `thea_podcasts_${userId}.json`;
-        const podcastsFile = rootFilesMap.get(userPodcastsFileName) ||
-                             Array.from(rootFilesMap.values()).find(f => f.name.startsWith('thea_podcasts_'));
+        const podcastsFile = rootFilesMap.get(userPodcastsFileName);
         const userPodcastSettingsFileName = `thea_podcast_settings_${userId}.json`;
         const podcastSettingsFile = rootFilesMap.get(userPodcastSettingsFileName) ||
                                     Array.from(rootFilesMap.values()).find(f => f.name.startsWith('thea_podcast_settings'));
@@ -2808,6 +2878,21 @@ export const googleDriveService = {
         const localKits = restoredLocalKits.filter(
           k => !isCorruptedKit(k) && !isKitDeletedByTombstone(k, deletedIds, mergedTombstones)
         );
+        // Un resumen de un libro inactivo no incluye el guion. Recuperar solo
+        // el episodio local si la copia de Drive puede estar incompleta.
+        const remoteByKit = new Map(remoteKitsAccumulated.map(k => [k.id, k.podcast]));
+        for (const [idx, kit] of localKits.entries()) {
+          if (!kit._isRamSlimmed || !kit.podcast || kit.podcast.dialogue?.length) continue;
+          const remote = remotePodcastsPayload?.episodes?.[kit.id] || remoteByKit.get(kit.id);
+          if (remote?.id === kit.podcast.id && remote.audio?.sha256 &&
+              remote.audio.sha256 === kit.podcast.audio?.sha256 && hasPodcastAudio(remote) &&
+              remote.dialogue.length >= (kit._podcastDialogueCount || 0)) continue;
+          const full = await authService.getFullKitAsync(userId, kit.id);
+          if (full?.podcast?.dialogue?.length) {
+            localKits[idx] = { ...kit, podcast: full.podcast };
+          }
+        }
+        if (generation !== driveSessionGeneration || !isActiveDriveUser(userId)) return null;
         const baseMergedKits = mergeKitsByUpdatedAt(localKits, remoteKitsAccumulated, deletedIds, mergedTombstones);
         const podcastSyncResult = mergeCloudPodcastsPayload(userId, baseMergedKits, remotePodcastsPayload);
         const mergedKits = podcastSyncResult.mergedKits;
@@ -2836,8 +2921,10 @@ export const googleDriveService = {
             if (!m.podcast) return false;
             const localPodCount = m.podcast.dialogue?.length || 0;
             const remotePodCount = remoteKit?.podcast?.dialogue?.length || 0;
-            const remotePodcastFileHasEp = Boolean(remotePodcastsPayload?.episodes?.[m.id]);
-            return localPodCount > remotePodCount || (localPodCount > 0 && !remotePodcastFileHasEp);
+            const cloudEpisode = remotePodcastsPayload?.episodes?.[m.id];
+            return localPodCount > remotePodCount || localPodCount > (cloudEpisode?.dialogue?.length || 0) ||
+              !!(m.podcast.audio && localPodCount && (cloudEpisode?.audio?.sha256 !== m.podcast.audio.sha256 ||
+                !remotePodcastsPayload?.archivedAudio?.includes(m.podcast.audio.sha256)));
           });
           const localHasExtraTombstones = Object.keys(mergedTombstones).some(id =>
             !RETIRED_TEST_KIT_IDS.includes(id) && (!remoteTombMap || (mergedTombstones[id] > (remoteTombMap[id] || 0)))
@@ -3166,8 +3253,7 @@ export const googleDriveService = {
 
       if (!canUseIncrementalUpload) {
         const deletedFile = rootFilesByName.get(DELETED_KITS_DRIVE_FILE);
-        const podcastsFile = rootFilesByName.get(userPodcastsFileName) ||
-                             rootFiles.find(f => f.name.startsWith('thea_podcasts_'));
+        const podcastsFile = rootFilesByName.get(userPodcastsFileName);
         const allDriveKitsFiles = rootFiles.filter(f =>
           f.name.startsWith('thea_kits_') || f.name === 'thea_study_kits.json' || f.name === 'thea_study_kits_v2.json'
         );
@@ -3258,7 +3344,7 @@ export const googleDriveService = {
       const nextPodcastsFileDigest = JSON.stringify({
         episodes: Object.entries(podcastMergeRes.mergedPayload.episodes || {})
           .sort(([a], [b]) => a.localeCompare(b))
-          .map(([id, ep]) => `${id}:${ep.id}:${ep.updatedAt || 0}:${ep.dialogue?.length || 0}`),
+          .map(([id, ep]) => `${id}:${ep.id}:${ep.updatedAt || 0}:${ep.dialogue?.length || 0}:${ep.audio?.sha256 || ""}`),
         positions: Object.entries(podcastMergeRes.mergedPayload.positions || {})
           .sort(([a], [b]) => a.localeCompare(b))
           .map(([id, pos]) => `${id}:${pos.lineIndex}:${pos.wordIndexInSegment}:${pos.updatedAt || 0}`),
@@ -3295,9 +3381,11 @@ export const googleDriveService = {
             .then(() => { setStoredSyncDigest('kits', userId, nextKitsDigest); })
         );
       }
-      if (shouldUpload(userPodcastsFileName, nextPodcastsFileDigest !== lastSyncedPodcastsFileDigests.get(userId))) {
+      if ((Object.keys(podcastMergeRes.mergedPayload.episodes).length ||
+           Object.keys(podcastMergeRes.mergedPayload.positions).length) &&
+          shouldUpload(userPodcastsFileName, nextPodcastsFileDigest !== lastSyncedPodcastsFileDigests.get(userId))) {
         uploadPromises.push(
-          this.uploadOrUpdateJson(token, rootFolderId, userPodcastsFileName, podcastMergeRes.mergedPayload, rootFilesByName.get(userPodcastsFileName)?.id)
+          writePodcastBackup(userId, token, rootFolderId, driveMergedKits)
             .then(() => { lastSyncedPodcastsFileDigests.set(userId, nextPodcastsFileDigest); })
         );
       }
@@ -4175,12 +4263,25 @@ export const googleDriveService = {
     }
   },
 
-  /**
-   * Sube de inmediato los podcasts y posiciones de reproducción al archivo dedicado en Google Drive
-   * (`thea_podcasts_<userId>.json`) sin esperar el escaneo de imágenes ni perder episodios ante cierres rápidos.
-   */
+  /** Recuperar bajo demanda el audio completo y validar todas las partes antes de reproducir. */
+  async openPodcastAudio(ep: PodcastEpisode): Promise<Blob[]> {
+    if (!ep.audio || !hasPodcastAudio(ep)) throw new Error('El episodio no contiene audio completo.');
+    let folder: string | undefined;
+    return openPodcastArchive(ep.audio, async name => {
+      const token = this.getValidAccessToken() || (this.isLinked() && await this.attemptSilentTokenRefresh());
+      if (!token) throw new Error('Se necesita conexión con Google Drive para recuperar el audio.');
+      if (!folder) {
+        const root = await this.getOrCreateFolder(token, DRIVE_ROOT_FOLDER);
+        folder = await this.getOrCreateFolder(token, 'podcast_audio', root);
+      }
+      const file = await this.findFileInFolder(token, folder, name);
+      if (!file) throw new Error('Falta una parte del audio en Drive.');
+      return this.downloadBinaryFromDrive(token, file.id);
+    });
+  },
+
   async syncPodcastsToDrive(userId: string, kitsOverride?: StudyKit[]): Promise<boolean> {
-    if (!userId || userId === 'guest') return false;
+    if (!userId || userId === 'guest' || !isActiveDriveUser(userId)) return false;
 
     let token = this.getValidAccessToken();
     if (!token && this.isLinked()) {
@@ -4190,12 +4291,6 @@ export const googleDriveService = {
 
     try {
       const rootFolderId = await this.getOrCreateFolder(token, DRIVE_ROOT_FOLDER);
-      const fileName = `thea_podcasts_${userId}.json`;
-      const existingFile = await this.findFileInFolder(token, rootFolderId, fileName);
-      const remotePayload = existingFile
-        ? await readSyncFile<CloudPodcastsPayload>(token, existingFile)
-        : null;
-
       const needsFullHydrationForPodcasts =
         !Array.isArray(kitsOverride) ||
         kitsOverride.length === 0 ||
@@ -4203,9 +4298,7 @@ export const googleDriveService = {
       const sourceKits = needsFullHydrationForPodcasts
         ? await authService.getFullKitsForSyncAsync(userId, kitsOverride)
         : kitsOverride;
-      const mergeRes = mergeCloudPodcastsPayload(userId, sourceKits, remotePayload);
-
-      await this.uploadOrUpdateJson(token, rootFolderId, fileName, mergeRes.mergedPayload, existingFile?.id);
+      const mergeRes = await writePodcastBackup(userId, token, rootFolderId, sourceKits);
 
       const hasNewRemotePodcast = kitsHaveMeaningfulDifference(sourceKits, mergeRes.mergedKits);
       if (hasNewRemotePodcast) {

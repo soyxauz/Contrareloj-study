@@ -592,6 +592,7 @@ function stripHeavyAssetsFromKit(
               id: kit.podcast.id,
               title: kit.podcast.title,
               duration: kit.podcast.duration,
+              audio: kit.podcast.audio,
               hosts: kit.podcast.hosts,
               dialogue: Array.isArray(kit.podcast.dialogue) ? kit.podcast.dialogue : [],
               format: kit.podcast.format,
@@ -1128,6 +1129,7 @@ function computeKitPersistenceSignature(kit: StudyKit): string {
     kit.archivedFlashcards?.length || 0,
     kit.studyGuideMarkdown?.length || kit._studyGuideLength || 0,
     kit.podcast?.id || '',
+    kit.podcast?.audio?.sha256 || '',
     kit.podcast?.updatedAt || 0,
     kit.podcast?.dialogue?.length || kit._podcastDialogueCount || 0,
     kit.assets?.length || 0,
@@ -1457,6 +1459,17 @@ function getSavedFlashcardMasteryInfo(
   return null;
 }
 
+export function hasPodcastAudio(ep: PodcastEpisode): boolean {
+  const audio = ep.audio;
+  return !!audio && /^[a-f0-9]{64}$/.test(audio.sha256) &&
+    !!ep.dialogue?.length && typeof audio.sofia === 'string' && typeof audio.mateo === 'string' &&
+    Array.isArray(audio.seconds) && audio.seconds.length === ep.dialogue.length &&
+    audio.seconds.every(n => Number.isFinite(n) && n > 0) &&
+    Array.isArray(audio.sizes) && audio.sizes.length === ep.dialogue.length &&
+    audio.sizes.every(n => Number.isSafeInteger(n) && n > 0) &&
+    audio.bytes === audio.sizes.reduce((sum, n) => sum + n, 0);
+}
+
 function getPodcastTimestamp(pod: PodcastEpisode, fallbackTime: number): number {
   if (typeof pod.updatedAt === 'number' && Number.isFinite(pod.updatedAt) && pod.updatedAt > 0) {
     return pod.updatedAt;
@@ -1486,22 +1499,29 @@ export function selectMergedPodcast(
   const existLen = Array.isArray(existPod.dialogue) ? existPod.dialogue.length : 0;
   const incLen = Array.isArray(incPod.dialogue) ? incPod.dialogue.length : 0;
 
-  // Blindaje ante kits aligerados en RAM: un placeholder con dialogue: [] jamás borra un diálogo real guardado
-  if (incLen === 0 && existLen > 0) {
-    return getPodcastTimestamp(incPod, incTime) > getPodcastTimestamp(existPod, existTime)
-      ? { ...incPod, dialogue: existPod.dialogue }
-      : existPod;
-  }
-  if (existLen === 0 && incLen > 0) {
-    return getPodcastTimestamp(existPod, existTime) > getPodcastTimestamp(incPod, incTime)
-      ? { ...existPod, dialogue: incPod.dialogue }
-      : incPod;
-  }
-
+  // Un resumen sin diálogo nunca puede aportar la identidad de otro episodio.
+  if (!incLen && existLen) return existPod;
+  if (!existLen && incLen) return incPod;
   if (sameEpisode && existLen !== incLen) {
     return existLen > incLen ? existPod : incPod;
   }
 
+  if (sameEpisode && existLen) {
+    const completeA = hasPodcastAudio(existPod);
+    const completeB = hasPodcastAudio(incPod);
+    if (completeA !== completeB) return completeA ? existPod : incPod;
+    if (completeA && completeB && existPod.audio!.recordedAt !== incPod.audio!.recordedAt) {
+      return existPod.audio!.recordedAt > incPod.audio!.recordedAt ? existPod : incPod;
+    }
+    // También proteger el último turno cuando se cortó el texto, sin perder una edición distinta.
+    const prefix = (a: PodcastEpisode, b: PodcastEpisode) => a.dialogue.every((line, i) =>
+      line.speaker === b.dialogue[i]?.speaker && b.dialogue[i]?.text?.startsWith(line.text));
+    if (existPod.dialogue !== incPod.dialogue) {
+      const shorterA = prefix(existPod, incPod);
+      const shorterB = prefix(incPod, existPod);
+      if (shorterA !== shorterB) return shorterA ? incPod : existPod;
+    }
+  }
   return getPodcastTimestamp(incPod, incTime) >= getPodcastTimestamp(existPod, existTime)
     ? incPod
     : existPod;

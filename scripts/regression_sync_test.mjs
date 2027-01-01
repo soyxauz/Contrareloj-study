@@ -349,6 +349,103 @@ try {
   local.set(sharedKey, JSON.stringify({...sharedSession, lastUpdated: 900, resetAt: 900}));
   assert.equal(auth.getSmartStudySession('demo', 'otra-pestana').resetAt, 900);
   console.log('PASS: se recuperan respuestas completas, borrador e historial sin deshacer un reinicio.');
+
+  // Archivos de audio ficticios. Ninguna solicitud a Drive o al proveedor de voz.
+  const { preparePodcastArchive } = await vite.ssrLoadModule('/src/services/podcastArchive.ts');
+  const initial = { id: 'pod-a', title: 'Episodio', updatedAt: 100, duration: '0:59 min', hosts: [],
+    dialogue: ['Introducción', 'Desarrollo', 'Conclusión'].map(text => ({ text, speaker: 'Sofía', time: '' })) };
+  const synth = async text => {
+    const i = initial.dialogue.findIndex(line => line.text === text);
+    await delay(i === 0 ? 10 : 1);
+    return { blob: new Blob([new Uint8Array(1500000 + i).fill(1 + i)]), seconds: [9.25, 20.5, 31.75][i] };
+  };
+  const ep = await preparePodcastArchive(initial, 'sofia', 'mateo', () => {}, () => false, synth);
+  assert.equal(ep.duration, '1:02 min');
+  assert.deepEqual(ep.dialogue.map(t => t.time), ['0:00', '0:09', '0:30']);
+  assert.equal(ep.audio.bytes, 4500003);
+  assert(storage.hasPodcastAudio(ep));
+  const long = 'Palabras de la intervención especialmente larga. '.repeat(130);
+  const extended = await preparePodcastArchive({...initial, dialogue: [{text: long, speaker: 'Mateo'}]},
+    'sofia', 'mateo', () => {}, () => false, async text => {
+      assert(text.length < 5000);
+      return {blob: new Blob([text]), seconds: 15};
+    });
+  assert.equal(extended.dialogue.map(t => t.text).join(''), long);
+  await assert.rejects(preparePodcastArchive(initial, 's', 'm', () => {}, () => false,
+    async () => ({blob: new Blob([]), seconds: 0})), /incompleto/);
+  const shortCopy = {...initial, updatedAt: 125, dialogue: initial.dialogue.slice(0, 2)};
+  const shorterNew = {...shortCopy, id: 'pod-b'};
+  assert.equal(storage.selectMergedPodcast(ep, shortCopy, 100, 125), ep);
+  assert.equal(storage.selectMergedPodcast(ep, {...shorterNew, dialogue: []}, 100, 125), ep);
+  assert.equal(storage.selectMergedPodcast(ep, shorterNew, 100, 125), shorterNew);
+  assert.equal(storage.selectMergedPodcast(initial, {...initial, dialogue: initial.dialogue.map(t =>
+    ({...t, text: t.text.slice(0, 3)})), updatedAt: 110}, 100, 110), initial);
+
+  const files = new Map();
+  const key = 'thea_podcasts_u.json';
+  const kit = {...makeKit('speaker'), podcast: ep};
+  let fail = true;
+  let binaryWrites = 0;
+  drive.findFileInFolder = async (_, folder, name) => files.has(name) ? {id: name, name} : null;
+  drive.readJsonFromDrive = async (_, id) => structuredClone(files.get(id));
+  drive.downloadBinaryFromDrive = async (_, id) => files.get(id).slice();
+  drive.uploadOrUpdateJson = async (_, folder, name, value) => {
+    files.set(name, JSON.parse(JSON.stringify(value)));
+    return name;
+  };
+  const noNetwork = globalThis.fetch;
+  globalThis.fetch = async (_, options) => {
+    const type = options.headers['Content-Type'];
+    assert.match(type, /^multipart\/related; boundary=/);
+    const boundary = type.split('boundary=')[1];
+    const payload = Buffer.from(await options.body.arrayBuffer());
+    const header = Buffer.from('--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
+      JSON.stringify({name: 'test.bin', parents: ['folder'], mimeType: 'application/octet-stream'}) +
+      '\r\n--' + boundary + '\r\nContent-Type: application/octet-stream\r\n\r\n');
+    assert.deepEqual(payload, Buffer.concat([header, Buffer.from([0, 254, 255]), Buffer.from('\r\n--' + boundary + '--\r\n')]));
+    return Response.json({id: 'test-file'});
+  };
+  try {
+    assert.equal(await drive.uploadOrUpdateBinary('mock', 'folder', 'test.bin', new Uint8Array([0, 254, 255]),
+      'application/octet-stream'), 'test-file');
+  } finally {
+    globalThis.fetch = noNetwork;
+  }
+  drive.uploadOrUpdateBinary = async (_, folder, name, bytes) => {
+    if (fail && name.endsWith('_4194304.bin')) throw new Error('interrupción simulada');
+    binaryWrites++;
+    files.set(name, bytes.slice());
+    return name;
+  };
+  assert.equal(await drive.syncPodcastsToDrive('u', [kit]), false);
+  assert(!files.has(key));
+  fail = false;
+  assert(await drive.syncPodcastsToDrive('u', [kit]));
+  const writesAfterUpload = binaryWrites;
+  assert.deepEqual(files.get(key).archivedAudio, [ep.audio.sha256]);
+  const posKey = 'thea_podcast_pos_speaker';
+  local.set(posKey, JSON.stringify({episodeId: 'pod-a', lineIndex: 2, updatedAt: 1000}));
+  await Promise.all([drive.syncPodcastsToDrive('u', [kit]), drive.syncPodcastsToDrive('u', [{...kit, podcast: shortCopy}])]);
+  assert.equal(binaryWrites, writesAfterUpload);
+  const restoredEp = files.get(key).episodes.speaker;
+  assert.deepEqual(restoredEp, ep);
+  assert.equal(files.get(key).positions.speaker.lineIndex, 2);
+  records.delete('podcast_audio_v1_' + ep.audio.sha256);
+  const part = [...files.keys()].find(name => name.endsWith('_4194304.bin'));
+  const original = files.get(part);
+  files.set(part, original.slice(0, -1));
+  await assert.rejects(drive.openPodcastAudio(restoredEp), /incompleto/);
+  files.set(part, original.slice());
+  files.get(part)[0] ^= 1;
+  await assert.rejects(drive.openPodcastAudio(restoredEp), /dañado/);
+  files.set(part, original);
+  const restoredAudio = await drive.openPodcastAudio(restoredEp);
+  assert.deepEqual(restoredAudio.map(b => b.size), ep.audio.sizes);
+  assert.equal(new Uint8Array(await restoredAudio.at(-1).arrayBuffer()).at(-1), 3);
+  assert(await drive.syncPodcastsToDrive('u', [{...kit, podcast: shorterNew}]));
+  assert.equal(files.get(key).episodes.speaker.id, 'pod-b');
+  assert.equal(files.get(key).positions.speaker, undefined);
+  console.log('PASS: audio completo, cortes de red, integridad, reanudación y reemplazo de episodio.');
 } finally {
   await vite.close();
 }

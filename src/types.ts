@@ -193,7 +193,18 @@ export interface PodcastGenerationOptions {
   onProgress?: (statusText: string) => void;
 }
 
+export interface PodcastAudio {
+  recordedAt: number;
+  sha256: string;
+  sofia: string;
+  mateo: string;
+  seconds: number[];
+  sizes: number[];
+  bytes: number;
+}
+
 export interface PodcastEpisode {
+  audio?: PodcastAudio;
   id: string;
   title: string;
   duration: string;

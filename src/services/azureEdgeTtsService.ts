@@ -497,6 +497,29 @@ export function getCachedAudioDuration(
 /**
  * Obtiene y mide la duración real del audio (en segundos) guardándolo en IndexedDB sin retener ObjectURLs en RAM.
  */
+export async function preparePodcastSegment(text: string, voice: string): Promise<{ blob: Blob; seconds: number }> {
+  const clean = cleanTtsText(text);
+  if (!clean || clean.length > 5000) throw new Error('Fragmento de voz vacío o demasiado largo.');
+  const key = computeCacheKey(clean, voice);
+  const cached = await getCachedAudioRecord(key);
+  const blob = cached?.blob || await fetchAzureAudioBlob(clean, voice);
+  const seconds = cached?.durationSec || await measureAudioBlobDuration(blob);
+  if (!blob.size || !Number.isFinite(seconds) || seconds <= 0) {
+    throw new Error('No se pudo verificar la duración del fragmento de voz.');
+  }
+  audioDurationCache.set(key, seconds);
+  return { blob, seconds };
+}
+
+export function podcastSegmentUrl(id: string, index: number, blob: Blob): string {
+  const key = 'episode_' + id + '_' + index;
+  const cached = memoryAudioUrlCache.get(key);
+  if (cached) return cached;
+  const url = URL.createObjectURL(blob);
+  registerAudioUrl(key, url);
+  return url;
+}
+
 export async function measureAzureSpeechDuration(
   text: string,
   voice: string = 'es-ES-ElviraNeural',

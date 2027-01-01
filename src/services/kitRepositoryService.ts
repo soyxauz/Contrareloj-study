@@ -330,6 +330,7 @@ export const kitRepositoryService = {
             if (!pk) return true;
             return (
               (hk.updatedAt || 0) > (pk.updatedAt || 0) ||
+              hk.podcast?.audio?.sha256 !== pk.podcast?.audio?.sha256 ||
               (hk.podcast?.dialogue?.length || hk._podcastDialogueCount || 0) > (pk.podcast?.dialogue?.length || pk._podcastDialogueCount || 0) ||
               (hk.questions?.length || 0) !== (pk.questions?.length || 0)
             );

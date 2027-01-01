@@ -1416,6 +1416,7 @@ export const App: React.FC = () => {
     const prevList = kitsRef.current;
     const previousKit = prevList.find(k => k.id === updatedKit.id) || null;
     const podcastChanged =
+      previousKit?.podcast?.audio?.sha256 !== updatedKit.podcast?.audio?.sha256 ||
       (previousKit?.podcast?.id || '') !== (updatedKit.podcast?.id || '') ||
       (previousKit?.podcast?.updatedAt || 0) !== (updatedKit.podcast?.updatedAt || 0) ||
       (previousKit?.podcast?.dialogue?.length || 0) !== (updatedKit.podcast?.dialogue?.length || 0);
