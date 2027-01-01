@@ -70,7 +70,7 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
             type="button"
             disabled={isAnswered}
             style={{
-              animationDelay: `${idx * 30}ms`,
+              animationDelay: isAnswered ? undefined : `${idx * 30}ms`,
               boxShadow: theme === 'dark' && !isAnswered
                 ? 'inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 2px 0 rgba(0, 0, 0, 0.45), 0 8px 20px -6px rgba(0, 0, 0, 0.55)'
                 : undefined
@@ -80,9 +80,9 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
               e.stopPropagation();
               onSelectOption(idx);
             }}
-            className={`animate-stagger-item active-press w-full text-left p-3.5 sm:p-4 rounded-2xl min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex items-center gap-3 group cursor-pointer ${cardClasses}`}
+            className={`study-action ${!isAnswered ? 'animate-stagger-item' : ''} w-full text-left p-3.5 sm:p-4 rounded-2xl min-w-0 overflow-hidden flex items-center gap-3 group cursor-pointer ${cardClasses}`}
           >
-            <div className={`w-7 h-7 rounded-full flex items-center justify-center font-bold text-xs shrink-0 tabular-nums transition-[transform,background-color,border-color,color] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${badgeClasses}`}>
+            <div className={`w-7 h-7 rounded-full flex items-center justify-center font-bold text-xs shrink-0 tabular-nums ${badgeClasses}`}>
               {isAnswered && isCorrect ? (
                 <Check className="w-3.5 h-3.5 stroke-[2.5]" />
               ) : isAnswered && isSelected ? (
@@ -91,7 +91,7 @@ export const MultipleChoiceRenderer: React.FC<MultipleChoiceRendererProps> = ({
                 <span>{idx + 1}</span>
               )}
             </div>
-            <span className={`font-medium text-[13px] sm:text-sm leading-snug flex-1 min-w-0 transition-colors break-words ${textClasses}`}>
+            <span className={`font-medium text-[13px] sm:text-sm leading-snug flex-1 min-w-0 break-words ${textClasses}`}>
               <FormattedText text={option} inlineOnly={true} />
             </span>
           </button>

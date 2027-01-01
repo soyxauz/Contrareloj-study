@@ -28,6 +28,32 @@ function secondsUntil(deadline: number) {
   return Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
 }
 
+// El reloj mantiene su propio estado. La fecha límite también se comprueba
+// al registrar respuestas aunque el navegador haya suspendido los intervalos.
+function ExamCountdown({ deadline, paused, onExpire }: {
+  deadline: number;
+  paused: boolean;
+  onExpire: () => void;
+}) {
+  const [remaining, setRemaining] = useState(() => secondsUntil(deadline));
+  const expire = React.useEffectEvent(onExpire);
+  useEffect(() => {
+    if (paused) return;
+    const tick = () => {
+      const seconds = secondsUntil(deadline);
+      setRemaining(seconds);
+      if (seconds === 0) expire();
+    };
+    const timer = setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [deadline, paused]);
+  return <span>{Math.floor(remaining / 60)}:{(remaining % 60).toString().padStart(2, '0')}</span>;
+}
+
 interface PracticeTestViewProps {
   kit: StudyKit;
 }
@@ -40,7 +66,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
     'Enfócate en preguntas de razonamiento crítico, trampas conceptuales y aplicaciones especializadas de examen'
   );
   const [timeLimitMinutes, setTimeLimitMinutes] = useState<number>(15);
-  const [secondsRemaining, setSecondsRemaining] = useState<number>(15 * 60);
+  const [deadline, setDeadline] = useState(0);
   const [formatPreference, setFormatPreference] = useState<'all' | 'multiple-choice' | 'short-answer'>('all');
 
   const [activeTestQuestions, setActiveTestQuestions] = useState<Question[]>([]);
@@ -58,7 +84,6 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
   const [manualOverrides, setManualOverrides] = useState<Record<number, boolean>>({});
   const [submittedAnswers, setSubmittedAnswers] = useState<Record<number, number | string> | null>(null);
   const userAnswersRef = useRef(userAnswers);
-  const deadlineRef = useRef(0);
   const examAbortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
   const isFinishingRef = useRef(false);
@@ -75,7 +100,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
   function beginExam(questions: Question[]) {
     if (!questions.length) return;
     isFinishingRef.current = false;
-    deadlineRef.current = Date.now() + timeLimitMinutes * 60000;
+    setDeadline(Date.now() + timeLimitMinutes * 60000);
     setActiveTestQuestions(questions);
     setPendingExam(null);
     setUserAnswers({});
@@ -85,7 +110,6 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
     setShortAnswerEvals({});
     setManualOverrides({});
     setCurrentIdx(0);
-    setSecondsRemaining(timeLimitMinutes * 60);
     setTestState('taking');
   }
 
@@ -209,31 +233,10 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
     }
   }
 
-  const handleFinishTestRef = useRef<() => void | Promise<void>>(() => {});
-  useEffect(() => {
-    handleFinishTestRef.current = handleFinishTest;
-  });
-
-  // Una pestaña en segundo plano puede pasar minutos sin ejecutar el intervalo.
-  useEffect(() => {
-    if (testState !== 'taking' || isEvaluatingAnswers) return;
-    const tick = () => {
-      const remaining = secondsUntil(deadlineRef.current);
-      setSecondsRemaining(remaining);
-      if (!remaining && isMountedRef.current) void handleFinishTestRef.current();
-    };
-    const timer = setInterval(tick, 1000);
-    document.addEventListener('visibilitychange', tick);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', tick);
-    };
-  }, [testState, isEvaluatingAnswers]);
-
   const recordAnswer = (value: string | number) => {
     if (isFinishingRef.current) return;
-    if (!secondsUntil(deadlineRef.current)) {
-      void handleFinishTestRef.current();
+    if (!secondsUntil(deadline)) {
+      void handleFinishTest();
       return;
     }
     const updated = { ...userAnswersRef.current, [currentIdx]: value };
@@ -253,7 +256,9 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
   };
 
   // Cálculo de puntaje
-  const correctCount = activeTestQuestions.filter((q, idx) => isQuestionCorrect(q, idx)).length;
+  const correctCount = testState === 'results'
+    ? activeTestQuestions.filter((q, idx) => isQuestionCorrect(q, idx)).length
+    : 0;
   const scorePercent = Math.round((correctCount / (activeTestQuestions.length || 1)) * 100);
 
   const currentQ = activeTestQuestions[currentIdx];
@@ -516,10 +521,7 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                 : 'text-slate-900 bg-white border-slate-200'
             }`}>
               <Clock className="w-4 h-4 text-amber-400" />
-              <span>
-                {Math.floor(secondsRemaining / 60)}:
-                {(secondsRemaining % 60).toString().padStart(2, '0')}
-              </span>
+              <ExamCountdown deadline={deadline} paused={isEvaluatingAnswers} onExpire={handleFinishTest} />
             </div>
           </div>
 
@@ -635,10 +637,10 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
                       onClick={() => {
                         recordAnswer(optIdx);
                       }}
-                      className={`active-press w-full text-left p-4 rounded-2xl border transition-all flex items-center gap-4 cursor-pointer ${btnClasses}`}
+                      className={`study-action w-full text-left p-4 rounded-2xl border flex items-center gap-4 cursor-pointer ${btnClasses}`}
                     >
                       <div
-                        className={`w-7 h-7 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 tabular-nums transition-colors shadow-sm ${letterClasses}`}
+                        className={`w-7 h-7 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 tabular-nums shadow-sm ${letterClasses}`}
                       >
                         {String.fromCharCode(65 + optIdx)}
                       </div>

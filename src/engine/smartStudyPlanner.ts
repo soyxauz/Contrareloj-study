@@ -534,13 +534,27 @@ export function computeConceptMasterySoftPenalty(
   conceptMastery: Record<string, { mastery: number; status?: string }> | undefined,
   isRelatedFn: (a: string, b: string) => boolean
 ): number {
-  if (!topic || !conceptMastery) return 0;
-  for (const [key, val] of Object.entries(conceptMastery)) {
-    if (isRelatedFn(key, topic) && (val?.status === 'mastered' || (val?.mastery ?? 0) >= 0.75)) {
-      return 18;
-    }
-  }
-  return 0;
+  return createMasteryPenalty(conceptMastery, isRelatedFn)(topic);
+}
+
+// Una sola lista por ronda. Sólo los temas dominados pueden afectar al orden.
+export function createMasteryPenalty(
+  conceptMastery: Record<string, { mastery: number; status?: string }> | undefined,
+  isRelatedFn: (a: string, b: string) => boolean
+) {
+  const mastered = Object.keys(conceptMastery ?? {}).filter(key => {
+    const value = conceptMastery?.[key];
+    return value?.status === 'mastered' || (value?.mastery ?? 0) >= 0.75;
+  });
+  const penalties = new Map<string, number>();
+  return (topic?: string): number => {
+    if (!topic || !mastered.length) return 0;
+    const cached = penalties.get(topic);
+    if (cached !== undefined) return cached;
+    const penalty = mastered.some(key => isRelatedFn(key, topic)) ? 18 : 0;
+    penalties.set(topic, penalty);
+    return penalty;
+  };
 }
 
 /**

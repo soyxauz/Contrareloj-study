@@ -250,6 +250,30 @@ export interface CandidateInterleavingMeta {
   pageOrSlide?: number;
 }
 
+type QuestionFeatures = Pick<QuestionSignature, 'stemTokens' | 'allTokens' | 'subtopic'>;
+
+function readQuestionFeatures(q: Question, kitTitle: string): QuestionFeatures {
+  return {
+    stemTokens: extractQuestionStemTokens(q, kitTitle),
+    allTokens: extractQuestionSemanticTokens(q, kitTitle),
+    subtopic: deriveGranularSubtopic(q, kitTitle),
+  };
+}
+
+// Una caché por banco validado y título. Nunca guardar puntuaciones, historial
+// ni desempates, que dependen del turno. Una pregunta nueva usa su propia entrada.
+export function createQuestionFeatureReader(kitTitle: string) {
+  const cache = new WeakMap<Question, QuestionFeatures>();
+  return (question: Question): QuestionFeatures => {
+    let value = cache.get(question);
+    if (!value) {
+      value = readQuestionFeatures(question, kitTitle);
+      cache.set(question, value);
+    }
+    return value;
+  };
+}
+
 export function rankStudyQuestions(
   candidates: Question[],
   kitTitle: string,
@@ -260,13 +284,14 @@ export function rankStudyQuestions(
     priority?: (q: Question) => number;
     adjustment?: (q: Question, section: number) => number;
     randomizeTies?: boolean;
+    readFeatures?: (q: Question) => QuestionFeatures;
   } = {}
 ): Question[] {
   const ranked = candidates.map(question => {
     const section = getSection(question);
-    const penalty = calculateInterleavingPenalty(
-      question, extractQuestionStemTokens(question, kitTitle),
-      extractQuestionSemanticTokens(question, kitTitle), deriveGranularSubtopic(question, kitTitle),
+    const features = history.length ? (options.readFeatures?.(question) ?? readQuestionFeatures(question, kitTitle)) : null;
+    const penalty = !features ? 0 : calculateInterleavingPenalty(
+      question, features.stemTokens, features.allTokens, features.subtopic,
       history, options.windowSize ?? 5, {
         sourceChunkId: question.sourceChunkId,
         sectionIndex: section,
@@ -346,7 +371,8 @@ export function calculateInterleavingPenalty(
     }
 
     // 3. Penalización secundaria por tokens globales (opciones/explicación)
-    const jaccard = computeSemanticSimilarity(candidateAllTokens, recent.allTokens);
+    const unionSize = candidateAllTokens.size + recent.allTokens.size - sharedAllCount;
+    const jaccard = unionSize > 0 ? sharedAllCount / unionSize : 0;
     if (jaccard >= 0.35) {
       totalPenalty += (sharedAllCount * 1.5 + jaccard * 5.0) * recencyWeight;
     }

@@ -120,7 +120,7 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                 type="button"
                 disabled={isAnswered}
                 onClick={() => onTermClick(pair.term)}
-                className={`w-full text-left p-3.5 rounded-2xl border transition-[transform,colors,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] flex items-center justify-between gap-3 cursor-pointer ${borderStyles}`}
+                className={`w-full text-left p-3.5 rounded-2xl border study-action flex items-center justify-between gap-3 cursor-pointer ${borderStyles}`}
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <span className={`w-7 h-7 rounded-full font-bold text-xs tabular-nums flex items-center justify-center shrink-0 border ${
@@ -243,7 +243,7 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
                 type="button"
                 disabled={isAnswered}
                 onClick={() => onDefClick(def)}
-                className={`w-full text-left p-3.5 rounded-2xl border transition-[transform,colors,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] flex items-start justify-between gap-3 cursor-pointer ${borderStyles}`}
+                className={`w-full text-left p-3.5 rounded-2xl border study-action flex items-start justify-between gap-3 cursor-pointer ${borderStyles}`}
               >
                 <div className="flex items-start gap-3 min-w-0">
                   <span className={`w-7 h-7 rounded-full font-bold text-xs tabular-nums flex items-center justify-center shrink-0 mt-0.5 border ${
@@ -307,7 +307,7 @@ export const MatchingRenderer: React.FC<MatchingRendererProps> = ({
           type="button"
           disabled={Object.keys(matchingPairsMap).length < (matchingPairs.length || 4)}
           onClick={onCheckMatching}
-          className={`w-full py-2.5 sm:py-3 rounded-full disabled:opacity-40 font-semibold text-xs sm:text-sm transition-[transform,background-color,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] cursor-pointer tabular-nums ${
+          className={`w-full py-2.5 sm:py-3 rounded-full disabled:opacity-40 font-semibold text-xs sm:text-sm study-action cursor-pointer tabular-nums ${
             theme === 'kitty'
               ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
               : theme === 'light'

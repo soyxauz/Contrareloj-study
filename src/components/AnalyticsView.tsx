@@ -102,11 +102,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   }, [kits, selectedKitId, effectiveCurrentKit]);
 
   const [{ globalStats, session, revealedIds }, refreshProgress] = useLibraryProgress(kits, userId, activeKit?.id);
+  const statsByKit = useMemo(() => new Map(globalStats.booksSummary.map(book => [book.kitId, book])), [globalStats]);
   const bookStats: BookStats | null = activeKit
-    ? globalStats.booksSummary.find(book => book.kitId === activeKit.id) ?? getBookRealStats(activeKit, userId)
+    ? statsByKit.get(activeKit.id) ?? getBookRealStats(activeKit, userId)
     : null;
 
-  const historyStats = summarizeHistory(session?.history ?? []);
+  const historyStats = useMemo(() => summarizeHistory(session?.history ?? []), [session]);
   const coveredIds = useMemo(() => coveredBankIds(
     readStudyTotals(session).questionIds, activeKit?.questions ?? []
   ), [activeKit, session]);
@@ -258,7 +259,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <div className="w-full max-w-full min-w-0 flex items-center gap-2.5 overflow-x-auto pb-2 scrollbar-none touch-pan-x">
                 {kits.map(k => {
                   const isSelected = k.id === activeKit?.id;
-                  const kStats = getBookRealStats(k, userId);
+                  const kStats = statsByKit.get(k.id) ?? getBookRealStats(k, userId);
                   return (
                     <button
                       key={k.id}

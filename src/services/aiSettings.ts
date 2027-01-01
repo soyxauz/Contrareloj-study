@@ -906,7 +906,7 @@ export function isAIWorking(): boolean {
   const current = getAISettings();
   if (!current.enabled) return false;
   const isLocal = Boolean(current.baseUrl?.includes('localhost') || current.baseUrl?.includes('127.0.0.1'));
-  const hasKey = hasPersonalApiKey();
+  const hasKey = Boolean(current.apiKey?.trim() || current.groqApiKey?.trim());
   if (isLocal) {
     return true;
   }

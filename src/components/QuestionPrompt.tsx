@@ -158,7 +158,7 @@ function splitClinicalContextAndQuestion(text: string): { context: string; quest
   return null;
 }
 
-export const QuestionPrompt: React.FC<QuestionPromptProps> = ({
+export const QuestionPrompt: React.FC<QuestionPromptProps> = React.memo(({
   text,
   topic,
   className = '',
@@ -224,4 +224,4 @@ export const QuestionPrompt: React.FC<QuestionPromptProps> = ({
       <FormattedText text={formattedMarkdown} inlineOnly={inlineOnly || !promptHasBlock} />
     </Component>
   );
-};
+});

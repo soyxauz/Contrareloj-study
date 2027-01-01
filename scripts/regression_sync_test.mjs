@@ -318,6 +318,37 @@ try {
   assert.equal(local.get('thea_user_kits_quota'), previousMirror);
   quotaFull = false;
   console.log('PASS: fallo real en imagen notificado, original intacto y reintento confirmado.');
+
+  for (const n of [1, 5, 50]) {
+    const id = 'kit-history-' + n;
+    const key = 'thea_ss_mem_demo_' + id;
+    const history = Array.from({length: n}, (_, j) => ({
+      id: 'hist-' + j, questionId: 'q-' + j, isCorrect: false, actionType: 'answer',
+      questionSnapshot: n === 1 ? undefined : {id: 'q-' + j},
+      userAnswer: 'x'.repeat(150), timestampEpoch: j + 1,
+    }));
+    const full = { level: 1, levelCorrectCount: 0, questionsAnsweredTotal: n,
+      currentQuestionId: 'draft', selectedMultiIndices: [2], history, lastUpdated: 400 };
+    records.set(key, {key, value: full});
+    local.set(key, JSON.stringify({...full, history: history.slice(0,15).map(h =>
+      ({...h, userAnswer: h.userAnswer.slice(0,80), questionSnapshot: undefined}))}));
+    const writes = puts.length;
+    const restored = await auth.restoreSmartStudySessionAsync('demo', id);
+    assert.equal(restored.history.length, n);
+    const cached = auth.getSmartStudySession('demo', id);
+    assert.equal(cached.history[0].userAnswer.length, 150);
+    if (n > 1) assert.equal(cached.history[0].questionSnapshot.id, 'q-0');
+    assert.deepEqual(cached.selectedMultiIndices, [2]);
+    assert.equal(puts.length, writes);
+    local.set(key, JSON.stringify({...full, lastUpdated: 600, resetAt: 600, history: [], questionsAnsweredTotal: 0}));
+    assert.equal((await auth.restoreSmartStudySessionAsync('demo', id)).history.length, 0);
+  }
+  const sharedKey = 'thea_ss_mem_demo_otra-pestana';
+  const sharedSession = { level: 1, levelCorrectCount: 0, history: [], lastUpdated: 100 };
+  auth.saveSmartStudySession('demo', 'otra-pestana', sharedSession);
+  local.set(sharedKey, JSON.stringify({...sharedSession, lastUpdated: 900, resetAt: 900}));
+  assert.equal(auth.getSmartStudySession('demo', 'otra-pestana').resetAt, 900);
+  console.log('PASS: se recuperan respuestas completas, borrador e historial sin deshacer un reinicio.');
 } finally {
   await vite.close();
 }

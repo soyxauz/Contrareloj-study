@@ -146,6 +146,9 @@ function saveStoredUsers(users: StoredUserRecord[]): void {
 }
 
 const inMemorySessionCache = new Map<string, SmartStudySessionState>();
+// Conservar como máximo un espejo para evitar volver a analizar las colas de
+// repaso en el siguiente guardado. Leer siempre el valor real por si otra pestaña lo cambió.
+let lastMirror: { key: string; raw: string; state: SmartStudySessionState } | null = null;
 
 function getSessionProgressRank(s: SmartStudySessionState): number {
   const ansCount = Array.isArray((s as any).answeredQuestionIds) ? (s as any).answeredQuestionIds.length : 0;
@@ -171,6 +174,7 @@ function isSessionNewerOrBetter(
   candidate: SmartStudySessionState,
   baseline: SmartStudySessionState | null | undefined
 ): boolean {
+  if (candidate === baseline) return false;
   if (!baseline) return true;
   const order = compareSessionTime(candidate, baseline);
   if (order !== 0) return order > 0;
@@ -179,7 +183,28 @@ function isSessionNewerOrBetter(
   const baseProg = getSessionProgressRank(baseline);
   if (candProg !== baseProg) return candProg > baseProg;
 
-  return getSessionDraftRank(candidate) > getSessionDraftRank(baseline);
+  const draftDifference = getSessionDraftRank(candidate) - getSessionDraftRank(baseline);
+  if (draftDifference !== 0) return draftDifference > 0;
+
+  // Al empatar las versiones, conservar las preguntas completas del mismo historial.
+  const entries = candidate.history;
+  const previous = baseline.history;
+  if (!entries?.length || entries.length !== previous?.length) return false;
+  let richer = false;
+  for (const [i, item] of entries.entries()) {
+    const other = previous[i];
+    if (item.id !== other.id || item.questionId !== other.questionId ||
+        (other.questionSnapshot && !item.questionSnapshot)) return false;
+    if (item.questionSnapshot && !other.questionSnapshot) richer = true;
+    for (const field of ['questionText', 'userAnswer', 'correctAnswer', 'explanation'] as const) {
+      const text = item[field] || '';
+      const compact = other[field] || '';
+      if (text === compact) continue;
+      if (typeof text !== 'string' || typeof compact !== 'string' || !text.startsWith(compact)) return false;
+      richer = true;
+    }
+  }
+  return richer;
 }
 
 function readLocalStorageSmartStudySession(key: string): SmartStudySessionState | null {
@@ -187,6 +212,9 @@ function readLocalStorageSmartStudySession(key: string): SmartStudySessionState 
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return null;
+    if (lastMirror?.key === key && lastMirror.state === inMemorySessionCache.get(key) && raw === lastMirror.raw) {
+      return lastMirror.state;
+    }
     return sanitizeSmartStudySession(JSON.parse(raw));
   } catch {
     return null;
@@ -605,6 +633,7 @@ export const authService = {
    * Cierra la sesión activa regresando al modo invitado.
    */
   logout(): void {
+    lastMirror = null;
     clearPersistedSessionRecord();
   },
 
@@ -737,20 +766,24 @@ export const authService = {
    */
   async restoreSmartStudySessionAsync(userId: string | null, rawKitId: string): Promise<SmartStudySessionState | null> {
     try {
-      let syncSession = this.getSmartStudySession(userId, rawKitId);
       const kitId = extractCleanKitId(rawKitId);
-      if (!kitId) return syncSession;
+      if (!kitId) return null;
       const userKey = `thea_ss_mem_${userId || 'guest'}_${kitId}`;
       let idbVal = await getSessionItem<SmartStudySessionState>(userKey);
+      const foundAtUserKey = Boolean(idbVal);
       if (!idbVal && userId && userId !== 'guest') {
         idbVal = await getSessionItem<SmartStudySessionState>(`thea_ss_mem_guest_${kitId}`);
       }
       // Puede haber llegado un reinicio mientras se abría IndexedDB.
-      syncSession = this.getSmartStudySession(userId, rawKitId) || syncSession;
+      const syncSession = this.getSmartStudySession(userId, rawKitId);
       if (idbVal) {
         const sanitized = sanitizeSmartStudySession(idbVal);
         if (sanitized && isSessionNewerOrBetter(sanitized, syncSession)) {
-          this.saveSmartStudySession(userId, kitId, sanitized, { source: 'idb_restore' });
+          if (foundAtUserKey && syncSession && compareSessionTime(sanitized, syncSession) === 0) {
+            inMemorySessionCache.set(userKey, sanitized);
+          } else {
+            this.saveSmartStudySession(userId, kitId, sanitized, { source: 'idb_restore', alreadyStored: foundAtUserKey });
+          }
           return sanitized;
         }
       }
@@ -801,7 +834,9 @@ export const authService = {
 
             if (currentBest && !isSessionNewerOrBetter(sanitized, currentBest)) {
               inMemorySessionCache.set(item.key, currentBest);
-              saveSessionItem(item.key, currentBest).catch(notifyQuotaExceeded);
+              if (isSessionNewerOrBetter(currentBest, sanitized)) {
+                saveSessionItem(item.key, currentBest).catch(notifyQuotaExceeded);
+              }
             } else {
               inMemorySessionCache.set(item.key, sanitized);
               const activeKitId = typeof localStorage !== 'undefined'
@@ -860,7 +895,7 @@ export const authService = {
     userId: string | null,
     rawKitId: string,
     state: SmartStudySessionState,
-    options?: { source?: 'local' | 'remote_sync' | 'idb_restore' | 'initial_pin' }
+    options?: { source?: 'local' | 'remote_sync' | 'idb_restore' | 'initial_pin'; alreadyStored?: boolean }
   ): void {
     const source = options?.source || 'local';
     try {
@@ -878,7 +913,7 @@ export const authService = {
       }
       inMemorySessionCache.set(key, sanitized);
 
-      // Desprender datos pesados binarios base64 de la pregunta activa para aligerar LocalStorage (<5KB)
+      // Omitir los datos binarios de la pregunta activa en el espejo de localStorage.
       const cleanCurrentQ = sanitized.currentQuestion ? {
         ...sanitized.currentQuestion,
         sourceAsset: sanitized.currentQuestion.sourceAsset ? {
@@ -917,9 +952,13 @@ export const authService = {
           level: h.level,
         })) : [],
       };
-      writeLocalStorageMirror(key, JSON.stringify(compactSession));
+      const raw = JSON.stringify(compactSession);
+      writeLocalStorageMirror(key, raw);
+      lastMirror = raw.length <= 512 * 1024 ? { key, raw, state: sanitized } : null;
       
-      saveSessionItem(key, sanitized).catch(notifyQuotaExceeded);
+      if (source !== 'idb_restore' || !options?.alreadyStored) {
+        saveSessionItem(key, sanitized).catch(notifyQuotaExceeded);
+      }
 
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('thea_session_saved', {
@@ -1362,6 +1401,7 @@ export const authService = {
         }
       }
       for (const k of keysToRemove) {
+        if (lastMirror?.key === k) lastMirror = null;
         inMemorySessionCache.delete(k);
         localStorage.removeItem(k);
         removeSessionItem(k).catch(() => {});
@@ -1392,6 +1432,7 @@ export const authService = {
     try {
       const kitId = extractCleanKitId(rawKitId);
       const key = `thea_ss_mem_${userId || 'guest'}_${kitId}`;
+      if (lastMirror?.key === key) lastMirror = null;
       inMemorySessionCache.delete(key);
       localStorage.removeItem(key);
       removeSessionItem(key).catch(() => {});

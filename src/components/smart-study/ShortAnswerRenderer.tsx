@@ -335,7 +335,7 @@ export const ShortAnswerRenderer: React.FC<ShortAnswerRendererProps> = ({
                   stopDictation();
                   onSubmit();
                 }}
-                className={`px-5 sm:px-6 py-2.5 rounded-full disabled:opacity-40 font-semibold text-xs sm:text-sm transition-[transform,background-color,opacity,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer flex items-center gap-2 ${
+                className={`px-5 sm:px-6 py-2.5 rounded-full disabled:opacity-40 font-semibold text-xs sm:text-sm study-action cursor-pointer flex items-center gap-2 ${
                   theme === 'kitty'
                     ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
                     : theme === 'light'

@@ -72,12 +72,12 @@ export const MultiSelectRenderer: React.FC<MultiSelectRendererProps> = ({
               key={idx}
               type="button"
               disabled={isAnswered}
-              style={{ animationDelay: `${idx * 30}ms` }}
+              style={{ animationDelay: isAnswered ? undefined : `${idx * 30}ms` }}
               onClick={() => onToggleIndex(idx)}
-              className={`animate-stagger-item active-press w-full text-left p-3 sm:p-3.5 rounded-2xl border min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex items-center justify-between cursor-pointer ${optionStyles}`}
+              className={`study-action ${!isAnswered ? 'animate-stagger-item' : ''} w-full text-left p-3 sm:p-3.5 rounded-2xl border min-w-0 overflow-hidden flex items-center justify-between cursor-pointer ${optionStyles}`}
             >
               <div className="flex items-center gap-2.5 sm:gap-3 flex-1 min-w-0">
-                <div className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                <div className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
                   isSelected
                     ? (theme === 'dark' ? 'bg-[#e11d48] border-[#e11d48] text-white font-bold shadow-sm' : theme === 'kitty' ? 'bg-pink-500 border-pink-500 text-white font-bold' : 'bg-[#be123c] border-[#be123c] text-white font-bold')
                     : (theme === 'dark' ? 'border-[#fb7185]/40 bg-[#e11d48]/12' : theme === 'kitty' ? 'border-pink-300 bg-pink-50/50' : 'border-rose-300 bg-rose-50/70')
@@ -105,7 +105,7 @@ export const MultiSelectRenderer: React.FC<MultiSelectRendererProps> = ({
           type="button"
           disabled={selectedMultiIndices.length === 0}
           onClick={onCheckSelection}
-          className={`active-press w-full py-2.5 sm:py-3 rounded-full font-semibold text-xs sm:text-sm transition-[transform,background-color,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer tabular-nums disabled:opacity-40 ${
+          className={`w-full py-2.5 sm:py-3 rounded-full font-semibold text-xs sm:text-sm study-action cursor-pointer tabular-nums disabled:opacity-40 ${
             theme === 'dark'
               ? 'bg-[#f6f2f4] hover:bg-white text-[#150f15] shadow-[inset_0_1px_0_rgba(255,255,255,0.65),0_4px_14px_rgba(0,0,0,0.35)]'
               : theme === 'kitty'

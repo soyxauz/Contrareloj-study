@@ -39,12 +39,12 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     const unsub = googleDriveService.subscribe((st) => {
       setIsDriveConnected(Boolean(st.userEmail));
     });
-    const timer = setInterval(() => {
-      setAiWorking(isAIWorking());
-    }, 1000);
+    const refreshAI = () => setAiWorking(isAIWorking());
+    const events = ['thea_ai_settings_changed', 'thea_grok_settings_changed', 'storage', 'focus'];
+    for (const event of events) window.addEventListener(event, refreshAI);
     return () => {
       unsub();
-      clearInterval(timer);
+      for (const event of events) window.removeEventListener(event, refreshAI);
     };
   }, []);
   const activeDotClass = theme === 'kitty' ? 'bg-pink-500' : theme === 'light' ? 'bg-rose-600' : 'bg-white';

@@ -1,6 +1,6 @@
 import React, { useState, useLayoutEffect, useEffectEvent, useEffect, useMemo, useRef, useCallback, startTransition } from 'react';
 import { createPortal } from 'react-dom';
-import type { StudyKit, Question, QuestionType, StudyMode, DocumentAsset, DocumentChunk, ShortAnswerEvaluation, SmartStudyTypeFilters, RagEvidenceItem } from '../types';
+import type { StudyKit, Question, QuestionType, SmartStudySessionState, StudyMode, DocumentAsset, DocumentChunk, ShortAnswerEvaluation, SmartStudyTypeFilters, RagEvidenceItem } from '../types';
 import { authService } from '../services/authService';
 import { googleDriveService } from '../services/googleDriveService';
 import { getAssetById, safeLocalStorageSetItem } from '../services/storageService';
@@ -81,6 +81,7 @@ import {
   type SocraticSessionProfile
 } from '../engine/socraticEngine';
 import {
+  createQuestionFeatureReader,
   deriveGranularSubtopic,
   extractQuestionStemTokens,
   extractQuestionSemanticTokens,
@@ -114,7 +115,7 @@ import {
   canExitLoadingPlaceholderWithQuestion,
   canServeFailedReviewNow,
   cleanSectionTitleLabel,
-  computeConceptMasterySoftPenalty,
+  createMasteryPenalty,
   computeDynamicChunkCap,
   computePrefetchRetryDelayMs,
   countEligibleUnseenQuestions,
@@ -142,7 +143,6 @@ import {
 import { synthesizeAzureEdgeSpeech, setActiveAzureAudioUrl } from '../services/azureEdgeTtsService';
 import { sanitizeMathForSpeech } from '../utils/podcastTextSanitizer';
 import {
-  explainQuestionNonCompliance,
   explainStrictGeneratedQuestionLogicalDefect,
   filterCompliantQuestions,
   isPlaceholderMatchingValue,
@@ -615,6 +615,36 @@ function questionForDisplay(candidateQuestion: Question, questions: Question[]) 
     };
 }
 
+function createSectionLookup(documentSections: ReturnType<typeof partitionDocumentIntoSections>) {
+  const sections = new WeakMap<Question, number>();
+  const findSection = (q: Question): number => {
+    for (const s of documentSections) {
+      if (q.sourceChunkId && s.chunks.some(c => c.id === q.sourceChunkId)) return s.index;
+      if (typeof q.sourcePageOrSlide === 'number' && typeof s.startPage === 'number' && typeof s.endPage === 'number') {
+        if (q.sourcePageOrSlide >= s.startPage && q.sourcePageOrSlide <= s.endPage) return s.index;
+      }
+      if (q.topic && s.title && isSameOrRelatedTopic(q.topic, s.title)) return s.index;
+    }
+    return 0;
+  };
+  return (q: Question): number => {
+    const cached = sections.get(q);
+    if (cached !== undefined) return cached;
+    const index = findSection(q);
+    sections.set(q, index);
+    return index;
+  };
+}
+
+function levelTitle(level: number) {
+  switch (level) {
+    case 1: return 'Nivel 1: Fundamentos';
+    case 2: return 'Nivel 2: Aplicación y Relaciones';
+    case 3: return 'Nivel 3: Dominio Crítico';
+    default: return `Nivel ${level}: Maestría Continua`;
+  }
+}
+
 function historyId(timestamp: number) {
   const token = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
   return `hist-${timestamp}-${token}`;
@@ -640,10 +670,213 @@ function formatQuotaCountdown(remainingMs: number): string {
   return `${pad(minutes)}:${pad(seconds)}`;
 }
 
+// El indicador tiene su propio reloj para no renderizar la sesión con cada porcentaje.
+function GenerationProgress({ error, loadingReason, targetLevel }: {
+  error: string | null;
+  loadingReason: 'initial' | 'settings' | 'fast-advance';
+  targetLevel: number;
+}) {
+  const { theme } = useTheme();
+  const [loaderProgress, setLoaderProgress] = useState(2);
+  useEffect(() => {
+    if (error) return;
+    const startedAt = performance.now();
+    let timer: ReturnType<typeof setTimeout>;
+    const step = () => {
+      const now = performance.now();
+      const elapsedSec = Math.max(0, (now - startedAt) / 1000);
+      let pct: number;
+      if (elapsedSec <= 2.2) {
+        const t = elapsedSec / 2.2;
+        pct = 65 * (1 - Math.pow(1 - t, 3));
+      } else if (elapsedSec <= 10.5) {
+        const t = (elapsedSec - 2.2) / 8.3;
+        pct = 65 + 29 * (1 - Math.pow(1 - t, 2));
+      } else {
+        const tail = 1 - Math.exp(-(elapsedSec - 10.5) / 14);
+        pct = 94 + 5 * tail;
+      }
+      const displayed = Math.max(2, Math.min(99, Math.round(pct)));
+      setLoaderProgress(displayed);
+      if (displayed < 99) {
+        timer = setTimeout(step, elapsedSec < 2.2 ? 50 : elapsedSec < 10.5 ? 150 : 500);
+      }
+    };
+    timer = setTimeout(step, 0);
+    return () => clearTimeout(timer);
+  }, [error]);
+
+  return (
+    <>
+      {/* Anillo orbital concéntrico GPU (transform-only, cero blur-2xl) */}
+      <div className="relative w-24 h-24 mb-6 flex items-center justify-center">
+        {/* Pista exterior estática */}
+        <svg
+          className={`w-24 h-24 ${
+            theme === 'light'
+              ? 'text-sky-100'
+              : theme === 'kitty'
+              ? 'text-pink-200'
+              : 'text-white/[0.08]'
+          }`}
+          viewBox="0 0 96 96"
+          fill="none"
+          aria-hidden="true"
+        >
+          <circle cx="48" cy="48" r="42" stroke="currentColor" strokeWidth="3" />
+          <circle cx="48" cy="48" r="32" stroke="currentColor" strokeWidth="2" />
+        </svg>
+
+        {/* Órbita exterior activa (solo transform: rotate) */}
+        <div className="absolute inset-0 w-24 h-24 animate-thea-orbit pointer-events-none">
+          <svg
+            className={`w-24 h-24 ${
+              theme === 'light'
+                ? 'text-sky-600'
+                : theme === 'kitty'
+                ? 'text-pink-600'
+                : 'text-rose-400'
+            }`}
+            viewBox="0 0 96 96"
+            fill="none"
+            aria-hidden="true"
+          >
+            <circle
+              cx="48"
+              cy="48"
+              r="42"
+              stroke="currentColor"
+              strokeWidth="3.2"
+              strokeLinecap="round"
+              strokeDasharray="68 200"
+            />
+          </svg>
+        </div>
+
+        {/* Órbita interior contra-rotativa (solo transform: rotate) */}
+        <div className="absolute inset-0 w-24 h-24 animate-thea-orbit-reverse pointer-events-none opacity-75">
+          <svg
+            className={`w-24 h-24 ${
+              theme === 'light'
+                ? 'text-sky-400'
+                : theme === 'kitty'
+                ? 'text-pink-400'
+                : 'text-amber-300'
+            }`}
+            viewBox="0 0 96 96"
+            fill="none"
+            aria-hidden="true"
+          >
+            <circle
+              cx="48"
+              cy="48"
+              r="32"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeDasharray="36 168"
+            />
+          </svg>
+        </div>
+
+        {/* Porcentaje progresivo centrado (tabular-nums, cero jitter) */}
+        <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+          <span
+            className={`text-lg font-extrabold tracking-tight tabular-nums leading-none ${
+              theme === 'light'
+                ? 'text-slate-900'
+                : theme === 'kitty'
+                ? 'text-pink-950'
+                : 'text-white'
+            }`}
+          >
+            {error
+              ? '!'
+              : `${Math.round(loaderProgress)}%`}
+          </span>
+        </div>
+      </div>
+
+      <h3
+        className={`text-base sm:text-lg font-bold tracking-tight text-center ${
+          theme === 'light' ? 'text-slate-900' : theme === 'kitty' ? 'text-pink-950' : 'text-white'
+        }`}
+      >
+        {error
+          ? 'Esperando nuevas preguntas de IA'
+          : loadingReason === 'settings'
+          ? 'Aplicando configuración y generando preguntas...'
+          : loadingReason === 'fast-advance'
+          ? 'Preparando tus siguientes preguntas...'
+          : 'Generando preguntas...'}
+      </h3>
+
+      <p
+        className={`text-xs text-center mt-1.5 max-w-sm leading-relaxed ${
+          theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-800/75' : 'text-slate-400'
+        }`}
+      >
+        {error
+          ? error
+          : `Sintetizando lote pedagógico adaptado a Nivel ${targetLevel}`}
+      </p>
+
+      {/* Barra de progreso GPU scaleX (cero width transition, cero transition: all) */}
+      {!error && (
+        <div className="w-full max-w-xs mt-5">
+          <div
+            className={`w-full h-1.5 rounded-full overflow-hidden ${
+              theme === 'light'
+                ? 'bg-slate-200/80'
+                : theme === 'kitty'
+                ? 'bg-pink-200/80'
+                : 'bg-white/[0.08]'
+            }`}
+          >
+            <div
+              className={`h-full w-full rounded-full ${
+                theme === 'light'
+                  ? 'bg-sky-600'
+                  : theme === 'kitty'
+                  ? 'bg-pink-600'
+                  : 'bg-rose-500'
+              }`}
+              style={{
+                transformOrigin: 'left center',
+                transform: `scaleX(${Math.max(0.02, Math.min(0.99, loaderProgress / 100))})`,
+                transition: 'transform 180ms cubic-bezier(0.23, 1, 0.32, 1)',
+              }}
+            />
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 // Cambiar de usuario o de kit crea una sesión independiente, incluso al reusar la vista.
 export const SmartStudyView: React.FC<SmartStudyViewProps> = props => (
-  <SmartStudySession key={JSON.stringify([props.userId, props.kit.id])} {...props} />
+  <RestoreStudySession key={JSON.stringify([props.userId, props.kit.id])} {...props} />
 );
+
+// El espejo de localStorage sólo tiene 15 intentos abreviados. Resolver la
+// copia completa antes de elegir o fijar la primera pregunta evita que un
+// toque rápido o un cambio de kit reemplace el historial de IndexedDB.
+function RestoreStudySession(props: SmartStudyViewProps) {
+  const { userId, kit } = props;
+  const [ready, setReady] = useState(typeof window === 'undefined');
+  const pending = useRef<Promise<SmartStudySessionState | null> | null>(null);
+  useEffect(() => {
+    let active = true;
+    pending.current ??= authService.restoreSmartStudySessionAsync(userId || null, kit.id);
+    const finish = () => { if (active) setReady(true); };
+    void pending.current.then(finish, finish);
+    return () => { active = false; };
+  }, [userId, kit.id]);
+
+  if (!ready) return <div role="status" className="p-6 text-center text-sm">Recuperando progreso…</div>;
+  return <SmartStudySession {...props} />;
+}
 
 const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydratingQuestions = false, onUpdateKit, onNavigate, onShareKit }) => {
   // Conversion automatica de preguntas obsoletas de tipo 'image-labeling' a formato conceptual
@@ -689,6 +922,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
 
   // ── Mode Switcher & Historial State ──────────────────────────────────────
   const [activeTab, setActiveTab] = useState<'practice' | 'history'>(savedSession?.activeTab || 'practice');
+  const timeFormat = useMemo(() => new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' }), []);
   const [history, setHistory] = useState<StudyHistoryItem[]>(() => {
     const raw = (savedSession?.history || []).slice(0, 50);
     const getEpoch = (item: any): number => {
@@ -841,7 +1075,9 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
   const [currentAnswerStatus, setCurrentAnswerStatus] = useState<AnswerGradeStatus | null>(null);
   const [currentAnswerScore, setCurrentAnswerScore] = useState<number | null>(null);
   const consecutiveCorrectStreakRef = useRef<number>(0);
-  const skippedQuestionIdsRef = useRef<Set<string>>(new Set(Array.isArray(savedSession?.skippedQuestionIds) ? savedSession.skippedQuestionIds : []));
+  const skippedQuestionIdsRef = useRef(useMemo(() => new Set<string>(
+    Array.isArray(savedSession?.skippedQuestionIds) ? savedSession.skippedQuestionIds : []
+  ), [savedSession]));
   const questionStartTimeRef = useRef<number>(0);
   const { theme } = useTheme();
 
@@ -940,7 +1176,6 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
   const [isGeneratingTargeted, setIsGeneratingTargeted] = useState(false);
   const [isPrefetching, setIsPrefetching] = useState(false);
   const [loadingReason, setLoadingReason] = useState<'initial' | 'settings' | 'fast-advance'>('initial');
-  const [loaderProgress, setLoaderProgress] = useState(0);
   const [prefetchError, setPrefetchError] = useState<string | null>(null);
   const [initialQuota] = useState(() => getGroqQuotaGateStatus(false));
   const [quotaCooldownUntilMs, setQuotaCooldownUntilMs] = useState(
@@ -1031,7 +1266,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     });
   }, [kit.title, kit.category, kit.targetTopic, kit.chunks, kit.sourceText, draftCustomDirections]);
 
-  const openConfigDrawer = () => {
+  const openConfigDrawer = useCallback(() => {
     const snapshot = createCalibrationDraft({
       difficultyMode,
       targetLevel,
@@ -1047,7 +1282,8 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     setTargetErrorNotice('');
     setTargetSuccessNotice('');
     setShowConfigDrawer(true);
-  };
+  }, [difficultyMode, targetLevel, selectedSectionIndices, customDirections, typeFilters,
+    setDraftSelectedSectionIndices, setDraftCustomDirections, setShowConfigDrawer]);
 
   const closeConfigDrawer = () => {
     // Descarta silenciosamente el borrador: cero mutaciones, cero escrituras y cero llamadas IA
@@ -1071,9 +1307,10 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
   // Ventana deslizante de firmas conceptuales (subtema + tokens nucleares) para intercalado de alta fidelidad
   const recentSignaturesRef = useRef<QuestionSignature[]>([]);
   // Cola de reintroducción espaciada de preguntas falladas (Curva Ebbinghaus / Thea original: 4-5 de separación)
-  const scheduledErrorReviewsRef = useRef<Array<{ question: Question; targetIndex: number }>>(
-    Array.isArray(savedSession?.scheduledErrorReviews) ? savedSession.scheduledErrorReviews.map(review => ({ ...review })) : []
-  );
+  const scheduledErrorReviewsRef = useRef(useMemo(() =>
+    Array.isArray(savedSession?.scheduledErrorReviews) ? savedSession.scheduledErrorReviews.map(review => ({ ...review })) : [],
+    [savedSession]
+  ));
   // Referencia para amortiguador entre intervenciones socráticas (mínimo 3 preguntas normales entre intervenciones - A3)
   const lastSocraticTriggerIndexRef = useRef<number>(-999);
   // Referencia para amortiguador entre reapariciones de preguntas erróneas (mínimo 2-3 preguntas normales entre cada error que reaparece)
@@ -1140,7 +1377,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     }
     return ids;
   });
-  const answeredQuestionIdsRef = useRef(new Set(initialAnswered));
+  const answeredQuestionIdsRef = useRef(useMemo(() => new Set(initialAnswered), [initialAnswered]));
 
   const isQuestionAnswered = useCallback((qId: string): boolean => {
     if (!qId) return false;
@@ -1178,7 +1415,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     }
     return ids;
   });
-  const correctlyAnsweredIdsRef = useRef(new Set(initialCorrect));
+  const correctlyAnsweredIdsRef = useRef(useMemo(() => new Set(initialCorrect), [initialCorrect]));
 
   const markQuestionAsCorrect = useCallback((qId: string) => {
     if (!qId) return;
@@ -1192,17 +1429,17 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
   }, []);
 
   const completedSocraticIdsRef = useRef<Set<string>>(new Set());
-  const seenQuestionIdsRef = useRef<Set<string>>(
-    new Set([
+  const seenQuestionIdsRef = useRef(useMemo(() =>
+    new Set<string>([
       ...((savedSession as any)?.seenQuestionIds || []),
       ...(savedSession?.currentQuestionId ? [savedSession.currentQuestionId] : [])
-    ])
-  );
-  const initialAntiRepeat = hydrateAntiRepeatStateFromHistory(
+    ]), [savedSession]
+  ));
+  const [initialAntiRepeat] = useState(() => hydrateAntiRepeatStateFromHistory(
     savedSession?.history,
     (savedSession?.currentIndex || 0) + (wasPreviouslyAnswered ? 1 : 0),
     !wasPreviouslyAnswered ? (savedSession?.currentQuestion?.id || savedSession?.currentQuestionId) : undefined
-  );
+  ));
   // Anillo anti-bucle: guarda las últimas 8 preguntas realmente mostradas (ignora el loader)
   const recentShownRingRef = useRef<string[]>(initialAntiRepeat.lastShownIds);
   const recordQuestionShown = useCallback((qId?: string | null) => {
@@ -1227,7 +1464,6 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
   const hasUnflushedDriveSyncRef = useRef(false);
   const lastSavedSignatureRef = useRef<string>('');
   const hasUserInteractedRef = useRef(false);
-  const pendingIdbHydrationRef = useRef(!savedSession);
   const persistedActiveQIdRef = useRef<string | null | undefined>(undefined);
 
   const buildSessionSignature = useCallback((snap: {
@@ -1554,16 +1790,8 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     };
   }, [kit.id, kit.title, kit.sectionTitles, kit.createdAt, rawDocumentSections, onUpdateKit]);
 
-  const getQuestionSectionIndex = useCallback((q: Question): number => {
-    for (const s of documentSections) {
-      if (q.sourceChunkId && s.chunks.some(c => c.id === q.sourceChunkId)) return s.index;
-      if (typeof q.sourcePageOrSlide === 'number' && typeof s.startPage === 'number' && typeof s.endPage === 'number') {
-        if (q.sourcePageOrSlide >= s.startPage && q.sourcePageOrSlide <= s.endPage) return s.index;
-      }
-      if (q.topic && s.title && isSameOrRelatedTopic(q.topic, s.title)) return s.index;
-    }
-    return 0;
-  }, [documentSections]);
+  const getQuestionSectionIndex = useMemo(() => createSectionLookup(documentSections), [documentSections]);
+  const readFeatures = useMemo(() => createQuestionFeatureReader(kit.title), [kit.title]);
 
   // Helper para identificar preguntas de detección de concepto falso, afirmación falsa o impostor
   const isFalseConceptQuestion = useCallback((q?: Question | null): boolean => {
@@ -1715,9 +1943,10 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       };
     }
     const seen = new Set(savedSession?.seenQuestionIds || []);
+    const penalty = createMasteryPenalty(socraticProfile.conceptMastery, isSameOrRelatedTopic);
     const [first] = rankStudyQuestions(pool, kit.title, [], getQuestionSectionIndex, {
       priority: q => seen.has(q.id) ? 1 : 0,
-      adjustment: q => computeConceptMasterySoftPenalty(q.topic, socraticProfile.conceptMastery, isSameOrRelatedTopic),
+      adjustment: q => penalty(q.topic),
     });
     return sanitizeQuestionStructure(first, kit.questions);
   });
@@ -2275,16 +2504,6 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       activeLevel === level && effectiveDifficultyMode !== 'auto'
         ? adaptiveDiff
         : (activeLevel === 1 ? 'easy' : activeLevel === 2 ? 'medium' : 'hard');
-    const eligibleSections =
-      effectiveSelectedSections.length > 0
-        ? documentSections.filter(s => effectiveSelectedSections.includes(s.index))
-        : documentSections;
-    const activeSections = eligibleSections.length > 0 ? eligibleSections : documentSections;
-    const rawEligibleChunks = activeSections.flatMap(s => s.chunks).filter(c => Boolean(c?.id));
-    const academicEligibleChunks = rawEligibleChunks.filter(c => !isNonAcademicBoilerplateChunk(c));
-    const eligibleAcademicChunkIds = (academicEligibleChunks.length > 0 ? academicEligibleChunks : rawEligibleChunks)
-      .map(c => c.id);
-
     const unseenInPoolCount = countEligibleUnseenQuestions({
       questions: compliantQuestions,
       targetDifficulty: targetDiff,
@@ -2298,15 +2517,6 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     const isPoolCompletelyExhausted = unseenInPoolCount === 0;
     // Pedir siempre bloques completos de 8 preguntas (~2800 output tokens) para evitar volver a la pantalla de carga tras 1-2 ítems
     const blockSize = 8;
-    const sameDiffQuestions = compliantQuestions.filter(q => (q.difficulty || 'easy') === targetDiff);
-    const dynamicCap = computeDynamicChunkCap(
-      sameDiffQuestions,
-      eligibleAcademicChunkIds.length > 0
-        ? eligibleAcademicChunkIds
-        : (kit.chunks?.filter(c => !isNonAcademicBoilerplateChunk(c)).map(c => c.id) || []),
-      false,
-      blockSize
-    );
     const now = Date.now();
     const msSinceLastPrefetchAttempt =
       lastPrefetchAttemptAtRef.current > 0
@@ -2353,6 +2563,27 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       clearTimeout(prefetchRetryTimerRef.current);
       prefetchRetryTimerRef.current = null;
     }
+
+    // Analizar el documento sólo si la precarga realmente va a ejecutarse.
+    const eligibleSections =
+      effectiveSelectedSections.length > 0
+        ? documentSections.filter(s => effectiveSelectedSections.includes(s.index))
+        : documentSections;
+    const activeSections = eligibleSections.length > 0 ? eligibleSections : documentSections;
+    const rawEligibleChunks = activeSections.flatMap(s => s.chunks).filter(c => Boolean(c?.id));
+    const academicEligibleChunks = rawEligibleChunks.filter(c => !isNonAcademicBoilerplateChunk(c));
+    const eligibleAcademicChunkIds = (academicEligibleChunks.length > 0 ? academicEligibleChunks : rawEligibleChunks)
+      .map(c => c.id);
+
+    const sameDiffQuestions = compliantQuestions.filter(q => (q.difficulty || 'easy') === targetDiff);
+    const dynamicCap = computeDynamicChunkCap(
+      sameDiffQuestions,
+      eligibleAcademicChunkIds.length > 0
+        ? eligibleAcademicChunkIds
+        : (kit.chunks?.filter(c => !isNonAcademicBoilerplateChunk(c)).map(c => c.id) || []),
+      false,
+      blockSize
+    );
 
     const requestKitId = kit.id;
     const requestGen = prefetchRequestGenRef.current;
@@ -2867,9 +3098,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       const sanitized = sanitizeQuestionStructure(q, kit.questions);
       seenQuestionIdsRef.current.add(sanitized.id);
       recordQuestionShown(sanitized.id);
-      const subtopic = deriveGranularSubtopic(sanitized, kit.title);
-      const stemTokens = extractQuestionStemTokens(sanitized, kit.title);
-      const allTokens = extractQuestionSemanticTokens(sanitized, kit.title);
+      const { subtopic, stemTokens, allTokens } = readFeatures(sanitized);
 
       recentSignaturesRef.current = [
         ...recentSignaturesRef.current.slice(-12),
@@ -2928,9 +3157,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       if (explainStrictGeneratedQuestionLogicalDefect(rCandidate) !== null) {
         scheduledErrorReviewsRef.current.splice(readyReviewIndex, 1);
       } else {
-        const rSubtopic = deriveGranularSubtopic(rCandidate, kit.title);
-        const rStemTokens = extractQuestionStemTokens(rCandidate, kit.title);
-        const rAllTokens = extractQuestionSemanticTokens(rCandidate, kit.title);
+        const { subtopic: rSubtopic, stemTokens: rStemTokens, allTokens: rAllTokens } = readFeatures(rCandidate);
 
         // Comprobar que no coincida con el tema inmediato anterior (mínimo 1-2 preguntas de amortiguación)
         const isTooRecent = isQuestionThematicallyRecent(
@@ -3059,7 +3286,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     }
     recentCategoriesRef.current = [...recentCategoriesRef.current.slice(-5), targetCat];
 
-    const compliantKit = filterCompliantQuestions(kit.questions);
+    const compliantKit = compliantKitQuestions;
     if (compliantKit.length === 0) {
       void checkAndPrefetchQuestionsRef.current(targetLevel, targetIndex, false);
       return {
@@ -3100,10 +3327,11 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       }
     }
 
-    const masteryPenalty = (q: Question) =>
-      computeConceptMasterySoftPenalty(q.topic, socraticProfile?.conceptMastery, isSameOrRelatedTopic);
+    const penalty = createMasteryPenalty(socraticProfile?.conceptMastery, isSameOrRelatedTopic);
+    const masteryPenalty = (q: Question) => penalty(q.topic);
     const rankedQuestions = rankStudyQuestions(pool, kit.title, recentSignaturesRef.current, getQuestionSectionIndex, {
       randomizeTies: true,
+      readFeatures,
       adjustment: (q, section) => masteryPenalty(q) + (sectionLoadMap.get(section) || 0) * 4,
     });
 
@@ -3218,6 +3446,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       );
       if (unmasteredAnywhere.length > 0) {
         const [best] = rankStudyQuestions(unmasteredAnywhere, kit.title, recentSignaturesRef.current, getQuestionSectionIndex, {
+          readFeatures,
           priority: q => Math.abs(diffRank(q.difficulty) - targetLevel),
           adjustment: masteryPenalty,
         });
@@ -3278,7 +3507,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       : [];
     if (failedUnmastered.length > 0) {
       const [best] = rankStudyQuestions(
-        failedUnmastered, kit.title, recentSignaturesRef.current, getQuestionSectionIndex, { windowSize: 4 }
+        failedUnmastered, kit.title, recentSignaturesRef.current, getQuestionSectionIndex, { windowSize: 4, readFeatures }
       );
       return finalizeQuestionSelection(best);
     }
@@ -3359,7 +3588,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       ) || nonSameFallback[0];
 
     return finalizeQuestionSelection(bestCandidate);
-  }, [kit.questions, kit.title, difficultyMode, socraticProfile, typeFilters, selectedSectionIndices, isCategoryAllowed, getCategoryForQuestion, getQuestionSectionIndex, isFalseConceptQuestion, isQuestionAnswered, isQuestionCorrectlyAnswered, recordQuestionShown]);
+  }, [kit.questions, compliantKitQuestions, kit.title, readFeatures, difficultyMode, socraticProfile, typeFilters, selectedSectionIndices, isCategoryAllowed, getCategoryForQuestion, getQuestionSectionIndex, isFalseConceptQuestion, isQuestionAnswered, isQuestionCorrectlyAnswered, recordQuestionShown]);
 
   // Pregunta activa fijada en estado: NUNCA cambia por efectos secundarios en segundo plano
 
@@ -3476,7 +3705,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
           return;
         }
 
-        const compliantHydratedPool = filterQuestionsByTypeFilters(filterCompliantQuestions(kit.questions), typeFilters);
+        const compliantHydratedPool = filterQuestionsByTypeFilters(compliantKitQuestions, typeFilters);
         if (compliantHydratedPool.length === 0) return;
 
         const targetDiff = practiceLevel === 1 ? 'easy' : practiceLevel === 2 ? 'medium' : 'hard';
@@ -3504,7 +3733,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
         }
       }
     }
-  }, [kit.questions, currentQ, activePracticeLevel, level, typeFilters, savedSession, currentIndex, selectedSectionIndices, difficultyMode, getQuestionSectionIndex, isQuestionAnswered, isQuestionCorrectlyAnswered, resolveNextQuestion, recordQuestionShown, resetQuestionAnswerState, setCurrentQuestion]);
+  }, [kit.questions, compliantKitQuestions, currentQ, activePracticeLevel, level, typeFilters, savedSession, currentIndex, selectedSectionIndices, difficultyMode, getQuestionSectionIndex, isQuestionAnswered, isQuestionCorrectlyAnswered, resolveNextQuestion, recordQuestionShown, resetQuestionAnswerState, setCurrentQuestion]);
 
   // Si la pregunta actual restaurada o cargada era de tipo image-labeling o esquema con etiquetas, sanitizar de inmediato
   useLayoutEffect(() => {
@@ -3604,42 +3833,11 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     };
   }, [quotaCooldownUntilMs]);
 
-  // Progreso orbital suave 0% -> 94% (máximo 99% hasta resolver) acelerado por GPU
-  useEffect(() => {
-    if (!isLoaderVisible || isQuotaPaused || (prefetchError && !isGeneratingTargeted && !isPrefetching)) {
-      return;
-    }
-    let rafId = 0;
-    const startedAt = performance.now();
-
-    const step = (now: number) => {
-      const elapsedSec = Math.max(0, (now - startedAt) / 1000);
-      let pct: number;
-      if (elapsedSec <= 2.2) {
-        const t = elapsedSec / 2.2;
-        pct = 65 * (1 - Math.pow(1 - t, 3));
-      } else if (elapsedSec <= 10.5) {
-        const t = (elapsedSec - 2.2) / 8.3;
-        pct = 65 + 29 * (1 - Math.pow(1 - t, 2));
-      } else {
-        const tail = 1 - Math.exp(-(elapsedSec - 10.5) / 14);
-        pct = 94 + 5 * tail;
-      }
-      const displayed = Math.max(2, Math.min(99, Math.round(pct)));
-      setLoaderProgress(displayed);
-      if (displayed < 99) rafId = requestAnimationFrame(step);
-    };
-
-    rafId = requestAnimationFrame(step);
-    return () => {
-      cancelAnimationFrame(rafId);
-    };
-  }, [isLoaderVisible, isQuotaPaused, isGeneratingTargeted, isPrefetching, prefetchError]);
-
   // Cuando se aplican nuevos filtros de formato (al confirmar "Generar"), reemplazar si la pregunta activa ya no coincide.
   // No incluye `showConfigDrawer` en deps para que cerrar con Cancelar/X jamás sustituya preguntas ni llame a la IA.
   useEffect(() => {
     if (!currentQ || showConfigDrawer || isGeneratingTargeted) return;
+    if (currentQ.id !== 'thea-placeholder-loading' && (isAnswered || isQuestionAllowedByFilters(currentQ, typeFilters))) return;
     const compliantAllowed = filterQuestionsByTypeFilters(compliantKitQuestions, typeFilters);
 
     if (currentQ.id === 'thea-placeholder-loading') {
@@ -3666,8 +3864,6 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       }
       return;
     }
-
-    if (isAnswered || isQuestionAllowedByFilters(currentQ, typeFilters)) return;
 
     const alt = resolveNextQuestion(activePracticeLevel, currentIndex, false, [], currentQ.id);
     if (alt && alt.id !== 'thea-placeholder-loading' && alt.id !== currentQ.id && isQuestionAllowedByFilters(alt, typeFilters)) {
@@ -3777,11 +3973,14 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     return currentQ?.templateSentence || undefined;
   }, [currentQ]);
 
-  const effectiveBlanksCorrect = useMemo(() => {
-    const numSlots = effectiveTemplateSentence
+  const templateSlots = useMemo(() =>
+    effectiveTemplateSentence
       ? splitTemplateByBlanksOutsideMath(effectiveTemplateSentence).filter(p => p.type === 'blank').length
-      : 0;
-
+      : 0,
+    [effectiveTemplateSentence]
+  );
+  const effectiveBlanksCorrect = useMemo(() => {
+    const numSlots = templateSlots;
     let blanks: string[] = [];
     if (Array.isArray(currentQ?.blanksCorrect) && currentQ.blanksCorrect.length > 0) {
       blanks = currentQ.blanksCorrect.map(b => String(b).trim());
@@ -3804,13 +4003,11 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     }
 
     return blanks;
-  }, [currentQ, effectiveTemplateSentence]);
+  }, [currentQ, templateSlots]);
 
   const effectiveWordBank = useMemo(() => {
     const bank = Array.isArray(currentQ?.wordBank) ? [...currentQ.wordBank] : [];
-    const numSlots = effectiveTemplateSentence
-      ? splitTemplateByBlanksOutsideMath(effectiveTemplateSentence).filter(p => p.type === 'blank').length
-      : effectiveBlanksCorrect.length;
+    const numSlots = effectiveTemplateSentence ? templateSlots : effectiveBlanksCorrect.length;
 
     // Contar cuántas veces se necesita cada token en las respuestas correctas
     const neededCounts = new Map<string, number>();
@@ -3850,7 +4047,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       }
     }
     return bank;
-  }, [currentQ, effectiveBlanksCorrect, effectiveTemplateSentence]);
+  }, [currentQ, effectiveBlanksCorrect, effectiveTemplateSentence, templateSlots]);
 
   const qType = useMemo(() => {
     const baseType = currentQ?.type || 'multiple-choice';
@@ -4074,291 +4271,6 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     };
   });
 
-  // Hidratar sesión desde IndexedDB si localStorage aún no la tenía o estaba desactualizado
-  const applyRestoredSession = useEffectEvent((idbSession: Awaited<ReturnType<typeof authService.restoreSmartStudySessionAsync>>) => {
-      pendingIdbHydrationRef.current = false;
-      if (hasUserInteractedRef.current) return;
-
-      const currentSavedAt = sessionTimestampRef.current || 0;
-      const shouldHydrate = Boolean(
-        idbSession &&
-        (!savedSession || (idbSession.resetAt || 0) > resetAtRef.current ||
-          ((idbSession.resetAt || 0) === resetAtRef.current && (idbSession.lastUpdated || 0) > currentSavedAt))
-      );
-
-      if (shouldHydrate && idbSession) {
-        const restoredResetAt = (idbSession as any).resetAt || 0;
-        if (restoredResetAt > 0) {
-          resetAtRef.current = restoredResetAt;
-        }
-        const restoredAnswered = new Set<string>();
-        const idbAns = (idbSession as any).answeredQuestionIds;
-        if (Array.isArray(idbAns)) {
-          idbAns.forEach((id: string) => {
-            if (id) {
-              restoredAnswered.add(id);
-              restoredAnswered.add(normalizeQId(id));
-            }
-          });
-        }
-        if (Array.isArray(idbSession.history)) {
-          idbSession.history.forEach((h: any) => {
-            if (h?.questionId && h.actionType !== 'skip') {
-              const hEpoch = typeof h.timestampEpoch === 'number' ? h.timestampEpoch : 0;
-              if (restoredResetAt > 0 && hEpoch > 0 && hEpoch < restoredResetAt) return;
-              if (restoredResetAt > 0 && hEpoch === 0 && Array.isArray(idbAns) && idbAns.length === 0) return;
-              restoredAnswered.add(h.questionId);
-              restoredAnswered.add(normalizeQId(h.questionId));
-            }
-          });
-        }
-        if (idbSession.isAnswered) {
-          const lastAnsQId = idbSession.currentQuestion?.id || idbSession.currentQuestionId;
-          if (lastAnsQId) {
-            restoredAnswered.add(lastAnsQId);
-            restoredAnswered.add(normalizeQId(lastAnsQId));
-          }
-        }
-        answeredQuestionIdsRef.current = restoredAnswered;
-        const restoredCorrect = new Set<string>();
-        if (Array.isArray(idbSession.history)) {
-          idbSession.history.forEach((h: any) => {
-            if (h && (h.isCorrect || h.correct) && h.questionId) {
-              const hEpoch = typeof h.timestampEpoch === 'number' ? h.timestampEpoch : 0;
-              if (restoredResetAt > 0 && hEpoch > 0 && hEpoch < restoredResetAt) return;
-              if (restoredResetAt > 0 && hEpoch === 0 && Array.isArray(idbAns) && idbAns.length === 0) return;
-              restoredCorrect.add(h.questionId);
-              restoredCorrect.add(normalizeQId(h.questionId));
-            }
-          });
-        }
-        if (idbSession.isAnswered && (idbSession as any)?.isCurrentCorrect) {
-          const lastCorrectQId = idbSession.currentQuestion?.id || idbSession.currentQuestionId;
-          if (lastCorrectQId) {
-            restoredCorrect.add(lastCorrectQId);
-            restoredCorrect.add(normalizeQId(lastCorrectQId));
-          }
-        }
-        correctlyAnsweredIdsRef.current = restoredCorrect;
-
-        if (Array.isArray((idbSession as any).seenQuestionIds) || idbSession.currentQuestionId) {
-          seenQuestionIdsRef.current = new Set([
-            ...((idbSession as any).seenQuestionIds || []),
-            ...(idbSession.currentQuestionId ? [idbSession.currentQuestionId] : []),
-          ]);
-        }
-        const idbAntiRepeat = hydrateAntiRepeatStateFromHistory(
-          idbSession.history,
-          (idbSession.currentIndex || 0) + (idbSession.isAnswered ? 1 : 0),
-          !idbSession.isAnswered ? (idbSession.currentQuestion?.id || idbSession.currentQuestionId) : undefined
-        );
-        recentShownRingRef.current = idbAntiRepeat.lastShownIds;
-        lastAnsweredTurnByIdRef.current = idbAntiRepeat.lastAnsweredTurnById;
-
-        const rLevel = Math.max(1, idbSession.level || 1);
-        const rActiveLevel = Math.min(3, Math.max(1, (idbSession as any).activePracticeLevel || rLevel)) as 1 | 2 | 3;
-        const rCounts: Record<number, number> = (() => {
-          if ((idbSession as any).levelCorrectCounts && typeof (idbSession as any).levelCorrectCounts === 'object') {
-            return { ...(idbSession as any).levelCorrectCounts };
-          }
-          const map: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
-          for (let lv = 1; lv <= rLevel; lv++) {
-            map[lv] = lv < rLevel ? 25 : (idbSession.levelCorrectCount || 0);
-          }
-          return map;
-        })();
-        const rSeed = (idbSession as any).shuffleSeed || 1;
-        const rErrorQ = filterCompliantQuestions(idbSession.errorQueue || []);
-        const rReinforce = Boolean(idbSession.isReinforcementMode);
-
-        setActiveTab(idbSession.activeTab || 'practice');
-        setHistory((idbSession.history || []).slice(0, 50));
-        setStudyTotals(readStudyTotals(idbSession));
-        setHistoryFilter((idbSession.historyFilter as 'all' | 'correct' | 'incorrect' | 'skipped') || 'all');
-        setHistoryLevelFilter(idbSession.historyLevelFilter ?? 'all');
-        setShuffleSeed(rSeed);
-        setLevel(rLevel);
-        setLevelCorrectCounts(rCounts);
-        setLevelCorrectCount(idbSession.levelCorrectCount || 0);
-        setActivePracticeLevel(rActiveLevel);
-        setTargetLevel(rActiveLevel);
-        if (idbSession.difficultyMode) {
-          setDifficultyMode(idbSession.difficultyMode);
-        }
-        if (Array.isArray(idbSession.selectedSectionIndices)) {
-          setSelectedSectionIndices(idbSession.selectedSectionIndices);
-        }
-        if (typeof idbSession.customDirections === 'string') {
-          setCustomDirections(idbSession.customDirections.slice(0, 400));
-        }
-        if (Array.isArray(idbSession.skippedQuestionIds)) {
-          idbSession.skippedQuestionIds.forEach((id: string) => {
-            if (id) skippedQuestionIdsRef.current.add(id);
-          });
-        }
-        setErrorQueue(rErrorQ);
-        if (Array.isArray(idbSession.scheduledErrorReviews) && scheduledErrorReviewsRef.current.length === 0) {
-          scheduledErrorReviewsRef.current = idbSession.scheduledErrorReviews.filter(
-            item => item?.question && isQuestionCompliantWithStandard(sanitizeQuestionStructure(item.question, kit.questions))
-          );
-        }
-        if (typeof idbSession.lastErrorReviewTriggerIndex === 'number' && lastErrorReviewTriggerIndexRef.current === -999) {
-          lastErrorReviewTriggerIndexRef.current = idbSession.lastErrorReviewTriggerIndex;
-        }
-        setIsReinforcementMode(rReinforce);
-        setQuestionsAnsweredTotal(idbSession.questionsAnsweredTotal || 0);
-        setTotalErrorsReinforced(idbSession.totalErrorsReinforced || 0);
-        if ((idbSession as any).socraticProfile) {
-          setSocraticProfile((idbSession as any).socraticProfile);
-        }
-
-        const wasIdbAnswered = Boolean(idbSession.isAnswered);
-        const idbQId = idbSession.currentQuestion?.id || idbSession.currentQuestionId;
-        let resolvedQ: Question | null = null;
-        let wasIdbQRejected = false;
-        if (!wasIdbAnswered && idbQId && idbQId !== 'thea-placeholder-loading') {
-          if (idbSession.currentQuestion && idbSession.currentQuestion.id) {
-            const rawId = normalizeQId(idbSession.currentQuestion.id);
-            const matched = kit.questions?.find(q => q.id === idbSession.currentQuestion?.id) || kit.questions?.find(q => q.id === rawId);
-            resolvedQ = sanitizeQuestionStructure(matched || idbSession.currentQuestion, kit.questions);
-          } else if (kit.questions && kit.questions.length > 0) {
-            const rawId = normalizeQId(idbQId);
-            const found = kit.questions.find(q => q.id === idbQId) || kit.questions.find(q => q.id === rawId);
-            if (found) resolvedQ = sanitizeQuestionStructure(found, kit.questions);
-          }
-          if (resolvedQ && (explainQuestionNonCompliance(resolvedQ) !== null || !isQuestionAllowedByFilters(resolvedQ, typeFilters))) {
-            resolvedQ = null;
-            wasIdbQRejected = true;
-          }
-        }
-
-        if (resolvedQ && !wasIdbAnswered) {
-          const restoredMulti = Array.isArray(idbSession.selectedMultiIndices)
-            ? idbSession.selectedMultiIndices.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0)
-            : [];
-          const restoredIdx = idbSession.currentIndex || 0;
-          setCurrentQuestion(resolvedQ);
-          lastQId.current = resolvedQ.id;
-          setCurrentIndex(restoredIdx);
-          setSelectedOption(idbSession.selectedOption ?? null);
-          setSelectedMultiIndices(restoredMulti);
-          setMatchingPairsMap(idbSession.matchingPairsMap || {});
-          setMatchingChecked(Boolean(idbSession.matchingChecked));
-          setPlacedChips(idbSession.placedChips || []);
-          setDragDropChecked(Boolean(idbSession.dragDropChecked));
-          setOrderingOrder(Array.isArray(idbSession.orderingOrder) ? idbSession.orderingOrder : []);
-          setOrderingChecked(Boolean(idbSession.orderingChecked));
-          setShortAnswerInput(idbSession.shortAnswerInput || '');
-          setIsAnswered(false);
-          setIsCurrentCorrect(null);
-
-          sessionTimestampRef.current = idbSession.lastUpdated || Date.now();
-          persistedActiveQIdRef.current = resolvedQ.id;
-          hasPendingLocalChangeRef.current = false;
-          lastSavedSignatureRef.current = buildSessionSignature({
-            kitId: kit.id,
-            currentIndex: restoredIdx,
-            level: rLevel,
-            activePracticeLevel: rActiveLevel,
-            currentQuestionId: resolvedQ.id,
-            isAnswered: false,
-            isCurrentCorrect: null,
-            levelCorrectCount: rCounts[rLevel] ?? idbSession.levelCorrectCount ?? 0,
-            questionsAnsweredTotal: idbSession.questionsAnsweredTotal || 0,
-            errorQueueLength: rErrorQ.length,
-            isReinforcementMode: rReinforce,
-            answeredCount: restoredAnswered.size,
-            revealedCount: revealedQuestionIds.length,
-            selectedOption: idbSession.selectedOption ?? null,
-            selectedMultiIndices: restoredMulti,
-            matchingPairsMap: idbSession.matchingPairsMap || {},
-            matchingChecked: Boolean(idbSession.matchingChecked),
-            placedChips: idbSession.placedChips || [],
-            dragDropChecked: Boolean(idbSession.dragDropChecked),
-            orderingOrder: Array.isArray(idbSession.orderingOrder) ? idbSession.orderingOrder : [],
-            orderingChecked: Boolean(idbSession.orderingChecked),
-            shortAnswerInput: idbSession.shortAnswerInput || '',
-            difficultyMode: idbSession.difficultyMode || 'auto',
-            selectedSectionIndices: Array.isArray(idbSession.selectedSectionIndices) ? idbSession.selectedSectionIndices : [],
-            customDirections: idbSession.customDirections || '',
-            activeTab: idbSession.activeTab || 'practice',
-            historyFilter: (idbSession.historyFilter as 'all' | 'correct' | 'incorrect' | 'skipped') || 'all',
-            historyLevelFilter: idbSession.historyLevelFilter ?? 'all',
-            shuffleSeed: rSeed,
-          });
-        } else if ((wasIdbAnswered || wasIdbQRejected) && kit.questions && kit.questions.length > 0) {
-          const nextIdx = (idbSession.currentIndex || 0) + (wasIdbAnswered ? 1 : 0);
-          const nextUnans = sanitizeQuestionStructure(
-            resolveNextQuestion(rActiveLevel, nextIdx, rReinforce, rErrorQ, idbQId),
-            kit.questions
-          );
-          if (nextUnans && nextUnans.id !== 'thea-placeholder-loading' && isQuestionAllowedByFilters(nextUnans, typeFilters)) {
-            setCurrentQuestion(nextUnans);
-            lastQId.current = nextUnans.id;
-            setCurrentIndex(nextIdx);
-            setSelectedOption(null);
-            setSelectedMultiIndices([]);
-            setMatchingPairsMap({});
-            setMatchingChecked(false);
-            setPlacedChips([]);
-            setDragDropChecked(false);
-            setShortAnswerInput('');
-            setIsAnswered(false);
-            setIsCurrentCorrect(null);
-            persistSessionSnapshot({
-              currentIndex: nextIdx,
-              level: rLevel,
-              activePracticeLevel: rActiveLevel,
-              currentQuestionId: nextUnans.id,
-              currentQuestion: nextUnans,
-              selectedOption: null,
-              selectedMultiIndices: [],
-              matchingPairsMap: {},
-              matchingChecked: false,
-              placedChips: [],
-              dragDropChecked: false,
-              isAnswered: false,
-              isCurrentCorrect: null,
-              shortAnswerInput: '',
-              levelCorrectCount: rCounts[rLevel] ?? idbSession.levelCorrectCount ?? 0,
-              levelCorrectCounts: rCounts,
-              errorQueue: rErrorQ,
-              isReinforcementMode: rReinforce,
-              history: (idbSession.history || []).slice(0, 50),
-              studyTotals: readStudyTotals(idbSession),
-              questionsAnsweredTotal: idbSession.questionsAnsweredTotal || 0,
-              totalErrorsReinforced: idbSession.totalErrorsReinforced || 0,
-              answeredQuestionIds: Array.from(restoredAnswered),
-              shuffleSeed: rSeed,
-            }, { source: 'initial_pin' });
-          }
-        }
-        return;
-      }
-
-      // Si no había sesión previa en LocalStorage ni IndexedDB, persistir la pregunta inicial para que no cambie al salir o recargar
-      const curSnap = latestSessionRef.current;
-      if (
-        !savedSession &&
-        curSnap?.currentQuestionId &&
-        curSnap.currentQuestionId !== 'thea-placeholder-loading' &&
-        persistedActiveQIdRef.current !== curSnap.currentQuestionId
-      ) {
-        persistSessionSnapshot(undefined, { source: 'initial_pin' });
-      }
-  });
-
-  useEffect(() => {
-    let cancelled = false;
-    pendingIdbHydrationRef.current = !savedSession;
-    authService.restoreSmartStudySessionAsync(userId || null, kit.id).then(session => {
-      if (!cancelled) applyRestoredSession(session);
-    }).catch(() => {
-      if (!cancelled) pendingIdbHydrationRef.current = false;
-    });
-    return () => { cancelled = true; };
-  }, [userId, kit.id, savedSession]);
-
   // Sincronización reactiva en tiempo real ante eventos remotos de Google Drive
   useEffect(() => {
     const handleProgressSynced = (e: Event) => {
@@ -4432,7 +4344,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
         snapshot &&
         kit?.id &&
         hasValidQuestion &&
-        (hasPendingLocalChangeRef.current || (!pendingIdbHydrationRef.current && persistedActiveQIdRef.current !== snapshot.currentQuestionId))
+        (hasPendingLocalChangeRef.current || persistedActiveQIdRef.current !== snapshot.currentQuestionId)
       ) {
         const hadPendingUserChange = hasPendingLocalChangeRef.current;
         hasPendingLocalChangeRef.current = false;
@@ -4477,13 +4389,13 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     if (!hasMountedSaveCycleRef.current) {
       hasMountedSaveCycleRef.current = true;
       lastSavedSignatureRef.current = currentSessionSignature;
-      if (!pendingIdbHydrationRef.current && persistedActiveQIdRef.current !== currentQ.id) {
+      if (persistedActiveQIdRef.current !== currentQ.id) {
         persistSessionSnapshot(undefined, { source: 'initial_pin' });
       }
       return;
     }
     if (currentSessionSignature === lastSavedSignatureRef.current) {
-      if (!pendingIdbHydrationRef.current && persistedActiveQIdRef.current !== currentQ.id) {
+      if (persistedActiveQIdRef.current !== currentQ.id) {
         persistSessionSnapshot(undefined, { source: 'initial_pin' });
       }
       return;
@@ -4499,6 +4411,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       clearTimeout(autoSaveTimerRef.current);
     }
     autoSaveTimerRef.current = setTimeout(() => {
+      autoSaveTimerRef.current = null;
       if (kit?.id && latestSessionRef.current && latestSessionRef.current.currentQuestionId !== 'thea-placeholder-loading') {
         hasPendingLocalChangeRef.current = false;
         persistedActiveQIdRef.current = latestSessionRef.current.currentQuestionId;
@@ -4592,10 +4505,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
   }, [currentQ, shuffledDefinitions]);
 
   // Subtema granular representativo de la pregunta activa (deducido con Thea Topic Interleaving Engine)
-  const currentSubtopic = useMemo(() => {
-    if (!currentQ) return '';
-    return deriveGranularSubtopic(currentQ, kit.title);
-  }, [currentQ, kit.title]);
+  const currentSubtopic = currentQ ? readFeatures(currentQ).subtopic : '';
 
   // Sincronizar URL jerárquica con el navegador (/smartStudy/:kitId?st=:subtopicToken)
   useEffect(() => {
@@ -4606,6 +4516,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
 
   // Historial filtrado para visualización, estrictamente ordenado de forma descendente (última pregunta respondida arriba)
   const filteredHistory = useMemo(() => {
+    if (activeTab !== 'history') return [];
     const getEpoch = (item: StudyHistoryItem): number => {
       if (typeof item.timestampEpoch === 'number' && !isNaN(item.timestampEpoch)) return item.timestampEpoch;
       const match = (item.id || '').match(/^hist-(\d+)/);
@@ -4643,7 +4554,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       }
       return 0;
     });
-  }, [history, historyFilter, historyLevelFilter]);
+  }, [history, historyFilter, historyLevelFilter, activeTab]);
 
   // ── Evaluation Helpers ───────────────────────────────────────────────────
 
@@ -4692,7 +4603,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       status: resolvedStatus,
       actionType,
       explanation: currentQ.explanation || 'Respuesta fundamentada en el material de estudio analizado.',
-      timestamp: new Date(nowEpoch).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      timestamp: timeFormat.format(nowEpoch),
       timestampEpoch: nowEpoch,
       attemptNumber: nextQuestionsAnsweredTotal,
       level,
@@ -4833,9 +4744,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       }
 
       // Registrar la firma conceptual de la pregunta respondida para el cálculo de intercalado
-      const ansSubtopic = deriveGranularSubtopic(currentQ, kit.title);
-      const ansStemTokens = extractQuestionStemTokens(currentQ, kit.title);
-      const ansAllTokens = extractQuestionSemanticTokens(currentQ, kit.title);
+      const { subtopic: ansSubtopic, stemTokens: ansStemTokens, allTokens: ansAllTokens } = readFeatures(currentQ);
       recentSignaturesRef.current = [
         ...recentSignaturesRef.current.slice(-12),
         {
@@ -4866,15 +4775,16 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       levelCorrectCount: nextLevelCorrectCount,
       levelCorrectCounts: nextLevelCorrectCounts,
       errorQueue: nextErrorQueue,
+      scheduledErrorReviews: scheduledErrorReviewsRef.current,
       isReinforcementMode,
       selectedOption: overrideSelectedOption !== undefined ? overrideSelectedOption : selectedOption,
       selectedMultiIndices,
       matchingPairsMap,
-      matchingChecked,
+      matchingChecked: qType === 'matching' || matchingChecked,
       placedChips,
-      dragDropChecked,
+      dragDropChecked: qType === 'drag-drop' || dragDropChecked,
       orderingOrder,
-      orderingChecked,
+      orderingChecked: qType === 'ordering' || orderingChecked,
       difficultyMode,
       selectedSectionIndices,
       customDirections,
@@ -4958,7 +4868,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
   };
 
   const currentAttempt = isAnswered && history[0]?.questionId === currentQ.id ? history[0] : undefined;
-  const historyStats = summarizeHistory(history);
+  const historyStats = useMemo(() => summarizeHistory(history), [history]);
 
   // 1. Multiple Choice & True/False Selection
   const handleSelectSingleOption = (index: number) => {
@@ -4973,10 +4883,22 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     markQuestionResult(correct, userAns, correctAns, index);
   };
 
+  // Actualizar la copia que usan el siguiente toque y el guardado al salir.
+  // El autoguardado agrupa el borrador y comprobar cancela el temporizador.
+  const stageAnswerDraft = (changes: Partial<Pick<SmartStudySessionState,
+    'selectedMultiIndices' | 'matchingPairsMap' | 'placedChips' | 'orderingOrder' | 'shortAnswerInput'
+  >>) => {
+    hasUserInteractedRef.current = true;
+    hasPendingLocalChangeRef.current = true;
+    hasUnflushedDriveSyncRef.current = true;
+    if (latestSessionRef.current) {
+      latestSessionRef.current = { ...latestSessionRef.current, ...changes };
+    }
+  };
+
   // 2. Multi-Select Toggle & Submit
   const handleToggleMultiIndex = (index: number) => {
     if (isAnswered) return;
-    hasUserInteractedRef.current = true;
     const baseIndices: number[] = Array.isArray(latestSessionRef.current?.selectedMultiIndices)
       ? latestSessionRef.current.selectedMultiIndices
       : selectedMultiIndices;
@@ -4984,7 +4906,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       ? baseIndices.filter(i => i !== index)
       : [...baseIndices, index];
     setSelectedMultiIndices(nextIndices);
-    persistSessionSnapshot({ selectedMultiIndices: nextIndices });
+    stageAnswerDraft({ selectedMultiIndices: nextIndices });
   };
 
   const handleCheckMultiSelect = () => {
@@ -5023,7 +4945,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       delete newMap[term];
       setMatchingPairsMap(newMap);
       setActiveMatchingTerm(null);
-      persistSessionSnapshot({ matchingPairsMap: newMap });
+      stageAnswerDraft({ matchingPairsMap: newMap });
       return;
     }
     setActiveMatchingTerm(term);
@@ -5041,7 +4963,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     newMap[activeMatchingTerm] = def;
     setMatchingPairsMap(newMap);
     setActiveMatchingTerm(null);
-    persistSessionSnapshot({ matchingPairsMap: newMap });
+    stageAnswerDraft({ matchingPairsMap: newMap });
   };
 
   const handleCheckMatching = () => {
@@ -5093,9 +5015,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     const currentPlaced: (string | null)[] = Array.isArray(latestSessionRef.current?.placedChips)
       ? latestSessionRef.current.placedChips
       : placedChips;
-    const totalSlots = effectiveTemplateSentence
-      ? splitTemplateByBlanksOutsideMath(effectiveTemplateSentence).filter(p => p.type === 'blank').length
-      : effectiveBlanksCorrect.length;
+    const totalSlots = effectiveTemplateSentence ? templateSlots : effectiveBlanksCorrect.length;
     const newPlaced = [...currentPlaced];
     while (newPlaced.length < totalSlots) {
       newPlaced.push(null);
@@ -5110,7 +5030,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       }
     }
     setPlacedChips(newPlaced);
-    persistSessionSnapshot({ placedChips: newPlaced });
+    stageAnswerDraft({ placedChips: newPlaced });
   };
 
   const handleRemovePlacedChip = (slotIdx: number) => {
@@ -5122,7 +5042,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     const newPlaced = [...currentPlaced];
     newPlaced[slotIdx] = null;
     setPlacedChips(newPlaced);
-    persistSessionSnapshot({ placedChips: newPlaced });
+    stageAnswerDraft({ placedChips: newPlaced });
   };
 
   const handleCheckDragDrop = () => {
@@ -5264,7 +5184,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       status: 'incorrect',
       actionType: 'skip',
       explanation: currentQ.explanation || 'Pregunta saltada para repasar más adelante.',
-      timestamp: new Date(nowEpoch).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      timestamp: timeFormat.format(nowEpoch),
       timestampEpoch: nowEpoch,
       attemptNumber: questionsAnsweredTotal + 1,
       level,
@@ -5697,7 +5617,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     scheduledErrorReviewsRef.current = [];
     lastErrorReviewTriggerIndexRef.current = -999;
     lastSocraticTriggerIndexRef.current = -999;
-    setLevelUpBanner(`¡Nivel ${level} Completado con Éxito! Iniciando ${getLevelMeta(nextLevel).title}`);
+    setLevelUpBanner(`¡Nivel ${level} Completado con Éxito! Iniciando ${levelTitle(nextLevel)}`);
 
     const nextQ = resolveNextQuestion(nextPracticeLvl, 0, false, []);
     resetQuestionAnswerState(nextQ);
@@ -5850,19 +5770,209 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     }
   };
 
-  const levelLabels: Record<number, { title: string; badge: string; color: string; icon: React.ReactNode }> = {
-    1: { title: 'Nivel 1: Fundamentos', badge: 'Principiante', color: 'from-emerald-500 to-teal-600', icon: <ShieldCheck className="w-5 h-5 text-emerald-400" /> },
-    2: { title: 'Nivel 2: Aplicación y Relaciones', badge: 'Intermedio', color: 'from-blue-500 to-indigo-600', icon: <Target className="w-5 h-5 text-blue-400" /> },
-    3: { title: 'Nivel 3: Dominio Crítico', badge: 'Experto', color: 'from-purple-500 to-amber-600', icon: <Award className="w-5 h-5 text-amber-400" /> },
-  };
+  const progressHeader = useMemo(() => (
+    <>
+      <div className="flex items-center justify-between gap-1.5 sm:gap-4 w-full max-w-full min-w-0">
+        {/* Left: Progress Badge + Sleek Bar */}
+        <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-3">
+          {/* Pill sincronizada con HomeView: Nivel X: N/25 (Y%) */}
+          <div
+            className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold shrink-0 tabular-nums select-none ${
+              theme === 'light'
+                ? 'bg-[#f3ece8] border border-[#eae3df] text-[#181215]'
+                : theme === 'kitty'
+                ? 'bg-pink-100/90 border border-pink-200 text-pink-950'
+                : 'bg-white/[0.06] border border-white/[0.10] text-[#f6f2f4]'
+            }`}
+          >
+            <Brain
+              strokeWidth={1.5}
+              className={`w-3.5 h-3.5 shrink-0 ${
+                theme === 'light'
+                  ? 'text-[#be123c]'
+                  : theme === 'kitty'
+                  ? 'text-pink-600'
+                  : 'text-[#e11d48]'
+              }`}
+            />
+            <span className="font-semibold whitespace-nowrap">Niv. {level}:</span>
+            <span
+              className={`font-semibold tabular-nums ${
+                theme === 'light'
+                  ? 'text-[#181215]'
+                  : theme === 'kitty'
+                  ? 'text-pink-950'
+                  : 'text-[#f6f2f4]'
+              }`}
+            >
+              {Math.min(100, Math.round((currentLevelCorrect / levelTarget) * 100))}%
+            </span>
+          </div>
 
-  const getLevelMeta = (lvl: number) =>
-    levelLabels[lvl] || {
-      title: `Nivel ${lvl}: Maestría Continua`,
-      badge: 'Maestría+',
-      color: 'from-amber-400 to-yellow-500',
-      icon: <Trophy className="w-5 h-5 text-amber-300" />,
-    };
+          {/* Pista de Barra de Progreso GPU-nativa sólida (cero degradado) */}
+          <div
+            className={`flex-1 min-w-[24px] sm:min-w-[60px] h-1.5 rounded-full relative overflow-hidden ${
+              theme === 'light'
+                ? 'bg-[#181215]/[0.08]'
+                : theme === 'kitty'
+                ? 'bg-pink-200/70'
+                : 'bg-white/[0.10]'
+            }`}
+          >
+            <div
+              className={`w-full h-full rounded-full origin-left transition-transform duration-[200ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                level >= 4
+                  ? 'bg-amber-400'
+                  : theme === 'kitty'
+                  ? 'bg-pink-500'
+                  : theme === 'light'
+                  ? 'bg-[#be123c]'
+                  : 'bg-[#e11d48]'
+              }`}
+              style={{
+                transform: `scaleX(${Math.min(100, Math.round((currentLevelCorrect / levelTarget) * 100)) / 100})`
+              }}
+            />
+          </div>
+        </div>
+
+        {/* Right: Hydrating Badge + Share + LevelIndicator + Settings Gear */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+
+          {isHydratingQuestions && (
+            <span
+              title="Completando preguntas de las demás secciones en segundo plano"
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border tabular-nums ${
+                theme === 'light'
+                  ? 'bg-[#f3ece8] border-[#eae3df] text-[#64595e]'
+                  : theme === 'kitty'
+                  ? 'bg-pink-100/90 border-pink-200 text-pink-700'
+                  : 'bg-white/[0.06] border-white/[0.10] text-[#a89ca4]'
+              }`}
+            >
+              <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.5} />
+              <span>Completando...</span>
+            </span>
+          )}
+
+          {onShareKit && (
+            <button
+              type="button"
+              onClick={() => onShareKit(kit)}
+              title="Compartir contenido base de este kit con enlace público de Google Drive"
+              className={`px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border text-xs font-medium flex items-center gap-1.5 transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] ${
+                theme === 'light'
+                  ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#181215]'
+                  : theme === 'kitty'
+                  ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700'
+                  : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/[0.10] text-[#f6f2f4]'
+              }`}
+            >
+              <Share2
+                strokeWidth={1.5}
+                className={`w-3.5 h-3.5 ${
+                  theme === 'light'
+                    ? 'text-[#64595e]'
+                    : theme === 'kitty'
+                    ? 'text-pink-600'
+                    : 'text-[#a89ca4]'
+                }`}
+              />
+              <span className="hidden sm:inline">Compartir</span>
+            </button>
+          )}
+
+          <LevelIndicator currentLevel={level} onResetClick={() => setShowResetConfirmModal(true)} />
+
+          <button
+            type="button"
+            onClick={openConfigDrawer}
+            title="Calibrar Dificultad y Enfoque Temático"
+            className={`w-8 h-8 rounded-full border flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.96] ${
+              theme === 'light'
+                ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#64595e] hover:text-[#181215]'
+                : theme === 'kitty'
+                ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-600 hover:text-pink-900'
+                : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/[0.10] text-[#a89ca4] hover:text-[#f6f2f4]'
+            }`}
+          >
+            <Settings strokeWidth={1.5} className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Divider Line */}
+      <div
+        className={`w-full h-px my-2.5 sm:my-3.5 ${
+          theme === 'light' ? 'bg-slate-200' : theme === 'kitty' ? 'bg-pink-200' : 'bg-white/[0.06]'
+        }`}
+      />
+    </>
+  ), [theme, level, currentLevelCorrect, isHydratingQuestions, onShareKit, kit, openConfigDrawer]);
+
+  const feedbackActions = useMemo(() => (
+    <>
+      <div
+        className={`flex items-center justify-between gap-2.5 pt-3 mt-1 border-t mb-3 sm:mb-4 w-full max-w-full min-w-0 ${
+          theme === 'light'
+            ? 'border-[#eae3df]'
+            : theme === 'kitty'
+            ? 'border-pink-200/80'
+            : 'border-white/[0.08]'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => setActiveTab('history')}
+          className={`active-press px-3.5 py-1.5 rounded-full border text-xs font-medium transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex items-center gap-1.5 cursor-pointer ${
+            theme === 'light'
+              ? 'bg-transparent hover:bg-[#f3ece8] border-transparent text-[#64595e] hover:text-[#181215]'
+              : theme === 'kitty'
+              ? 'bg-transparent hover:bg-pink-100/70 border-transparent text-pink-700 hover:text-pink-950'
+              : 'bg-transparent hover:bg-white/[0.07] border-transparent text-[#a89ca4] hover:text-[#f6f2f4]'
+          }`}
+        >
+          <History strokeWidth={1.5} className="w-3.5 h-3.5" />
+          <span>Historial</span>
+        </button>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setFeedbackGiven(feedbackGiven === 'up' ? null : 'up')}
+            title="Pregunta clara y de alta calidad"
+            className={`active-press w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
+              feedbackGiven === 'up'
+                ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/35'
+                : theme === 'light'
+                ? 'bg-transparent hover:bg-[#f3ece8] border-transparent text-[#64595e] hover:text-[#181215]'
+                : theme === 'kitty'
+                ? 'bg-transparent hover:bg-pink-100/70 border-transparent text-pink-600 hover:text-pink-950'
+                : 'bg-transparent hover:bg-white/[0.08] border-transparent text-[#a89ca4] hover:text-[#f6f2f4]'
+            }`}
+          >
+            <ThumbsUp className="w-3.5 h-3.5" strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setFeedbackGiven(feedbackGiven === 'down' ? null : 'down')}
+            title="Reportar pregunta o redacción confusa"
+            className={`active-press w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
+              feedbackGiven === 'down'
+                ? 'bg-rose-500/15 text-rose-400 border-rose-500/35'
+                : theme === 'light'
+                ? 'bg-transparent hover:bg-[#f3ece8] border-transparent text-[#64595e] hover:text-[#181215]'
+                : theme === 'kitty'
+                ? 'bg-transparent hover:bg-pink-100/70 border-transparent text-pink-600 hover:text-pink-950'
+                : 'bg-transparent hover:bg-white/[0.08] border-transparent text-[#a89ca4] hover:text-[#f6f2f4]'
+            }`}
+          >
+            <ThumbsDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+          </button>
+        </div>
+      </div>
+    </>
+  ), [theme, feedbackGiven]);
 
   // ── Render Level Complete Celebration & Summary Modal ────────────────────
   if (showLevelCompleteModal) {
@@ -5900,7 +6010,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
           <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight mt-4 mb-2">
             {level === 3
               ? '¡Has Completado los 3 Niveles Base!'
-              : `¡Completaste ${getLevelMeta(level).title}!`}
+              : `¡Completaste ${levelTitle(level)}!`}
           </h2>
 
           <p
@@ -6629,142 +6739,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       ) : (
         /* ── MODO PRÁCTICA ACTIVA (DISTRIBUCIÓN PREMIUM SEGÚN CAPTURA) ───────── */
         <div className="w-full max-w-full min-w-0 animate-fadeIn">
-          {/* ── TOP BAR: PROGRESS PILL + LEVEL INDICATOR + SETTINGS (APPLE / LINEAR STUDIO) ─── */}
-          <div className="flex items-center justify-between gap-1.5 sm:gap-4 w-full max-w-full min-w-0">
-            {/* Left: Progress Badge + Sleek Bar */}
-            <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-3">
-              {/* Pill sincronizada con HomeView: Nivel X: N/25 (Y%) */}
-              <div
-                className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold shrink-0 tabular-nums select-none ${
-                  theme === 'light'
-                    ? 'bg-[#f3ece8] border border-[#eae3df] text-[#181215]'
-                    : theme === 'kitty'
-                    ? 'bg-pink-100/90 border border-pink-200 text-pink-950'
-                    : 'bg-white/[0.06] border border-white/[0.10] text-[#f6f2f4]'
-                }`}
-              >
-                <Brain
-                  strokeWidth={1.5}
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    theme === 'light'
-                      ? 'text-[#be123c]'
-                      : theme === 'kitty'
-                      ? 'text-pink-600'
-                      : 'text-[#e11d48]'
-                  }`}
-                />
-                <span className="font-semibold whitespace-nowrap">Niv. {level}:</span>
-                <span
-                  className={`font-semibold tabular-nums ${
-                    theme === 'light'
-                      ? 'text-[#181215]'
-                      : theme === 'kitty'
-                      ? 'text-pink-950'
-                      : 'text-[#f6f2f4]'
-                  }`}
-                >
-                  {Math.min(100, Math.round((currentLevelCorrect / levelTarget) * 100))}%
-                </span>
-              </div>
-
-              {/* Pista de Barra de Progreso GPU-nativa sólida (cero degradado) */}
-              <div
-                className={`flex-1 min-w-[24px] sm:min-w-[60px] h-1.5 rounded-full relative overflow-hidden ${
-                  theme === 'light'
-                    ? 'bg-[#181215]/[0.08]'
-                    : theme === 'kitty'
-                    ? 'bg-pink-200/70'
-                    : 'bg-white/[0.10]'
-                }`}
-              >
-                <div
-                  className={`w-full h-full rounded-full origin-left transition-transform duration-[200ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${
-                    level >= 4
-                      ? 'bg-amber-400'
-                      : theme === 'kitty'
-                      ? 'bg-pink-500'
-                      : theme === 'light'
-                      ? 'bg-[#be123c]'
-                      : 'bg-[#e11d48]'
-                  }`}
-                  style={{
-                    transform: `scaleX(${Math.min(100, Math.round((currentLevelCorrect / levelTarget) * 100)) / 100})`
-                  }}
-                />
-              </div>
-            </div>
-
-            {/* Right: Hydrating Badge + Share + LevelIndicator + Settings Gear */}
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-
-              {isHydratingQuestions && (
-                <span
-                  title="Completando preguntas de las demás secciones en segundo plano"
-                  className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border tabular-nums ${
-                    theme === 'light'
-                      ? 'bg-[#f3ece8] border-[#eae3df] text-[#64595e]'
-                      : theme === 'kitty'
-                      ? 'bg-pink-100/90 border-pink-200 text-pink-700'
-                      : 'bg-white/[0.06] border-white/[0.10] text-[#a89ca4]'
-                  }`}
-                >
-                  <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.5} />
-                  <span>Completando...</span>
-                </span>
-              )}
-
-              {onShareKit && (
-                <button
-                  type="button"
-                  onClick={() => onShareKit(kit)}
-                  title="Compartir contenido base de este kit con enlace público de Google Drive"
-                  className={`px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border text-xs font-medium flex items-center gap-1.5 transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.97] ${
-                    theme === 'light'
-                      ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#181215]'
-                      : theme === 'kitty'
-                      ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-700'
-                      : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/[0.10] text-[#f6f2f4]'
-                  }`}
-                >
-                  <Share2
-                    strokeWidth={1.5}
-                    className={`w-3.5 h-3.5 ${
-                      theme === 'light'
-                        ? 'text-[#64595e]'
-                        : theme === 'kitty'
-                        ? 'text-pink-600'
-                        : 'text-[#a89ca4]'
-                    }`}
-                  />
-                  <span className="hidden sm:inline">Compartir</span>
-                </button>
-              )}
-
-              <LevelIndicator currentLevel={level} onResetClick={() => setShowResetConfirmModal(true)} />
-
-              <button
-                type="button"
-                onClick={openConfigDrawer}
-                title="Calibrar Dificultad y Enfoque Temático"
-                className={`w-8 h-8 rounded-full border flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.96] ${
-                  theme === 'light'
-                    ? 'bg-white hover:bg-[#f3ece8] border-[#eae3df] text-[#64595e] hover:text-[#181215]'
-                    : theme === 'kitty'
-                    ? 'bg-white hover:bg-pink-50 border-pink-200 text-pink-600 hover:text-pink-900'
-                    : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/[0.10] text-[#a89ca4] hover:text-[#f6f2f4]'
-                }`}
-              >
-                <Settings strokeWidth={1.5} className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          {/* Divider Line */}
-          <div
-            className={`w-full h-px my-2.5 sm:my-3.5 ${
-              theme === 'light' ? 'bg-slate-200' : theme === 'kitty' ? 'bg-pink-200' : 'bg-white/[0.06]'
-            }`}
-          />
+          {progressHeader}
 
           {/* Notificación ligera de Nivel Completado / Subida de Nivel (120 FPS compositor-only) */}
           {levelUpBanner && (
@@ -6997,148 +6972,11 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
                       : 'inset 0 1px 0 rgba(255,255,255,0.12), 0 1px 2px rgba(0,0,0,0.5), 0 8px 24px -4px rgba(0,0,0,0.4)',
                 }}
               >
-                {/* Anillo orbital concéntrico GPU (transform-only, cero blur-2xl) */}
-                <div className="relative w-24 h-24 mb-6 flex items-center justify-center">
-                  {/* Pista exterior estática */}
-                  <svg
-                    className={`w-24 h-24 ${
-                      theme === 'light'
-                        ? 'text-sky-100'
-                        : theme === 'kitty'
-                        ? 'text-pink-200'
-                        : 'text-white/[0.08]'
-                    }`}
-                    viewBox="0 0 96 96"
-                    fill="none"
-                    aria-hidden="true"
-                  >
-                    <circle cx="48" cy="48" r="42" stroke="currentColor" strokeWidth="3" />
-                    <circle cx="48" cy="48" r="32" stroke="currentColor" strokeWidth="2" />
-                  </svg>
-
-                  {/* Órbita exterior activa (solo transform: rotate) */}
-                  <div className="absolute inset-0 w-24 h-24 animate-thea-orbit pointer-events-none">
-                    <svg
-                      className={`w-24 h-24 ${
-                        theme === 'light'
-                          ? 'text-sky-600'
-                          : theme === 'kitty'
-                          ? 'text-pink-600'
-                          : 'text-rose-400'
-                      }`}
-                      viewBox="0 0 96 96"
-                      fill="none"
-                      aria-hidden="true"
-                    >
-                      <circle
-                        cx="48"
-                        cy="48"
-                        r="42"
-                        stroke="currentColor"
-                        strokeWidth="3.2"
-                        strokeLinecap="round"
-                        strokeDasharray="68 200"
-                      />
-                    </svg>
-                  </div>
-
-                  {/* Órbita interior contra-rotativa (solo transform: rotate) */}
-                  <div className="absolute inset-0 w-24 h-24 animate-thea-orbit-reverse pointer-events-none opacity-75">
-                    <svg
-                      className={`w-24 h-24 ${
-                        theme === 'light'
-                          ? 'text-sky-400'
-                          : theme === 'kitty'
-                          ? 'text-pink-400'
-                          : 'text-amber-300'
-                      }`}
-                      viewBox="0 0 96 96"
-                      fill="none"
-                      aria-hidden="true"
-                    >
-                      <circle
-                        cx="48"
-                        cy="48"
-                        r="32"
-                        stroke="currentColor"
-                        strokeWidth="2.2"
-                        strokeLinecap="round"
-                        strokeDasharray="36 168"
-                      />
-                    </svg>
-                  </div>
-
-                  {/* Porcentaje progresivo centrado (tabular-nums, cero jitter) */}
-                  <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                    <span
-                      className={`text-lg font-extrabold tracking-tight tabular-nums leading-none ${
-                        theme === 'light'
-                          ? 'text-slate-900'
-                          : theme === 'kitty'
-                          ? 'text-pink-950'
-                          : 'text-white'
-                      }`}
-                    >
-                      {prefetchError && !isGeneratingTargeted && !isPrefetching
-                        ? '!'
-                        : `${Math.round(loaderProgress)}%`}
-                    </span>
-                  </div>
-                </div>
-
-                <h3
-                  className={`text-base sm:text-lg font-bold tracking-tight text-center ${
-                    theme === 'light' ? 'text-slate-900' : theme === 'kitty' ? 'text-pink-950' : 'text-white'
-                  }`}
-                >
-                  {prefetchError && !isGeneratingTargeted && !isPrefetching
-                    ? 'Esperando nuevas preguntas de IA'
-                    : loadingReason === 'settings'
-                    ? 'Aplicando configuración y generando preguntas...'
-                    : loadingReason === 'fast-advance'
-                    ? 'Preparando tus siguientes preguntas...'
-                    : 'Generando preguntas...'}
-                </h3>
-
-                <p
-                  className={`text-xs text-center mt-1.5 max-w-sm leading-relaxed ${
-                    theme === 'light' ? 'text-slate-500' : theme === 'kitty' ? 'text-pink-800/75' : 'text-slate-400'
-                  }`}
-                >
-                  {prefetchError && !isGeneratingTargeted && !isPrefetching
-                    ? prefetchError
-                    : `Sintetizando lote pedagógico adaptado a Nivel ${targetLevel}`}
-                </p>
-
-                {/* Barra de progreso GPU scaleX (cero width transition, cero transition: all) */}
-                {!(prefetchError && !isGeneratingTargeted && !isPrefetching) && (
-                  <div className="w-full max-w-xs mt-5">
-                    <div
-                      className={`w-full h-1.5 rounded-full overflow-hidden ${
-                        theme === 'light'
-                          ? 'bg-slate-200/80'
-                          : theme === 'kitty'
-                          ? 'bg-pink-200/80'
-                          : 'bg-white/[0.08]'
-                      }`}
-                    >
-                      <div
-                        className={`h-full w-full rounded-full ${
-                          theme === 'light'
-                            ? 'bg-sky-600'
-                            : theme === 'kitty'
-                            ? 'bg-pink-600'
-                            : 'bg-rose-500'
-                        }`}
-                        style={{
-                          transformOrigin: 'left center',
-                          transform: `scaleX(${Math.max(0.02, Math.min(0.99, loaderProgress / 100))})`,
-                          transition: 'transform 180ms cubic-bezier(0.23, 1, 0.32, 1)',
-                        }}
-                      />
-                    </div>
-                  </div>
-                )}
+                <GenerationProgress
+                  error={!isGeneratingTargeted && !isPrefetching ? prefetchError : null}
+                  loadingReason={loadingReason}
+                  targetLevel={targetLevel}
+                />
 
                 {prefetchError && !isGeneratingTargeted && !isPrefetching && (
                   <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
@@ -7398,7 +7236,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
             onReorder={nextOrder => {
               hasUserInteractedRef.current = true;
               setOrderingOrder(nextOrder);
-              persistSessionSnapshot({ orderingOrder: nextOrder });
+              stageAnswerDraft({ orderingOrder: nextOrder });
             }}
             onCheckOrdering={handleCheckOrdering}
           />
@@ -7428,14 +7266,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
               /\$|\\\(|\\\[|\\frac|\\sqrt|=/.test(currentQ.question || '')
             }
             onInputChange={(val: string) => {
-              hasUserInteractedRef.current = true;
-              hasPendingLocalChangeRef.current = true;
-              if (latestSessionRef.current) {
-                latestSessionRef.current = {
-                  ...latestSessionRef.current,
-                  shortAnswerInput: val,
-                };
-              }
+              stageAnswerDraft({ shortAnswerInput: val });
               setShortAnswerInput(val);
             }}
             onSubmit={handleSubmitShortAnswer}
@@ -7654,66 +7485,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
           )}
         </div>
 
-        {/* ── ACTION ROW: HISTORIAL + FEEDBACK ────── */}
-        <div
-          className={`flex items-center justify-between gap-2.5 pt-3 mt-1 border-t mb-3 sm:mb-4 w-full max-w-full min-w-0 ${
-            theme === 'light'
-              ? 'border-[#eae3df]'
-              : theme === 'kitty'
-              ? 'border-pink-200/80'
-              : 'border-white/[0.08]'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={() => setActiveTab('history')}
-            className={`active-press px-3.5 py-1.5 rounded-full border text-xs font-medium transition-[background-color,border-color,color,transform] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex items-center gap-1.5 cursor-pointer ${
-              theme === 'light'
-                ? 'bg-transparent hover:bg-[#f3ece8] border-transparent text-[#64595e] hover:text-[#181215]'
-                : theme === 'kitty'
-                ? 'bg-transparent hover:bg-pink-100/70 border-transparent text-pink-700 hover:text-pink-950'
-                : 'bg-transparent hover:bg-white/[0.07] border-transparent text-[#a89ca4] hover:text-[#f6f2f4]'
-            }`}
-          >
-            <History strokeWidth={1.5} className="w-3.5 h-3.5" />
-            <span>Historial</span>
-          </button>
-
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setFeedbackGiven(feedbackGiven === 'up' ? null : 'up')}
-              title="Pregunta clara y de alta calidad"
-              className={`active-press w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
-                feedbackGiven === 'up'
-                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/35'
-                  : theme === 'light'
-                  ? 'bg-transparent hover:bg-[#f3ece8] border-transparent text-[#64595e] hover:text-[#181215]'
-                  : theme === 'kitty'
-                  ? 'bg-transparent hover:bg-pink-100/70 border-transparent text-pink-600 hover:text-pink-950'
-                  : 'bg-transparent hover:bg-white/[0.08] border-transparent text-[#a89ca4] hover:text-[#f6f2f4]'
-              }`}
-            >
-              <ThumbsUp className="w-3.5 h-3.5" strokeWidth={1.5} />
-            </button>
-            <button
-              type="button"
-              onClick={() => setFeedbackGiven(feedbackGiven === 'down' ? null : 'down')}
-              title="Reportar pregunta o redacción confusa"
-              className={`active-press w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer border ${
-                feedbackGiven === 'down'
-                  ? 'bg-rose-500/15 text-rose-400 border-rose-500/35'
-                  : theme === 'light'
-                  ? 'bg-transparent hover:bg-[#f3ece8] border-transparent text-[#64595e] hover:text-[#181215]'
-                  : theme === 'kitty'
-                  ? 'bg-transparent hover:bg-pink-100/70 border-transparent text-pink-600 hover:text-pink-950'
-                  : 'bg-transparent hover:bg-white/[0.08] border-transparent text-[#a89ca4] hover:text-[#f6f2f4]'
-              }`}
-            >
-              <ThumbsDown className="w-3.5 h-3.5" strokeWidth={1.5} />
-            </button>
-          </div>
-        </div>
+          {feedbackActions}
 
         {/* ── JUSTIFICACIÓN EXACTA DE THEA (VISIBLE AUTOMÁTICAMENTE AL RESPONDER) ─ */}
         {isAnswered && (

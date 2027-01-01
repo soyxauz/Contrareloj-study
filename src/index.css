@@ -161,6 +161,19 @@ body {
   transform: scale(0.97);
 }
 
+/* El toque y el resultado se ven en el primer cuadro. Sólo se suaviza la vuelta. */
+.study-action {
+  touch-action: manipulation;
+  transition: scale 100ms var(--ease-out);
+}
+.study-action:enabled:active {
+  scale: 0.98;
+  transition: none;
+}
+.study-action.animate-stagger-item {
+  animation-fill-mode: backwards;
+}
+
 .active-press-card {
   transition: transform 160ms var(--ease-out), opacity 160ms var(--ease-out);
 }
@@ -429,6 +442,15 @@ body {
 
 .animate-cardError {
   animation: cardErrorShake 0.22s ease-in-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .study-action,
+  .study-action:enabled:active {
+    animation: none;
+    transition: none;
+    scale: none;
+  }
 }
 
 /* ── Desplazamiento Suave Nativo Acelerado por GPU (120 FPS sin librerías externas) ── */

@@ -38,6 +38,15 @@ export interface IllustrationSearchContext {
 const memoryCache = new Map<string, WebImageResult | null>();
 const SESSION_CACHE_PREFIX = 'thea_v2_img_';
 
+// Evitar que una sesión larga retenga todas las ilustraciones en memoria.
+function rememberImage(key: string, result: WebImageResult | null) {
+  if (!memoryCache.has(key) && memoryCache.size >= 60) {
+    const oldest = memoryCache.keys().next().value;
+    if (oldest !== undefined) memoryCache.delete(oldest);
+  }
+  memoryCache.set(key, result);
+}
+
 function getCachedResult(key: string): WebImageResult | null | undefined {
   if (memoryCache.has(key)) {
     return memoryCache.get(key);
@@ -47,7 +56,7 @@ function getCachedResult(key: string): WebImageResult | null | undefined {
       const stored = sessionStorage.getItem(SESSION_CACHE_PREFIX + key);
       if (stored) {
         const parsed = JSON.parse(stored);
-        memoryCache.set(key, parsed);
+        rememberImage(key, parsed);
         return parsed;
       }
     }
@@ -58,7 +67,7 @@ function getCachedResult(key: string): WebImageResult | null | undefined {
 }
 
 function setCachedResult(key: string, result: WebImageResult | null): void {
-  memoryCache.set(key, result);
+  rememberImage(key, result);
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       sessionStorage.setItem(SESSION_CACHE_PREFIX + key, JSON.stringify(result));
@@ -74,16 +83,21 @@ function setCachedResult(key: string, result: WebImageResult | null): void {
 async function fetchWithTimeout(
   url: string,
   headers: Record<string, string> = {},
-  timeoutMs = 2500
+  timeoutMs = 2500,
+  signal?: AbortSignal
 ): Promise<Response | null> {
+  if (signal?.aborted) return null;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timeoutId = setTimeout(abort, timeoutMs);
+  signal?.addEventListener('abort', abort, { once: true });
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    const res = await fetch(url, { headers, signal: controller.signal });
-    clearTimeout(timeoutId);
-    return res;
+    return await fetch(url, { headers, signal: controller.signal });
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -294,7 +308,8 @@ function isImageStrictlyRelevant(
 async function queryWikipediaSummaryApi(
   lang: 'es' | 'en',
   term: string,
-  anchors: string[]
+  anchors: string[],
+  signal?: AbortSignal
 ): Promise<WebImageResult | null> {
   const cleanTerm = term.replace(/[#?]/g, '').trim();
   const url = `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(cleanTerm)}`;
@@ -302,7 +317,7 @@ async function queryWikipediaSummaryApi(
   const res = await fetchWithTimeout(url, {
     'Accept': 'application/json',
     'User-Agent': 'ContrarelojStudy/1.0',
-  }, 2200);
+  }, 2200, signal);
 
   if (!res || !res.ok) return null;
 
@@ -336,7 +351,8 @@ async function queryWikipediaSummaryApi(
 async function queryWikipediaSearchApi(
   lang: 'es' | 'en',
   term: string,
-  anchors: string[]
+  anchors: string[],
+  signal?: AbortSignal
 ): Promise<WebImageResult | null> {
   const url = `https://${lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
     term
@@ -344,7 +360,7 @@ async function queryWikipediaSearchApi(
 
   const res = await fetchWithTimeout(url, {
     'User-Agent': 'ContrarelojStudy/1.0',
-  }, 2500);
+  }, 2500, signal);
 
   if (!res || !res.ok) return null;
 
@@ -383,7 +399,8 @@ async function queryWikipediaSearchApi(
  */
 async function queryWikimediaCommonsApi(
   term: string,
-  anchors: string[]
+  anchors: string[],
+  signal?: AbortSignal
 ): Promise<WebImageResult | null> {
   const cleanTerm = term.replace(/"/g, '').trim();
   const searchQuery = `"${cleanTerm}" (diagram OR esquema OR structure OR pathway OR mechanism)`;
@@ -394,7 +411,7 @@ async function queryWikimediaCommonsApi(
 
   const res = await fetchWithTimeout(url, {
     'User-Agent': 'ContrarelojStudy/1.0',
-  }, 2500);
+  }, 2500, signal);
 
   if (!res || !res.ok) return null;
 
@@ -432,8 +449,10 @@ async function queryWikimediaCommonsApi(
 export async function searchIllustrationForQuestion(
   queryOrContext: string | IllustrationSearchContext,
   fallbackTopic?: string | IllustrationSearchContext,
-  kitAssets?: DocumentAsset[]
+  kitAssets?: DocumentAsset[],
+  signal?: AbortSignal
 ): Promise<WebImageResult | null> {
+  if (signal?.aborted) return null;
   const ctx: IllustrationSearchContext =
     typeof queryOrContext === 'object' && queryOrContext !== null
       ? queryOrContext
@@ -483,11 +502,12 @@ export async function searchIllustrationForQuestion(
   if (terms.length > 0) {
     const summaryPromises: Promise<WebImageResult | null>[] = [];
     for (const term of terms) {
-      summaryPromises.push(queryWikipediaSummaryApi('es', term, anchors));
-      summaryPromises.push(queryWikipediaSummaryApi('en', term, anchors));
+      summaryPromises.push(queryWikipediaSummaryApi('es', term, anchors, signal));
+      summaryPromises.push(queryWikipediaSummaryApi('en', term, anchors, signal));
     }
 
     const summaryResults = await Promise.all(summaryPromises);
+    if (signal?.aborted) return null;
     const bestSummary = summaryResults.find(r => r && r.imageUrl);
     if (bestSummary) {
       setCachedResult(cacheKey, bestSummary);
@@ -499,16 +519,17 @@ export async function searchIllustrationForQuestion(
   const primaryTerm = terms[0] || ctx.topic || ctx.query;
   if (primaryTerm) {
     const searchPromises: Promise<WebImageResult | null>[] = [
-      queryWikipediaSearchApi('es', primaryTerm, anchors),
-      queryWikipediaSearchApi('en', primaryTerm, anchors),
-      queryWikimediaCommonsApi(primaryTerm, anchors),
+      queryWikipediaSearchApi('es', primaryTerm, anchors, signal),
+      queryWikipediaSearchApi('en', primaryTerm, anchors, signal),
+      queryWikimediaCommonsApi(primaryTerm, anchors, signal),
     ];
 
     if (terms[1]) {
-      searchPromises.push(queryWikipediaSearchApi('es', terms[1], anchors));
+      searchPromises.push(queryWikipediaSearchApi('es', terms[1], anchors, signal));
     }
 
     const searchResults = await Promise.all(searchPromises);
+    if (signal?.aborted) return null;
     const bestSearch = searchResults.find(r => r && r.imageUrl);
     if (bestSearch) {
       setCachedResult(cacheKey, bestSearch);

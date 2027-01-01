@@ -156,7 +156,7 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
                 setDraggedPos(null);
                 setDragOverPos(null);
               }}
-              className={`group flex items-center gap-2.5 sm:gap-3 px-3.5 py-3 rounded-xl border transition-[transform,border-color,background-color,box-shadow,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+              className={`group flex items-center gap-2.5 sm:gap-3 px-3.5 py-3 rounded-xl border transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ${
                 !isAnswered ? 'cursor-grab active:cursor-grabbing active:scale-[0.99]' : ''
               } ${isBeingDragged ? 'opacity-50 scale-[0.985]' : ''} ${cardClass}`}
             >
@@ -222,7 +222,7 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
                     aria-label={`Subir paso ${pos + 1}`}
                     disabled={pos === 0}
                     onClick={() => moveItem(pos, pos - 1)}
-                    className={`p-1.5 rounded-lg border disabled:opacity-25 transition-[transform,background-color,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.94] cursor-pointer disabled:cursor-default ${
+                    className={`p-1.5 rounded-lg border disabled:opacity-25 study-action cursor-pointer disabled:cursor-default ${
                       theme === 'kitty'
                         ? 'border-pink-200 bg-pink-50/70 hover:bg-pink-100 text-pink-700'
                         : theme === 'light'
@@ -237,7 +237,7 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
                     aria-label={`Bajar paso ${pos + 1}`}
                     disabled={pos === safeOrder.length - 1}
                     onClick={() => moveItem(pos, pos + 1)}
-                    className={`p-1.5 rounded-lg border disabled:opacity-25 transition-[transform,background-color,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.94] cursor-pointer disabled:cursor-default ${
+                    className={`p-1.5 rounded-lg border disabled:opacity-25 study-action cursor-pointer disabled:cursor-default ${
                       theme === 'kitty'
                         ? 'border-pink-200 bg-pink-50/70 hover:bg-pink-100 text-pink-700'
                         : theme === 'light'
@@ -286,7 +286,7 @@ export const OrderingRenderer: React.FC<OrderingRendererProps> = ({
           <button
             type="button"
             onClick={onCheckOrdering}
-            className={`px-6 py-2.5 rounded-full font-semibold text-xs sm:text-sm transition-[transform,background-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer ${
+            className={`px-6 py-2.5 rounded-full font-semibold text-xs sm:text-sm study-action cursor-pointer ${
               theme === 'kitty'
                 ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
                 : theme === 'light'

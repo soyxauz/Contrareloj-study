@@ -67,15 +67,15 @@ export const TrueFalseRenderer: React.FC<TrueFalseRendererProps> = ({
             key={idx}
             type="button"
             disabled={isAnswered}
-            style={{ animationDelay: `${idx * 40}ms` }}
+            style={{ animationDelay: isAnswered ? undefined : `${idx * 40}ms` }}
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
               onSelectOption(idx);
             }}
-            className={`animate-stagger-item active-press w-full py-4 sm:py-5 px-3 sm:px-4 rounded-2xl min-w-0 overflow-hidden transition-[transform,background-color,border-color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] flex flex-col items-center justify-center gap-2 cursor-pointer ${cardClasses}`}
+            className={`study-action ${!isAnswered ? 'animate-stagger-item' : ''} w-full py-4 sm:py-5 px-3 sm:px-4 rounded-2xl min-w-0 overflow-hidden flex flex-col items-center justify-center gap-2 cursor-pointer ${cardClasses}`}
           >
-            <div className={`w-9 h-9 rounded-full border flex items-center justify-center transition-[transform,background-color,border-color] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] ${iconBgClasses}`}>
+            <div className={`w-9 h-9 rounded-full border flex items-center justify-center ${iconBgClasses}`}>
               {isVerdadero ? (
                 <Check className={`w-4 h-4 stroke-[2] ${iconClasses}`} />
               ) : (

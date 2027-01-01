@@ -544,11 +544,13 @@ const PodcastPlayer: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) => {
     return Math.max(0, Math.min(100, pct));
   }, [currentPlaybackSecs, totalDurationSecs]);
 
-  // Bucle de sincronización continua a 60 FPS durante la reproducción con tiempos reales por segmento
+  // Conservar el reloj preciso para saltos y guardado. La interfaz sólo necesita
+  // diez actualizaciones por segundo y el modo silencioso tiene su propio reloj.
   useEffect(() => {
-    if (!isPlaying) return;
+    if (!isPlaying || isMuted) return;
     let animId: number;
-    const updateSmoothTick = () => {
+    let lastDisplay = -Infinity;
+    const updateSmoothTick = (now: number) => {
       if (
         isMountedRef.current &&
         !isScrubbingRef.current &&
@@ -561,14 +563,17 @@ const PodcastPlayer: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) => {
           const segStart = tl ? tl.startSecs : 0;
           const exact = Math.min(tl ? tl.endSecs : segStart + audio.currentTime, segStart + audio.currentTime);
           currentPlaybackSecsRef.current = exact;
-          setCurrentPlaybackSecs(exact);
+          if (now - lastDisplay >= 100) {
+            lastDisplay = now;
+            setCurrentPlaybackSecs(exact);
+          }
         }
       }
       animId = requestAnimationFrame(updateSmoothTick);
     };
     animId = requestAnimationFrame(updateSmoothTick);
     return () => cancelAnimationFrame(animId);
-  }, [isPlaying]);
+  }, [isPlaying, isMuted]);
 
   // Reajustar suavemente el reloj si la duración real se recalibra mientras está en pausa (nunca pisar seeks al medio/final de un segmento)
   useEffect(() => {
@@ -1199,6 +1204,7 @@ const PodcastPlayer: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) => {
       setIsPlaying(false);
       isPlayingRef.current = false;
       isManualInterruptionRef.current = true;
+      setCurrentPlaybackSecs(currentPlaybackSecsRef.current);
       stopCurrentAudio();
       setWordPosition(
         currentGlobalWordIndexRef.current,
@@ -1839,13 +1845,24 @@ const PodcastPlayer: React.FC<PodcastViewProps> = ({ kit, onUpdateKit }) => {
                             ? 'bg-gradient-to-r from-pink-500 via-rose-400 to-pink-300'
                             : 'bg-gradient-to-r from-violet-500 via-indigo-500 to-zinc-200'
                         }`}
-                        style={{ width: `${progressPercent}%` }}
+                        style={{
+                          transformOrigin: 'left center',
+                          transform: `scaleX(${progressPercent / 100})`,
+                          transition: isPlaying && !isScrubbing ? 'transform 100ms linear' : undefined,
+                        }}
                       />
                     </div>
-                    <div
-                      className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-white border border-zinc-300 shadow-md transition-transform group-hover:scale-125 pointer-events-none"
-                      style={{ left: `${progressPercent}%` }}
-                    />
+                    <div className="absolute inset-x-0 -mx-3 px-3 py-2 overflow-hidden pointer-events-none">
+                      <div
+                        className="w-full"
+                        style={{
+                          transform: `translateX(${progressPercent}%)`,
+                          transition: isPlaying && !isScrubbing ? 'transform 100ms linear' : undefined,
+                        }}
+                      >
+                        <div className="-translate-x-1/2 w-4 h-4 rounded-full bg-white border border-zinc-300 shadow-md transition-transform group-hover:scale-125" />
+                      </div>
+                    </div>
                     <input
                       type="range"
                       min={0}

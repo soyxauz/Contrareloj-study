@@ -35,6 +35,22 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
   onCheckDragDrop,
 }) => {
   const { theme } = useTheme();
+  const parts = React.useMemo(() => splitTemplateByBlanksOutsideMath(effectiveTemplateSentence), [effectiveTemplateSentence]);
+  // Descontar cada copia colocada una sola vez, incluso si hay fichas repetidas.
+  const usedChips = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const chip of placedChips) {
+      if (!chip) continue;
+      const key = chip.trim().toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return effectiveWordBank.map(chip => {
+      const key = chip.trim().toLowerCase();
+      const remaining = counts.get(key) ?? 0;
+      if (remaining > 0) counts.set(key, remaining - 1);
+      return remaining > 0;
+    });
+  }, [effectiveWordBank, placedChips]);
 
   return (
     <div className="space-y-3 sm:space-y-3.5 mb-3 sm:mb-4 w-full max-w-full min-w-0">
@@ -50,7 +66,7 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
           ? 'bg-white border-[#eae3df] text-[#181215]'
           : 'apple-glass-inner text-[#f6f2f4]'
       }`}>
-        {splitTemplateByBlanksOutsideMath(effectiveTemplateSentence).map((part, pIdx) => {
+        {parts.map((part, pIdx) => {
           if (part.type === 'blank') {
             const slotIdx = part.slotIdx;
             const placed = placedChips[slotIdx];
@@ -96,7 +112,7 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
                   if (draggedChip) onPlaceChip(draggedChip, slotIdx);
                 }}
                 onClick={() => placed && onRemovePlacedChip(slotIdx)}
-                className={`inline-flex items-center gap-1 px-2.5 py-0.5 mx-1 rounded-xl border text-xs sm:text-sm font-semibold transition-colors duration-150 cursor-pointer ${slotBorder}`}
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 mx-1 rounded-xl border text-xs sm:text-sm font-semibold study-action cursor-pointer ${slotBorder}`}
               >
                 <span>
                   {placed ? <FormattedText text={placed} inlineOnly={true} /> : `[ Espacio ${slotIdx + 1} ]`}
@@ -118,15 +134,7 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
         </span>
         <div className="flex flex-wrap gap-2">
           {effectiveWordBank.map((chip, cIdx) => {
-            const chipClean = chip.trim().toLowerCase();
-            // Soporte robusto de multiplicidad: si un token aparece múltiples veces en el banco,
-            // verificar cuántas ocurrencias de este token específico han sido colocadas en los slots.
-            const countInBankSoFar = effectiveWordBank
-              .slice(0, cIdx + 1)
-              .filter(c => c && c.trim().toLowerCase() === chipClean).length;
-            const countPlaced = placedChips
-              .filter(c => c && c.trim().toLowerCase() === chipClean).length;
-            const isUsed = countPlaced >= countInBankSoFar;
+            const isUsed = usedChips[cIdx];
 
             return (
               <button
@@ -137,7 +145,7 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
                 onDragStart={() => onSetDraggedChip(chip)}
                 onDragEnd={() => onSetDraggedChip(null)}
                 onClick={() => onPlaceChip(chip)}
-                className={`px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-semibold border transition-[transform,colors,opacity] duration-160 ease-out active:scale-[0.985] cursor-pointer ${
+                className={`px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-semibold border study-action cursor-pointer ${
                   isUsed
                     ? theme === 'kitty'
                       ? 'opacity-30 border-pink-200 bg-pink-50 text-pink-400 line-through cursor-not-allowed'
@@ -213,7 +221,7 @@ export const DragDropRenderer: React.FC<DragDropRendererProps> = ({
           type="button"
           disabled={placedChips.some(c => c === null) || placedChips.length < effectiveBlanksCorrect.length}
           onClick={onCheckDragDrop}
-          className={`w-full py-2.5 sm:py-3 rounded-full disabled:opacity-40 font-semibold text-xs sm:text-sm transition-[transform,background-color,opacity] duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] cursor-pointer ${
+          className={`w-full py-2.5 sm:py-3 rounded-full disabled:opacity-40 font-semibold text-xs sm:text-sm study-action cursor-pointer ${
             theme === 'kitty'
               ? 'bg-pink-500 hover:bg-pink-600 text-white shadow-[0_4px_14px_rgba(236,72,153,0.25)]'
               : theme === 'light'

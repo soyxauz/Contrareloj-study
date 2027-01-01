@@ -172,7 +172,15 @@ if (typeof window !== 'undefined') {
  * Calcula las estadísticas reales no inventadas de un libro o Study Kit específico.
  */
 export function getBookRealStats(kit: StudyKit, userId: string | null = null): BookStats {
-  const session = authService.getSmartStudySession(userId, kit.id);
+  return computeBookStats(kit, userId, authService.getSmartStudySession(userId, kit.id));
+}
+
+function computeBookStats(
+  kit: StudyKit,
+  userId: string | null,
+  session: SmartStudySessionState | null,
+  snapshot?: GlobalStatsSnapshot | null
+): BookStats {
   const flashcardProgress = authService.getFlashcardProgress(userId, kit.id);
   const fcMasteryCount = flashcardProgress?.masteryMap
     ? Object.values(flashcardProgress.masteryMap).filter(v => v === 'mastered').length
@@ -197,7 +205,7 @@ export function getBookRealStats(kit: StudyKit, userId: string | null = null): B
 
   const hasHydratedQuestions = Boolean(kit.questions && kit.questions.length > 0);
   const fastSnap = (!session && !hasHydratedQuestions)
-    ? getGlobalStatsSnapshot(userId)?.booksMap?.[kit.id]
+    ? (snapshot === undefined ? getGlobalStatsSnapshot(userId) : snapshot)?.booksMap?.[kit.id]
     : undefined;
   const rawSessionLevel = session?.level || fastSnap?.level || 1;
   const level = Math.min(3, Math.max(1, rawSessionLevel)) as 1 | 2 | 3;
@@ -595,8 +603,10 @@ export function getGlobalStatsSnapshot(userId: string | null = null): GlobalStat
  * Calcula las estadísticas globales de toda la biblioteca de libros del usuario.
  */
 export function getGlobalRealStats(kits: StudyKit[], userId: string | null = null): GlobalStats {
-  const booksSummary = kits.map(k => getBookRealStats(k, userId));
+  // La racha y el resumen deben salir de la misma lectura de cada sesión.
+  const cachedSnap = getGlobalStatsSnapshot(userId);
   const sessions = kits.map(k => authService.getSmartStudySession(userId, k.id));
+  const booksSummary = kits.map((k, i) => ({ ...computeBookStats(k, userId, sessions[i], cachedSnap) }));
   const sessionKitIds = new Set<string>();
   const hydratedKitIds = new Set<string>();
   kits.forEach((k, idx) => {
@@ -623,7 +633,6 @@ export function getGlobalRealStats(kits: StudyKit[], userId: string | null = nul
 
   // Solo usar snapshot como respaldo en arranque en frío antes de hidratar IndexedDB/sesiones,
   // nunca sobreescribiendo kits con sesión o preguntas reales ya cargadas.
-  const cachedSnap = getGlobalStatsSnapshot(userId);
   const isColdStart = totalBooks === 0 || !hasHydratedContent;
   if (cachedSnap && isColdStart) {
     if (totalQuestions === 0 && cachedSnap.totalQuestions > 0) {

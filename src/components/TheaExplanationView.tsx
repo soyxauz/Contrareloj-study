@@ -204,48 +204,59 @@ const QuestionExplanation: React.FC<TheaExplanationViewProps> = ({
         ? question.options[question.correctIndex]
         : question?.idealAnswer || '';
 
-    searchIllustrationForQuestion(
-      searchTerm,
-      {
-        query: question?.googleOverview?.query || searchTerm,
-        imageSearchTerm: question?.googleOverview?.imageSearchTerm,
-        topic: question?.topic,
-        questionText: question?.question,
-        correctAnswer: correctOpt,
-        topicDiscipline: kitCategory,
-        bullets,
+    // Primero mostrar el resultado. Si el usuario avanza, cancelar también la búsqueda.
+    const controller = new AbortController();
+    const loadIllustration = () => {
+      searchIllustrationForQuestion(
+        searchTerm,
+        {
+          query: question?.googleOverview?.query || searchTerm,
+          imageSearchTerm: question?.googleOverview?.imageSearchTerm,
+          topic: question?.topic,
+          questionText: question?.question,
+          correctAnswer: correctOpt,
+          topicDiscipline: kitCategory,
+          bullets,
+          kitAssets,
+        },
         kitAssets,
-      },
-      kitAssets
-    )
-      .then(res => {
-        if (!isMounted) return;
-        if (res && res.imageUrl) {
-          // Mostrar imagen de inmediato sin esperar el procesamiento de canvas
-          setImageResult(res);
-          cleanImageBlackBackground(res.imageUrl).then(cleaned => {
-            if (!isMounted || cleaned === res.imageUrl) return;
-            setImageResult({ ...res, imageUrl: cleaned });
-          }).catch(() => { /* Conservar la ilustración original si falla el procesamiento. */ });
-        } else {
-          // POLÍTICA ESTRICTA: Cero basura. Si no hay imagen web pertinente ni figura del kit vinculada,
-          // no inventar imagen para que el texto tome el ancho completo limpiamente.
-          setImageResult({
-            imageUrl: '',
-            sourceUrl: `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`,
-            caption: searchTerm,
-            title: searchTerm,
-            sourceName: 'Google Imágenes',
-          });
-        }
-      })
-      .catch(() => {
-        if (!isMounted) return;
-        setImageResult(null);
-      });
-
+        controller.signal
+      )
+        .then(res => {
+          if (!isMounted) return;
+          if (res && res.imageUrl) {
+            // Mostrar imagen de inmediato sin esperar el procesamiento de canvas
+            setImageResult(res);
+            cleanImageBlackBackground(res.imageUrl).then(cleaned => {
+              if (!isMounted || cleaned === res.imageUrl) return;
+              setImageResult({ ...res, imageUrl: cleaned });
+            }).catch(() => { /* Conservar la ilustración original si falla el procesamiento. */ });
+          } else {
+            // POLÍTICA ESTRICTA: Cero basura. Si no hay imagen web pertinente ni figura del kit vinculada,
+            // no inventar imagen para que el texto tome el ancho completo limpiamente.
+            setImageResult({
+              imageUrl: '',
+              sourceUrl: `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`,
+              caption: searchTerm,
+              title: searchTerm,
+              sourceName: 'Google Imágenes',
+            });
+          }
+        })
+        .catch(() => {
+          if (!isMounted) return;
+          setImageResult(null);
+        });
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const frame = requestAnimationFrame(() => {
+      timer = setTimeout(loadIllustration, 0);
+    });
     return () => {
       isMounted = false;
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      controller.abort();
     };
   }, [searchTerm, question, kitAssets, bullets, kitCategory]);
 
