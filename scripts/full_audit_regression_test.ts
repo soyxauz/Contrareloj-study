@@ -472,7 +472,7 @@ run('applySemanticAuditVerdicts preserves ok RAG, repairs corregir, drops descar
   assert.equal(out[1].id, 'q-fix');
   assert.equal(out[1].options.includes('Opción A'), false);
 
-  // Fallback seguro si el auditor descartara absolutamente todo
+  // Un descarte explícito es definitivo. Solo conservar las válidas si el servicio no respondió.
   const allDropped = applySemanticAuditVerdicts(
     [candidates[0]],
     [{ indice: 0, estado: 'descartar', motivo: 'Excesivo' }],
@@ -480,8 +480,8 @@ run('applySemanticAuditVerdicts preserves ok RAG, repairs corregir, drops descar
     [],
     [candidates[0]]
   );
-  assert.equal(allDropped.length, 1);
-  assert.equal(allDropped[0].id, 'q-ok');
+  assert.deepEqual(allDropped, []);
+  assert.deepEqual(applySemanticAuditVerdicts(candidates, null, 'easy', [], [candidates[0]]), [candidates[0]]);
 });
 
 run('pickLeastRecentlySeenQuestion uses newest-first history and avoids immediate repeat loops', () => {

@@ -16,7 +16,7 @@ function quantities(input:string) {
   return Array.from(normalizeSymbols(input).matchAll(/([<>≤≥=]?)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|(?:mcg|min|[µmkncM]?[mgLs]|ml|l|h)(?:\^[23])?(?![\p{L}\d]))?/gu), m=>{
     const [unit,power='1']=(m[3]||'').split('^');
     const [dim,scale]=factors[unit]||[unit,1];
-    return {unit, kind:m[1]+dim+'^'+power, value:Number(m[2])*scale**Number(power), raw:m[0]};
+    return {offset:m.index, unit, kind:m[1]+dim+'^'+power, value:Number(m[2])*scale**Number(power), raw:m[0]};
   });
 }
 
@@ -29,25 +29,35 @@ export function compareQuantities(left:string, right:string): 'equal'|'conflict'
   return 'unknown';
 }
 
+// Comparar en la misma dimensión tanto en la fuente completa como en cada frase.
+// Una cantidad con unidad ya validada no necesita repetir sus dígitos originales.
+function supportsNumbers(answer: string, source: string): boolean {
+  const numeric = (s:string) => normalizeSymbols(s).match(/(?<![\p{L}\d.])[+-]?\d+(?:\.\d+)?/gu) ?? [];
+  const available = new Set(numeric(source));
+  const measured = quantities(answer).filter(q => q.unit && q.unit !== '%');
+  let rest = normalizeSymbols(answer);
+  if (measured.length) {
+    const facts = quantities(source);
+    for (const q of measured.reverse()) {
+      if (!Number.isFinite(q.value) || !facts.some(f => f.kind === q.kind &&
+          Math.abs(q.value - f.value) <= Math.abs(q.value) * 1e-9)) return false;
+      rest = rest.slice(0, q.offset) + ' ' + rest.slice(q.offset + q.raw.length);
+    }
+  }
+  return numeric(rest).every(n => available.has(n));
+}
+
 /** Only compare facts from the answer. Numbers in hypothetical question stems are not evidence. */
 export function hasDirectAnswerEvidence(answer:string, source:string): boolean {
   const fold=(s:string)=>normalizeSymbols(s).toLowerCase().normalize('NFD').replace(/\p{M}/gu,'');
-  const requiredUnits = quantities(answer).filter(q => q.unit && q.unit !== '%');
-  if (requiredUnits.length) {
-    const inSource = quantities(source);
-    if (requiredUnits.some(a => !inSource.some(b => b.kind === a.kind &&
-        Math.abs(b.value - a.value) <= Math.abs(a.value) * 1e-9))) return false;
-  }
+  if (/\d/.test(answer) && !supportsNumbers(answer, source)) return false;
   const evidence=fold(source);
   const text=fold(answer);
   if (!text || !evidence) return false;
-  const numeric = (s:string)=>Array.from(s.matchAll(/(?<![\p{L}\d.])[+-]?\d+(?:\.\d+)?/gu),m=>m[0]);
-  const available = new Set(numeric(evidence));
-  if(numeric(text).some(n=>!available.has(n))) return false;
   if (evidence.includes(text)) return true;
   const terms=(s:string)=>s.match(/[\p{L}]{4,}/gu)?.filter(t=>!['para','sobre','este','esta','como','solo','cada','donde','tiene','entre','cuando','porque','correcta','opcion','debe'].includes(t))||[];
   const words = [...new Set(terms(text))];
-  if (!words.length) return numeric(text).length>0;
+  if (!words.length) return /\d/.test(text);
   const index = new Set(terms(evidence).map(w=>w.slice(0,6)));
   const hits=words.filter(w=>index.has(w.slice(0,6))).length;
   return words.length<=2 ? hits===words.length : hits>=Math.max(2,Math.ceil(words.length*0.45));
@@ -75,7 +85,7 @@ export function quantityFitsQuestion(question: string, answer: string, source: s
     let score = 0;
     for (const key of need) if (tokens.has(key)) score++;
     best = Math.max(score,best);
-    if (values.every(n=>digits.includes(n))) supported = Math.max(score,supported);
+    if (supportsNumbers(answer, passage)) supported = Math.max(score,supported);
   }
   return best < 2 || supported >= best - 1;
 }

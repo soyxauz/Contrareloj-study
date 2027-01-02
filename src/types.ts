@@ -72,6 +72,7 @@ export interface RagEvidenceItem {
 }
 
 export interface Question {
+  cognitiveAngle?: 'definicion' | 'mecanismo' | 'caso_practico' | 'comparacion' | 'dato_exacto' | 'excepcion' | 'secuencia';
   id: string;
   type?: QuestionType; // Defaults to 'multiple-choice' if undefined
   question: string;

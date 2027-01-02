@@ -230,6 +230,7 @@ export function updateSocraticProfileOnAnswer(
     score?: number;
     timeSpentSeconds?: number;
     actionType?: 'answer' | 'give-up';
+    scheduleReformulation?: boolean;
   }
 ): {
   updatedProfile: SocraticSessionProfile;
@@ -300,11 +301,16 @@ export function updateSocraticProfileOnAnswer(
       newStatus = 'learning';
     }
 
-    // Elevación dinámica de complejidad en tiempo real
+    // Una respuesta correcta a la pregunta original también resuelve su repaso pendiente.
+    nextProfile.interventions = nextProfile.interventions.map(item =>
+      item.originalQuestionId === question.id && item.status !== 'completed'
+        ? { ...item, status: 'completed' } : item);
+
+    // La racha se mide entre conceptos. El dominio de cada tema guía su repaso,
+    // sin exigir que la última pregunta de la racha sea de un tema ya visto.
     if (
       nextProfile.consecutiveCorrect >= 3 &&
-      nextProfile.activeComplexityLevel < 3 &&
-      newMasteryScore >= 0.6
+      nextProfile.activeComplexityLevel < 3
     ) {
       const nextLevel = (nextProfile.activeComplexityLevel + 1) as 2 | 3;
       nextProfile.activeComplexityLevel = nextLevel;
@@ -319,38 +325,41 @@ export function updateSocraticProfileOnAnswer(
     newMasteryScore = Math.max(0.05, currentMastery.mastery - penaltyDelta);
     newStatus = isPartialAttempt ? 'learning' : 'weakness';
 
-    // A1: Programar reaparición intercalada con espaciado dinámico inteligente
-    // Kits muy pequeños (< 8 preguntas): 4 a 5 preguntas de separación
-    // Kits estándar (>= 8 preguntas): 8 a 10 preguntas de separación (curva pedagógica socrática solicitada)
-    const isVerySmallKit = poolSize !== undefined && poolSize > 0 && poolSize < 8;
-    const baseSpacing = isVerySmallKit ? Math.max(4, poolSize - 1) : 8;
-    const jitter = isVerySmallKit ? (Math.random() < 0.5 ? 0 : 1) : Math.floor(Math.random() * 3); // 0, 1 o 2 -> 8, 9 u 10
-    const targetSpacing = baseSpacing + jitter;
+    // Sin presupuesto de IA, la cola local ya conserva la pregunta fallada.
+    if (options?.scheduleReformulation !== false) {
+      // A1: Programar reaparición intercalada con espaciado dinámico inteligente
+      // Kits muy pequeños (< 8 preguntas): 4 a 5 preguntas de separación
+      // Kits estándar (>= 8 preguntas): 8 a 10 preguntas de separación (curva pedagógica socrática solicitada)
+      const isVerySmallKit = poolSize !== undefined && poolSize > 0 && poolSize < 8;
+      const baseSpacing = isVerySmallKit ? Math.max(4, poolSize - 1) : 8;
+      const jitter = isVerySmallKit ? (Math.random() < 0.5 ? 0 : 1) : Math.floor(Math.random() * 3); // 0, 1 o 2 -> 8, 9 u 10
+      const targetSpacing = baseSpacing + jitter;
 
-    // A3: Escalonamiento con amortiguador (buffer):
-    // Dejar un mínimo de 3 preguntas normales entre intervenciones socráticas consecutivas
-    // para evitar ráfagas de preguntas socráticas seguidas si el alumno comete varios fallos.
-    const pendingInterventions = nextProfile.interventions.filter(
-      i => i.status === 'pending' || i.status === 'ready'
-    );
-    const maxExistingScheduledIndex = pendingInterventions.length > 0
-      ? Math.max(...pendingInterventions.map(i => i.scheduledAtQuestionIndex))
-      : currentIndex;
+      // A3: Escalonamiento con amortiguador (buffer):
+      // Dejar un mínimo de 3 preguntas normales entre intervenciones socráticas consecutivas
+      // para evitar ráfagas de preguntas socráticas seguidas si el alumno comete varios fallos.
+      const pendingInterventions = nextProfile.interventions.filter(
+        i => i.status === 'pending' || i.status === 'ready'
+      );
+      const maxExistingScheduledIndex = pendingInterventions.length > 0
+        ? Math.max(...pendingInterventions.map(i => i.scheduledAtQuestionIndex))
+        : currentIndex;
 
-    const scheduledIndex = Math.max(currentIndex + targetSpacing, maxExistingScheduledIndex + 3);
-    const interventionId = `socr-int-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const scheduledIndex = Math.max(currentIndex + targetSpacing, maxExistingScheduledIndex + 3);
+      const interventionId = `socr-int-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    scheduled = {
-      id: interventionId,
-      concept: topicKey,
-      originalQuestionId: question.id,
-      originalQuestionText: question.question,
-      originalUserAnswer: userAnswer,
-      scheduledAtQuestionIndex: scheduledIndex,
-      status: 'pending',
-    };
+      scheduled = {
+        id: interventionId,
+        concept: topicKey,
+        originalQuestionId: question.id,
+        originalQuestionText: question.question,
+        originalUserAnswer: userAnswer,
+        scheduledAtQuestionIndex: scheduledIndex,
+        status: 'pending',
+      };
 
-    nextProfile.interventions.push(scheduled);
+      nextProfile.interventions.push(scheduled);
+    }
   }
 
   nextProfile.conceptMastery[topicKey] = {

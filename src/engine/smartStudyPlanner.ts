@@ -2,6 +2,37 @@ import type { Question, SmartStudyTypeFilters } from '../types';
 import { normalizeTopicKey } from './socraticEngine';
 import { areQuestionsNearIdentical, areQuestionsSemanticallyDuplicate, deduplicateAndDiversifyQuestions } from './topicInterleaving';
 
+// El historial llega del intento más reciente al más antiguo. No enviar al
+// proveedor respuestas del alumno ni datos personales de sesiones anteriores.
+export function reviewAngleHint(history: readonly {
+  topic: string;
+  isCorrect: boolean;
+  actionType?: 'answer' | 'give-up' | 'skip';
+  questionSnapshot?: Pick<Question, 'cognitiveAngle'>;
+}[]): string | undefined {
+  const seen = new Set<string>();
+  for (const attempt of history.slice(0, 12)) {
+    if (attempt.actionType === 'skip') continue;
+    const topic = normalizeTopicKey(attempt.topic || '');
+    if (!topic || seen.has(topic)) continue;
+    seen.add(topic);
+    if (attempt.isCorrect) continue;
+    switch (attempt.questionSnapshot?.cognitiveAngle) {
+      case 'definicion':
+      case 'dato_exacto':
+        return 'En un concepto nuevo, contrasta dos términos cercanos y explica el rasgo que los distingue.';
+      case 'mecanismo':
+      case 'secuencia':
+        return 'Incluye una relación entre pasos y explica por qué importa su orden.';
+      case 'caso_practico':
+      case 'comparacion':
+      case 'excepcion':
+        return 'En una pregunta, distingue regla y excepción. Explica qué dato cambia la decisión.';
+    }
+  }
+  return undefined;
+}
+
 export const DEFAULT_SMART_STUDY_TYPE_FILTERS: SmartStudyTypeFilters = {
   multipleChoice: true,
   trueFalse: true,
@@ -435,11 +466,13 @@ export function resolveAdaptiveDifficultyForMode(
   socraticComplexityLevel: 1 | 2 | 3
 ): 'easy' | 'medium' | 'hard' {
   if (mode !== 'auto') return mode;
-  if (currentLevel >= 3) return 'hard';
-  if (currentLevel === 2) {
-    return socraticComplexityLevel >= 3 ? 'hard' : 'medium';
-  }
-  return socraticComplexityLevel >= 2 ? 'medium' : 'easy';
+  const target = adaptivePracticeLevel(currentLevel, socraticComplexityLevel);
+  return target === 3 ? 'hard' : target === 2 ? 'medium' : 'easy';
+}
+
+export function adaptivePracticeLevel(level: number, complexity: 1 | 2 | 3): 1 | 2 | 3 {
+  const target = Math.max(level, complexity || 1);
+  return target >= 3 ? 3 : target >= 2 ? 2 : 1;
 }
 
 /**

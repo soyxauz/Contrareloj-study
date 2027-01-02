@@ -575,6 +575,20 @@ function extractNonTrivialMathNumbers(q: Question): Set<string> {
   return out;
 }
 
+function distinctNamedFacts(a: Question, b: Question): boolean {
+  if (a.type !== 'multiple-choice' || b.type !== 'multiple-choice') return false;
+  const names = (q: Question) => new Set((q.question.match(/\p{L}+/gu) || []).slice(1)
+    .filter(w => /^\p{Lu}\p{Ll}{2,}$/u.test(w)).map(w => normalizeTopicKey(w)));
+  const left = names(a);
+  const right = names(b);
+  if (![...left].some(n => !right.has(n)) || ![...right].some(n => !left.has(n))) return false;
+  const answerA = normalizeTopicKey(getCorrectAnswerTextForMathSig(a));
+  const answerB = normalizeTopicKey(getCorrectAnswerTextForMathSig(b));
+  return !!answerA && !!answerB && answerA !== answerB &&
+    !!a.options?.some(o => normalizeTopicKey(o) === answerB) &&
+    !!b.options?.some(o => normalizeTopicKey(o) === answerA);
+}
+
 /**
  * Red de seguridad de Nivel 2 (bancos de >= 20 preguntas):
  * detecta únicamente preguntas casi idénticas o paráfrasis reales con el mismo objetivo de respuesta,
@@ -610,6 +624,8 @@ export function areQuestionsNearIdentical(
       return true;
     }
   }
+
+  if (distinctNamedFacts(a, b)) return false;
 
   const kitStopwords = extractKitContextStopwords(kitTitle);
   const stemTokensA = extractCleanTokens(`${a.topic || ''} ${getEffectiveQuestionTextForDedup(a)}`, kitStopwords);
@@ -705,6 +721,7 @@ export function areQuestionsSemanticallyDuplicate(
   const minStem = Math.min(stemTokensA.size, stemTokensB.size);
   const stemOverlapMin = minStem > 0 ? sharedStem / minStem : 0;
 
+  if (distinctNamedFacts(a, b)) return false;
   if (stemJaccard >= 0.52) return true;
   if (sharedStem >= 4 && stemOverlapMin >= 0.68) return true;
 

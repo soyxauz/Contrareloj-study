@@ -135,6 +135,8 @@ import {
   createCalibrationDraft,
   hasCalibrationDraftChanges,
   toggleTypeFilterInDraft,
+  reviewAngleHint,
+  adaptivePracticeLevel,
   resolveAdaptiveDifficultyForMode,
   pickLeastRecentlySeenQuestion,
   shouldDeferToPrefetchInsteadOfRepeating,
@@ -1168,10 +1170,14 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       sampleText: sample,
     });
   }, [kit.title, kit.category, kit.targetTopic, kit.chunks, kit.sourceText, customDirections]);
-  const [activePracticeLevel, setActivePracticeLevel] = useState<1 | 2 | 3>(() => {
+  const [selectedPracticeLevel, setActivePracticeLevel] = useState<1 | 2 | 3>(() => {
     const raw = (savedSession as any)?.activePracticeLevel || savedSession?.level || 1;
     return Math.min(3, Math.max(1, Number(raw) || 1)) as 1 | 2 | 3;
   });
+  // La progresión del curso y la complejidad socrática son independientes.
+  const activePracticeLevel = difficultyMode === 'auto'
+    ? adaptivePracticeLevel(level, socraticProfile.activeComplexityLevel)
+    : selectedPracticeLevel;
   const [targetLevel, setTargetLevel] = useState<1 | 2 | 3>(() => activePracticeLevel);
   const [isGeneratingTargeted, setIsGeneratingTargeted] = useState(false);
   const [isPrefetching, setIsPrefetching] = useState(false);
@@ -1311,9 +1317,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     Array.isArray(savedSession?.scheduledErrorReviews) ? savedSession.scheduledErrorReviews.map(review => ({ ...review })) : [],
     [savedSession]
   ));
-  // Referencia para amortiguador entre intervenciones socráticas (mínimo 3 preguntas normales entre intervenciones - A3)
-  const lastSocraticTriggerIndexRef = useRef<number>(-999);
-  // Referencia para amortiguador entre reapariciones de preguntas erróneas (mínimo 2-3 preguntas normales entre cada error que reaparece)
+  // Un solo intervalo entre repasos locales y reformulaciones socráticas.
   const lastErrorReviewTriggerIndexRef = useRef<number>(
     typeof savedSession?.lastErrorReviewTriggerIndex === 'number' ? savedSession.lastErrorReviewTriggerIndex : -999
   );
@@ -1917,7 +1921,9 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
         )
       : undefined;
     if (dueReview) return sanitizeQuestionStructure(dueReview.question, kit.questions);
-    const socratic = resolveNextSocraticTarget(socraticProfile, currentIndex)?.reformulatedQuestion;
+    const socratic = currentIndex - lastErrorReviewTriggerIndexRef.current >= 3
+      ? resolveNextSocraticTarget(socraticProfile, currentIndex)?.reformulatedQuestion
+      : undefined;
     if (socratic && socratic.id !== prevQId && isFresh(socratic.id) &&
         isQuestionAllowedByFilters(socratic, typeFilters) && isQuestionCompliantWithStandard(socratic)) {
       return sanitizeQuestionStructure(socratic, kit.questions);
@@ -2501,7 +2507,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       ? resolveAdaptiveDifficultyForMode('auto', Math.max(level, activeLevel), socraticProfile.activeComplexityLevel)
       : effectiveDifficultyMode;
     const targetDiff: 'easy' | 'medium' | 'hard' =
-      activeLevel === level && effectiveDifficultyMode !== 'auto'
+      effectiveDifficultyMode === 'auto' || activeLevel === level
         ? adaptiveDiff
         : (activeLevel === 1 ? 'easy' : activeLevel === 2 ? 'medium' : 'hard');
     const unseenInPoolCount = countEligibleUnseenQuestions({
@@ -2693,10 +2699,10 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
         const batchDiffArg: 'easy' | 'medium' | 'hard' | 'mixed' =
           activeRatio >= 0.99 ? targetDiff : 'mixed';
 
-        const levelPrecisionHint =
-          targetDiff === 'hard'
-            ? 'NIVEL 3 (MÁXIMA EXIGENCIA — OPCIONES SIMILARES): Formula casos de diagnóstico diferencial, excepciones finas o mecanismos complejos con 4 opciones de estructura y vocabulario casi idénticos.'
-            : undefined;
+        const levelPrecisionHint = [
+          targetDiff === 'hard' ? 'Combina dos pistas del caso. Distingue alternativas cercanas.' : '',
+          reviewAngleHint(historyRef.current),
+        ].filter(Boolean).join(' ') || undefined;
 
         const groundingSectionChunks =
           academicEligibleChunks.length > 0
@@ -3194,12 +3200,11 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     // A3: Comprobar si hay una intervención socrática lista, respetando:
     // 1. Amortiguador mínimo de 3 preguntas normales entre intervenciones consecutivas
     // 2. Que el tema de la intervención no sea idéntico al subtema recién respondido
-    const canTriggerSocratic = (targetIndex - lastSocraticTriggerIndexRef.current) >= 3;
     const lastAnsweredSubtopic = recentSignaturesRef.current.length > 0
       ? recentSignaturesRef.current[recentSignaturesRef.current.length - 1].subtopic
       : undefined;
 
-    const socraticTarget = canTriggerSocratic
+    const socraticTarget = canTriggerErrorReview
       ? resolveNextSocraticTarget(socraticProfile, targetIndex, lastAnsweredSubtopic)
       : null;
 
@@ -3215,7 +3220,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
         explainStrictGeneratedQuestionLogicalDefect(sanitizedSocratic) === null
       );
       if (isValidSocratic && sanitizedSocratic) {
-        lastSocraticTriggerIndexRef.current = targetIndex;
+        lastErrorReviewTriggerIndexRef.current = targetIndex;
         return finalizeQuestionSelection(sanitizedSocratic);
       }
       // Si la intervención socrática estaba 'ready' pero quedó inválida o bloqueada, marcarla completada para no atascar la cola
@@ -3228,7 +3233,9 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
           ),
         }));
         const nextValidReady = socraticProfile.interventions.find(it => {
-          if (it.id === blockedId || it.status !== 'ready' || !it.reformulatedQuestion) return false;
+          if (it.id === blockedId || it.status !== 'ready' || !it.reformulatedQuestion ||
+              it.scheduledAtQuestionIndex > targetIndex ||
+              (lastAnsweredSubtopic && isSameOrRelatedTopic(it.concept, lastAnsweredSubtopic))) return false;
           const nextSan = sanitizeQuestionStructure(it.reformulatedQuestion, kit.questions);
           return (
             nextSan.id !== effectiveExcludeId &&
@@ -3238,7 +3245,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
           );
         });
         if (nextValidReady?.reformulatedQuestion) {
-          lastSocraticTriggerIndexRef.current = targetIndex;
+          lastErrorReviewTriggerIndexRef.current = targetIndex;
           return finalizeQuestionSelection(sanitizeQuestionStructure(nextValidReady.reformulatedQuestion, kit.questions));
         }
       }
@@ -4618,6 +4625,10 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     }
 
     // Actualizar motor socrático adaptativo y Active Recall
+    const canCallSocraticAi = !correct && typeFilters.multipleChoice &&
+      socraticAiCountRef.current < 2 &&
+      nowEpoch - lastSocraticAiAtRef.current >= 45000 &&
+      !getGroqQuotaGateStatus(false).allInCooldown;
     const { updatedProfile, interventionScheduled } = updateSocraticProfileOnAnswer(
       socraticProfile,
       currentQ,
@@ -4625,57 +4636,47 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       userAnswerText,
       currentIndex,
       kit.questions.length,
-      { score: resolvedScore, timeSpentSeconds, actionType }
+      { score: resolvedScore, timeSpentSeconds, actionType, scheduleReformulation: canCallSocraticAi }
     );
     setSocraticProfile(updatedProfile);
 
     if (interventionScheduled) {
-      const nowMs = Date.now();
-      const canCallSocraticAi =
-        socraticAiCountRef.current < 2 &&
-        nowMs - lastSocraticAiAtRef.current >= 45000 &&
-        !getGroqQuotaGateStatus(false).allInCooldown;
-
-      if (canCallSocraticAi) {
-        socraticAiCountRef.current += 1;
-        lastSocraticAiAtRef.current = nowMs;
-        // Disparar generación socrática en segundo plano con IA para preparar la pregunta reformulada
-        const reqKitId = kit.id;
-        const failedQ = currentQ;
-        generateSocraticReformulatedQuestion(
-          interventionScheduled.concept,
-          failedQ,
-          userAnswerText,
-          kit.chunks?.find(c => c.id === failedQ.sourceChunkId)?.text
-        ).then(reformulated => {
-          if (kitRef.current.id !== reqKitId) return;
-          const sanitizedReform = sanitizeQuestionStructure(reformulated, kitRef.current.questions);
-          const defect = explainStrictGeneratedQuestionLogicalDefect(sanitizedReform);
-          setSocraticProfile(prev => {
-            const nextInts = prev.interventions.map(item => {
-              if (item.id === interventionScheduled.id) {
-                if (defect !== null) {
-                  return { ...item, status: 'completed' as const };
-                }
-                return { ...item, reformulatedQuestion: sanitizedReform, status: 'ready' as const };
+      socraticAiCountRef.current += 1;
+      lastSocraticAiAtRef.current = nowEpoch;
+      // Disparar generación socrática en segundo plano con IA para preparar la pregunta reformulada
+      const reqKitId = kit.id;
+      const failedQ = currentQ;
+      generateSocraticReformulatedQuestion(
+        interventionScheduled.concept,
+        failedQ,
+        userAnswerText,
+        kit.chunks?.find(c => c.id === failedQ.sourceChunkId)?.text
+      ).then(reformulated => {
+        if (kitRef.current.id !== reqKitId) return;
+        const sanitizedReform = sanitizeQuestionStructure(reformulated, kitRef.current.questions);
+        const defect = explainStrictGeneratedQuestionLogicalDefect(sanitizedReform);
+        setSocraticProfile(prev => {
+          const nextInts = prev.interventions.map(item => {
+            if (item.id === interventionScheduled.id && item.status === 'pending') {
+              if (defect !== null) {
+                return { ...item, status: 'completed' as const };
               }
-              return item;
-            });
-            return { ...prev, interventions: nextInts };
+              return { ...item, reformulatedQuestion: sanitizedReform, status: 'ready' as const };
+            }
+            return item;
           });
-        }).catch(err => {
-          if (kitRef.current.id !== reqKitId) return;
-          setSocraticProfile(prev => ({
-            ...prev,
-            interventions: prev.interventions.map(item =>
-              item.id === interventionScheduled.id ? { ...item, status: 'completed' as const } : item
-            ),
-          }));
-          console.warn('[SmartStudy Socratic Recall] Error generando reformulación con IA:', err);
+          return { ...prev, interventions: nextInts };
         });
-      }
-      // Si se alcanza el límite de presupuesto o enfriamiento, el repaso espaciado local
-      // (errorQueue + scheduledErrorReviewsRef) cubre la retención con 0 tokens.
+      }).catch(err => {
+        if (kitRef.current.id !== reqKitId) return;
+        setSocraticProfile(prev => ({
+          ...prev,
+          interventions: prev.interventions.map(item =>
+            item.id === interventionScheduled.id ? { ...item, status: 'completed' as const } : item
+          ),
+        }));
+        console.warn('[SmartStudy Socratic Recall] Error generando reformulación con IA:', err);
+      });
     }
 
     let nextLevelCorrectCount = currentLevelCorrect;
@@ -4720,7 +4721,8 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
       if (correct) {
         markQuestionAsCorrect(currentQ.id);
         // Si la respondió correctamente, eliminarla de revisiones programadas
-        scheduledErrorReviewsRef.current = scheduledErrorReviewsRef.current.filter(r => r.question.id !== currentQ.id);
+        scheduledErrorReviewsRef.current = scheduledErrorReviewsRef.current.filter(r =>
+          r.question.id !== currentQ.id && r.question.id !== currentQ.originalFailedQuestionId);
       } else {
         // Programar reaparición tras 8 a 10 preguntas intermedias de otros temas (Curva Ebbinghaus / Thea original).
         // REGLA PEDAGÓGICA (Espaciado de Errores):
@@ -4768,7 +4770,9 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     persistSessionSnapshot({
       currentIndex,
       level,
-      activePracticeLevel,
+      activePracticeLevel: difficultyMode === 'auto'
+        ? adaptivePracticeLevel(level, updatedProfile.activeComplexityLevel)
+        : activePracticeLevel,
       currentQuestionId: currentQ?.id,
       currentQuestion: currentQ,
       shortAnswerInput,
@@ -5353,9 +5357,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
           ...prev,
           interventions: prev.interventions.map(i => {
             if (
-              (i.reformulatedQuestion && i.reformulatedQuestion.id === currentQ.id) ||
-              i.originalQuestionId === currentQ.originalFailedQuestionId ||
-              i.concept === currentQ.topic
+              i.reformulatedQuestion?.id === currentQ.id
             ) {
               return { ...i, status: 'completed' as const };
             }
@@ -5500,7 +5502,6 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     recentShownRingRef.current = [];
     scheduledErrorReviewsRef.current = [];
     lastErrorReviewTriggerIndexRef.current = -999;
-    lastSocraticTriggerIndexRef.current = -999;
 
     const firstQ = resolveNextQuestion(1, 0, false, []);
     setCurrentQuestion(firstQ);
@@ -5616,7 +5617,6 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     recentShownRingRef.current = [];
     scheduledErrorReviewsRef.current = [];
     lastErrorReviewTriggerIndexRef.current = -999;
-    lastSocraticTriggerIndexRef.current = -999;
     setLevelUpBanner(`¡Nivel ${level} Completado con Éxito! Iniciando ${levelTitle(nextLevel)}`);
 
     const nextQ = resolveNextQuestion(nextPracticeLvl, 0, false, []);

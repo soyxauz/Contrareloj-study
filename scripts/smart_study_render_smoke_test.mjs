@@ -84,6 +84,61 @@ try {
   );
   console.log('PASS: SmartStudyView renders a brand-new kit (savedSession=null) with zero TDZ crash');
 
+  // Sesión aislada. El nivel del curso sigue en 1 mientras cambia la dificultad de práctica.
+  const { authService } = await vite.ssrLoadModule('/src/services/authService.ts');
+  const { createInitialSocraticProfile, updateSocraticProfileOnAnswer, resolveNextSocraticTarget } =
+    await vite.ssrLoadModule('/src/engine/socraticEngine.ts');
+  const { resolveAdaptiveDifficultyForMode } = await vite.ssrLoadModule('/src/engine/smartStudyPlanner.ts');
+  const original = freshKit.questions[0];
+  const medium = { ...original, id: 'medium', difficulty: 'medium',
+    question: '¿Qué alteración indica una brecha aniónica elevada en una muestra de plasma?' };
+  const hard = { ...original, id: 'hard', difficulty: 'hard',
+    question: 'En un caso de acidosis metabólica con cloro normal, ¿qué fracción del plasma se debe investigar?' };
+  const bank = { ...freshKit, questions: [original, medium, hard] };
+  const getSession = authService.getSmartStudySession;
+  function renderPractice(profile, overrides = {}) {
+    authService.getSmartStudySession = () => ({
+      currentIndex: 0, level: 1, activePracticeLevel: 1, difficultyMode: 'auto',
+      socraticProfile: profile, ...overrides,
+    });
+    try {
+      return renderToStaticMarkup(React.createElement(SmartStudyView, { kit: bank, userId: 'synthetic' }))
+        .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    } finally {
+      authService.getSmartStudySession = getSession;
+    }
+  }
+  let profile = createInitialSocraticProfile(bank.id, bank.questions);
+  for (let i = 1; i <= 6; i++) {
+    const previous = profile;
+    profile = updateSocraticProfileOnAnswer(profile, { ...original, id: 'q' + i, topic: 'Tema ' + i },
+      true, 'correcta', i, 20).updatedProfile;
+    assert.equal(profile.activeComplexityLevel, 1 + Math.floor(i / 3));
+    assert.equal(previous.totalQuestionsAnswered, i - 1);
+    if (i === 3) assert.match(renderPractice(profile), /alteración indica una brecha/);
+  }
+  assert.match(renderPractice(profile), /fracción del plasma/);
+  assert.match(renderPractice(profile, { difficultyMode: 'easy' }), /brecha aniónica plasmática estándar/);
+  assert.equal(resolveAdaptiveDifficultyForMode('auto', 1, 3), 'hard');
+  const failed = updateSocraticProfileOnAnswer(profile, original, false, 'intento', 7, 20);
+  const scheduled = failed.interventionScheduled;
+  const due = scheduled.scheduledAtQuestionIndex;
+  assert.ok(due >= 15 && due <= 17);
+  const ready = { ...failed.updatedProfile, interventions: [{ ...scheduled, status: 'ready',
+    reformulatedQuestion: { ...medium, id: 'retry', originalFailedQuestionId: original.id, isSocraticReformulation: true } }] };
+  assert.equal(resolveNextSocraticTarget(ready, due - 1), null);
+  assert.match(renderPractice(ready, { currentIndex: due }), /alteración indica una brecha/);
+  assert.match(renderPractice(ready, { currentIndex: due, lastErrorReviewTriggerIndex: due - 1 }), /fracción del plasma/);
+  const solved = updateSocraticProfileOnAnswer(ready, original, true, 'correcta', due, 20).updatedProfile;
+  assert.equal(resolveNextSocraticTarget(solved, due + 5), null);
+  const offline = updateSocraticProfileOnAnswer(solved, original, false, 'intento', 20, 20,
+    { scheduleReformulation: false });
+  assert.equal(offline.updatedProfile.consecutiveCorrect, 0);
+  assert.equal(offline.interventionScheduled, undefined);
+  assert.match(renderPractice(offline.updatedProfile, {
+    currentIndex: 30, scheduledErrorReviews: [{ question: original, targetIndex: 30 }],
+  }), /brecha aniónica plasmática estándar/);
+
   // Verify ShareKitModal SSR safety (no document ReferenceError)
   const { ShareKitModal } = await vite.ssrLoadModule('/src/components/ShareKitModal.tsx');
   const shareHtml = renderToStaticMarkup(
