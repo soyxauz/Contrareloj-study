@@ -153,6 +153,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
       }
       // 2. Respaldamos el estado consolidado completo hacia Drive
       await googleDriveService.pushToDrive(effectiveUserId, unifiedKits, { force: true });
+      if (googleDriveService.getState().status !== 'synced') return;
 
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new Event('thea_ai_settings_changed'));

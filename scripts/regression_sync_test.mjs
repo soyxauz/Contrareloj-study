@@ -166,6 +166,14 @@ try {
   drive.listFilesInFolder = async () => [{ ...remoteFile, version: String(++listCount) }];
   await drive.pushToDrive('u', [localKit]);
   assert.equal(uploads.length, 0);
+  assert.equal(listCount, 4, 'La comprobación de versiones debe tener un límite de reintentos');
+  assert.equal(drive.getState().status, 'error');
+  const conflict = drive.getState().errorMessage;
+  assert.match(conflict, /Drive sigue recibiendo cambios/);
+  await drive.pushMateriasToDrive('u', []);
+  assert.equal(uploads.at(-1)?.name, 'thea_materias_u.json');
+  assert.equal(drive.getState().status, 'error', 'Una subida de materias no resuelve un conflicto de kits');
+  assert.equal(drive.getState().errorMessage, conflict);
   drive.listFilesInFolder = async () => [remoteFile];
   await drive.pushToDrive('u', [localKit]);
   assert.equal(drive.getState().status, 'synced');
@@ -188,11 +196,55 @@ try {
   assert.equal(auth.getRawStoredUsers().some(user => user.id === 'otra'), false);
   console.log('PASS D05: perfiles limitados a la cuenta activa, sin secretos.');
 
+  // Otra pestaña actualiza la biblioteca entre descarga y verificación.
+  // Solo la segunda versión puede llegar a la caché local y a la nube.
+  const states = [];
+  const stopWatching = drive.subscribe(state => states.push(state.status));
+  states.length = 0;
+  let checks = 0, reads = 0, unchangedReads = 0;
+  const second = {id:'unchanged', name:'thea_materias_u.json', version:'5'};
+  drive.listFilesInFolder = async () => [{...remoteFile, version: ++checks === 1 ? '41' : '42'}, second];
+  drive.readJsonFromDrive = async (_, id) => {
+    if (id === second.id) {
+      unchangedReads++;
+      return [];
+    }
+    return [makeKit(++reads === 1 ? 'obsolete' : 'latest')];
+  };
+  const beforeRetry = uploads.length;
+  await drive.pushToDrive('u', [localKit], {force:true});
+  assert.equal(checks, 3);
+  assert.equal(reads, 2);
+  assert.equal(unchangedReads, 1);
+  const retried = uploads.slice(beforeRetry).filter(row => row.name === remoteFile.name);
+  assert.equal(retried.length, 1);
+  assert(retried[0].value.some(k => k.id === 'local'));
+  assert(retried[0].value.some(k => k.id === 'latest'));
+  assert(!retried[0].value.some(k => k.id === 'obsolete'));
+  assert(!auth.getUserKits('u').some(k => k.id === 'obsolete'));
+  assert(!states.includes('error'), 'La carrera resuelta no debe parpadear como error');
+  assert.equal(drive.getState().status, 'synced');
+
+  // Una actualización ajena al kit nuevo no debe reiniciar su lectura.
+  checks = 0;
+  drive.listFilesInFolder = async (_, folder) => folder === 'assets' ? [] : [
+    remoteFile, {id:'other', name:'thea_podcasts_u.json', version:String(++checks)},
+  ];
+  drive.getOrCreateFolder = async (_, name, parent) => parent ? 'assets' : 'folder';
+  await drive.pushKitImmediately('u', localKit, [localKit]);
+  assert.equal(checks, 2);
+  assert.equal(drive.getState().status, 'synced');
+  assert(!states.includes('error'));
+  drive.getOrCreateFolder = async () => 'folder';
+  stopWatching();
+  console.log('PASS: relectura estable sin sobrescribir cambios ni mostrar un error transitorio.');
+
   let active = 0;
   let maximum = 0;
   const completed = [];
   const firstWrite = Promise.withResolvers();
-  drive.listFilesInFolder = async () => [];
+  let unrelatedVersion = 0;
+  drive.listFilesInFolder = async () => [{...remoteFile, version: String(++unrelatedVersion)}];
   drive.uploadOrUpdateJson = async (_, folder, name, state) => {
     assert.equal(name, 'thea_progress_u.json');
     active++;
@@ -212,6 +264,8 @@ try {
   await Promise.all([first, progress('to-learn', 2), progress('mastered', 3)]);
   assert.equal(maximum, 1);
   assert.deepEqual(completed, ['known', 'mastered']);
+  assert.equal(unrelatedVersion, 4, 'Un cambio de kit no debe interrumpir una subida de progreso');
+  drive.listFilesInFolder = async () => [];
   console.log('PASS D04: tres cambios, una subida simultánea y último dominio confirmado.');
 
   await delay(200);
