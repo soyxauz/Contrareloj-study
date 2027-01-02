@@ -1,6 +1,7 @@
 import React, { useState, useLayoutEffect, useEffectEvent, useEffect, useMemo, useRef, useCallback, startTransition } from 'react';
 import { createPortal } from 'react-dom';
 import type { StudyKit, Question, QuestionType, SmartStudySessionState, StudyMode, DocumentAsset, DocumentChunk, ShortAnswerEvaluation, SmartStudyTypeFilters, RagEvidenceItem } from '../types';
+import { DocumentCoverage } from './DocumentCoverage';
 import { authService } from '../services/authService';
 import { googleDriveService } from '../services/googleDriveService';
 import { getAssetById, safeLocalStorageSetItem } from '../services/storageService';
@@ -52,6 +53,7 @@ import { resolveRealPageNumber, resolveQuestionRagEvidences } from '../engine/ra
 import { chunkDocument } from '../engine/chunker';
 import { attachQuestionRagMetadata } from '../engine/contentProcessor';
 import { ImageZoomModal } from './ImageZoomModal';
+import { buildAnswerFeedback, explanationAnswer } from '../utils/answerFeedback';
 import { TheaExplanationView } from './TheaExplanationView';
 import { triggerThemeAwareConfetti as confetti } from '../utils/kittyConfetti';
 import { useTheme } from '../services/themeService';
@@ -349,7 +351,7 @@ interface SmartStudyViewProps {
   onShareKit?: (kit: StudyKit) => void;
 }
 
-// Réplica exacta de Thea para la justificación (3 viñetas + ilustración médica con enlace a fuente)
+// Vista de justificación compartida con el historial.
 export const GoogleSearchOverviewCard = TheaExplanationView;
 
 /**
@@ -499,9 +501,9 @@ function buildModalPayload(sourceKit: StudyKit, cleanTargetQ: Question, preferre
 
   const addChunkSafely = (chunk: DocumentChunk) => {
     if (!chunk || !chunk.text || chunk.text.trim().length < 20) return;
-    const normalizedPrefix = chunk.text.replace(/\s+/g, ' ').trim().slice(0, 110);
-    if (seenTexts.has(normalizedPrefix)) return;
-    seenTexts.add(normalizedPrefix);
+    const normalizedText = chunk.text.replace(/\s+/g, ' ').trim();
+    if (seenTexts.has(normalizedText)) return;
+    seenTexts.add(normalizedText);
     chunkPool.push(chunk);
   };
 
@@ -1734,9 +1736,14 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     };
   }, [currentIndex, activePracticeLevel]);
 
+  // En kits antiguos reconstruir solo si aún está el texto original. Guardar
+  // los fragmentos al activar la cobertura para mantener sus ID al reanudar.
+  const coverageChunks = useMemo(() => kit.chunks?.length ? kit.chunks :
+    kit.sourceText?.trim() ? chunkDocument(kit.sourceText, kit.assets || []) : [],
+    [kit.chunks, kit.sourceText, kit.assets]);
   const rawDocumentSections = React.useMemo(
-    () => partitionDocumentIntoSections(kit.chunks, kit.sourceText || kit.description),
-    [kit.chunks, kit.sourceText, kit.description]
+    () => partitionDocumentIntoSections(coverageChunks, kit.sourceText || kit.description),
+    [coverageChunks, kit.sourceText, kit.description]
   );
 
   const documentSections = React.useMemo(
@@ -5699,6 +5706,19 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     }
   }, [activePracticeLevel, difficultyMode, getCategoryForQuestion, recordQuestionShown, resetQuestionAnswerState, setCurrentQuestion]);
 
+  // Las posiciones de pantalla cambian al mezclar. Recuperar primero el texto elegido.
+  const answerFeedback = useMemo(() => {
+    if (!isAnswered) return [];
+    const multiple = selectedMultiIndices.map(i => currentQ.options?.indexOf(safeOptions[i]) ?? -1)
+      .filter(i => i >= 0);
+    return buildAnswerFeedback(currentQ, {
+      chosen: selectedOption == null ? undefined : safeOptions[selectedOption],
+      multiple, pairs: matchingPairsMap, blanks: placedChips, order: orderingOrder,
+      missed: shortAnswerEvalResult?.keyPointsMissed,
+    });
+  }, [isAnswered, currentQ, selectedOption, safeOptions, selectedMultiIndices,
+    matchingPairsMap, placedChips, orderingOrder, shortAnswerEvalResult]);
+
   const memoizedKitAssets = useMemo(() => kit.assets || [], [kit.assets]);
 
   const stopReadAloud = useCallback(() => {
@@ -6665,10 +6685,11 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
                         {isJustificationOpen && (() => {
                     const matchedQ: Question = resolveHistoryQuestionForModal(item, kit.questions);
 
-                    const effectiveExplanation = item.explanation || matchedQ.explanation || 'Respuesta fundamentada en el material de estudio analizado.';
                     const explanationQuestion: Question = matchedQ.explanation
                       ? matchedQ
-                      : { ...matchedQ, explanation: effectiveExplanation };
+                      : { ...matchedQ, explanation: item.explanation || '' };
+                    const feedback = buildAnswerFeedback(explanationQuestion, {chosen:item.userAnswer});
+                    const effectiveExplanation = feedback.join('\n\n');
 
                     return (
                       <div className="p-4 rounded-2xl bg-thea-surfaceLight/60 border border-thea-border/80 text-xs sm:text-sm text-slate-300 animate-fadeIn space-y-2 mt-2">
@@ -6720,6 +6741,8 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
                         <div className="my-2">
                           <TheaExplanationView
                             question={explanationQuestion}
+                            feedback={feedback}
+                            source={kit.chunks?.find(c => c.id === explanationQuestion.sourceChunkId)}
                             kitAssets={memoizedKitAssets}
                             kitCategory={kit.category}
                             onZoomImage={(asset) => setZoomAsset(asset)}
@@ -6788,6 +6811,39 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
               </button>
             </div>
           )}
+
+          {onUpdateKit && coverageChunks.length ? (
+            <DocumentCoverage
+              key={kit.id}
+              kit={kit.chunks?.length ? kit : { ...kit, chunks: coverageChunks }}
+              questions={compliantKitQuestions}
+              busy={isPrefetching || isGeneratingTargeted || isHydratingQuestions || isQuotaPaused ||
+                showConfigDrawer || showLevelCompleteModal || isLoaderVisible || isReinforcementMode}
+              difficulty={activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard'}
+              filters={typeFilters}
+              selected={selectedSectionIndices}
+              sections={documentSections}
+              directions={customDirections}
+              onChange={(update, fresh) => {
+                const latest = kitRef.current;
+                if (kit.id !== latest.id) return;
+                if (fresh?.length) {
+                  const chunks = latest.chunks || [];
+                  for (const q of fresh) {
+                    const source = chunks.find(c => c.id === q.sourceChunkId);
+                    if (source) attachQuestionRagMetadata(q, [{ ...source, text: q.sourceChunkText || source.text }], latest.assets || []);
+                  }
+                  compliantKitQuestionsRef.current = [...compliantKitQuestionsRef.current, ...fresh];
+                }
+                const next = {
+                  ...latest, ...update, chunks: latest.chunks?.length ? latest.chunks : coverageChunks,
+                  questions: fresh?.length ? [...latest.questions, ...fresh] : latest.questions,
+                };
+                kitRef.current = next;
+                onUpdateKit(next);
+              }}
+            />
+          ) : null}
 
           {/* Notificación de Error en Generación Calibrada */}
           {targetErrorNotice && (
@@ -7275,7 +7331,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
 
         {/* ── ESTADO INMEDIATO DE LA RESPUESTA PARA PREGUNTAS ABIERTAS, EMPAREJAMIENTO, ORDEN Y MULTI ─── */}
         {isAnswered && (qType === 'short-answer' || qType === 'matching' || qType === 'ordering' || (qType === 'multi-select' && currentAnswerStatus === 'partial')) && (() => {
-          const rawFeedback = currentQ.idealAnswer || currentQ.explanation || '';
+          const rawFeedback = qType === 'short-answer' || qType === 'multi-select' ? explanationAnswer(currentQ) : '';
           const parsedFeedback = parseExplanationDetails(rawFeedback);
           const isPartial = !isCurrentCorrect && currentAnswerStatus === 'partial';
 
@@ -7510,7 +7566,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
                 <span>Fragmento RAG</span>
               </button>
               <button
-                onClick={() => handleReadAloud(currentQ.explanation)}
+                onClick={() => handleReadAloud(answerFeedback.join('\n\n'))}
                 className={`w-7 h-7 rounded-full border text-xs flex items-center justify-center transition-[background-color,border-color,color,transform] duration-[150ms] ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer active:scale-[0.96] ${
                   isSpeaking || isReadAloudLoading
                     ? theme === 'kitty'
@@ -7544,7 +7600,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => handleReadAloud(currentQ.explanation)}
+                    onClick={() => handleReadAloud(answerFeedback.join('\n\n'))}
                     className="px-2 py-0.5 rounded-md bg-white text-zinc-950 font-bold text-[11px] cursor-pointer active:scale-95"
                   >
                     Reintentar
@@ -7561,9 +7617,10 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
               </div>
             )}
 
-            {/* Componente réplica exacta Thea: 3 viñetas limpias + imagen con Crédito: Enlace a la fuente */}
             <TheaExplanationView
               question={currentQ}
+              source={kit.chunks?.find(c => c.id === currentQ.sourceChunkId)}
+              feedback={answerFeedback}
               kitAssets={memoizedKitAssets}
               kitCategory={kit.category}
               onZoomImage={(asset) => setZoomAsset(asset)}

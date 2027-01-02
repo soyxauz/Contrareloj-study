@@ -1,3 +1,5 @@
+import { safeImageSrc } from '../utils/urlSafety';
+import { getAssetById } from './storageService';
 import type { DocumentAsset } from '../types';
 
 import { stripLatexToPlainText } from '../utils/mathDomainDetector';
@@ -32,11 +34,15 @@ export interface IllustrationSearchContext {
   correctAnswer?: string;
   bullets?: string[];
   kitAssets?: DocumentAsset[];
+  assetIds?: string[];
+  page?: number;
+  materialIndex?: number;
+  savedImage?: {url:string; caption:string};
 }
 
 // Caché en memoria + persistencia de sesión para velocidad instantánea (0ms)
 const memoryCache = new Map<string, WebImageResult | null>();
-const SESSION_CACHE_PREFIX = 'thea_v2_img_';
+const SESSION_CACHE_PREFIX = 'thea_v3_img_';
 
 // Evitar que una sesión larga retenga todas las ilustraciones en memoria.
 function rememberImage(key: string, result: WebImageResult | null) {
@@ -102,9 +108,9 @@ async function fetchWithTimeout(
 }
 
 /**
- * Lista negra rigurosa de dominios no científicos/académicos (arte, pintura, alegorías, mitología, religión, flora, fauna, monumentos, vehículos, etc.)
+ * Excluye material decorativo y páginas de desambiguación.
  */
-const IRRELEVANT_PATTERNS = /\b(cactus|cacto|candelabrum|euphorbia|flower|flor|flores|tree|arbol|arboles|plant|planta|plantas|forest|bosque|leaf|hoja|hojas|shrub|arbusto|botanical|garden|jardin|succulent|botany|flora|fauna|bird|pajaro|ave|aves|insect|insecto|insectos|animal|animales|dog|perro|cat|gato|wildlife|fungus|hongo|hongos|castle|castillo|castillos|palace|palacio|church|iglesia|cathedral|catedral|monument|monumento|monumentos|tower|torre|building|edificio|edificios|bridge|puente|temple|templo|statue|estatua|estatuas|fountain|fuente|facade|fachada|ruins|ruinas|arch|fort|fortaleza|truck|camion|camiones|car|auto|coche|coches|automobile|vehiculo|vehiculos|vehicle|vehicles|train|tren|trenes|plane|airplane|avion|aviones|aircraft|ship|barco|barcos|boat|bote|bus|autobus|motorcycle|moto|motos|tractor|tow truck|grua|flag|bandera|banderas|coat of arms|escudo|escudos|coin|moneda|monedas|banknote|billete|billetes|stamp|sello|sellos|portrait|retrato|retratos|politician|politico|president|presidente|actor|actriz|celebrity|painting|pintura|cuadro|lienzo|allegory|alegoria|allegorical|mythology|mitologia|mythological|mitologico|fable|fabula|god|goddess|dios|diosa|angel|angeles|saturn|saturno|sculpture|escultura|fresco|oil on canvas|oleo sobre lienzo|museum|museo|louvre|prado|hermitage|national gallery|tapestry|tapiz|stained glass|altarpiece|retablo|icon|icono|etching|grabado|woodcut|litografia|lithograph|drawings|dibujo|poetry|poesia|poeta|poet|novel|novela|book cover|portada de libro|presentacion del libro|album|cancion|song|band|musica|discografia|discography|film|movie|pelicula|truth|falsehood|envy|deity|deities|religion|theology|biblical|bible|biblia|saint|santo|santa|christ|cristo|jesus|apocalypse|apocalipsis|virtue|virtud|philosoph|filosof|epistemolog|locator map|location map|mapa de localizacion|distrito|provincia|municipio|commune|disambig|question_book|wiki_letter|stub|portal|commons-logo|edit-clear|crystal_clear|ambox|padlock)\b/i;
+const IRRELEVANT_PATTERNS = /\b(?:disambig\w*|desambiguacion|logo|logotipo|icon|icono|avatar|escudo|bandera|flag|poster|portada|locator map|location map|wikipedia|stub|padlock|placeholder|ambox)\b/i;
 
 /**
  * Normaliza texto eliminando acentos y puntuación
@@ -191,124 +197,66 @@ export function extractCoreEntityTerms(ctx: IllustrationSearchContext): string[]
   return [...new Set([...answerTokens, ...acronyms, ...tokens])];
 }
 
-/**
- * Extrae anclas semánticas esenciales
- */
-function extractAnchorKeywords(ctx: IllustrationSearchContext): string[] {
-  return extractCoreEntityTerms(ctx);
+// Los términos sugeridos por el modelo sirven para buscar, nunca como prueba
+// independiente de que la imagen esté relacionada con lo que se preguntó.
+type ImageFocus = { required: string[]; context: string[]; query: string };
+
+function imageTerms(text?: string): string[] {
+  return extractCoreEntityTerms({correctAnswer:stripLatexToPlainText(text || '')})
+    .filter(t => t.length>=3 && /[a-z]/.test(t) && !PURE_FORMULA_NOISE_REGEX.test(t) &&
+      !/^(?:diagram|image|foto|ilustracion|tiempo|durante|una|antes|despues|principal|cada|parte|clave|excepcion|corresponde|puede|debe|tienen|material|documento|hace|correctamente|excepto)$/.test(t));
 }
 
-/**
- * Extrae a lo sumo 3 términos canónicos limpios para consultar de forma hiperrápida
- */
-function buildFastSearchTerms(ctx: IllustrationSearchContext): string[] {
-  const terms: string[] = [];
-
-  // 1. PRIORIDAD MÁXIMA: La respuesta correcta de la pregunta (si es sustantiva y no fórmula pura)
-  // Requisito expreso del usuario: "que la figura esté relacionada con la respuesta de la pregunta y su pregunta"
-  if (ctx.correctAnswer && typeof ctx.correctAnswer === 'string') {
-    const cleanAnswer = stripLatexToPlainText(ctx.correctAnswer)
-      .replace(/^[a-d]\)\s*/i, '')
-      .replace(/[¿?¡!.]/g, '')
-      .trim();
-    const normAns = normalizeText(cleanAnswer);
-    if (
-      cleanAnswer.length >= 3 &&
-      isSearchableWikiConcept(cleanAnswer) &&
-      !/^(verdadero|falso|verdad|falsa|todas|ninguna|[a-d])$/i.test(normAns) &&
-      !BROAD_STOPWORDS.has(normAns)
-    ) {
-      const words = cleanAnswer.split(/\s+/).filter(w => !BROAD_STOPWORDS.has(normalizeText(w)) && !PURE_FORMULA_NOISE_REGEX.test(w));
-      if (words.length >= 1 && words.length <= 4) {
-        terms.push(words.join(' '));
-      } else if (words.length > 4) {
-        const coreWords = words.slice(0, 3).join(' ');
-        if (coreWords.length >= 3) {
-          terms.push(coreWords);
-        }
-      }
-    }
-  }
-
-  // 2. imageSearchTerm específico si es conciso (1 a 3 palabras concretas)
-  if (ctx.imageSearchTerm && ctx.imageSearchTerm.trim().length > 2) {
-    const cleanImgTerm = stripLatexToPlainText(ctx.imageSearchTerm)
-      .replace(/[¿?¡!.]/g, '')
-      .replace(/\b(diagram|diagrama|esquema|figura|search|image|imagen|foto|fotografia|ilustracion)\b/gi, '')
-      .trim();
-    const words = cleanImgTerm.split(/\s+/).filter(w => !BROAD_STOPWORDS.has(normalizeText(w)) && !PURE_FORMULA_NOISE_REGEX.test(w));
-    if (words.length >= 1 && words.length <= 3 && isSearchableWikiConcept(words.join(' ')) && !BROAD_STOPWORDS.has(normalizeText(cleanImgTerm))) {
-      const termStr = words.join(' ');
-      if (!terms.some(t => normalizeText(t) === normalizeText(termStr))) {
-        terms.push(termStr);
-      }
-    }
-  }
-
-  // 3. Entidades nucleares concretas ordenadas por relevancia
-  const coreEntities = extractCoreEntityTerms(ctx);
-  for (const ent of coreEntities) {
-    if (terms.length >= 3) break;
-    const cleanEnt = ent.trim();
-    if (cleanEnt.length >= 4 && !terms.some(t => normalizeText(t) === cleanEnt)) {
-      terms.push(cleanEnt);
-    }
-  }
-
-  // 4. Subtema o disciplina si es específico y no procedural
-  if (terms.length < 2 && ctx.topic && ctx.topic.trim().length > 2 && ctx.topic.toLowerCase() !== 'general') {
-    const cleanTopic = ctx.topic.replace(/[¿?¡!.]/g, '').trim();
-    const words = cleanTopic.split(/\s+/).filter(w => !BROAD_STOPWORDS.has(normalizeText(w)));
-    if (words.length >= 1 && words.length <= 3 && !BROAD_STOPWORDS.has(normalizeText(cleanTopic))) {
-      const topicStr = words.join(' ');
-      if (!terms.some(t => normalizeText(t) === normalizeText(topicStr))) {
-        terms.push(topicStr);
-      }
-    }
-  }
-
-  return terms.slice(0, 3);
+function focusFor(ctx: IllustrationSearchContext): ImageFocus | null {
+  const answer = imageTerms(ctx.correctAnswer);
+  const question = imageTerms(ctx.questionText);
+  const topic = imageTerms(ctx.topic);
+  const suggested = imageTerms(ctx.imageSearchTerm);
+  const explicit = !ctx.questionText && !ctx.correctAnswer ? imageTerms(ctx.query) : [];
+  const grounded = new Set([...answer,...question,...explicit]);
+  const related = suggested.filter(t=>grounded.has(t));
+  const shared = topic.filter(t=>grounded.has(t));
+  const short = !/^[+−-]?\d/.test(ctx.correctAnswer?.trim() || '') && answer.length && answer.length<=3 && (ctx.correctAnswer?.split(/\s+/).length || 0)<=5;
+  const required = short ? answer : explicit.length ? explicit.slice(0,3)
+    : related.length >= 2 ? related.slice(0,3) : shared.slice(0,3);
+  if (!required.length) return null;
+  const context = [...new Set([...shared,...related,...question,...topic])].filter(t=>!required.includes(t));
+  // Una pista aislada en un enunciado largo, una cifra o un V/F es demasiado ambigua.
+  if (!short && !explicit.length && required.length<2) return null;
+  const query = short ? stripLatexToPlainText(ctx.correctAnswer || '').trim() : required.join(' ');
+  if (!isSearchableWikiConcept(query) || query.length>90) return null;
+  return {required,context,query};
 }
 
-/**
- * Validador semántico estricto con lista negra y verificación de anclas nucleares
- */
 function isImageStrictlyRelevant(
-  title: string,
-  caption: string,
-  imageUrl: string,
-  extract: string,
-  coreEntities: string[]
-): boolean {
-  const fullText = `${title} ${caption} ${imageUrl} ${extract}`;
-
-  // 1. Verificación de lista negra rigurosa (arte, pintura, alegorías, mitología, monumentos, flora/fauna, etc.)
-  if (IRRELEVANT_PATTERNS.test(fullText)) {
-    return false;
+  title:string, caption:string, imageUrl:string, description:string, focus: ImageFocus
+):boolean {
+  if (imageUrl && !safeImageSrc(imageUrl)) return false;
+  let filename = '';
+  if (/^https?:/i.test(imageUrl)) {
+    try { filename = decodeURIComponent(new URL(imageUrl).pathname.split('/').pop() || ''); } catch { return false; }
   }
-
-  // 2. Si no hay entidades clave identificadas, no aceptar imágenes aleatorias
-  if (coreEntities.length === 0) {
-    return false;
+  const label = normalizeText(title + ' ' + filename).replace(/_/g,' ');
+  if (IRRELEVANT_PATTERNS.test(label)) return false;
+  const tokens = (text:string) => new Set(normalizeText(text).match(/[a-z0-9-]+/g) || []);
+  const identifiers = tokens(label);
+  if (!focus.required.every(term=>identifiers.has(term))) return false;
+  // Evitar homónimos y menciones incidentales, por ejemplo Mercurio planeta
+  // frente a mercurio metal. El extracto solo puede corroborar el contexto.
+  if (focus.required.length===1 && focus.context.length) {
+    const details = tokens(label+' '+caption+' '+description);
+    if (!focus.context.some(term=>details.has(term))) return false;
   }
-
-  // 3. Verificación de anclaje semántico nuclear estricto:
-  // La imagen DEBE contener en su título, leyenda, URL o extracto al menos una de las entidades clave con frontera de palabra
-  const normalizedFullText = normalizeText(fullText);
-  return coreEntities.some(entity => {
-    if (entity.length < 3) return false;
-    const regex = new RegExp(`(^|[^a-z0-9])${entity}([^a-z0-9]|$)`, 'i');
-    return regex.test(normalizedFullText);
-  });
+  return true;
 }
 
 /**
- * Consulta la API de resumen REST de Wikipedia (peer-reviewed, ultraveloz)
+ * Consulta la API de resumen REST de Wikipedia
  */
 async function queryWikipediaSummaryApi(
   lang: 'es' | 'en',
   term: string,
-  anchors: string[],
+  anchors: ImageFocus,
   signal?: AbortSignal
 ): Promise<WebImageResult | null> {
   const cleanTerm = term.replace(/[#?]/g, '').trim();
@@ -323,9 +271,9 @@ async function queryWikipediaSummaryApi(
 
   try {
     const data = await res.json();
-    const img = data.originalimage?.source || data.thumbnail?.source;
+    const img = data.thumbnail?.source || data.originalimage?.source;
     if (img && typeof img === 'string') {
-      const title = data.title || term;
+      const title = data.title || '';
       const extract = data.extract || '';
       const caption = data.description || extract.slice(0, 150) || title;
 
@@ -351,7 +299,7 @@ async function queryWikipediaSummaryApi(
 async function queryWikipediaSearchApi(
   lang: 'es' | 'en',
   term: string,
-  anchors: string[],
+  anchors: ImageFocus,
   signal?: AbortSignal
 ): Promise<WebImageResult | null> {
   const url = `https://${lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
@@ -372,7 +320,7 @@ async function queryWikipediaSearchApi(
       for (const p of pages) {
         const img = p.thumbnail?.source || p.original?.source;
         if (img && typeof img === 'string') {
-          const title = p.title || term;
+          const title = p.title || '';
           const extract = p.extract || '';
           const caption = extract.slice(0, 150) || title;
 
@@ -399,7 +347,7 @@ async function queryWikipediaSearchApi(
  */
 async function queryWikimediaCommonsApi(
   term: string,
-  anchors: string[],
+  anchors: ImageFocus,
   signal?: AbortSignal
 ): Promise<WebImageResult | null> {
   const cleanTerm = term.replace(/"/g, '').trim();
@@ -423,7 +371,7 @@ async function queryWikimediaCommonsApi(
       for (const p of pages) {
         const img = p.thumbnail?.source || p.original?.source;
         if (img && typeof img === 'string') {
-          const title = p.title || term;
+          const title = p.title || '';
           if (isImageStrictlyRelevant(title, title, img, '', anchors)) {
             return {
               imageUrl: img,
@@ -443,8 +391,7 @@ async function queryWikimediaCommonsApi(
 }
 
 /**
- * Búsqueda optimizada, concurrente y de latencia ultrabaja (<500-900ms)
- * con POLÍTICA ESTRICTA DE CERO BASURA
+ * Priorizar el material del kit antes de consultar las fuentes externas.
  */
 export async function searchIllustrationForQuestion(
   queryOrContext: string | IllustrationSearchContext,
@@ -464,89 +411,52 @@ export async function searchIllustrationForQuestion(
           kitAssets,
         };
 
-  const primaryQuery = ctx.imageSearchTerm || ctx.query || ctx.topic || 'Concepto';
-  const cacheKey = `${primaryQuery.toLowerCase().trim()}|${(ctx.topic || '').toLowerCase().trim()}`;
+  const anchors = focusFor(ctx);
+  if (!anchors) return null;
 
-  // 1. Caché inmediata (0ms)
-  const cached = getCachedResult(cacheKey);
-  if (cached !== undefined) {
-    return cached;
-  }
-
-  const anchors = extractAnchorKeywords(ctx);
-  const terms = buildFastSearchTerms(ctx);
-
-  // 2. Prioridad 0: Activo original del kit de estudio (0ms) con validación semántica estricta
-  const availableAssets = ctx.kitAssets || kitAssets || [];
-  if (availableAssets.length > 0 && anchors.length > 0) {
-    const matchedAsset = availableAssets.find(a => {
-      if (!a.dataUrl) return false;
-      const text = `${a.caption || ''} ${a.contextNearby || ''}`.toLowerCase();
-      return anchors.some(anchor => anchor.length >= 4 && text.includes(anchor));
-    });
-
-    if (matchedAsset && matchedAsset.dataUrl) {
-      const result: WebImageResult = {
-        imageUrl: matchedAsset.dataUrl,
-        sourceUrl: `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(primaryQuery)}`,
-        title: matchedAsset.caption || ctx.topic || 'Figura del material de estudio',
-        caption: matchedAsset.caption || 'Figura extraída del documento',
-        sourceName: 'Material del Kit',
-      };
-      setCachedResult(cacheKey, result);
-      return result;
-    }
-  }
-
-  // 3. FASE 1: Resúmenes de Wikipedia (ES y EN) disparados EN PARALELO (~200-400ms)
-  if (terms.length > 0) {
-    const summaryPromises: Promise<WebImageResult | null>[] = [];
-    for (const term of terms) {
-      summaryPromises.push(queryWikipediaSummaryApi('es', term, anchors, signal));
-      summaryPromises.push(queryWikipediaSummaryApi('en', term, anchors, signal));
-    }
-
-    const summaryResults = await Promise.all(summaryPromises);
+  // Las imágenes locales nunca entran en la caché web ni se reutilizan entre kits.
+  const available = ctx.kitAssets || kitAssets || [];
+  const matches = available.filter(asset=>{
+    if (asset.type!=='image' || asset.isDecorative) return false;
+    if (ctx.assetIds && !ctx.assetIds.includes(asset.id)) return false;
+    if (ctx.page && asset.pageOrSlide && asset.pageOrSlide!==ctx.page) return false;
+    if (ctx.materialIndex != null && asset.materialIndex !== ctx.materialIndex) return false;
+    const caption=(asset.caption || '').replace(/^\[[^\]]+\]\s*/,'');
+    return isImageStrictlyRelevant(caption,'',asset.dataUrl || '',asset.contextNearby || '',anchors);
+  });
+  for(const asset of matches.slice(0,2)){
+    const url=asset.dataUrl || (await getAssetById(asset.id).catch(()=>null))?.dataUrl;
     if (signal?.aborted) return null;
-    const bestSummary = summaryResults.find(r => r && r.imageUrl);
-    if (bestSummary) {
-      setCachedResult(cacheKey, bestSummary);
-      return bestSummary;
-    }
+    if (url && safeImageSrc(url)) return {
+      imageUrl:url, sourceUrl:'', title:asset.caption, caption:asset.caption,
+      sourceName:asset.pageOrSlide ? 'Material del kit · pág. '+asset.pageOrSlide : 'Material del kit',
+    };
   }
 
-  // 4. FASE 2: Búsqueda Indexada en Wikipedia y Wikimedia Commons EN PARALELO (~500-800ms)
-  const primaryTerm = terms[0] || ctx.topic || ctx.query;
-  if (primaryTerm) {
-    const searchPromises: Promise<WebImageResult | null>[] = [
-      queryWikipediaSearchApi('es', primaryTerm, anchors, signal),
-      queryWikipediaSearchApi('en', primaryTerm, anchors, signal),
-      queryWikimediaCommonsApi(primaryTerm, anchors, signal),
-    ];
-
-    if (terms[1]) {
-      searchPromises.push(queryWikipediaSearchApi('es', terms[1], anchors, signal));
-    }
-
-    const searchResults = await Promise.all(searchPromises);
-    if (signal?.aborted) return null;
-    const bestSearch = searchResults.find(r => r && r.imageUrl);
-    if (bestSearch) {
-      setCachedResult(cacheKey, bestSearch);
-      return bestSearch;
-    }
+  if (ctx.savedImage?.url && isImageStrictlyRelevant(ctx.savedImage.caption,'',ctx.savedImage.url,'',anchors)) {
+    return { imageUrl:ctx.savedImage.url, sourceUrl:'', caption:ctx.savedImage.caption, sourceName:'Ilustración guardada' };
   }
+  const cacheKey=JSON.stringify([anchors.required,anchors.context,ctx.topicDiscipline]);
+  const cached=getCachedResult(cacheKey);
+  if (cached!==undefined) return cached;
 
-  // 5. CERO BASURA: Si ninguna imagen tiene relevancia científica verificada, no inventar imagen
-  const cleanSourceQuery = ctx.imageSearchTerm || ctx.query || primaryQuery;
-  const zeroGarbageFallback: WebImageResult = {
-    imageUrl: '',
-    sourceUrl: `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(cleanSourceQuery)}`,
-    title: cleanSourceQuery,
-    caption: cleanSourceQuery,
-    sourceName: 'Google Imágenes',
-  };
-
-  setCachedResult(cacheKey, zeroGarbageFallback);
-  return zeroGarbageFallback;
+  const term = anchors.query;
+  const summaries = await Promise.all([
+    queryWikipediaSummaryApi('es',term,anchors,signal),
+    queryWikipediaSummaryApi('en',term,anchors,signal),
+  ]);
+  if (signal?.aborted) return null;
+  const summary=summaries.find(r=>r?.imageUrl);
+  if(summary){
+    setCachedResult(cacheKey,summary);
+    return summary;
+  }
+  const results = await Promise.all([
+    queryWikipediaSearchApi('es',term,anchors,signal),
+    queryWikimediaCommonsApi(term,anchors,signal),
+  ]);
+  if (signal?.aborted) return null;
+  const result=results.find(r=>r?.imageUrl) || null;
+  setCachedResult(cacheKey,result);
+  return result;
 }

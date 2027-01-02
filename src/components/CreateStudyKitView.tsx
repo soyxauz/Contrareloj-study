@@ -318,6 +318,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       if (controller.signal.aborted || createAbortRef.current !== controller) return;
       if (researchReferences) processed.kit.researchReferences = researchReferences;
       if (activeTab === 'file' && uploadedMaterials.length > 0) {
+        if (fileOcrWarning) processed.kit.extractionWarning = fileOcrWarning;
         processed.kit.sourceMaterials = uploadedMaterials.map(m => ({
           id: m.id,
           name: m.file.name,

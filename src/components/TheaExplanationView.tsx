@@ -1,10 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import type { Question, DocumentAsset } from '../types';
-import { searchIllustrationForQuestion, extractCoreEntityTerms, type WebImageResult } from '../services/imageSearchService';
+import type { Question, DocumentAsset, DocumentChunk } from '../types';
+import { searchIllustrationForQuestion, type WebImageResult } from '../services/imageSearchService';
 import { ZoomIn, ExternalLink, Search } from 'lucide-react';
 import { useTheme } from '../services/themeService';
-import { cleanImageBlackBackground } from '../utils/imageCleaner';
-import { cleanExplanationBullet, isGenericBoilerplateBullet } from '../services/aiService';
+import { buildAnswerFeedback, explanationAnswer } from '../utils/answerFeedback';
+import { asksForException } from '../utils/questionEvidence';
 import { safeExternalHref, safeImageSrc } from '../utils/urlSafety';
 import { FormattedText } from './FormattedText';
 import { stripLatexToPlainText } from '../utils/mathDomainDetector';
@@ -12,6 +12,8 @@ import { stripLatexToPlainText } from '../utils/mathDomainDetector';
 interface TheaExplanationViewProps {
   question: Question;
   kitAssets?: DocumentAsset[];
+  source?: DocumentChunk;
+  feedback?: string[];
   kitCategory?: string;
   onZoomImage?: (asset: DocumentAsset) => void;
 }
@@ -25,6 +27,8 @@ export const TheaExplanationView: React.FC<TheaExplanationViewProps> = props => 
 const QuestionExplanation: React.FC<TheaExplanationViewProps> = ({
   question,
   kitAssets = noAssets,
+  source,
+  feedback,
   kitCategory,
   onZoomImage,
 }) => {
@@ -32,233 +36,44 @@ const QuestionExplanation: React.FC<TheaExplanationViewProps> = ({
   const [image, setImage] = useState<{ term: string; category?: string; result: WebImageResult } | null>(null);
   const [loadedUrl, setLoadedUrl] = useState('');
 
-  // Extraer la respuesta correcta limpia (para usarla tanto en viñetas como en la búsqueda de imágenes)
-  const correctOption = React.useMemo(() => {
-    let raw =
-      question?.options && question.correctIndex !== undefined
-        ? question.options[question.correctIndex]
-        : question?.idealAnswer || '';
-    if (!raw && Array.isArray(question?.blanksCorrect) && question.blanksCorrect.length > 0) {
-      const nonNumeric = question.blanksCorrect.filter(b => isNaN(Number(b)));
-      if (nonNumeric.length > 0) {
-        raw = nonNumeric[0];
-      }
-    }
-    return raw ? raw.replace(/^[a-d]\)\s*/i, '').trim() : '';
-  }, [question]);
-
-  // 1. Extraer o formular exactamente 3 viñetas pedagógicas limpias y 100% específicas (cero boilerplate)
-  const bullets = React.useMemo(() => {
-    const safeExplanation = question?.explanation || '';
-
-    // Filtrar viñetas existentes rechazando cualquier texto genérico o placeholder
-    let validBullets = (question?.googleOverview?.bullets || [])
-      .map(cleanExplanationBullet)
-      .filter(b => b.length >= 12 && !isGenericBoilerplateBullet(b));
-
-    // Si faltan viñetas, intentar extraer oraciones válidas de safeExplanation
-    if (validBullets.length < 3 && safeExplanation) {
-      const matched = safeExplanation.match(/(?:> •|•|\*|-|\d+\.)\s*([^\n]+)/g);
-      if (matched) {
-        const cleanedFromSafe = matched
-          .map(b => cleanExplanationBullet(b.replace(/^(?:> •|•|\*|-|\d+\.)\s*/, '')))
-          .filter(b => b.length >= 15 && !isGenericBoilerplateBullet(b));
-        for (const c of cleanedFromSafe) {
-          if (validBullets.length >= 3) break;
-          if (!validBullets.includes(c)) validBullets.push(c);
-        }
-      }
-    }
-
-    if (validBullets.length < 3 && safeExplanation) {
-      const parts = safeExplanation
-        .split('\n\n')
-        .map(p => cleanExplanationBullet(p.replace(/[#*`>]/g, '')))
-        .filter(p => p.length > 25 && !p.toLowerCase().includes('búsqueda en google') && !isGenericBoilerplateBullet(p));
-      for (const p of parts) {
-        if (validBullets.length >= 3) break;
-        if (!validBullets.includes(p)) validBullets.push(p);
-      }
-    }
-
-    // Si aún faltan viñetas, sintetizar con base en los datos concretos de la pregunta (cero placeholders)
-    const topic = question?.topic && question.topic.trim().length > 2 && question.topic.toLowerCase() !== 'general'
-      ? question.topic.trim()
-      : 'este tema';
-    const cleanQ = (question?.question || '')
-      .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .replace(/^eval[uú]a la veracidad[^:]*:\s*/i, '')
-      .replace(/^[¿?¡!]/g, '')
-      .trim();
-    const cleanAns = correctOption;
-
-    // Viñeta 1: Conclusión directa y afirmación clave
-    if (validBullets.length < 1) {
-      if (question?.type === 'true-false') {
-        const isTrue = cleanAns.toLowerCase().includes('verdad') || question.correctIndex === 0;
-        if (isTrue) {
-          validBullets.push(`Verdadero: Se corrobora fielmente que ${cleanQ || topic}.`);
-        } else {
-          validBullets.push(`Falso: La premisa planteada discrepa de lo establecido en el marco conceptual de ${topic}.`);
-        }
-      } else if (cleanAns) {
-        validBullets.push(`Respuesta exacta: "${cleanAns}", correspondiente al criterio analítico evaluado en ${topic}.`);
-      } else {
-        validBullets.push(`Fundamento directo verificado en relación con el principio de ${topic}.`);
-      }
-    }
-
-    // Viñeta 2: Mecanismo causal o fundamentación textual
-    if (validBullets.length < 2) {
-      if (question?.sourceExcerpt && question.sourceExcerpt.trim().length >= 15) {
-        const tr = question.sourceExcerpt.trim();
-        const exc = tr.length > 140 ? tr.slice(0, 135) + '…' : tr;
-        validBullets.push(`Fundamento textual: «${exc}».`);
-      } else {
-        validBullets.push(`Mecanismo y vía explicativa: Los procesos y criterios fundamentados en ${topic} sustentan con rigor esta conclusión.`);
-      }
-    }
-
-    // Viñeta 3: Diferenciación conceptual frente a errores
-    if (validBullets.length < 3) {
-      const distractors = question?.options && question.correctIndex !== undefined
-        ? question.options.filter((_, idx) => idx !== question.correctIndex).slice(0, 2)
-        : [];
-      if (distractors.length > 0) {
-        const distStr = distractors.map(d => d.replace(/^[a-d]\)\s*/i, '').trim()).filter(Boolean).join(' o ');
-        validBullets.push(`Diferenciación conceptual: Se descartan las alternativas erróneas (${distStr}) por no satisfacer las características específicas de ${topic}.`);
-      } else {
-        validBullets.push(`Diferenciación conceptual: En el análisis de ${topic}, es fundamental distinguir esta entidad de conceptos o estructuras afines.`);
-      }
-    }
-
-    return validBullets.slice(0, 3);
-  }, [question, correctOption]);
-
-  // 2. Término de búsqueda para la consulta e ilustración web
-  // REQUISITO ESTRICTO: La figura y la búsqueda DEBEN relacionarse prioritariamente con la respuesta de la pregunta y su pregunta
-  const searchTerm = React.useMemo(() => {
-    const plainCorrect = stripLatexToPlainText(correctOption);
-    // 1. Si la respuesta es un concepto clínico/sustantivo (no booleano, letra, número puro ni fórmula pura)
-    const normAns = cleanExplanationBullet(plainCorrect).toLowerCase();
-    const isBooleanOrLetter = /^(verdadero|falso|verdad|falsa|todas|ninguna|[a-d])$/i.test(normAns);
-    const isPureNumericOrFormula =
-      /^[+-]?\d+(?:[.,/]\d+)?(?:\s*%|[a-zA-Z°/·^²³]{0,5})?$/.test(plainCorrect) ||
-      (/[=^_\\+\-*/()]/.test(correctOption) && plainCorrect.split(/\s+/).length <= 3);
-    if (plainCorrect.length >= 3 && !isBooleanOrLetter && !isPureNumericOrFormula && plainCorrect.split(/\s+/).length <= 4) {
-      return plainCorrect;
-    }
-
-    // 2. imageSearchTerm específico de la IA si es conciso (1 a 4 palabras)
-    if (question?.googleOverview?.imageSearchTerm && question.googleOverview.imageSearchTerm.trim().length > 2) {
-      const raw = stripLatexToPlainText(question.googleOverview.imageSearchTerm.trim());
-      const words = raw.split(/\s+/);
-      if (raw.length > 2 && !raw.includes('[') && !raw.includes(']') && !raw.toLowerCase().includes('palabras clave') && words.length <= 4) {
-        return raw;
-      }
-    }
-
-    // 3. Subtema conciso si tiene hasta 4 palabras
-    if (question?.topic && question.topic.trim().length > 2 && question.topic.toLowerCase() !== 'general') {
-      const cleanT = stripLatexToPlainText(question.topic.replace(/[¿?¡!.]/g, '').trim());
-      if (cleanT.split(/\s+/).length <= 4 && cleanT.length > 2) {
-        return cleanT;
-      }
-    }
-
-    // 4. Si la pregunta o el tema es una frase larga (ej: "Contraindicaciones de la fototerapia en psoriasis"),
-    // extraer la entidad clínica nuclear de mayor relevancia:
-    const entities = extractCoreEntityTerms({
-      query: stripLatexToPlainText(question?.googleOverview?.query || ''),
-      imageSearchTerm: stripLatexToPlainText(question?.googleOverview?.imageSearchTerm || ''),
-      topic: stripLatexToPlainText(question?.topic || ''),
-      questionText: stripLatexToPlainText(question?.question || ''),
-      correctAnswer: plainCorrect,
-    });
-    if (entities.length > 0) {
-      return entities[0].charAt(0).toUpperCase() + entities[0].slice(1);
-    }
-
-    return stripLatexToPlainText(question?.topic || '') || 'Concepto de estudio';
-  }, [question, correctOption]);
-
-  const overview = question.googleOverview;
-  const imageResult = overview?.imageUrl ? {
-    imageUrl: overview.imageUrl,
-    sourceUrl: 'https://www.google.com/search?tbm=isch&q=' + encodeURIComponent(overview.imageSearchTerm || searchTerm),
-    caption: overview.imageCaption || searchTerm,
-    title: overview.imageCaption || searchTerm,
-    sourceName: 'Google',
-  } : image && image.term === searchTerm && image.category === kitCategory ? image.result : null;
+  const correctOption = explanationAnswer(question);
+  const bullets = feedback || buildAnswerFeedback(question);
+  const isSingle = !question.type || question.type === 'multiple-choice';
+  const answerConcept = isSingle && !asksForException(question.question) ? correctOption : '';
+  const searchTerm = stripLatexToPlainText(
+    question.googleOverview?.query || question.topic || answerConcept
+  ).slice(0, 110);
+  const imageResult = image && image.term === searchTerm && image.category === kitCategory ? image.result : null;
   const isImgLoaded = loadedUrl === imageResult?.imageUrl;
 
   useEffect(() => {
-    if (question.googleOverview?.imageUrl) return;
-    let isMounted = true;
-    const setImageResult = (result: WebImageResult | null) => {
-      if (isMounted) setImage(result ? { term: searchTerm, category: kitCategory, result } : null);
-    };
-
-    const correctOpt =
-      question?.options && question.correctIndex !== undefined
-        ? question.options[question.correctIndex]
-        : question?.idealAnswer || '';
-
-    // Primero mostrar el resultado. Si el usuario avanza, cancelar también la búsqueda.
     const controller = new AbortController();
-    const loadIllustration = () => {
-      searchIllustrationForQuestion(
-        searchTerm,
-        {
-          query: question?.googleOverview?.query || searchTerm,
-          imageSearchTerm: question?.googleOverview?.imageSearchTerm,
-          topic: question?.topic,
-          questionText: question?.question,
-          correctAnswer: correctOpt,
-          topicDiscipline: kitCategory,
-          bullets,
-          kitAssets,
-        },
-        kitAssets,
-        controller.signal
-      )
-        .then(res => {
-          if (!isMounted) return;
-          if (res && res.imageUrl) {
-            // Mostrar imagen de inmediato sin esperar el procesamiento de canvas
-            setImageResult(res);
-            cleanImageBlackBackground(res.imageUrl).then(cleaned => {
-              if (!isMounted || cleaned === res.imageUrl) return;
-              setImageResult({ ...res, imageUrl: cleaned });
-            }).catch(() => { /* Conservar la ilustración original si falla el procesamiento. */ });
-          } else {
-            // POLÍTICA ESTRICTA: Cero basura. Si no hay imagen web pertinente ni figura del kit vinculada,
-            // no inventar imagen para que el texto tome el ancho completo limpiamente.
-            setImageResult({
-              imageUrl: '',
-              sourceUrl: `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`,
-              caption: searchTerm,
-              title: searchTerm,
-              sourceName: 'Google Imágenes',
-            });
-          }
-        })
-        .catch(() => {
-          if (!isMounted) return;
-          setImageResult(null);
-        });
-    };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const frame = requestAnimationFrame(() => {
-      timer = setTimeout(loadIllustration, 0);
-    });
+    const {signal} = controller;
+    const timer = setTimeout(() => {
+      const overview = question.googleOverview;
+      const assets = question.sourceAsset ? [question.sourceAsset, ...kitAssets] : kitAssets;
+      const assetIds = source?.assetIds || (question.sourceAsset ? [question.sourceAsset.id] : undefined);
+      void searchIllustrationForQuestion({
+        query: searchTerm,
+        topic: question.topic,
+        correctAnswer: answerConcept,
+        questionText: question.question,
+        topicDiscipline: kitCategory,
+        imageSearchTerm: overview?.imageSearchTerm,
+        savedImage: overview?.imageUrl ? {url:overview.imageUrl,caption:overview.imageCaption || ''} : undefined,
+        kitAssets: assets,
+        assetIds,
+        materialIndex: source?.materialIndex,
+        page: source?.pageOrSlide ?? question.sourcePageOrSlide,
+      },undefined,undefined,signal).then(result => {
+        if (!signal.aborted) setImage(result?.imageUrl ? {term:searchTerm, category:kitCategory, result} : null);
+      }).catch(() => { if (!signal.aborted) setImage(null); });
+    }, 80);
     return () => {
-      isMounted = false;
-      cancelAnimationFrame(frame);
       clearTimeout(timer);
       controller.abort();
     };
-  }, [searchTerm, question, kitAssets, bullets, kitCategory]);
+  }, [searchTerm, question, answerConcept, source, kitAssets, kitCategory]);
 
   const handleImageClick = () => {
     if (!onZoomImage || !imageResult?.imageUrl) return;
@@ -271,13 +86,13 @@ const QuestionExplanation: React.FC<TheaExplanationViewProps> = ({
     onZoomImage(assetToZoom);
   };
 
-  const hasValidImage = Boolean(imageResult && imageResult.imageUrl);
+  const hasValidImage = Boolean(safeImageSrc(imageResult?.imageUrl));
 
   return (
     <div className={`explanation-wrapper w-full max-w-full min-w-0 overflow-hidden flex flex-col md:flex-row items-center md:items-start justify-between gap-6 md:gap-10 mt-6 pt-4 text-left animate-fadeIn ${
       hasValidImage ? '' : 'max-w-4xl'
     }`}>
-      {/* ── COLUMNA IZQUIERDA: BÚSQUEDA INTERACTIVA Y EXACTAMENTE 3 VIÑETAS ── */}
+      {/* ── COLUMNA IZQUIERDA: BÚSQUEDA INTERACTIVA Y JUSTIFICACIÓN ── */}
       <div className={`explanation-body flex-1 min-w-0 w-full max-w-full overflow-hidden ${hasValidImage ? 'max-w-2xl' : 'w-full'}`}>
         <div className="top-level-explanation space-y-3.5 w-full max-w-full min-w-0">
           {/* Barra de Búsqueda Interactiva Externa (Google / Wikipedia) */}
@@ -327,9 +142,9 @@ const QuestionExplanation: React.FC<TheaExplanationViewProps> = ({
                     ? 'bg-white hover:bg-pink-100/60 border-pink-200 text-pink-700'
                     : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700 hover:text-zinc-950'
                 }`}
-                title={imageResult?.sourceName ? `Consultar en ${imageResult.sourceName}` : 'Consultar fuente web'}
+                title={imageResult?.sourceUrl ? `Consultar en ${imageResult.sourceName}` : 'Consultar fuente web'}
               >
-                <span className="truncate max-w-[120px]">{imageResult?.sourceName || 'Web'}</span>
+                <span className="truncate max-w-[120px]">{imageResult?.sourceUrl ? imageResult.sourceName : 'Web'}</span>
                 <ExternalLink className="w-3 h-3 opacity-60 shrink-0" />
               </a>
             </div>
@@ -370,7 +185,8 @@ const QuestionExplanation: React.FC<TheaExplanationViewProps> = ({
           >
             <img
               src={safeImageSrc(imageResult.imageUrl)}
-              alt={imageResult.caption || 'Ilustración médica de referencia'}
+              alt={imageResult.caption || 'Ilustración de referencia'}
+              onError={() => setImage(null)}
               width={360}
               height={240}
               loading="lazy"
@@ -388,8 +204,7 @@ const QuestionExplanation: React.FC<TheaExplanationViewProps> = ({
           <figcaption className={`mt-2 text-xs flex items-center justify-center gap-1.5 flex-wrap ${
             theme === 'dark' ? 'text-slate-400' : 'text-slate-500'
           }`}>
-            <span>Fuente:</span>
-            <a
+            {imageResult.sourceUrl ? <a
               href={safeExternalHref(
                 imageResult.sourceUrl,
                 `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`
@@ -405,7 +220,7 @@ const QuestionExplanation: React.FC<TheaExplanationViewProps> = ({
             >
               <span className="truncate">{imageResult.sourceName || 'Enlace a la fuente'}</span>
               <ExternalLink className="w-3 h-3 opacity-70 shrink-0" />
-            </a>
+            </a> : <span>{imageResult.sourceName}</span>}
           </figcaption>
         </figure>
       ) : null}

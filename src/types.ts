@@ -72,6 +72,7 @@ export interface RagEvidenceItem {
 }
 
 export interface Question {
+  distractorFeedback?: { option: string; reason: string }[];
   cognitiveAngle?: 'definicion' | 'mecanismo' | 'caso_practico' | 'comparacion' | 'dato_exacto' | 'excepcion' | 'secuencia';
   id: string;
   type?: QuestionType; // Defaults to 'multiple-choice' if undefined
@@ -112,6 +113,7 @@ export interface Question {
 
   // RAG Evidence & Multimodal Traceability
   sourceChunkId?: string;
+  coverageUnitId?: string;
   sourceChunkText?: string;
   sourceExcerpt?: string;
   sourcePageOrSlide?: number;
@@ -224,6 +226,9 @@ export interface StudyReference {
 }
 
 export interface StudyKit {
+  documentCoverageEnabled?: boolean;
+  coverageFailures?: Record<string, number>;
+  extractionWarning?: string;
   id: string;
   title: string;
   category: string;

@@ -18,6 +18,7 @@ import {
   Loader2,
   CheckCheck,
 } from 'lucide-react';
+import { buildAnswerFeedback } from '../utils/answerFeedback';
 import { generateSpecializedExamQuestions, evaluateShortAnswer } from '../services/aiService';
 import { deduplicateAndDiversifyQuestions } from '../engine/topicInterleaving';
 import { triggerThemeAwareConfetti as confetti } from '../utils/kittyConfetti';
@@ -957,7 +958,10 @@ export const PracticeTestView: React.FC<PracticeTestViewProps> = ({ kit }) => {
 
                   <div className="text-xs text-slate-400 bg-thea-surface p-3 rounded-xl border border-thea-border">
                     <span className="font-semibold text-slate-300 block mb-1">Explicación Académica:</span>
-                    <FormattedText text={q.explanation || ''} />
+                    {buildAnswerFeedback(q, {
+                      chosen: userChoice != null ? q.options?.[Number(userChoice)] : undefined,
+                      missed: shortEval?.keyPointsMissed,
+                    }).map((point, i) => <div key={i} className="mt-1"><FormattedText text={point} /></div>)}
                   </div>
                 </div>
               );

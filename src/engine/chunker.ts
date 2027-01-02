@@ -242,7 +242,9 @@ function chunkMaterial(
 
     // Si es una etiqueta solitaria de página (ej. "[Página 4]") sin prosa aún y ya hay bloques de la página anterior:
     // primero empaquetamos la página anterior, actualizamos página y acumulamos la etiqueta con el párrafo siguiente.
+    const changedTopic = !!nextHeading && nextHeading !== currentHeading && currentWordCount >= 10;
     const shouldFlush =
+      changedTopic ||
       (isNewSlideOrPage && currentBlocks.length > 0) ||
       (currentWordCount + blockWordCount > effectiveTargetWords && currentWordCount >= effectiveMinWords);
 
@@ -253,7 +255,7 @@ function chunkMaterial(
         currentPageOrSlide = nextSlideOrPage;
       }
 
-      if (isNewSlideOrPage) {
+      if (isNewSlideOrPage || changedTopic) {
         currentBlocks = [block];
         currentWordCount = blockWordCount;
       } else {
@@ -277,6 +279,7 @@ function chunkMaterial(
       currentWordCount += blockWordCount;
     }
 
+    if (isNewSlideOrPage && !nextHeading) currentHeading = heading;
     if (nextHeading && !/^Diapositiva\s+\d+:?$/i.test(nextHeading)) {
       currentHeading = nextHeading;
     }

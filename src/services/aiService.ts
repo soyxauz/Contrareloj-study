@@ -23,6 +23,7 @@ import {
 } from './aiSettings';
 export * from './aiSettings';
 import { stripEmbeddedOptionsFromStem } from '../utils/questionText';
+import type { CoverageUnit } from '../engine/documentCoverage';
 import { answerTextEqual, asksForException, hasEvidenceConflict, isDirectRecall } from '../utils/questionEvidence';
 import { normalizeSymbols, compareQuantities, hasDirectAnswerEvidence, quantityFitsQuestion, unitConflict } from '../utils/answerEvidence';
 import type { StudyKit, Question, Flashcard, PodcastEpisode, DocumentChunk, ShortAnswerEvaluation, PodcastFormat, PodcastDuration, PodcastGenerationOptions, GuessWhoCase, StudyGuideDepth, GoogleOverview, SmartStudyTypeFilters } from '../types';
@@ -89,10 +90,9 @@ import { maskTermInDefinition } from '../components/flashcards/flashcardSanitize
 export function cleanExplanationBullet(text: string): string {
   if (!text || typeof text !== 'string') return '';
   const repaired = repairJsonMangledLatex(text);
-  const isDocReference = /^(?:referencia en el texto|referencia textual)[:\s*-]*/i.test(repaired.trim());
   let cleaned = repaired
     .replace(/^(?:desmonte del error previo|referencia en el texto|referencia textual|descarte de opciones|discriminación de distractores|fundamentación académica|explicación lógica)[:\s*-]*/gi, '')
-    .replace(/^[\s•*,\-:;"]+/, '')
+    .replace(/^[\s•*,:;"]+/, '').replace(/^-\s+(?!\d)/, '')
     .replace(/[\s"]+$/, '')
     .trim();
   const boldMarkers = cleaned.match(/\*\*/g);
@@ -100,13 +100,10 @@ export function cleanExplanationBullet(text: string): string {
     cleaned = cleaned.replace(/\*{2,}/g, '');
   }
   if (!cleaned) return '';
-  if (isDocReference && cleaned.length < 80 && !/principio fundamental|mecanismo causal/i.test(cleaned)) {
-    return `Fundamento y marco conceptual correspondiente a ${cleaned.charAt(0).toLowerCase() + cleaned.slice(1)}.`;
-  }
   if (/^[$\\]/.test(cleaned)) {
     return cleaned;
   }
-  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  return cleaned;
 }
 
 export interface TheaOverviewContext {
@@ -128,13 +125,13 @@ export interface TheaOverviewContext {
 export function isGenericBoilerplateBullet(text: string): boolean {
   if (!text || typeof text !== 'string') return true;
   const t = text.trim().toLowerCase();
-  if (t.length < 15) return true;
+  if (t.length < 15 && !/[=√∫]/.test(t)) return true;
+  if (/^(?:fundamento y marco conceptual correspondiente|fundamento directo verificado|mecanismo y v[ií]a explicativa|respuesta fundamentada en el material|diferenciaci[oó]n conceptual:|respuesta exacta:.*criterio anal[ií]tico)|no satisfacer las caracter[ií]sticas espec[ií]ficas|sustentan con rigor esta conclusi[oó]n|^(?:justificaci[oó]n|pista decisiva|por qu[eé] falla la alternativa m[aá]s cercana|confirmaci[oó]n directa|la respuesta es correcta|explicaci[oó]n acad[eé]mica rigurosa del porqu[eé] de la respuesta correcta)\.?$/i.test(t)) return true;
   return /principio fundamental verificado|mecanismo causal y v[ií]a fisiopatol[oó]gica|diferenciaci[oó]n conceptual frente a los errores|principio y evidencia corroborados|fundamento causal y explicativo|distinci[oó]n clave frente a los distractores|fundamento conceptual directo comprobado|afirmaci[oó]n directa y nuclear|principio causal, proceso fisiol[oó]gico|diferenciaci[oó]n distintiva de por qu[eé]|primera vi[nñ]eta con el fundamento|segunda vi[nñ]eta con el mecanismo|tercera vi[nñ]eta con la aclaraci[oó]n/i.test(t);
 }
 
 /**
- * Formula una justificación externa tipo Google Search Overview con exactamente 3 viñetas pedagógicas
- * rigurosas y específicas al tema (cero placeholders genéricos), con enlaces de búsqueda interactiva.
+ * Conserva hasta tres razones concretas y los enlaces de consulta.
  */
 export function formatTheaSearchOverview(
   retro: any,
@@ -223,8 +220,8 @@ export function formatTheaSearchOverview(
             .filter(w => w.length >= 4)
         )
       );
-      let bestSentence = sentences[0];
-      let bestScore = -1;
+      let bestSentence = '';
+      let bestScore = 0;
       for (const sent of sentences) {
         const normSent = normalizeAscii(sent);
         let score = 0;
@@ -238,7 +235,7 @@ export function formatTheaSearchOverview(
       }
       const cleanSent = bestSentence.replace(/[.]+$/, '').trim();
       const truncated = cleanSent.length > 180 ? cleanSent.slice(0, 175) + '…' : cleanSent;
-      rawBullets.push(`Fundamento documental: "${truncated}".`);
+      if (truncated) rawBullets.push(`Fundamento documental: "${truncated}".`);
     }
   }
 
@@ -2709,7 +2706,11 @@ export function isNonAcademicBoilerplateChunk(chunk: DocumentChunk): boolean {
     ) && (rawBody.includes('=') || /\\(?:int|iint|oint|sum|lim|frac|nabla|partial)\b/.test(rawBody));
 
   if (normHeading && BOILERPLATE_HEADING_REGEX.test(normHeading)) return true;
-  if (alphaLen < 45 && !(hasCompactMathFormula && alphaLen >= 10)) return true;
+  // Una fórmula, una definición breve o una fila de datos también pueden ser un tema.
+  const compactFact = /(?:[=:|→]|\b(?:es|son|fue|mide|equivale|produce|causa)\b|\d+\s*(?:%|\p{L}+))/iu.test(strippedNormBody);
+  const shortStatement = alphaLen >= 12 && /[.!?]$/.test(strippedNormBody) &&
+    (strippedNormBody.match(/\p{L}{2,}/gu)?.length || 0) >= 3;
+  if (alphaLen < 45 && !hasCompactMathFormula && !shortStatement && !(alphaLen >= 8 && compactFact)) return true;
   if (BOILERPLATE_BODY_REGEX.test(strippedNormBody)) return true;
   if (/^(?:bibliografia|referencias(?:\s+bibliograficas)?|webgrafia|tabla\s+de\s+contenido|indice(?:\s+general)?|autores|colaboradores|creditos|derechos\s+de\s+autor)\b/i.test(strippedNormBody)) {
     return true;
@@ -2806,7 +2807,7 @@ export function partitionDocumentIntoSections(
     const autoTarget = Math.min(12, Math.max(3, Math.ceil(totalChunks / 4)));
     const sectionCount =
       typeof desiredSections === 'number'
-        ? Math.min(12, Math.max(3, Math.min(totalChunks, desiredSections)))
+        ? Math.min(totalChunks, 12, Math.max(3, Math.floor(desiredSections)))
         : Math.min(totalChunks, autoTarget);
 
     // Detectar encabezados globales repetidos (ej. título del PDF "HUMERO" en todas las diapositivas)
@@ -2828,9 +2829,12 @@ export function partitionDocumentIntoSections(
     }
 
     const sections: DocumentSection[] = [];
+    // Mantener la numeración y los límites de los kits existentes, pero no
+    // anunciar grupos vacíos cuando el tamaño no es múltiplo exacto.
     const chunkSize = Math.ceil(totalChunks / Math.max(1, sectionCount));
+    const actualCount = Math.ceil(totalChunks / chunkSize);
 
-    for (let i = 0; i < sectionCount; i++) {
+    for (let i = 0; i < actualCount; i++) {
       const startIdx = i * chunkSize;
       const endIdx = Math.min(totalChunks, (i + 1) * chunkSize);
       const secChunks = effectiveChunks.slice(startIdx, endIdx);
@@ -2879,7 +2883,7 @@ export function partitionDocumentIntoSections(
           rawTitle = distinctiveKws.slice(0, 3).map(k => k.charAt(0).toUpperCase() + k.slice(1)).join(', ');
         } else if (i === 0) {
           rawTitle = 'Fundamentos e Introducción';
-        } else if (i === sectionCount - 1) {
+        } else if (i === actualCount - 1) {
           rawTitle = 'Aplicaciones y Cierre';
         } else if (i === 1) {
           rawTitle = 'Mecanismos y Estructuras';
@@ -2897,7 +2901,7 @@ export function partitionDocumentIntoSections(
 
       sections.push({
         index: i + 1,
-        total: sectionCount,
+        total: actualCount,
         title,
         chunks: secChunks,
         text,
@@ -3026,6 +3030,7 @@ export interface QuestionSlotAssignment {
 }
 
 export interface PerQuestionChunkPlan {
+  requireExactSource?: boolean;
   slots: QuestionSlotAssignment[];
   compactSourceText: string;
   promptDirective: string;
@@ -5391,6 +5396,17 @@ export function normalizeRawAIQuestionItem(
     ? consistentKey(p, optionsArray, qType, optsInfo.letterToFilteredMap, optsInfo.origToFilteredMap) : 0;
   if (correctIndex < 0) return null;
 
+  // Vincular cada motivo al texto original antes de barajar las alternativas.
+  const distractorFeedback: NonNullable<Question['distractorFeedback']> = [];
+  if (qType === 'multiple-choice' && p.por_que_no && typeof p.por_que_no === 'object') {
+    for (const [letter, index] of optsInfo.letterToFilteredMap) {
+      const raw = p.por_que_no[letter];
+      if (index === correctIndex || typeof raw !== 'string' || raw.length > 180) continue;
+      const reason = cleanExplanationBullet(raw);
+      if (!isGenericBoilerplateBullet(reason)) distractorFeedback.push({ option: optionsArray[index], reason });
+    }
+  }
+
   const correctIndices = qType === 'multi-select' ? consistentMultiKeys(p, optionsArray, optsInfo) : undefined;
   if (correctIndices && !correctIndices.length) return null;
 
@@ -5656,6 +5672,7 @@ export function normalizeRawAIQuestionItem(
       question: fullQuestion || 'Pregunta pedagógica de evaluación.',
       options: qType === 'true-false' ? ['Verdadero', 'Falso'] : (qType === 'multiple-choice' || qType === 'multi-select') ? finalOptions : [],
       correctIndex: finalCorrectIndex,
+      distractorFeedback: distractorFeedback.length ? distractorFeedback : undefined,
       correctIndices,
       matchingPairs: finalMatchingPairs,
       orderingItems: finalOrderingItems,
@@ -5731,7 +5748,7 @@ export async function generateAIPedagogicalQuestions(
 
   const allowedTypeBlock: string[] = [];
   if (allowMC) {
-    allowedTypeBlock.push('- "multiple-choice" (~45%, ~20% falsa/EXCEPTO): añade SOLO "opciones":{"A":"...","B":"...","C":"...","D":"..."} y "respuesta_correcta":"A"|"B"|"C"|"D".');
+    allowedTypeBlock.push('- "multiple-choice" (~45%, ~20% falsa/EXCEPTO): añade SOLO "opciones":{"A":"...","B":"...","C":"...","D":"..."} y "respuesta_correcta":"A"|"B"|"C"|"D", "por_que_no":{"B":"motivo","C":"motivo","D":"motivo"} (solo distractores reales, 5-9 palabras cada uno, sin letras en el motivo).');
   }
   if (allowTF) {
     allowedTypeBlock.push('- "true-false": afirmación declarativa fiel o alteración deliberada (~50/50); añade SOLO "opciones":{"A":"Verdadero","B":"Falso"} y "respuesta_correcta":"A"|"B".');
@@ -5775,7 +5792,7 @@ export async function generateAIPedagogicalQuestions(
   const effectiveSourceAlpha = stripNonAcademicSlideNoise(sourceRepresentation)
     .replace(/\[FRAGMENTO[^\]]*\]/g, '')
     .replace(/[^a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ]/g, '');
-  if (effectiveSourceAlpha.length < 60) {
+  if (effectiveSourceAlpha.length < 60 && !slotPlan?.requireExactSource) {
     return [];
   }
 
@@ -5824,7 +5841,7 @@ ${allowedTypeBlock.join('\n')}
   }
 
 JSON base. Añade a cada pregunta los campos de su formato:
-{"preguntas":[{"id":1,"chunk_id_origen":"ID real","dificultad":"easy|medium|hard","angulo_cognitivo":"...","tipo":"formato","concepto_evaluado":"Subtema",${mathProfile.isMathSuggested ? '"verificacion_calculo":"Pasos y resultado",' : ''}"pregunta":"Enunciado directo","cita_textual_exacta":"8-18 palabras literales del fragmento","retroalimentacion":{"busqueda_google":{"consulta":"Consulta breve","tres_vinetas":["Justificación.","Pista decisiva.","Por qué falla la alternativa más cercana."],"termino_imagen":"clave diagrama"}}}]}`;
+{"preguntas":[{"id":1,"chunk_id_origen":"ID real","dificultad":"easy|medium|hard","angulo_cognitivo":"...","tipo":"formato","concepto_evaluado":"Subtema",${mathProfile.isMathSuggested ? '"verificacion_calculo":"Pasos y resultado",' : ''}"pregunta":"Enunciado directo","cita_textual_exacta":"8-18 palabras literales del fragmento","retroalimentacion":{"busqueda_google":{"consulta":"Consulta breve","tres_vinetas":["Aplica la regla o cálculo al dato decisivo.","Justifica la solución sin letras de opción ni relleno."],"termino_imagen":"Entidad visual exacta o vacío"}}}]}`;
 
   const sectionDirective = sectionMeta
     ? `\n- SECCIÓN TEMÁTICA ASIGNADA:
@@ -5899,7 +5916,7 @@ Genera el JSON estricto:`;
     let finalParsed = parsed;
     let parsedQuestions = extractParsedQuestionsArray(parsed);
 
-    if (!parsedQuestions && !customOptions?.signal?.aborted && !getGroqQuotaGateStatus(false).allInCooldown) {
+    if (!parsedQuestions && !slotPlan?.requireExactSource && !customOptions?.signal?.aborted && !getGroqQuotaGateStatus(false).allInCooldown) {
       const recoveryRaw = await queryAICompletion(
         [
           { role: 'system', content: systemPrompt },
@@ -5972,6 +5989,8 @@ Genera el JSON estricto:`;
     };
 
     const mappedQuestions: Question[] = parsedQuestions
+      .filter((p: any) => !slotPlan?.requireExactSource ||
+        slotPlan.selectedChunks.some(c => c.id === String(p?.chunk_id_origen || '').trim()))
       .map((p: any, idx: number) =>
         normalizeRawAIQuestionItem(p, idx, {
           requestedDifficulty: difficulty,
@@ -6551,120 +6570,53 @@ export async function generateInitialFastKitBatch(
   };
 }
 
-/**
- * Hidrata progresivamente las secciones restantes en segundo plano mientras el usuario ya practica,
- * evitando bloquear la apertura del kit y evitando duplicados con planificación 1-a-1 por fragmento.
- */
-export async function hydrateRemainingKitSections(params: {
-  rawText: string;
-  chunks?: DocumentChunk[];
-  existingQuestions: Question[];
-  kitContext?: { title?: string; category?: string };
-  allowedTypes?: SmartStudyTypeFilters;
-  onSectionBatch: (freshQuestions: Question[], step: number, totalSteps: number) => void;
-  signal?: AbortSignal;
-}): Promise<Question[]> {
-  const {
-    rawText,
-    chunks,
-    existingQuestions,
-    kitContext,
-    allowedTypes = DEFAULT_SMART_STUDY_TYPE_FILTERS,
-    onSectionBatch,
-    signal,
-  } = params;
-
-  const settings = getAISettings();
-  if (!settings.enabled || signal?.aborted) return [];
-
-  const fullSections = partitionDocumentIntoSections(chunks, rawText);
-  const sections = mergeSectionsForInitialBatch(fullSections, 6);
-  const executionOrder = computeSpreadSectionOrder(sections.length);
-  const totalAcademicChunks = (chunks || []).filter(c => !isNonAcademicBoilerplateChunk(c)).length || (chunks?.length || 0);
-  const maxPerChunkPolicy = computeMaxPerChunkForBatch(totalAcademicChunks, 6);
-
-  const collected: Question[] = [...(existingQuestions || [])];
-  const addedAll: Question[] = [];
-  const coveredChunkIds = new Set<string>(
-    collected.map(q => q.sourceChunkId).filter((id): id is string => Boolean(id))
+/** Un lote de cobertura usa pasajes completos. Los identificadores cortos solo viven en esta petición. */
+export async function generateCoverageQuestions(
+  batch: CoverageUnit[],
+  existing: Question[],
+  context: { title: string; category: string },
+  difficulty: Question['difficulty'],
+  allowedTypes: SmartStudyTypeFilters,
+  signal: AbortSignal,
+  customDirections?: string
+): Promise<Question[]> {
+  if (!batch.length || signal.aborted) return [];
+  const selectedChunks = batch.map(({source, text}, i) => ({
+    ...source, id: 'u' + (i + 1), text,
+  }));
+  const compactSourceText = selectedChunks.map(c =>
+    '[' + c.id + ' | ' + (c.heading || '').replace(/[\r\n]+/g,' ').slice(0, 70) + ']\n' + c.text
+  ).join('\n\n---\n\n');
+  if (compactSourceText.length > 4000) throw new Error('El lote supera el presupuesto de lectura.');
+  const plan: PerQuestionChunkPlan = {
+    selectedChunks, compactSourceText, requireExactSource: true,
+    slots: selectedChunks.map((chunk, i) => ({slotNumber:i+1, chunk, difficulty})),
+    promptDirective: '\nGenera una pregunta sobre el concepto central de CADA pasaje, en orden. ' +
+      'Copia el ID exacto en chunk_id_origen (' + selectedChunks.map(c => c.id).join(', ') +
+      '). Usa solo su contenido. Si falta información, omite ese ID.',
+  };
+  const questions = await generateAIPedagogicalQuestions(
+    compactSourceText, batch.length, difficulty, selectedChunks, undefined, undefined, undefined,
+    context, plan, { allowedTypes, signal, customDirections, enableSemanticAudit:false, maxTokens: 2200 }
   );
-  const accumulatedTopics: string[] = collected.map(q => q.topic).filter(Boolean);
-  const accumulatedStems: string[] = collected.map(q => q.question.slice(0, 80)).filter(Boolean);
-  const diffBase: Array<'easy' | 'medium' | 'hard'> = ['easy', 'medium', 'hard'];
-
-  for (let stepIdx = 0; stepIdx < executionOrder.length; stepIdx++) {
-    if (signal?.aborted) break;
-    if (collected.length >= 28) break;
-
-    if (stepIdx > 0) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
-    if (signal?.aborted) break;
-
-    const sec = sections[executionOrder[stepIdx]];
-    const uncoveredInSec = sec.chunks.filter(c => !coveredChunkIds.has(c.id));
-    if (sec.chunks.length > 0 && uncoveredInSec.length === 0) {
-      continue;
-    }
-
-    const quota = Math.min(4, Math.max(2, uncoveredInSec.length || 3));
-    const offset = Math.max(0, sec.index - 1) % 3;
-    const schedule: Array<'easy' | 'medium' | 'hard'> = [
-      diffBase[offset % 3],
-      diffBase[(offset + 1) % 3],
-      diffBase[(offset + 2) % 3],
-    ];
-    const slotPlan = sec.chunks.length > 0
-      ? buildPerQuestionChunkPlan(sec.chunks, quota, coveredChunkIds, schedule, 5200)
-      : undefined;
-
-    try {
-      const batch = await generateAIPedagogicalQuestions(
-        sec.text,
-        slotPlan && slotPlan.slots.length > 0 ? slotPlan.slots.length : quota,
-        'mixed',
-        slotPlan && slotPlan.selectedChunks.length > 0 ? slotPlan.selectedChunks : sec.chunks,
-        {
-          sectionIndex: sec.index,
-          totalSections: sec.total,
-          sectionTitle: sec.title,
-          keyConcepts: sec.keywords,
-          pageRange: sec.startPage && sec.endPage ? `${sec.startPage} - ${sec.endPage}` : undefined,
-        },
-        accumulatedTopics.slice(-20),
-        accumulatedStems.slice(-12),
-        kitContext,
-        slotPlan,
-        { allowedTypes }
-      );
-      if (signal?.aborted) break;
-
-      const filteredBatch = filterQuestionsByTypeFilters(batch, allowedTypes);
-      const uniqueFresh = deduplicateAndDiversifyQuestions(
-        filteredBatch.length > 0 ? filteredBatch : batch,
-        collected,
-        {
-          kitTitle: kitContext?.title,
-          maxPerChunk: maxPerChunkPolicy,
-        }
-      );
-
-      if (uniqueFresh.length > 0) {
-        for (const q of uniqueFresh) {
-          if (q.sourceChunkId) coveredChunkIds.add(q.sourceChunkId);
-          if (q.topic) accumulatedTopics.push(q.topic);
-          if (q.question) accumulatedStems.push(q.question.slice(0, 80));
-          collected.push(q);
-          addedAll.push(q);
-        }
-        onSectionBatch(uniqueFresh, stepIdx + 1, executionOrder.length);
-      }
-    } catch (err) {
-      console.warn(`[hydrateRemainingKitSections] Sección ${sec.index} omitida en segundo plano:`, err);
-    }
+  if (signal.aborted) return [];
+  const seen = new Set(existing.map(q => stemKey(q.question)));
+  const used = new Set<string>();
+  const fresh: Question[] = [];
+  for (const q of questions) {
+    const index = selectedChunks.findIndex(c => c.id === q.sourceChunkId);
+    const unit = batch[index];
+    const key = stemKey(q.question);
+    if (!unit || used.has(unit.id) || seen.has(key)) continue;
+    used.add(unit.id);
+    seen.add(key);
+    fresh.push({
+      ...q, sourceChunkId:unit.source.id, sourcePageOrSlide:unit.source.pageOrSlide,
+      coverageUnitId:unit.id, sourceChunkText:unit.text,
+      ragEvidences:q.ragEvidences?.map(item => ({...item,chunkId:unit.source.id})),
+    });
   }
-
-  return addedAll;
+  return fresh;
 }
 
 /**
@@ -10298,7 +10250,7 @@ DIRECTRICES DE EXCELENCIA ACADÉMICA:
 2. ${formatInstruction} Incluye solo los campos del formato elegido.
 3. multiple-choice: 4 alternativas paralelas y plausibles basadas en errores típicos. Verifica cada una en el fragmento. Una única clave defendible.
 4. short-answer: exige justificar, comparar o aplicar en 2-4 líneas. Incluye respuesta modelo, 2-4 puntos clave, rúbrica y 2-3 variantes válidas.
-5. Explica la evidencia decisiva y por qué falla la confusión más probable.
+5. Justifica con el dato decisivo y la regla o cálculo aplicado. Contrasta el error más probable por su contenido, sin letras de opción.
 8. ${STRICT_LOGIC_AND_MATH_DIRECTIVE}
 9. ${SOURCE_FIDELITY_AND_POLARITY_DIRECTIVE}${examMathDirective}
 10. TODO EL CONTENIDO DEBE ESTAR 100% EN ESPAÑOL ACADÉMICO.

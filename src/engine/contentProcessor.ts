@@ -974,9 +974,10 @@ export function attachQuestionRagMetadata(
 ): void {
   if (!chunks || chunks.length === 0) return;
 
+  const assignedChunk = chunks.find(c => c.id === q.sourceChunkId);
   const evidences = resolveQuestionRagEvidences({
     question: q,
-    chunks,
+    chunks: assignedChunk ? [assignedChunk] : chunks,
     assets,
   });
 
@@ -986,9 +987,6 @@ export function attachQuestionRagMetadata(
 
     // Preservar siempre el chunk asignado por el planificador si existe en `chunks`
     // (evita que un chunk de resumen/conclusión absorba todas las preguntas y active el tope por chunk)
-    const assignedChunk = q.sourceChunkId
-      ? chunks.find(c => c.id === q.sourceChunkId)
-      : undefined;
 
     if (assignedChunk) {
       q.sourceChunkId = assignedChunk.id;
@@ -1276,6 +1274,7 @@ export async function processContentAsync(
     icon: finalIcon,
     color: finalColor,
     questions: interleavedAiQuestions,
+    documentCoverageEnabled: true,
     flashcards: [], // Solo preguntas al inicio; las demás secciones se crean bajo demanda
     studyGuideMarkdown: '',
     podcast: null,
@@ -1836,6 +1835,7 @@ async function extractContentFromPDF(
                     }
                   }
                 }
+                if (hasRasterImageOp && !pageStr.trim()) ocrFailedPagesCount++;
               } catch (ocrErr) {
                 if (ocrErr instanceof DOMException && ocrErr.name === 'AbortError') {
                   throw ocrErr;
@@ -2047,7 +2047,7 @@ async function extractContentFromPDF(
         });
 
         const ocrWarning =
-          ocrFailedPagesCount > 0 && ocrPagesCount === 0
+          ocrFailedPagesCount > 0
             ? `El lector OCR no pudo procesar ${ocrFailedPagesCount} página(s) escaneada(s) o con imágenes en "${file.name}".`
             : undefined;
 
@@ -2327,8 +2327,7 @@ async function extractTextFromDocx(
     if (enableOcr) {
       const candidateOcrImages = assets
         .filter(a => a.type === 'image' && Boolean(a.dataUrl) && !a.dataUrl!.startsWith('data:image/svg'))
-        .filter(a => totalDigitalChars < 200 || (a.contextNearby || '').replace(/\s+/g, '').length < 30)
-        .slice(0, 20);
+        .filter(a => totalDigitalChars < 200 || (a.contextNearby || '').replace(/\s+/g, '').length < 30);
 
       for (let imgIdx = 0; imgIdx < candidateOcrImages.length; imgIdx++) {
         if (signal?.aborted) {
@@ -2373,7 +2372,7 @@ async function extractTextFromDocx(
 
     const result = sanitizeExtractedText(extractedBlocks.join('\n\n'));
     const ocrWarning =
-      ocrFailedCount > 0 && ocrPagesCount === 0
+      ocrFailedCount > 0
         ? `El lector OCR no pudo procesar ${ocrFailedCount} imagen(es) incrustada(s) en "${file.name}".`
         : undefined;
     return {
@@ -2667,8 +2666,7 @@ async function extractTextFromPptx(
         .filter(a => {
           const slideIdx = a.pageOrSlide || 1;
           return (slideTextMap.get(slideIdx) || '').replace(/\s+/g, '').length < 80;
-        })
-        .slice(0, 35);
+        });
 
       for (let imgIdx = 0; imgIdx < candidateSlideAssets.length; imgIdx++) {
         if (signal?.aborted) {
@@ -2751,7 +2749,7 @@ async function extractTextFromPptx(
 
     const result = sanitizeExtractedText(slidesContent.join('\n\n'));
     const ocrWarning =
-      ocrFailedCount > 0 && ocrPagesCount === 0
+      ocrFailedCount > 0
         ? `El lector OCR no pudo leer texto de ${ocrFailedCount} imagen(es) en "${file.name}".`
         : undefined;
     return {
@@ -2770,7 +2768,7 @@ async function extractTextFromPptx(
 /**
  * Extrae texto, hojas y gráficos incrustados de un archivo Excel (.xlsx, .xlsm)
  */
-async function extractContentFromExcel(file: File): Promise<{ text: string; assets: DocumentAsset[] }> {
+async function extractContentFromExcel(file: File, signal?: AbortSignal): Promise<{ text: string; assets: DocumentAsset[] }> {
   try {
     const arrayBuffer = await file.arrayBuffer();
     const zip = await loadBoundedZip(arrayBuffer);
@@ -2785,60 +2783,57 @@ async function extractContentFromExcel(file: File): Promise<{ text: string; asse
       try {
         const sstXml = await sstFile.async('string');
         const sstDoc = parser.parseFromString(sstXml, 'application/xml');
+        if (sstDoc.getElementsByTagName('parsererror').length) throw new Error('Texto compartido ilegible.');
         const siElements = Array.from(sstDoc.getElementsByTagName('si'));
         for (const si of siElements) {
           const tNodes = Array.from(si.getElementsByTagName('t'));
           sharedStrings.push(tNodes.map(t => t.textContent || '').join(' ').trim());
         }
-      } catch {}
+      } catch {
+        throw new Error('No se pudo leer el texto compartido del libro.');
+      }
     }
 
-    // 2. Extraer hojas de cálculo (worksheets/sheet*.xml) en paralelo
+    // Leer una hoja por vez para acotar la memoria del DOM sin limitar hojas ni filas.
     const sheetFiles = Object.keys(zip.files).filter(name => /^xl\/worksheets\/sheet\d+\.xml$/i.test(name));
-    const candidateSheets = sheetFiles.slice(0, 10);
-    const sheetResults = await Promise.all(
-      candidateSheets.map(async (sheetFile, s) => {
-        try {
-          const sheetXml = await zip.files[sheetFile].async('string');
-          const sheetDoc = parser.parseFromString(sheetXml, 'application/xml');
-          const rows = Array.from(sheetDoc.getElementsByTagName('row'));
-          const rowLines: string[] = [];
+    sheetFiles.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    for (const [s, sheetFile] of sheetFiles.entries()) {
+      signal?.throwIfAborted();
+      const sheetXml = await zip.files[sheetFile].async('string');
+      const sheetDoc = parser.parseFromString(sheetXml, 'application/xml');
+      if (sheetDoc.getElementsByTagName('parsererror').length) throw new Error('Hoja ilegible: ' + sheetFile);
+      const rows = Array.from(sheetDoc.getElementsByTagName('row'));
+      const rowLines: string[] = [];
 
-          for (const row of rows) {
-            const cells = Array.from(row.getElementsByTagName('c'));
-            const cellValues: string[] = [];
-            for (const cell of cells) {
-              const type = cell.getAttribute('t');
-              let val = '';
-              if (type === 'inlineStr') {
-                const isNode = cell.getElementsByTagName('is')[0];
-                const tNodes = isNode ? Array.from(isNode.getElementsByTagName('t')) : Array.from(cell.getElementsByTagName('t'));
-                val = tNodes.map(t => t.textContent || '').join('').trim();
-              } else {
-                const valNode = cell.getElementsByTagName('v')[0];
-                val = valNode ? (valNode.textContent || '').trim() : '';
-                if (type === 's' && val) {
-                  const idx = parseInt(val, 10);
-                  val = sharedStrings[idx] || val;
-                }
-              }
-              if (val) cellValues.push(val);
-            }
-            if (cellValues.length > 0) {
-              rowLines.push(cellValues.join(' | '));
+      for (const row of rows) {
+        const cells = Array.from(row.getElementsByTagName('c'));
+        const cellValues: string[] = [];
+        for (const cell of cells) {
+          const type = cell.getAttribute('t');
+          let val = '';
+          if (type === 'inlineStr') {
+            const isNode = cell.getElementsByTagName('is')[0];
+            const tNodes = isNode ? Array.from(isNode.getElementsByTagName('t')) : Array.from(cell.getElementsByTagName('t'));
+            val = tNodes.map(t => t.textContent || '').join('').trim();
+          } else {
+            const valNode = cell.getElementsByTagName('v')[0];
+            val = valNode ? (valNode.textContent || '').trim() : '';
+            if (type === 's' && val) {
+              const idx = parseInt(val, 10);
+              if (sharedStrings[idx] === undefined) throw new Error('Referencia de texto inválida en ' + sheetFile);
+              val = sharedStrings[idx];
             }
           }
+          if (val) cellValues.push(val);
+        }
+        if (cellValues.length > 0) {
+          rowLines.push(cellValues.join(' | '));
+        }
+      }
 
-          if (rowLines.length > 0) {
-            return `### Hoja ${s + 1}\n` + rowLines.slice(0, 100).join('\n');
-          }
-        } catch {}
-        return null;
-      })
-    );
-
-    for (const b of sheetResults) {
-      if (b) textBlocks.push(b);
+      if (rowLines.length > 0) {
+        textBlocks.push(`### Hoja ${s + 1}\n` + rowLines.join('\n'));
+      }
     }
 
     // 3. Extraer imágenes y gráficos incrustados en xl/media/ concurrentemente
@@ -2889,6 +2884,7 @@ async function extractContentFromExcel(file: File): Promise<{ text: string; asse
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (signal?.aborted) throw err;
     throw new Error(`Error al leer archivo Excel (${file.name}): ${msg}`);
   }
 }
@@ -2993,7 +2989,7 @@ async function extractContentFromEpub(file: File): Promise<{ text: string; asset
           const htmlStr = await zip.files[xhtmlPath].async('string');
           const doc = parser.parseFromString(htmlStr, 'text/html');
           const text = (doc.body?.textContent || '').trim();
-          if (text.length > 30) return text;
+          if (text) return text;
         } catch {}
         return null;
       })
@@ -3267,7 +3263,7 @@ export async function extractFromURL(
 
       const cleanText = sanitizeExtractedText(contentWithoutMeta);
       if (cleanText.length > 50) {
-        return { text: cleanText.slice(0, 50000), title };
+        return { text: cleanText, title };
       }
     }
   } catch (jinaErr) {
@@ -3307,7 +3303,7 @@ export async function extractFromURL(
 
       const clean = sanitizeExtractedText(text);
       if (clean.length > 50) {
-        return { text: clean.slice(0, 50000), title };
+        return { text: clean, title };
       }
     }
   } catch (proxyErr) {
@@ -3491,7 +3487,7 @@ export async function extractFromFile(
     file.type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
     /\.(xlsx|xlsm|xltx)$/i.test(lowerName)
   ) {
-    const excelData = await extractContentFromExcel(file);
+    const excelData = await extractContentFromExcel(file, options?.signal);
     return { text: excelData.text, title, assets: excelData.assets };
   }
 
