@@ -50,21 +50,24 @@ function splitPassages(text: string): string[] {
   return result;
 }
 
-export function coverageUnits(
-  chunks: DocumentChunk[],
-  exclude: (chunk: DocumentChunk) => boolean,
-): CoverageUnit[] {
+export function indexDocument(chunks: DocumentChunk[], exclude: (chunk: DocumentChunk) => boolean) {
   const units: CoverageUnit[] = [];
+  const all: CoverageUnit[] = [];
   for (const source of chunks) {
     if (!source.text?.trim()) continue;
     const passages = splitPassages(source.text);
     for (const [i, text] of passages.entries()) {
+      const unit = { source, text, id: source.id + '~' + i };
+      all.push(unit);
       const title = text.match(/^#{1,6}[ \t]+([^\n]+)/m)?.[1];
-      if (exclude({ ...source, text, heading: title || source.heading })) continue;
-      units.push({ source, text, id: source.id + '~' + i });
+      if (!exclude({ ...source, text, heading: title || source.heading })) units.push(unit);
     }
   }
-  return units;
+  return { all, units };
+}
+
+export function coverageUnits(chunks: DocumentChunk[], exclude: (chunk: DocumentChunk) => boolean) {
+  return indexDocument(chunks, exclude).units;
 }
 
 // El progreso procede de las preguntas que realmente sobrevivieron a la
@@ -94,33 +97,94 @@ export function pendingCoverage(units: CoverageUnit[], questions: Question[]): C
   return units.filter((u) => !covered.has(u.id));
 }
 
-// Repartir los lotes entre principio, centro y final. El presupuesto incluye
-// cabeceras y separadores, incluso para el perfil matemático (4000 caracteres).
-export function nextCoverageBatch(pending: CoverageUnit[], attempted: ReadonlySet<string>): CoverageUnit[] {
+// Presupuesto compartido con el generador. Reservar espacio para cada
+// cabecera, separadores y la respuesta del modelo, sin cortar los pasajes.
+export const coverageChars = 6600;
+export const coverageCount = 8;
+export const readingChars = 8150;
+
+export function nextCoverageBatch(
+  pending: CoverageUnit[],
+  attempted: ReadonlySet<string>,
+  maxCount = coverageCount,
+): CoverageUnit[] {
   const available = pending.filter((unit) => !attempted.has(unit.id));
-  const count = Math.min(4, available.length);
+  const count = Math.min(maxCount, coverageCount, available.length);
   const batch: CoverageUnit[] = [];
   let used = 0;
+  const add = (unit: CoverageUnit) => {
+    const size = unit.text.length + 90;
+    if (used + size > coverageChars || batch.includes(unit)) return;
+    batch.push(unit);
+    used += size;
+  };
+  // Repartir los primeros lotes entre inicio, centro y final. Aprovechar
+  // cualquier espacio sobrante con pasajes más cortos.
   for (let i = 0; i < count; i++) {
-    const unit = available[Math.round((i * (available.length - 1)) / Math.max(1, count - 1))];
-    const size = unit.text.length + 110;
-    if (used + size <= 4000) {
-      batch.push(unit);
-      used += size;
-    }
+    add(available[Math.round((i * (available.length - 1)) / Math.max(1, count - 1))]);
+  }
+  for (const unit of available) {
+    if (batch.length >= count || coverageChars - used < 91) break;
+    add(unit);
   }
   return batch;
 }
 
-// Permitir un segundo intento en grupos menores solo después de recorrer los
-// pasajes nuevos. Guardar exclusivamente fallos pendientes, no el texto fuente.
+// La lectura incluye también las secciones breves y el contexto de los
+// pasajes. Solo los objetivos académicos reciben una pregunta. Una lectura
+// de contexto nunca sustituye a una pregunta validada en pendingCoverage.
+export function readingWindow(
+  units: CoverageUnit[],
+  pending: CoverageUnit[],
+  sent: readonly string[],
+  maxCount: number,
+  budget = readingChars,
+) {
+  const seen = new Set(sent);
+  const candidates = new Set(pending.map((u) => u.id));
+  let context: CoverageUnit[] = [];
+  let chars = 0;
+  let hasTarget = false;
+  for (const unit of units) {
+    if (seen.has(unit.id)) continue;
+    const size = unit.text.length + 8 + String(unit.source.pageOrSlide || 1).length;
+    // Cada objetivo añade "uN | " a la etiqueta de página.
+    if (chars + size + maxCount * 5 > budget && context.length) {
+      if (hasTarget) break;
+      // No gastar una llamada en un bloque que ya tiene preguntas o solo
+      // contiene títulos, portada o bibliografía.
+      context = [];
+      chars = 0;
+    }
+    context.push(unit);
+    if (candidates.has(unit.id)) hasTarget = true;
+    chars += size;
+  }
+  const available = context.filter((u) => candidates.has(u.id));
+  const targets = nextCoverageBatch(available, new Set(), maxCount);
+  return { context, targets };
+}
+
+export function formatReadingWindow(context: CoverageUnit[], targets: CoverageUnit[]) {
+  const keys = new Map(targets.map((u, i) => [u.id, 'u' + (i + 1)]));
+  return context
+    .map((u) => {
+      const label = keys.get(u.id);
+      const page = 'p' + (u.source.pageOrSlide || 1);
+      return (label ? '[' + label + ' | ' + page + ']' : '[' + page + ']') + '\n' + u.text;
+    })
+    .join('\n\n');
+}
+
+// Reintentar solo las omisiones, en lotes menores y tras cubrir el resto.
 export function coverageBatch(
   pending: CoverageUnit[],
   failures: Record<string, number> = {},
+  maxCount = coverageCount,
 ): CoverageUnit[] {
-  const unseen = nextCoverageBatch(pending, new Set(Object.keys(failures)));
+  const unseen = nextCoverageBatch(pending, new Set(Object.keys(failures)), maxCount);
   if (unseen.length) return unseen;
-  return pending.filter((unit) => failures[unit.id] === 1).slice(0, 2);
+  return pending.filter((unit) => failures[unit.id] === 1).slice(0, Math.min(4, maxCount));
 }
 
 export function remainingFailures(

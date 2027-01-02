@@ -20,11 +20,31 @@ const vite = await createServer({
 try {
   const ai = await vite.ssrLoadModule('/src/services/aiService.ts');
   const { chunkDocument } = await vite.ssrLoadModule('/src/engine/chunker.ts');
-  const { processContentAsync } = await vite.ssrLoadModule('/src/engine/contentProcessor.ts');
-  const { coverageUnits, pendingCoverage, nextCoverageBatch, coverageBatch, remainingFailures } =
-    await vite.ssrLoadModule('/src/engine/documentCoverage.ts');
+  const { processContentAsync, pdfReadingReport, isUsefulSparseReading } = await vite.ssrLoadModule(
+    '/src/engine/contentProcessor.ts',
+  );
+  const {
+    coverageUnits,
+    pendingCoverage,
+    nextCoverageBatch,
+    coverageBatch,
+    remainingFailures,
+    readingWindow,
+    formatReadingWindow,
+    indexDocument,
+    readingChars,
+  } = await vite.ssrLoadModule('/src/engine/documentCoverage.ts');
   const { DocumentCoverage } = await vite.ssrLoadModule('/src/components/DocumentCoverage.tsx');
   const { prepareKitsForDriveUpload } = await vite.ssrLoadModule('/src/services/storageService.ts');
+  const quotaHeaders = new Headers({ 'x-ratelimit-remaining-tokens': '1500', 'x-ratelimit-reset-tokens': '5s' });
+  assert(ai.readingDelayMs(quotaHeaders, 3200) >= 5000);
+  assert.equal(ai.readingDelayMs(quotaHeaders, 1200), 0);
+  const info = pdfReadingReport('Ejemplo.pdf', [], [25]);
+  assert.equal(info.ocrWarning, undefined);
+  assert.match(info.ocrNote, /25/);
+  assert.match(pdfReadingReport('Ejemplo.pdf', [8, 12], []).ocrWarning, /8, 12/);
+  assert.equal(isUsefulSparseReading('A 425 I R [as PM yy 1 n 2', 56), false);
+  assert.equal(isUsefulSparseReading('Circulación de aire', 85), true);
   const unitsOf = (chunks) => coverageUnits(chunks, ai.isNonAcademicBoilerplateChunk);
   const pages = Array.from(
     { length: 132 },
@@ -42,8 +62,11 @@ try {
   const units = unitsOf(chunks);
   const uneven = ai.partitionDocumentIntoSections(chunks.slice(0, 49), source);
   assert.equal(uneven.length, uneven[0].total);
-  assert.deepEqual(uneven.flatMap(s => s.chunks), chunks.slice(0, 49));
-  assert.equal(unitsOf([{...chunks[0],text:'La fotosíntesis transforma energía solar.'}]).length,1);
+  assert.deepEqual(
+    uneven.flatMap((s) => s.chunks),
+    chunks.slice(0, 49),
+  );
+  assert.equal(unitsOf([{ ...chunks[0], text: 'La fotosíntesis transforma energía solar.' }]).length, 1);
   assert.equal(units.length, pages.length);
   assert.equal(new Set(units.map((u) => u.source.pageOrSlide)).size, pages.length);
   // Documentos mucho más largos que la ventana del proveedor. No perder palabras en cortes.
@@ -97,11 +120,32 @@ try {
     ),
     {},
   );
+  // Comprobar que ningún pasaje se recorta, ni siquiera cuando contiene
+  // más datos de los que caben en un solo lote de preguntas.
+  const index = indexDocument(chunks, ai.isNonAcademicBoilerplateChunk);
+  let submitted = [];
+  const windows = [];
+  while (submitted.length < index.all.length) {
+    const block = readingWindow(index.all, index.units, submitted, 8);
+    assert(block.targets.length && block.targets.length <= 8);
+    const payload = formatReadingWindow(block.context, block.targets);
+    assert(payload.length <= readingChars);
+    for (const unit of block.context) assert(payload.includes(unit.text));
+    windows.push(block);
+    submitted = JSON.parse(JSON.stringify([...submitted, ...block.context.map((u) => u.id)]));
+  }
+  assert.deepEqual(
+    submitted,
+    index.all.map((u) => u.id),
+  );
+  assert(windows.length <= 4);
+  assert.equal(pendingCoverage(index.units, []).length, index.units.length);
+  assert.equal(readingWindow(index.all, index.units, submitted, 8).context.length, 0);
   const attempted = new Set();
   while (attempted.size < long.length) {
     const group = nextCoverageBatch(long, attempted);
-    assert.ok(group.length > 0 && group.length <= 4);
-    assert.ok(group.reduce((n, u) => n + u.text.length + 110, 0) <= 4000);
+    assert.ok(group.length > 0 && group.length <= 8);
+    assert.ok(group.reduce((n, u) => n + u.text.length + 90, 0) <= 6600);
     for (const item of group) {
       assert(!attempted.has(item.id));
       attempted.add(item.id);
@@ -148,6 +192,9 @@ try {
   const controller = new AbortController();
   partial = true;
   const group = nextCoverageBatch(initial, new Set());
+  assert.equal(group.length, 8);
+  assert.equal(group.at(0), initial.at(0));
+  assert.equal(group.at(-1), initial.at(-1));
   const fresh = await ai.generateCoverageQuestions(
     group,
     kit.questions,
@@ -156,7 +203,7 @@ try {
     filters,
     controller.signal,
   );
-  assert.ok(fresh.length > 0 && fresh.length <= 2);
+  assert.ok(fresh.length > 0 && fresh.length <= group.length - 2);
   assert(fresh.every((q) => q.coverageUnitId !== group[0].id && q.coverageUnitId !== group[1].id));
   const saved = JSON.parse(
     JSON.stringify(prepareKitsForDriveUpload([{ ...kit, questions: [...kit.questions, ...fresh] }])[0]),
@@ -178,6 +225,41 @@ try {
   assert.equal(single[0].sourceChunkId, group[0].source.id);
   assert.equal(single[0].sourcePageOrSlide, group[0].source.pageOrSlide);
   assert.equal(requests, before + 1);
+  const realMock = globalThis.fetch;
+  let wideCalls = 0;
+  globalThis.fetch = async (url, options) => {
+    const { messages, max_tokens } = JSON.parse(options.body);
+    const block = windows[wideCalls++];
+    const text = formatReadingWindow(block.context, block.targets);
+    const fitted = ai.fitMessagesToGroqTpmBudget(messages, 'qwen', max_tokens);
+    assert(fitted.messages.at(-1).content.includes(text));
+    return Response.json({ choices: [{ message: { content: '{"preguntas":[]}' } }] });
+  };
+  for (const block of windows) {
+    const result = await ai.generateCoverageQuestions(
+      block.targets,
+      [],
+      context,
+      'easy',
+      filters,
+      controller.signal,
+      '',
+      block.context,
+    );
+    assert.deepEqual(result, []);
+  }
+  assert.equal(wideCalls, windows.length);
+  let failedCalls = 0;
+  globalThis.fetch = async () => {
+    failedCalls++;
+    return new Response('too many requests', { status: 429 });
+  };
+  await assert.rejects(
+    ai.generateCoverageQuestions(group, [], context, 'easy', filters, controller.signal),
+    /429/,
+  );
+  assert.equal(failedCalls, 1);
+  globalThis.fetch = realMock;
   controller.abort();
   assert.deepEqual(
     await ai.generateCoverageQuestions(group, [], context, 'easy', filters, controller.signal),
@@ -187,7 +269,7 @@ try {
   const render = (active) =>
     renderToStaticMarkup(
       createElement(DocumentCoverage, {
-        kit: { ...saved, documentCoverageEnabled: active },
+        kit: { ...saved, documentCoverageEnabled: active, extractionWarning: 'Aviso histórico', extractionNote: 'Detalle de lectura' },
         questions: saved.questions,
         busy: false,
         filters,
@@ -198,8 +280,8 @@ try {
         onChange: () => {},
       }),
     );
-  assert.match(render(true), /Pausar/);
-  assert.match(render(false), /Completar con IA/);
+  assert.equal(render(true), '', 'La cobertura en curso no debe añadir interfaz al estudio');
+  assert.equal(render(false), '', 'La cobertura pausada tampoco muestra indicadores ni botones');
   console.log(
     'OK',
     kitUnits.length,

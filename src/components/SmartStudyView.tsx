@@ -1663,6 +1663,7 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
 
   // ── Generación Continua de Preguntas IA (Prefetching predictivo estilo Thea con semáforo single-flight) ──
   const isAutoGeneratingRef = useRef(false);
+  const coverageFlightRef = useRef<Promise<void> | null>(null);
   const inFlightPrefetchPromiseRef = useRef<Promise<any> | null>(null);
   const questionTransitionAbortRef = useRef<AbortController | null>(null);
   const pendingAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2486,6 +2487,14 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
     const forceImmediateSpacing = optionsOrForceLookahead === true;
     const bypassSpacing = Boolean(optsObj?.bypassSpacing) || forceImmediateSpacing;
     const bypassBuffer = Boolean(optsObj?.bypassBuffer);
+
+    // El nuevo grupo puede reponer el banco por sí solo. Volver a contar
+    // después de guardarlo en lugar de pedir dos grupos simultáneos.
+    if (coverageFlightRef.current) {
+      const generation = prefetchRequestGenRef.current;
+      await coverageFlightRef.current;
+      if (kitRef.current.id !== kit.id || prefetchRequestGenRef.current !== generation) return;
+    }
 
     // Semáforo single-flight seguro para 8,000 TPM:
     // jamás abortar un vuelo joven sano (< 18s); solo abortar vuelos colgados (>= 18s) en reintento manual.
@@ -6817,6 +6826,18 @@ const SmartStudySession: React.FC<SmartStudyViewProps> = ({ kit, userId, isHydra
               key={kit.id}
               kit={kit.chunks?.length ? kit : { ...kit, chunks: coverageChunks }}
               questions={compliantKitQuestions}
+              flight={coverageFlightRef}
+              answered={questionsAnsweredTotal}
+              hasReserve={() => countEligibleUnseenQuestions({
+                questions: compliantKitQuestionsRef.current,
+                targetDifficulty: activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard',
+                typeFilters,
+                selectedSectionIndices,
+                getQuestionSectionIndex,
+                isAnswered: isQuestionAnswered,
+                isCorrectlyAnswered: isQuestionCorrectlyAnswered,
+                isSkipped: id => skippedQuestionIdsRef.current.has(id),
+              }) >= 7}
               busy={isPrefetching || isGeneratingTargeted || isHydratingQuestions || isQuotaPaused ||
                 showConfigDrawer || showLevelCompleteModal || isLoaderVisible || isReinforcementMode}
               difficulty={activePracticeLevel === 1 ? 'easy' : activePracticeLevel === 2 ? 'medium' : 'hard'}

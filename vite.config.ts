@@ -11,6 +11,10 @@ const require = createRequire(import.meta.url)
 function localOcrAssets(): Plugin {
   const fromTesseract = createRequire(require.resolve('tesseract.js'))
   const files = new Map([['/tesseract/worker.min.js', require.resolve('tesseract.js/dist/worker.min.js')]])
+  for (const lang of ['spa', 'eng']) {
+    const name = lang + '.traineddata.gz'
+    files.set('/tesseract/' + name, require.resolve('@tesseract.js-data/' + lang + '/4.0.0_best_int/' + name))
+  }
   for (const variant of ['lstm', 'simd-lstm', 'relaxedsimd-lstm']) {
     const name = 'tesseract-core-' + variant + '.wasm.js'
     files.set('/tesseract/' + name, fromTesseract.resolve('tesseract.js-core/' + name))
@@ -21,7 +25,7 @@ function localOcrAssets(): Plugin {
       server.middlewares.use((req, res, next) => {
         const path = files.get(req.url?.split('?')[0] || '')
         if (!path || (req.method !== 'GET' && req.method !== 'HEAD')) return next()
-        res.setHeader('Content-Type', 'text/javascript; charset=utf-8')
+        res.setHeader('Content-Type', path.endsWith('.gz') ? 'application/gzip' : 'text/javascript; charset=utf-8')
         if (req.method === 'HEAD') return res.end()
         createReadStream(path).on('error', next).pipe(res)
       })

@@ -39,6 +39,7 @@ export interface ExtractedFileResult {
   ocrUsed?: boolean;
   ocrPagesCount?: number;
   ocrWarning?: string;
+  ocrNote?: string;
 }
 
 /**
@@ -1653,13 +1654,31 @@ async function renderPdfPageForOcr(page: any, maxDim = 2000): Promise<HTMLCanvas
   return canvas;
 }
 
+// El modo disperso puede confundir marcas de una fotografía con caracteres.
+export function isUsefulSparseReading(text: string, confidence: number): boolean {
+  return confidence >= 55 && (/\p{L}{3}/u.test(text) ||
+    (confidence >= 80 && /\d\s*(?:[=+%×/]|mg|ml|cm|kg)\s*\d*/i.test(text)));
+}
+
+// Una lectura terminada sin texto (por ejemplo una fotografía) es distinta
+// de un fallo del motor. En ambos casos se indica qué páginas revisar.
+export function pdfReadingReport(name: string, failed: number[], visual: number[]) {
+  const list = (pages: number[]) => pages.length > 12
+    ? pages.slice(0, 12).join(', ') + ' y ' + (pages.length - 12) + ' más'
+    : pages.join(', ');
+  return {
+    ocrWarning: failed.length ? 'Error de OCR en ' + name + ' · pág. ' + list(failed) + '. Revisa el original.' : undefined,
+    ocrNote: visual.length ? name + ' · pág. ' + list(visual) + '. Imagen sin texto legible tras dos lecturas. Revisa el original si contiene texto.' : undefined,
+  };
+}
+
 /**
  * Extractor avanzado de texto, OCR automático en páginas escaneadas e imágenes reales para PDF usando PDF.js
  */
 async function extractContentFromPDF(
   file: File,
   options?: ExtractFileOptions
-): Promise<{ text: string; assets: DocumentAsset[]; ocrUsed: boolean; ocrPagesCount: number; ocrWarning?: string }> {
+): Promise<{ text: string; assets: DocumentAsset[]; ocrUsed: boolean; ocrPagesCount: number; ocrWarning?: string; ocrNote?: string }> {
   const enableOcr = options?.enableOcr !== false;
   const signal = options?.signal;
   const onProgress = options?.onProgress;
@@ -1698,7 +1717,8 @@ async function extractContentFromPDF(
       const totalPages = pdf.numPages;
       const maxAssets = 300;
       let ocrPagesCount = 0;
-      let ocrFailedPagesCount = 0;
+      const failedPages: number[] = [];
+      const visualPages: number[] = [];
 
       try {
         for (let i = 1; i <= totalPages; i++) {
@@ -1775,14 +1795,19 @@ async function extractContentFromPDF(
               pageOps = null;
             }
 
-            // Si la página es escaneada o híbrida con texto digital muy escaso, aplicar OCR local selectivo
-            const meaningfulCharCount = pageStr.replace(/\s+/g, '').length;
-            if (enableOcr && (meaningfulCharCount < 60 || (hasRasterImageOp && meaningfulCharCount < 140))) {
-              let ocrCanvas: HTMLCanvasElement | null = null;
-              try {
-                ocrCanvas = await renderPdfPageForOcr(page, totalPages > 12 ? 1500 : 1800);
-                if (ocrCanvas) {
-                  const ocrResult = await recognizeImageWithOcr(ocrCanvas, {
+            // El OCR usa su worker mientras se extraen las figuras de esta
+            // misma página. No se acumulan lienzos ni se altera el orden.
+            const firstAsset = assets.length;
+            const readText = async () => {
+              // Si la página es escaneada o híbrida con texto digital muy escaso, aplicar OCR local selectivo
+              const meaningfulCharCount = pageStr.replace(/\s+/g, '').length;
+              // No rasterizar páginas vacías ni títulos digitales sin imágenes.
+              if (enableOcr && (hasRasterImageOp ? meaningfulCharCount < 140 : !meaningfulCharCount && pageOps?.fnArray?.length)) {
+                let ocrCanvas: HTMLCanvasElement | null = null;
+                try {
+                  ocrCanvas = await renderPdfPageForOcr(page, totalPages > 12 ? 1500 : 1800);
+                  if (!ocrCanvas) throw new Error('No se pudo renderizar la página para OCR.');
+                  let ocrResult = await recognizeImageWithOcr(ocrCanvas, {
                     fileName: file.name,
                     pageNumber: i,
                     totalPages,
@@ -1804,8 +1829,16 @@ async function extractContentFromPDF(
                     },
                   });
 
+                  if (!meaningfulCharCount && ocrResult.text.replace(/\s+/g, '').length < 12) {
+                    const sparse = await recognizeImageWithOcr(ocrCanvas, {
+                      fileName: file.name, pageNumber: i, totalPages, signal, sparseText: true,
+                    });
+                    if (isUsefulSparseReading(sparse.text, sparse.confidence) && sparse.text.length > ocrResult.text.length) {
+                      ocrResult = sparse;
+                    }
+                  }
                   const ocrCleanChars = ocrResult.text.replace(/\s+/g, '').length;
-                  if (ocrCleanChars >= 12) {
+                  if (ocrCleanChars >= 12 || (!meaningfulCharCount && ocrResult.confidence >= 75 && /\p{L}{3}/u.test(ocrResult.text))) {
                     const existingTrimmed = pageStr.trim();
                     if (!existingTrimmed) {
                       ocrPagesCount++;
@@ -1834,111 +1867,83 @@ async function extractContentFromPDF(
                       }
                     }
                   }
-                }
-                if (hasRasterImageOp && !pageStr.trim()) ocrFailedPagesCount++;
-              } catch (ocrErr) {
-                if (ocrErr instanceof DOMException && ocrErr.name === 'AbortError') {
-                  throw ocrErr;
-                }
-                ocrFailedPagesCount++;
-                console.warn(`[PDF OCR Pág. ${i}] No se pudo aplicar OCR en esta página:`, ocrErr);
-              } finally {
-                if (ocrCanvas) {
-                  ocrCanvas.width = 0;
-                  ocrCanvas.height = 0;
+                  if (hasRasterImageOp && !pageStr.trim()) visualPages.push(i);
+                } catch (ocrErr) {
+                  if (ocrErr instanceof DOMException && ocrErr.name === 'AbortError') {
+                    throw ocrErr;
+                  }
+                  failedPages.push(i);
+                  console.warn(`[PDF OCR Pág. ${i}] No se pudo aplicar OCR en esta página:`, ocrErr);
+                } finally {
+                  if (ocrCanvas) {
+                    ocrCanvas.width = 0;
+                    ocrCanvas.height = 0;
+                  }
                 }
               }
-            }
+            };
+            const readFigures = async () => {
+              // Extracción exhaustiva de imágenes reales (fotos, figuras y esquemas incrustados)
+              try {
+                const ops = pageOps || (await page.getOperatorList());
+                const fnArray = ops.fnArray;
+                const argsArray = ops.argsArray;
 
-            if (pageStr.trim()) {
-              extracted += `\n[Página ${i}]\n` + pageStr.trim() + '\n\n';
-            }
+                for (let j = 0; j < fnArray.length && assets.length < maxAssets; j++) {
+                  const fn = fnArray[j];
+                  if (
+                    fn === OPS.paintImageXObject ||
+                    fn === OPS.paintInlineImageXObject ||
+                    fn === (OPS as any).paintJpegXObject
+                  ) {
+                    const arg = argsArray[j][0];
+                    let imgObj: any = null;
 
-            // Extracción exhaustiva de imágenes reales (fotos, figuras y esquemas incrustados)
-            try {
-              const ops = pageOps || (await page.getOperatorList());
-              const fnArray = ops.fnArray;
-              const argsArray = ops.argsArray;
+                    if (arg && typeof arg === 'object' && (arg.width || arg.data || arg.bitmap)) {
+                      imgObj = arg;
+                    } else if (typeof arg === 'string') {
+                      imgObj = await getPdfImageObject(page, pdf, arg, 1000);
+                    }
 
-              for (let j = 0; j < fnArray.length && assets.length < maxAssets; j++) {
-                const fn = fnArray[j];
-                if (
-                  fn === OPS.paintImageXObject ||
-                  fn === OPS.paintInlineImageXObject ||
-                  fn === (OPS as any).paintJpegXObject
-                ) {
-                  const arg = argsArray[j][0];
-                  let imgObj: any = null;
-
-                  if (arg && typeof arg === 'object' && (arg.width || arg.data || arg.bitmap)) {
-                    imgObj = arg;
-                  } else if (typeof arg === 'string') {
-                    imgObj = await getPdfImageObject(page, pdf, arg, 1000);
-                  }
-
-                  if (imgObj) {
-                    try {
-                      const w = imgObj.width || (imgObj.bitmap && imgObj.bitmap.width);
-                      const h = imgObj.height || (imgObj.bitmap && imgObj.bitmap.height);
-                      // Filtro dimensional estricto: descartar elementos menores a 180x180 (iconos, separadores, logos de plantilla)
-                      if (w >= IMAGE_FILTER_CONFIG.MIN_WIDTH && h >= IMAGE_FILTER_CONFIG.MIN_HEIGHT) {
-                        const ratio = w / h;
-                        if (
-                          ratio >= IMAGE_FILTER_CONFIG.MIN_ASPECT_RATIO &&
-                          ratio <= IMAGE_FILTER_CONFIG.MAX_ASPECT_RATIO
-                        ) {
-                          const MAX_DIM = 1200;
-                          let targetW = w;
-                          let targetH = h;
-                          if (targetW > MAX_DIM || targetH > MAX_DIM) {
-                            if (targetW >= targetH) {
-                              targetH = Math.round((targetH * MAX_DIM) / targetW);
-                              targetW = MAX_DIM;
-                            } else {
-                              targetW = Math.round((targetW * MAX_DIM) / targetH);
-                              targetH = MAX_DIM;
+                    if (imgObj) {
+                      try {
+                        const w = imgObj.width || (imgObj.bitmap && imgObj.bitmap.width);
+                        const h = imgObj.height || (imgObj.bitmap && imgObj.bitmap.height);
+                        // Filtro dimensional estricto: descartar elementos menores a 180x180 (iconos, separadores, logos de plantilla)
+                        if (w >= IMAGE_FILTER_CONFIG.MIN_WIDTH && h >= IMAGE_FILTER_CONFIG.MIN_HEIGHT) {
+                          const ratio = w / h;
+                          if (
+                            ratio >= IMAGE_FILTER_CONFIG.MIN_ASPECT_RATIO &&
+                            ratio <= IMAGE_FILTER_CONFIG.MAX_ASPECT_RATIO
+                          ) {
+                            const MAX_DIM = 1200;
+                            let targetW = w;
+                            let targetH = h;
+                            if (targetW > MAX_DIM || targetH > MAX_DIM) {
+                              if (targetW >= targetH) {
+                                targetH = Math.round((targetH * MAX_DIM) / targetW);
+                                targetW = MAX_DIM;
+                              } else {
+                                targetW = Math.round((targetW * MAX_DIM) / targetH);
+                                targetH = MAX_DIM;
+                              }
                             }
-                          }
 
-                          const canvas = document.createElement('canvas');
-                          canvas.width = targetW;
-                          canvas.height = targetH;
-                          const ctx = canvas.getContext('2d');
-                          try {
-                            if (ctx) {
-                              ctx.fillStyle = '#ffffff';
-                              ctx.fillRect(0, 0, targetW, targetH);
-                              if (imgObj.bitmap) {
-                                ctx.drawImage(imgObj.bitmap, 0, 0, targetW, targetH);
-                              } else if (imgObj.data) {
-                                if (targetW === w && targetH === h) {
-                                  const imgDataObj = ctx.createImageData(w, h);
-                                  if (imgObj.data.length === w * h * 4) {
-                                    // Mezclar canal alfa transparente sobre fondo blanco puro (#ffffff) para evitar fondo negro en JPEG
-                                    for (let p = 0; p < imgObj.data.length; p += 4) {
-                                      const a = imgObj.data[p + 3] / 255;
-                                      imgDataObj.data[p] = Math.round(imgObj.data[p] * a + 255 * (1 - a));
-                                      imgDataObj.data[p + 1] = Math.round(imgObj.data[p + 1] * a + 255 * (1 - a));
-                                      imgDataObj.data[p + 2] = Math.round(imgObj.data[p + 2] * a + 255 * (1 - a));
-                                      imgDataObj.data[p + 3] = 255;
-                                    }
-                                  } else if (imgObj.data.length === w * h * 3) {
-                                    for (let p = 0, q = 0; p < imgObj.data.length; p += 3, q += 4) {
-                                      imgDataObj.data[q] = imgObj.data[p];
-                                      imgDataObj.data[q + 1] = imgObj.data[p + 1];
-                                      imgDataObj.data[q + 2] = imgObj.data[p + 2];
-                                      imgDataObj.data[q + 3] = 255;
-                                    }
-                                  }
-                                  ctx.putImageData(imgDataObj, 0, 0);
-                                } else {
-                                  const bufferCanvas = document.createElement('canvas');
-                                  bufferCanvas.width = w;
-                                  bufferCanvas.height = h;
-                                  const bufCtx = bufferCanvas.getContext('2d');
-                                  if (bufCtx) {
-                                    const imgDataObj = bufCtx.createImageData(w, h);
+                            const canvas = document.createElement('canvas');
+                            canvas.width = targetW;
+                            canvas.height = targetH;
+                            const ctx = canvas.getContext('2d');
+                            try {
+                              if (ctx) {
+                                ctx.fillStyle = '#ffffff';
+                                ctx.fillRect(0, 0, targetW, targetH);
+                                if (imgObj.bitmap) {
+                                  ctx.drawImage(imgObj.bitmap, 0, 0, targetW, targetH);
+                                } else if (imgObj.data) {
+                                  if (targetW === w && targetH === h) {
+                                    const imgDataObj = ctx.createImageData(w, h);
                                     if (imgObj.data.length === w * h * 4) {
+                                      // Mezclar canal alfa transparente sobre fondo blanco puro (#ffffff) para evitar fondo negro en JPEG
                                       for (let p = 0; p < imgObj.data.length; p += 4) {
                                         const a = imgObj.data[p + 3] / 255;
                                         imgDataObj.data[p] = Math.round(imgObj.data[p] * a + 255 * (1 - a));
@@ -1954,55 +1959,85 @@ async function extractContentFromPDF(
                                         imgDataObj.data[q + 3] = 255;
                                       }
                                     }
-                                    bufCtx.putImageData(imgDataObj, 0, 0);
-                                    ctx.drawImage(bufferCanvas, 0, 0, targetW, targetH);
+                                    ctx.putImageData(imgDataObj, 0, 0);
+                                  } else {
+                                    const bufferCanvas = document.createElement('canvas');
+                                    bufferCanvas.width = w;
+                                    bufferCanvas.height = h;
+                                    const bufCtx = bufferCanvas.getContext('2d');
+                                    if (bufCtx) {
+                                      const imgDataObj = bufCtx.createImageData(w, h);
+                                      if (imgObj.data.length === w * h * 4) {
+                                        for (let p = 0; p < imgObj.data.length; p += 4) {
+                                          const a = imgObj.data[p + 3] / 255;
+                                          imgDataObj.data[p] = Math.round(imgObj.data[p] * a + 255 * (1 - a));
+                                          imgDataObj.data[p + 1] = Math.round(imgObj.data[p + 1] * a + 255 * (1 - a));
+                                          imgDataObj.data[p + 2] = Math.round(imgObj.data[p + 2] * a + 255 * (1 - a));
+                                          imgDataObj.data[p + 3] = 255;
+                                        }
+                                      } else if (imgObj.data.length === w * h * 3) {
+                                        for (let p = 0, q = 0; p < imgObj.data.length; p += 3, q += 4) {
+                                          imgDataObj.data[q] = imgObj.data[p];
+                                          imgDataObj.data[q + 1] = imgObj.data[p + 1];
+                                          imgDataObj.data[q + 2] = imgObj.data[p + 2];
+                                          imgDataObj.data[q + 3] = 255;
+                                        }
+                                      }
+                                      bufCtx.putImageData(imgDataObj, 0, 0);
+                                      ctx.drawImage(bufferCanvas, 0, 0, targetW, targetH);
+                                    }
+                                    bufferCanvas.width = 0;
+                                    bufferCanvas.height = 0;
                                   }
-                                  bufferCanvas.width = 0;
-                                  bufferCanvas.height = 0;
+                                } else if (imgObj instanceof Image || (typeof Image !== 'undefined' && imgObj instanceof Image)) {
+                                  ctx.drawImage(imgObj, 0, 0, targetW, targetH);
                                 }
-                              } else if (imgObj instanceof Image || (typeof Image !== 'undefined' && imgObj instanceof Image)) {
-                                ctx.drawImage(imgObj, 0, 0, targetW, targetH);
-                              }
 
-                              // Descartar rectángulos de color plano, negros sólidos o fondos sin valor pedagógico
-                              if (!isSolidOrBlankCanvas(ctx, targetW, targetH)) {
-                                const analysis = analyzeCanvasContent(canvas, w, h);
-                                if (!analysis.isDecorative) {
-                                  const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-                                  if (dataUrl && dataUrl.length > 250) {
-                                    const sig = getImageSignature(dataUrl);
-                                    if (!seenSignatures.has(sig)) {
-                                      seenSignatures.add(sig);
-                                      assets.push({
-                                        id: `asset-img-${uid()}`,
-                                        type: 'image',
-                                        dataUrl,
-                                        pageOrSlide: i,
-                                        caption: `Figura de la página ${i} (${file.name})`,
-                                        contextNearby: pageStr.slice(0, 200) || `Página ${i}`,
-                                        width: w,
-                                        height: h,
-                                        isDecorative: false,
-                                      });
+                                // Descartar rectángulos de color plano, negros sólidos o fondos sin valor pedagógico
+                                if (!isSolidOrBlankCanvas(ctx, targetW, targetH)) {
+                                  const analysis = analyzeCanvasContent(canvas, w, h);
+                                  if (!analysis.isDecorative) {
+                                    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+                                    if (dataUrl && dataUrl.length > 250) {
+                                      const sig = getImageSignature(dataUrl);
+                                      if (!seenSignatures.has(sig)) {
+                                        seenSignatures.add(sig);
+                                        assets.push({
+                                          id: `asset-img-${uid()}`,
+                                          type: 'image',
+                                          dataUrl,
+                                          pageOrSlide: i,
+                                          caption: `Figura de la página ${i} (${file.name})`,
+                                          contextNearby: pageStr.slice(0, 200) || `Página ${i}`,
+                                          width: w,
+                                          height: h,
+                                          isDecorative: false,
+                                        });
+                                      }
                                     }
                                   }
                                 }
                               }
+                            } finally {
+                              canvas.width = 0;
+                              canvas.height = 0;
                             }
-                          } finally {
-                            canvas.width = 0;
-                            canvas.height = 0;
                           }
                         }
+                      } catch {
+                        // ignore single image decode error
                       }
-                    } catch {
-                      // ignore single image decode error
                     }
                   }
                 }
+              } catch {
+                // ignore operator list error
               }
-            } catch {
-              // ignore operator list error
+            };
+            await Promise.all([readText(), readFigures()]);
+            if (pageStr.trim()) {
+              extracted += `\n[Página ${i}]\n` + pageStr.trim() + '\n\n';
+              for (let k = firstAsset; k < assets.length; k++) assets[k].contextNearby = pageStr.slice(0, 200);
             }
           } finally {
             if (page && typeof page.cleanup === 'function') {
@@ -2046,21 +2081,18 @@ async function extractContentFromPDF(
             : `${file.name} analizado`,
         });
 
-        const ocrWarning =
-          ocrFailedPagesCount > 0
-            ? `El lector OCR no pudo procesar ${ocrFailedPagesCount} página(s) escaneada(s) o con imágenes en "${file.name}".`
-            : undefined;
+        const { ocrWarning, ocrNote } = pdfReadingReport(file.name, failedPages, visualPages);
 
         // Si se obtuvo texto legible (digital o vía OCR), devolverlo incluso si venía en viñetas sin punto
         if (cleanBodyOnly.length >= 25 && (validSents.length > 0 || hasReadableStructuredLines(cleanBodyOnly) || ocrPagesCount > 0)) {
-          return { text: cleanText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount, ocrWarning };
+          return { text: cleanText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount, ocrWarning, ocrNote };
         }
 
         // Si el texto extraído es escaso pero tiene imágenes reales extraídas
         if (cleanText.length < 60 || validSents.length === 0) {
           if (assets.length > 0) {
             const fallbackText = `Documento PDF: ${file.name}. Contiene ${totalPages} pagina(s) y ${assets.length} figura(s) extraida(s) para estudio academico.`;
-            return { text: fallbackText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount, ocrWarning };
+            return { text: fallbackText, assets, ocrUsed: ocrPagesCount > 0, ocrPagesCount, ocrWarning, ocrNote };
           }
         }
       } finally {
@@ -3447,6 +3479,7 @@ export async function extractFromFile(
       ocrUsed: pdfData.ocrUsed,
       ocrPagesCount: pdfData.ocrPagesCount,
       ocrWarning: pdfData.ocrWarning,
+      ocrNote: pdfData.ocrNote,
     };
   }
 

@@ -228,7 +228,10 @@ export interface StudyReference {
 export interface StudyKit {
   documentCoverageEnabled?: boolean;
   coverageFailures?: Record<string, number>;
+  /** Pasajes enviados como contexto. No acredita preguntas ni dominio. */
+  coverageContextIds?: string[];
   extractionWarning?: string;
+  extractionNote?: string;
   id: string;
   title: string;
   category: string;

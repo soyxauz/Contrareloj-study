@@ -161,6 +161,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
     ocrUsed?: boolean;
     ocrPagesCount?: number;
     ocrWarning?: string;
+    ocrNote?: string;
   }[]>([]);
   const [isExtractingFile, setIsExtractingFile] = useState(false);
   const [extractionProgress, setExtractionProgress] = useState<FileExtractionProgress | null>(null);
@@ -169,6 +170,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
     () => uploadedMaterials.map(m => m.ocrWarning).filter((w): w is string => Boolean(w)).join('\n'),
     [uploadedMaterials]
   );
+  const fileOcrNote = uploadedMaterials.map(m => m.ocrNote).filter(Boolean).join('\n');
   const extractionAbortRef = useRef<AbortController | null>(null);
   const createAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -319,6 +321,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
       if (researchReferences) processed.kit.researchReferences = researchReferences;
       if (activeTab === 'file' && uploadedMaterials.length > 0) {
         if (fileOcrWarning) processed.kit.extractionWarning = fileOcrWarning;
+        if (fileOcrNote) processed.kit.extractionNote = fileOcrNote;
         processed.kit.sourceMaterials = uploadedMaterials.map(m => ({
           id: m.id,
           name: m.file.name,
@@ -419,6 +422,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
           ocrUsed: data.ocrUsed,
           ocrPagesCount: data.ocrPagesCount,
           ocrWarning: data.ocrWarning,
+          ocrNote: data.ocrNote,
         };
         // Confirmar cada archivo de forma incremental para no perder archivos 1..N-1 si el N falla o se cancela
         setUploadedMaterials(prev => {
@@ -1082,6 +1086,7 @@ export const CreateStudyKitView: React.FC<CreateStudyKitViewProps> = ({
               </div>
             )}
 
+            {fileOcrNote && <p className="text-xs text-slate-400 whitespace-pre-line">{fileOcrNote}</p>}
             {/* Resumen del corpus combinado */}
             {uploadedMaterials.length > 0 && (
               <div className="bg-thea-bg/80 border border-emerald-500/30 rounded-xl p-4 space-y-2">

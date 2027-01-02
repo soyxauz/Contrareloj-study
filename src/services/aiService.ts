@@ -23,7 +23,7 @@ import {
 } from './aiSettings';
 export * from './aiSettings';
 import { stripEmbeddedOptionsFromStem } from '../utils/questionText';
-import type { CoverageUnit } from '../engine/documentCoverage';
+import { coverageChars, readingChars, formatReadingWindow, type CoverageUnit } from '../engine/documentCoverage';
 import { answerTextEqual, asksForException, hasEvidenceConflict, isDirectRecall } from '../utils/questionEvidence';
 import { normalizeSymbols, compareQuantities, hasDirectAnswerEvidence, quantityFitsQuestion, unitConflict } from '../utils/answerEvidence';
 import type { StudyKit, Question, Flashcard, PodcastEpisode, DocumentChunk, ShortAnswerEvaluation, PodcastFormat, PodcastDuration, PodcastGenerationOptions, GuessWhoCase, StudyGuideDepth, GoogleOverview, SmartStudyTypeFilters } from '../types';
@@ -875,6 +875,21 @@ async function runFetchAttemptWithTimeout(
 
 type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
 
+// Las tareas de lectura ceden presupuesto a las preguntas interactivas.
+// No persistir ni compartir saldos de una sesión con otros dispositivos.
+let resumeReadingAt = 0;
+export function getReadingResumeTime() {
+  return resumeReadingAt;
+}
+
+export function readingDelayMs(headers: Headers, estimate: number): number {
+  const remaining = headers.get('x-ratelimit-remaining-tokens');
+  const reset = headers.get('x-ratelimit-reset-tokens');
+  if (!reset || remaining === null || !Number.isFinite(Number(remaining)) || Number(remaining) >= estimate) return 0;
+  if (!/^(?:\d+(?:\.\d+)?(?:ms|s|m|h))+$/i.test(reset)) return 0;
+  return parseGroqCooldownDurationMs('try again in ' + reset);
+}
+
 interface QueryCompletionOptions {
   temperature?: number;
   max_tokens?: number;
@@ -887,6 +902,7 @@ interface QueryCompletionOptions {
   onRetryWait?: (waitMs: number, status: number, attempt: number) => void;
   signal?: AbortSignal;
   disableStrictJsonObject?: boolean;
+  backgroundReading?: boolean;
 }
 
 /**
@@ -1290,6 +1306,7 @@ async function executeGroqAwareCompletion(
         } catch {}
       }
 
+      if (options?.backgroundReading) return;
       const hasResponseFormat = Boolean(currentBody['response_format']);
       const hasReasoningEffort = currentBody['reasoning_effort'] !== undefined;
       if (!hasResponseFormat && !hasReasoningEffort) return;
@@ -1318,6 +1335,25 @@ async function executeGroqAwareCompletion(
 
     // Si Groq rechaza strict response_format o reasoning_effort, recuperar antes del bucle 413/429
     await recoverFromGroq400IfNeeded();
+
+    // Los grupos de lectura se reprograman desde la cola. Nunca recortar el
+    // centro del documento o repetir una petición por cada ruta disponible.
+    if (isGroqEndpoint && response.ok && typeof response.headers?.get === 'function') {
+      const delay = readingDelayMs(response.headers, 7300);
+      if (delay) resumeReadingAt = Math.max(resumeReadingAt, Date.now() + delay);
+    }
+    if (options?.backgroundReading && !response.ok) {
+      const detail = await response.text().catch(() => '');
+      cleanupLastAttempt();
+      if (response.status === 429) {
+        if (isGroqEndpoint) markGroqKeyCooldown(activeKey, detail, 429, activeModel);
+        const retryAfter = Number(response.headers?.get?.('retry-after'));
+        const delay = retryAfter > 0 ? Math.min(retryAfter, 86400) * 1000 : parseGroqCooldownDurationMs(detail);
+        resumeReadingAt = Date.now() + delay;
+      }
+      const reason = /json_validate_failed|context.length/i.test(detail) ? 'Reduce el grupo de lectura' : 'Lectura aplazada';
+      throw new Error(reason + ' (HTTP ' + response.status + ')');
+    }
 
     if (isGroqEndpoint) {
       for (let sameRouteRetryIdx = 0; sameRouteRetryIdx < 2 && (response.status === 413 || response.status === 429); sameRouteRetryIdx++) {
@@ -5804,7 +5840,7 @@ export async function generateAIPedagogicalQuestions(
     sampleText: sourceRepresentation,
   });
   const mathDirective = buildMathPromptDirective(mathProfile, 'smart-study');
-  if (mathProfile.isMathSuggested && sourceRepresentation.length > 4000) {
+  if (mathProfile.isMathSuggested && !slotPlan?.requireExactSource && sourceRepresentation.length > 4000) {
     // Si usamos `slotPlan` con bloques `[chk-i]`, compactar proporcionalmente cada bloque para NO amputar los últimos slots (ej. `[chk-7]`)
     if (hasSlotPlan && sourceRepresentation.includes('\n\n---\n\n')) {
       const blocks = sourceRepresentation.split('\n\n---\n\n');
@@ -5885,9 +5921,19 @@ Genera el JSON estricto:`;
   try {
     const hasLatexInSource = /\$[^$]+\$|\\(?:frac|int|sum|lim|partial|nabla|alpha|beta|gamma|delta|theta|sqrt|mathbb|mathcal|left|right)\b/.test(sourceRepresentation);
     const disableStrictJsonObject = mathProfile.isMathSuggested || hasLatexInSource;
-    const targetMaxTokens =
+    let targetMaxTokens =
       customOptions?.maxTokens ??
       (effectiveCount >= 8 ? 3000 : effectiveCount >= 6 ? 2500 : effectiveCount >= 4 ? 2000 : 1600);
+    // En cobertura nunca permitir que el ajuste de TPM elimine pasajes
+    // centrales. El planificador reducirá el lote antes de gastar una llamada.
+    if (slotPlan?.requireExactSource) {
+      const inputTokens = Math.ceil((systemPrompt.length + userPrompt.length) / 3);
+      const available = 7300 - inputTokens;
+      if (available < Math.min(2600, targetMaxTokens)) {
+        throw new Error('Reduce el grupo de lectura para conservar el texto completo.');
+      }
+      targetMaxTokens = Math.min(available, targetMaxTokens);
+    }
     const rawResponse = await queryAICompletion(
       [
         { role: 'system', content: systemPrompt },
@@ -5897,6 +5943,7 @@ Genera el JSON estricto:`;
       undefined,
       {
         max_tokens: targetMaxTokens,
+        backgroundReading: slotPlan?.requireExactSource,
         preferHighOutputModel: false,
         disableStrictJsonObject,
         signal: customOptions?.signal,
@@ -5944,6 +5991,8 @@ Genera el JSON estricto:`;
     }
 
     if (!parsedQuestions || parsedQuestions.length === 0) {
+      // Un grupo de material insuficiente puede devolver explícitamente cero resultados.
+      if (slotPlan?.requireExactSource && Array.isArray(parsed?.preguntas) && !parsed.preguntas.length) return [];
       throw new Error('El modelo de IA devolvió un JSON sin lista de preguntas.');
     }
 
@@ -5989,6 +6038,12 @@ Genera el JSON estricto:`;
     };
 
     const mappedQuestions: Question[] = parsedQuestions
+      .map((p: any) => {
+        if (!slotPlan?.requireExactSource) return p;
+        // Algunos modelos devuelven la etiqueta completa en vez de solo su ID.
+        const id = String(p?.chunk_id_origen || '').trim().match(/^\[?(u\d+)(?:\s*\|\s*p\d+)?\]?$/i)?.[1];
+        return id ? { ...p, chunk_id_origen: id.toLowerCase() } : p;
+      })
       .filter((p: any) => !slotPlan?.requireExactSource ||
         slotPlan.selectedChunks.some(c => c.id === String(p?.chunk_id_origen || '').trim()))
       .map((p: any, idx: number) =>
@@ -6578,26 +6633,29 @@ export async function generateCoverageQuestions(
   difficulty: Question['difficulty'],
   allowedTypes: SmartStudyTypeFilters,
   signal: AbortSignal,
-  customDirections?: string
+  customDirections?: string,
+  reading?: CoverageUnit[]
 ): Promise<Question[]> {
   if (!batch.length || signal.aborted) return [];
   const selectedChunks = batch.map(({source, text}, i) => ({
     ...source, id: 'u' + (i + 1), text,
   }));
-  const compactSourceText = selectedChunks.map(c =>
+  const compactSourceText = reading ? formatReadingWindow(reading, batch) : selectedChunks.map(c =>
     '[' + c.id + ' | ' + (c.heading || '').replace(/[\r\n]+/g,' ').slice(0, 70) + ']\n' + c.text
   ).join('\n\n---\n\n');
-  if (compactSourceText.length > 4000) throw new Error('El lote supera el presupuesto de lectura.');
+  if (compactSourceText.length > (reading ? readingChars : coverageChars)) throw new Error('Reduce el grupo de lectura.');
   const plan: PerQuestionChunkPlan = {
     selectedChunks, compactSourceText, requireExactSource: true,
     slots: selectedChunks.map((chunk, i) => ({slotNumber:i+1, chunk, difficulty})),
-    promptDirective: '\nGenera una pregunta sobre el concepto central de CADA pasaje, en orden. ' +
+    promptDirective: (reading ? '\nLee el bloque completo. Los textos sin ID son contexto, no aportan la respuesta. ' : '\n') +
+      'Genera una pregunta por cada ID uN, en orden. ' +
       'Copia el ID exacto en chunk_id_origen (' + selectedChunks.map(c => c.id).join(', ') +
-      '). Usa solo su contenido. Si falta información, omite ese ID.',
+      '). Solo datos legibles de ese pasaje. Omite IDs sin información suficiente o con OCR incoherente. ' +
+      'Sé conciso: opciones breves y una frase por viñeta. No repitas enunciados en la explicación.',
   };
   const questions = await generateAIPedagogicalQuestions(
     compactSourceText, batch.length, difficulty, selectedChunks, undefined, undefined, undefined,
-    context, plan, { allowedTypes, signal, customDirections, enableSemanticAudit:false, maxTokens: 2200 }
+    context, plan, { allowedTypes, signal, customDirections, enableSemanticAudit:false, maxTokens: Math.min(3200, 460 * batch.length + 400) }
   );
   if (signal.aborted) return [];
   const seen = new Set(existing.map(q => stemKey(q.question)));
@@ -9526,15 +9584,10 @@ export async function classifyDocumentWithAI(
     };
   }
 
-  let sampleText = '';
-  if (chunks && chunks.length > 0) {
-    sampleText = chunks.slice(0, 8).map(c => c.text).join('\n\n').slice(0, 5000);
-  } else {
-    sampleText = rawText.slice(0, 5000);
-  }
-
-  const secCount = sections?.length || 0;
-  const cacheKey = `${sampleText.length}:${sampleText.slice(0, 120)}:${sampleText.slice(-120)}:sec${secCount}`;
+  // La clasificación debe tener en cuenta también las secciones finales.
+  const body = rawText.trim() || (chunks || []).map(c => c.text).join('\n\n');
+  const sampleText = sampleDocumentBalanced(body, 6500);
+  const cacheKey = JSON.stringify([sampleText, sections?.map(s => s.title)]);
   const cached = classificationCache.get(cacheKey);
   if (cached) {
     return cached;

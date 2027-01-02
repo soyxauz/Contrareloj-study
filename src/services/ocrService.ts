@@ -14,6 +14,7 @@ export interface OcrProgressUpdate {
 export interface RecognizeImageOcrOptions {
   /** Idiomas Tesseract (por defecto Español + Inglés simultáneo) */
   langs?: string[];
+  sparseText?: boolean;
   fileName?: string;
   pageNumber?: number;
   totalPages?: number;
@@ -233,6 +234,7 @@ async function createConfiguredWorker(
     ? {
         workerPath: '/tesseract/worker.min.js',
         corePath: '/tesseract',
+        langPath: '/tesseract',
         workerBlobURL: false,
         cacheMethod: 'write',
         logger,
@@ -452,7 +454,10 @@ export async function recognizeImageWithOcr(
       let result;
       let onRecognizeAbort: (() => void) | null = null;
       try {
-        const recognizePromise = worker.recognize(processedCanvas);
+        // Tesseract guarda y restaura los parámetros por llamada. El modo
+        // disperso no debe afectar a la página siguiente del mismo worker.
+        const params = options.sparseText ? { rotateAuto: false, tessedit_pageseg_mode: '11' } : {};
+        const recognizePromise = worker.recognize(processedCanvas, params);
         const raced = signal
           ? Promise.race([
               recognizePromise,
